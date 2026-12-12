@@ -80,6 +80,10 @@ pub struct Disk {
     pub frozen: bool,
     /// What the image it was made from says to run.
     pub says: Option<ImageSays>,
+    /// Why what the disk holds cannot be vouched for: a layer it shares was told whole naming a place in the pool that
+    /// another layer holds. Such a disk is not copied and no machine is started from it
+    /// ([`Conflict::DiskInDoubt`](crate::Conflict::DiskInDoubt)).
+    pub doubtful: Option<String>,
 }
 
 impl Disk {
@@ -112,6 +116,7 @@ impl Disk {
                     user: says.user,
                     stop_signal: says.stop_signal,
                 }),
+            doubtful: disk.doubtful.and_then(wire::some),
         }
     }
 }

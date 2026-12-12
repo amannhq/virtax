@@ -915,6 +915,12 @@ pub enum Conflict {
         /// The worker that still has it open.
         worker: NodeName,
     },
+    /// What the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer
+    /// holds. It is not copied, and no machine is started from it. From rules 5.
+    DiskInDoubt {
+        /// The disk.
+        disk: DiskId,
+    },
     /// The disk was let go by a move that did not finish, and its newest
     /// writes were never made whole in the pool: start its machine and stop it
     /// once, then ask again.
@@ -1143,6 +1149,9 @@ impl Conflict {
             }
             Self::DiskHeld { .. } => "a point still has the disk",
             Self::DiskNotLetGo { .. } => "another worker has not let the disk go yet",
+            Self::DiskInDoubt { .. } => {
+                "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds"
+            }
             Self::DiskNotWhole { .. } => {
                 "the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool"
             }
@@ -1211,6 +1220,7 @@ impl fmt::Display for Conflict {
             Self::DiskNotLetGo { disk, worker } => Said::new(self.reason())
                 .field("disk", disk)
                 .field("worker", worker),
+            Self::DiskInDoubt { disk } => Said::new(self.reason()).field("disk", disk),
             Self::DiskNotWhole { disk, worker } => {
                 let said = Said::new(self.reason()).field("disk", disk);
                 match worker {
@@ -1918,6 +1928,12 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
             Error::Conflict(Conflict::DiskNotLetGo {
                 disk: it.disk.into(),
                 worker: it.worker.into(),
+            })
+        }
+        "virtax.cluster.DiskInDoubt" => {
+            let it: cluster::DiskInDoubt = decoded(bytes)?;
+            Error::Conflict(Conflict::DiskInDoubt {
+                disk: it.disk.into(),
             })
         }
         "virtax.machine.DiskNotWhole" => {
