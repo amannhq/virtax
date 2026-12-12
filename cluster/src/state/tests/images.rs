@@ -235,10 +235,10 @@ fn image(digest: &str, layer: &str) -> proto::ImageLayer {
     }
 }
 
-#[test]
-fn images_and_makings_through_every_change_that_writes_them_keep_their_indexes_touched_and_copies()
-{
-    let mut state = State::default();
+/// Applies 3,000 generated changes that write images, makings and reported
+/// stamps to `state`, each checked by [`applied`], and says how many of
+/// them minted a layer's name.
+fn churned(state: &mut State) -> usize {
     let mut dice = 0x9e37_79b9_7f4a_7c15u64;
     let mut sequence = [0u64; 2];
     let mut settled = 0;
@@ -290,14 +290,41 @@ fn images_and_makings_through_every_change_that_writes_them_keep_their_indexes_t
             _ => Change::RemoveDisk(proto::RemoveDisk { disk }),
         };
         let names = state.image_names();
-        applied(&mut state, change, &format!("step {step}"));
+        applied(state, change, &format!("step {step}"));
         settled += usize::from(state.image_names() != names);
     }
+    settled
+}
+
+#[test]
+fn images_and_makings_through_every_change_that_writes_them_keep_their_indexes_touched_and_copies()
+{
+    let mut state = State::default();
+    let settled = churned(&mut state);
     assert!(
         settled > 100,
         "only {settled} changes minted a layer's name"
     );
     assert!(state.table::<ReportedUpTo>().len() == 2);
+}
+
+/// From the fifth rules a settled state settles only the images a change
+/// touched: through the same generated changes, every settle finds what a
+/// walk of every image finds (the debug build checks it at every change).
+#[test]
+fn from_the_fifth_rules_a_settled_state_settles_what_a_walk_settles_through_generated_changes() {
+    let mut state = State::from(proto::State {
+        rules: 5,
+        ..Default::default()
+    });
+    state.mark_settled();
+    let _ = state.take_touched();
+    let settled = churned(&mut state);
+    assert!(state.is_settled(), "the state stays settled");
+    assert!(
+        settled > 100,
+        "only {settled} changes minted a layer's name"
+    );
 }
 
 #[test]
@@ -620,10 +647,14 @@ fn from_the_fifth_rules_settling_mints_names_in_the_order_of_the_digests() {
 /// volume waits to be made from it and holds no place: stuck, to be given
 /// a fresh name with its volume moved to it at the next settle.
 fn stuck_start(rules: u32) -> State {
-    let mut state = State::from(proto::State {
+    stuck(State::from(proto::State {
         rules,
         ..Default::default()
-    });
+    }))
+}
+
+/// [`stuck_start`]'s image, volume and making, put into `state`.
+fn stuck(mut state: State) -> State {
     let Ok(_) = state.put::<Images>(image(&digest(7), "alpine-3"));
     let Ok(_) = state.put::<Volumes>(proto::Volume {
         name: String::from("d1"),
@@ -699,4 +730,61 @@ fn a_node_s_own_view_of_a_state_never_settled_settles_it_whole() {
         renamed(&own),
         "the stuck image is given a fresh name in the view"
     );
+}
+
+/// From the fifth rules a settled state whose old-named image is kept from
+/// being stuck only by a place held for its layer: the worker gives the
+/// place back, a change that writes no image, volume or making, and the
+/// settle that follows finds the image through the place written (the
+/// debug build checks it against a walk of every image).
+#[test]
+fn from_the_fifth_rules_a_place_given_back_for_an_old_image_s_layer_settles_it() {
+    let layer = proto::StoredLayerName {
+        name: Some(proto::stored_layer_name::Name::Disk(String::from(
+            "alpine-3",
+        ))),
+    };
+    let mut state = stuck(State::from_ordered(
+        proto::State {
+            rules: 5,
+            ..Default::default()
+        },
+        [proto::Segment {
+            on: String::from("pool-a"),
+            at: 0,
+            r#use: Some(proto::segment::Use::Held(proto::segment::Held {
+                by: String::from("w1"),
+                layer: Some(layer.clone()),
+                ..Default::default()
+            })),
+        }],
+    ));
+    state.mark_settled();
+    let _ = state.take_touched();
+    applied(
+        &mut state,
+        Change::LeaderElected(proto::LeaderElected {
+            node: String::from("ctl-0"),
+        }),
+        "held for its layer",
+    );
+    assert!(!renamed(&state), "a place held for its layer keeps it");
+    let outcome = applied(
+        &mut state,
+        Change::Reported(proto::Reported {
+            reported: Some(Reported::GivenBack(proto::reported::GivenBack {
+                runs: Vec::new(),
+                layer: Some(layer),
+                segments: vec![proto::SegmentAt {
+                    on: String::from("pool-a"),
+                    at: 0,
+                }],
+                node: String::from("w1"),
+            })),
+            ..Default::default()
+        }),
+        "given back",
+    );
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    assert!(renamed(&state), "the stuck image is given a fresh name");
 }
