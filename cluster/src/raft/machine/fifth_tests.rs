@@ -38,7 +38,7 @@ async fn a_build_of_the_fourth_rules_is_held_at_the_raise_to_the_fifth() {
     let (changes, raised) = changes();
     let before = applied(&changes[..raised]);
     assert_eq!(crate::rules_of(&before), 4);
-    let (this, held) = fed(crate::APPLIES, &changes).await;
+    let (this, held) = fed(proto::Applies { from: 1, to: 4 }, &changes).await;
     assert!(
         this == before,
         "this build ends where both were at the raise"

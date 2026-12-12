@@ -49,6 +49,9 @@ fn cluster(rules: u32, applies: proto::Applies) -> State {
 
 const FIFTH: proto::Applies = proto::Applies { from: 1, to: 5 };
 
+/// What a build of the fourth rules, the build before the flip, applies.
+const FOURTH: proto::Applies = proto::Applies { from: 1, to: 4 };
+
 #[test]
 fn the_fifth_rules_are_asked_by_one_predicate() {
     for (rules, fifth) in [(0, false), (1, false), (4, false), (5, true), (6, true)] {
@@ -64,26 +67,29 @@ fn the_fifth_rules_are_asked_by_one_predicate() {
     }
 }
 
-/// The test that holds every build made from this tree off the fifth
-/// rules until the one line that offers them: with every node of this
-/// build, the leader proposes no raise past the fourth rules, a raise to
-/// the fifth is refused at its change, and a node of this build that is
-/// sent one is held ([`crate::raft`]'s `a_build_of_the_fourth_rules_is_held_at_the_raise_to_the_fifth`).
+/// This build offers the fifth rules, every order having its carrier: with
+/// every node of this build the leader raises to them, and while a node of
+/// the build before (the fourth rules) is in the cluster the leader
+/// proposes no raise past the fourth, a raise to the fifth is refused at its
+/// change, and that node is held at one it is sent
+/// ([`crate::raft`]'s `a_build_of_the_fourth_rules_is_held_at_the_raise_to_the_fifth`).
 #[test]
-fn this_build_never_raises_to_the_fifth_rules() {
+fn this_build_raises_to_the_fifth_rules_once_every_node_applies_them() {
     const {
         assert!(
-            crate::APPLIES.to < RULES,
+            crate::APPLIES.to >= RULES,
             "this build offers the fifth rules"
         );
-        assert!(
-            !WAITING.is_empty(),
-            "no order is left without a carrier: the fifth rules can be offered"
-        );
+        assert!(WAITING.is_empty(), "every order has its carrier");
     }
     let controls = [String::from("ctl-0")];
     for rules in 1..RULES {
-        let mut state = cluster(rules, crate::APPLIES);
+        assert_eq!(
+            crate::rules::raisable(&cluster(rules, crate::APPLIES), &controls),
+            Some(RULES),
+            "every node of this build, agreed {rules}"
+        );
+        let mut state = cluster(rules, FOURTH);
         assert_eq!(
             crate::rules::raisable(&state, &controls).filter(|to| *to >= RULES),
             None
@@ -121,11 +127,15 @@ fn the_raise_to_the_fifth_rules_by_its_change_does_what_the_tests_raise_does() {
 fn a_leader_proposes_no_rules_its_own_build_does_not_apply() {
     let controls = [String::from("ctl-0")];
     for rules in 1..=crate::APPLIES.to {
-        let state = cluster(rules, FIFTH);
+        let past = proto::Applies {
+            from: 1,
+            to: crate::APPLIES.to + 1,
+        };
+        let state = cluster(rules, past);
         assert_eq!(
             crate::rules::raisable(&state, &controls),
             (rules < crate::APPLIES.to).then_some(crate::APPLIES.to),
-            "agreed {rules}, every node said it applies 1 to 5"
+            "agreed {rules}, every node said it applies rules past this build's"
         );
     }
 }
@@ -403,8 +413,7 @@ fn the_fifth_rules_are_offered_only_once_every_list_of_the_state_is_held() {
         crate::APPLIES.to < RULES || left.is_empty(),
         "a build offers the fifth rules while these stand in the rest: {left:?}"
     );
-    assert!(!left.contains(&String::from("machines")), "{left:?}");
-    assert!(!left.contains(&String::from("members")), "{left:?}");
+    assert!(left.is_empty(), "{left:?}");
 }
 
 /// A node whose build applies up to the fourth rules asks to join a
@@ -423,7 +432,7 @@ fn a_node_of_the_fourth_rules_cannot_join_a_cluster_at_the_fifth() {
         })),
     };
     let before = state.clone();
-    let outcome = apply_to(&mut state, join(crate::APPLIES));
+    let outcome = apply_to(&mut state, join(FOURTH));
     let Outcome::Refused(refusal) = outcome else {
         panic!("refused: {outcome:?}");
     };
@@ -431,7 +440,7 @@ fn a_node_of_the_fourth_rules_cannot_join_a_cluster_at_the_fifth() {
     let detail = <proto::CannotFollow as prost::Message>::decode(refusal.detail.as_slice())
         .expect("a CannotFollow");
     assert_eq!(detail.agreed, RULES);
-    assert_eq!(detail.applies, Some(crate::APPLIES));
+    assert_eq!(detail.applies, Some(FOURTH));
     assert!(state == before, "and nothing changed");
     assert!(matches!(
         apply_to(&mut state, join(FIFTH)),
