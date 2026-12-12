@@ -435,7 +435,7 @@ fn held_per_address(state: &mut State, hold: proto::HoldAddresses) -> Applied {
             dns: Some(dns),
         });
     }
-    public::refresh_name_servers(state, &before);
+    public::refresh_name_servers(state, &before, None);
     let letting_go: Vec<String> = state
         .table::<Ranges>()
         .in_order()

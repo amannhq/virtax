@@ -215,7 +215,19 @@ pub async fn replay(keep: &Path) -> std::io::Result<(Option<u64>, u64, crate::st
 }
 
 /// `start`, for a build that applies `applies`.
+///
+/// Its work is boxed here, so that a caller's future holds a pointer to it
+/// and no caller has to box it to fit a thread's stack.
 pub(crate) async fn start_applying(
+    name: &NodeName,
+    keep: &Path,
+    network: Network,
+    applies: crate::proto::Applies,
+) -> Result<(Raft, Arc<Shared>), Unstarted> {
+    Box::pin(started(name, keep, network, applies)).await
+}
+
+async fn started(
     name: &NodeName,
     keep: &Path,
     network: Network,

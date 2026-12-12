@@ -1044,7 +1044,7 @@ impl Machine {
                 return;
             }
         }
-        self.kept.state = Box::new(state);
+        *self.kept.state = state;
     }
 
     /// Makes the state as applied a copy of what readers have.

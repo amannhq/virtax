@@ -362,9 +362,22 @@ state_only() {
 }
 diff "$logs/order-base0.out" "$logs/order-head.out" >"$logs/g2-base0-head.raw.diff"
 diff "$logs/order-main.out" "$logs/order-head.out" >"$logs/g2-main-head.raw.diff"
-diff <(decided "$logs/order-base0.out") <(decided "$logs/order-head.out") >"$logs/g2-base0-head.diff" \
+# A pair HEAD shows that its tree's same-state/expected-differences lists
+# as an "order:" line is known, with its reason: it is taken out of HEAD's
+# set before the compare, and a listed pair HEAD does not show is a fault
+# of the list, as G1's fixtures are.
+listed_orders() {
+    sed -n 's/^order: *//p' "$clone/cluster/tests/same-state/expected-differences" |
+        awk -F' *[|] *' '{ print $1 " | " $2 }' | sort -u
+}
+decided_head() { comm -23 <(decided "$logs/order-head.out") <(listed_orders); }
+comm -13 <(decided "$logs/order-head.out") <(listed_orders) >"$logs/g2-listed-not-seen.txt"
+[ -s "$logs/g2-listed-not-seen.txt" ] &&
+    fail G2 "an order: line of expected-differences is not decided by order at HEAD (g2-listed-not-seen.txt)"
+echo "G2: known (listed in expected-differences): $(comm -12 <(decided "$logs/order-head.out") <(listed_orders) | paste -sd';')" | tee -a "$logs/gate.log"
+diff <(decided "$logs/order-base0.out") <(decided_head) >"$logs/g2-base0-head.diff" \
     || fail G2 "the outcomes decided by a list's order are not BASE0's (g2-base0-head.diff)"
-diff <(decided "$logs/order-main.out") <(decided "$logs/order-head.out") >"$logs/g2-main-head.diff" \
+diff <(decided "$logs/order-main.out") <(decided_head) >"$logs/g2-main-head.diff" \
     || fail G2 "the outcomes decided by a list's order are not MAIN's (g2-main-head.diff)"
 echo "G2: outcomes decided by order: BASE0 $(decided "$logs/order-base0.out" | wc -l), MAIN $(decided "$logs/order-main.out" | wc -l), HEAD $(decided "$logs/order-head.out" | wc -l); rows where only the state came out otherwise: BASE0 $(state_only "$logs/order-base0.out"), MAIN $(state_only "$logs/order-main.out"), HEAD $(state_only "$logs/order-head.out")" | tee -a "$logs/gate.log"
 cat "$logs/g2-base0-head.diff" | tee -a "$logs/gate.log"
