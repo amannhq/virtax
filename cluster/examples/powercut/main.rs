@@ -53,7 +53,7 @@ impl Args {
         let mut at = 0;
         while at < rest.len() {
             let name = rest[at].trim_start_matches("--").to_owned();
-            if name == "fsck" || name == "older" {
+            if name == "fsck" || name == "older" || name == "lying-after-made" {
                 flags.push(name);
                 at += 1;
             } else {
@@ -407,15 +407,22 @@ fn check(args: &Args) -> Result<ExitCode, String> {
     clean.extend(acks.iter().map(|(at, _)| Cut::Prefix(at + 1)));
     clean.push(Cut::Prefix(start + 1));
     clean.push(Cut::Prefix(entries.len()));
+    let lying_after_made = args.1.iter().any(|flag| flag == "lying-after-made");
     let mut inside = Vec::new();
     let mut holes = Vec::new();
     let mut lies = Vec::new();
+    let mut after_made: BTreeMap<(&str, bool), usize> = BTreeMap::new();
     for (from, flush) in &groups {
         for at in *from..*flush {
             if entries[at].writes() {
                 inside.push(Cut::Prefix(at));
                 let pages = entries[at].length / 4096;
-                if pages >= 2 && !entries[at].is(FUA) {
+                let fua = entries[at].is(FUA);
+                if at > first_ack {
+                    let size = if pages >= 2 { "multi-page" } else { "one-page" };
+                    *after_made.entry((size, fua)).or_default() += 1;
+                }
+                if pages >= 2 && !fua {
                     for page in 0..pages {
                         holes.push(Cut::Hole {
                             from: *from,
@@ -424,20 +431,30 @@ fn check(args: &Args) -> Result<ExitCode, String> {
                             page: entries[at].offset + page * 4096,
                             lying: false,
                         });
-                        if let Some((ack, _)) = acks.iter().find(|(ack, _)| ack > flush) {
-                            lies.push(Cut::Hole {
-                                from: *from,
-                                to: *ack,
-                                entry: at,
-                                page: entries[at].offset + page * 4096,
-                                lying: true,
-                            });
-                        }
+                    }
+                }
+                let lied_about = if lying_after_made {
+                    at > first_ack && pages >= 1 && !fua
+                } else {
+                    pages >= 2 && !fua
+                };
+                if lied_about && let Some((ack, _)) = acks.iter().find(|(ack, _)| ack > flush) {
+                    for page in 0..pages {
+                        lies.push(Cut::Hole {
+                            from: *from,
+                            to: *ack,
+                            entry: at,
+                            page: entries[at].offset + page * 4096,
+                            lying: true,
+                        });
                     }
                 }
             }
         }
     }
+    eprintln!(
+        "powercut check: writes after the first acknowledged keep, by (size, FUA): {after_made:?}"
+    );
     let mut pick = |mut all: Vec<Cut>, count: usize| -> Vec<Cut> {
         let mut chosen = Vec::new();
         while chosen.len() < count && !all.is_empty() {
@@ -447,6 +464,15 @@ fn check(args: &Args) -> Result<ExitCode, String> {
         chosen
     };
     let (holes_found, inside_found, clean_found) = (holes.len(), inside.len(), clean.len());
+    eprintln!(
+        "powercut check: {} lying-disk cuts possible{}",
+        lies.len(),
+        if lying_after_made {
+            " after the store is made"
+        } else {
+            ""
+        }
+    );
     let lying_count = args.number("lying", 0)? as usize;
     let wanted = args.number("creating", u64::MAX)?;
     let creation = if wanted < creation.len() as u64 {

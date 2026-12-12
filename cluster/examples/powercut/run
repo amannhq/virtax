@@ -3,6 +3,7 @@
 #     [--cuts N] [--seed N] [--data-mib N] [--log-mib N] [--fsck]
 #     [--idle] [--minutes N] [--keep-logs] [--lying N [--lying-in SUFFIX]]
 #     [--creating N]  (N of the cuts made while the store is made, at random; all by default)
+#     [--lying-after-made]  (lying-disk cuts only in writes after the first acknowledged keep, one-page writes included)
 #
 # The keeper's power cuts: a loop file, an ext4 file system on a dm-log-writes
 # device over it, the keeper keeping a same_state log and marking every keep
@@ -36,8 +37,9 @@ keep_logs=
 lying=0
 lying_in=
 creating=
+lying_after=
 
-usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 [ $# -ge 1 ] || usage
 scratch=$1
 shift
@@ -58,6 +60,7 @@ while [ $# -gt 0 ]; do
     --lying) lying=$2; shift 2 ;;
     --lying-in) lying_in=$2; shift 2 ;;
     --creating) creating=$2; shift 2 ;;
+    --lying-after-made) lying_after=--lying-after-made; shift ;;
     *) usage ;;
   esac
 done
@@ -158,7 +161,7 @@ for store in $stores; do
   started=$(date +%s)
   set +e
   "${nicely[@]}" "$tool" check --log "$dir/log.img" --data-size $(( data_mib << 20 )) \
-    --work "$dir/check" --results "$dir/results.tsv" --cuts "$cuts" --lying "$lying" ${lying_in:+--lying-in "$lying_in"} ${creating:+--creating "$creating"} $fsck "${plan[@]}" 2> >(tee "$dir/check.log" >&2) &
+    --work "$dir/check" --results "$dir/results.tsv" --cuts "$cuts" --lying "$lying" ${lying_in:+--lying-in "$lying_in"} ${creating:+--creating "$creating"} $lying_after $fsck "${plan[@]}" 2> >(tee "$dir/check.log" >&2) &
   child=$!
   wait "$child"
   status=$?
