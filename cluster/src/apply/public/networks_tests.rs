@@ -834,3 +834,120 @@ fn a_write_in_place_of_a_missing_port_or_gateway_is_refused_as_no_such_one() {
         assert_eq!(state.encode(), kept, "nothing is written");
     }
 }
+
+/// The keys of the things of `K` in the order the cluster took them in.
+fn taken_ids<K>(state: &State) -> Vec<String>
+where
+    K: crate::state::Ordered,
+    crate::state::taken::Taken<K>: crate::state::taken::Beside<K>,
+{
+    state.taken_order::<K>().map(K::key).collect()
+}
+
+/// From the fifth rules the networks, ports and gateways stand in the order
+/// of their keys, and the order they were made in is the number kept beside
+/// each: the ones there at the raise numbered as they stood, each made
+/// after it last, and one made again after it was taken out last again.
+/// Below the fifth rules nothing is numbered.
+#[test]
+fn networks_ports_and_gateways_are_numbered_beside_them_from_the_fifth_rules() {
+    let mut state = State::default();
+    for id in ["n-b", "n-a"] {
+        done::<model::Network>(applied(&mut state, network(id, None)));
+    }
+    for id in ["p-b", "p-a"] {
+        let Ok(_) = state.put::<Ports>(port(id, None));
+    }
+    for id in ["g-b", "g-a"] {
+        let Ok(_) = state.put::<Gateways>(kept_gateway(id, None, &[]));
+    }
+    assert_eq!(
+        state
+            .table::<crate::state::taken::Taken<Networks>>()
+            .in_order()
+            .count(),
+        0,
+        "nothing is numbered below the fifth rules"
+    );
+    assert_eq!(taken_ids::<Networks>(&state), ["n-b", "n-a"]);
+    crate::rules::fifth::raised(&mut state);
+    assert_eq!(ids::<Networks>(&state), ["n-a", "n-b"]);
+    assert_eq!(taken_ids::<Networks>(&state), ["n-b", "n-a"]);
+    assert_eq!(taken_ids::<Ports>(&state), ["p-b", "p-a"]);
+    assert_eq!(taken_ids::<Gateways>(&state), ["g-b", "g-a"]);
+    done::<model::Network>(applied(&mut state, network("n-0", None)));
+    let Ok(_) = state.put::<Ports>(port("p-0", None));
+    let Ok(_) = state.put::<Gateways>(kept_gateway("g-0", None, &[]));
+    assert_eq!(taken_ids::<Networks>(&state), ["n-b", "n-a", "n-0"]);
+    assert_eq!(taken_ids::<Ports>(&state), ["p-b", "p-a", "p-0"]);
+    assert_eq!(taken_ids::<Gateways>(&state), ["g-b", "g-a", "g-0"]);
+    state.delete::<Networks>(&String::from("n-b"));
+    state.delete::<Ports>(&String::from("p-b"));
+    state.delete::<Gateways>(&String::from("g-b"));
+    done::<model::Network>(applied(&mut state, network("n-b", None)));
+    let Ok(_) = state.put::<Ports>(port("p-b", None));
+    let Ok(_) = state.put::<Gateways>(kept_gateway("g-b", None, &[]));
+    assert_eq!(taken_ids::<Networks>(&state), ["n-a", "n-0", "n-b"]);
+    assert_eq!(taken_ids::<Ports>(&state), ["p-a", "p-0", "p-b"]);
+    assert_eq!(taken_ids::<Gateways>(&state), ["g-a", "g-0", "g-b"]);
+    let Ok(_) = state.put::<Ports>(port("p-a", Some("m-1")));
+    assert_eq!(
+        taken_ids::<Ports>(&state),
+        ["p-a", "p-0", "p-b"],
+        "a port written again keeps its number"
+    );
+}
+
+/// From the fifth rules a range taken by two networks names the first of
+/// them by key, as the spec's raise says, and no longer the one made first.
+#[test]
+fn a_range_taken_by_two_networks_names_the_first_by_key_from_the_fifth_rules() {
+    let mut state = State::default();
+    done::<model::Network>(applied(&mut state, network("n-z", Some("10.9.1.0/24"))));
+    done::<model::Network>(applied(&mut state, network("n-a", Some("10.9.2.0/24"))));
+    crate::rules::fifth::raised(&mut state);
+    let taken = refused(applied(&mut state, network("n-m", Some("10.9.0.0/16"))));
+    let detail: model::RangeTaken = taken.decode().unwrap();
+    assert_eq!(detail.network.as_deref(), Some("n-a"));
+}
+
+/// From the fifth rules the addresses of one name server's records follow
+/// the nodes' keys, not the order the nodes last held in.
+#[test]
+fn name_servers_answer_in_the_order_of_the_nodes_keys_from_the_fifth_rules() {
+    let mut state = State::default();
+    done::<proto::Zone>(applied(
+        &mut state,
+        Change::CreateZone(proto::CreateZone {
+            id: String::from("z-1"),
+            domain: String::from("example.com"),
+            ..Default::default()
+        }),
+    ));
+    crate::rules::fifth::raised(&mut state);
+    for (node, address) in [("node-z", "192.0.2.9"), ("node-a", "192.0.2.1")] {
+        done::<proto::Noted>(applied(
+            &mut state,
+            hold(node, &[], Some(("ns.example.com", address))),
+        ));
+    }
+    let values = |state: &State| -> Vec<String> {
+        state
+            .table::<crate::state::Zones>()
+            .in_order()
+            .next()
+            .expect("a zone")
+            .records
+            .iter()
+            .filter(|record| record.name == "ns.example.com")
+            .flat_map(|record| record.values.clone())
+            .collect()
+    };
+    assert_eq!(ids::<Listeners>(&state), ["node-a", "node-z"]);
+    assert_eq!(values(&state), ["192.0.2.1", "192.0.2.9"]);
+    done::<proto::Noted>(applied(
+        &mut state,
+        hold("node-a", &[], Some(("ns.example.com", "192.0.2.1"))),
+    ));
+    assert_eq!(values(&state), ["192.0.2.1", "192.0.2.9"]);
+}
