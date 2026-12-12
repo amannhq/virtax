@@ -545,7 +545,7 @@ async fn started(
     copied(own, at)?;
     let node = virtax_cluster::NodeName::from(name.to_owned());
     let network = virtax_cluster::raft::Network::new(virtax_cluster::proof::NodeProof::new(None));
-    match Box::pin(virtax_cluster::raft::start(&node, at, network)).await {
+    match virtax_cluster::raft::start(&node, at, network).await {
         Ok((raft, shared)) => {
             let held = shared.held();
             let current = shared.current();
