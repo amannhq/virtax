@@ -318,6 +318,16 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
                 .encode_to_vec(),
             ],
         ),
+        (
+            "machines_taken",
+            vec![
+                proto::TakenIn {
+                    number: 1,
+                    thing: String::from("m1"),
+                }
+                .encode_to_vec(),
+            ],
+        ),
     ];
     let reference = with_places(prost_whole_of(&rest, &accounts, &others, &entries), &one());
     let state = State::decode(&reference).expect("read");

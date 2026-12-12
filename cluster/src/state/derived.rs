@@ -267,6 +267,139 @@ impl Unpointed {
     }
 }
 
+/// A sum kept for each value as rows are put and deleted, with how many
+/// rows add to it: copies share every part they did not change. A sum is
+/// read whole and given at most `u64::MAX`, as a saturating sum of the same
+/// amounts in any order is.
+pub struct Summed<V: Ord + Clone> {
+    sums: RedBlackTreeMapSync<V, (u128, u64)>,
+    /// While a whole state is taken in: the sums gathered in a plain map,
+    /// made shared once by [`Summed::gathered`].
+    gathering: Option<std::collections::BTreeMap<V, (u128, u64)>>,
+}
+
+impl<V: Ord + Clone> Summed<V> {
+    /// One more row adds `amount` to `value`.
+    pub fn add(&mut self, value: V, amount: u64) {
+        if let Some(gathering) = &mut self.gathering {
+            let (sum, rows) = gathering.entry(value).or_default();
+            *sum += u128::from(amount);
+            *rows += 1;
+            return;
+        }
+        let (sum, rows) = self.sums.get(&value).copied().unwrap_or((0, 0));
+        self.sums
+            .insert_mut(value, (sum + u128::from(amount), rows + 1));
+    }
+
+    /// One row that added `amount` to `value` no longer does; a value no row
+    /// adds to is gone.
+    ///
+    /// # Panics
+    ///
+    /// When no row added to `value`, or less than `amount` stands: what
+    /// feeds the sum is out of step with the rows, as for [`Counted::take`].
+    pub fn take(&mut self, value: &V, amount: u64) {
+        let taken = |(sum, rows): (u128, u64)| -> Option<(u128, u64)> {
+            let sum = sum
+                .checked_sub(u128::from(amount))
+                .expect("a sum taken below what rows added to it");
+            (rows > 1).then_some((sum, rows - 1))
+        };
+        if let Some(gathering) = &mut self.gathering {
+            let stood = gathering
+                .remove(value)
+                .expect("a sum taken from a value no row added to");
+            if let Some(left) = taken(stood) {
+                gathering.insert(value.clone(), left);
+            }
+            return;
+        }
+        let stood = self
+            .sums
+            .get(value)
+            .copied()
+            .expect("a sum taken from a value no row added to");
+        match taken(stood) {
+            Some(left) => self.sums.insert_mut(value.clone(), left),
+            None => {
+                self.sums.remove_mut(value);
+            }
+        }
+    }
+
+    /// Moves a row's amounts from `gone` to `made`.
+    pub fn moved(
+        &mut self,
+        gone: impl IntoIterator<Item = (V, u64)>,
+        made: impl IntoIterator<Item = (V, u64)>,
+    ) {
+        for (value, amount) in made {
+            self.add(value, amount);
+        }
+        for (value, amount) in gone {
+            self.take(&value, amount);
+        }
+    }
+
+    /// What the rows add to `value`, at most `u64::MAX`.
+    pub fn sum(&self, value: &V) -> u64 {
+        super::table::tally(1, 0, 0);
+        self.sums
+            .get(value)
+            .map_or(0, |(sum, _)| u64::try_from(*sum).unwrap_or(u64::MAX))
+    }
+
+    /// An empty sum that gathers in a plain map, for a whole state taken
+    /// in: read nothing of it before [`Summed::gathered`] makes it.
+    pub(super) fn gathering() -> Self {
+        Self {
+            sums: RedBlackTreeMapSync::new_sync(),
+            gathering: Some(std::collections::BTreeMap::new()),
+        }
+    }
+
+    /// What was gathered, made shared once.
+    pub(super) fn gathered(mut self) -> Self {
+        if let Some(gathering) = self.gathering.take() {
+            for (value, stood) in gathering {
+                self.sums.insert_mut(value, stood);
+            }
+        }
+        self
+    }
+}
+
+impl<V: Ord + Clone> Default for Summed<V> {
+    fn default() -> Self {
+        Self {
+            sums: RedBlackTreeMapSync::new_sync(),
+            gathering: None,
+        }
+    }
+}
+
+impl<V: Ord + Clone> Clone for Summed<V> {
+    fn clone(&self) -> Self {
+        Self {
+            sums: self.sums.clone(),
+            gathering: self.gathering.clone(),
+        }
+    }
+}
+
+impl<V: Ord + Clone> PartialEq for Summed<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.sums == other.sums && self.gathering == other.gathering
+    }
+}
+
+impl<V: Ord + Clone + std::fmt::Debug> std::fmt::Debug for Summed<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.sums.iter()).finish()
+    }
+}
+
 /// A stored layer as the rows that refer to it name it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LayerRef {
@@ -313,6 +446,10 @@ pub struct Derived {
     pub(super) places: Counted<(String, super::places::PlaceUse)>,
     /// What was taken of points that have no row of their own.
     pub(super) unpointed: Unpointed,
+    /// The memory given to each worker, by name: by the machines on it
+    /// wanted running or paused, and by those moving to it. Fed by the
+    /// machines table; what placement asks of a worker's room.
+    pub(super) given: Summed<String>,
     /// Accounts by directory, fed by the accounts table: the hook's own
     /// proof until a real feeder is converted.
     #[cfg(test)]
@@ -378,6 +515,7 @@ impl Derived {
             layers: Counted::gathering(),
             places: Counted::gathering(),
             unpointed: Unpointed::gathering(),
+            given: Summed::gathering(),
             #[cfg(test)]
             directories: Counted::gathering(),
             pool_volumes: Counted::gathering(),
@@ -404,6 +542,7 @@ impl Derived {
             layers: self.layers.gathered(),
             places: self.places.gathered(),
             unpointed: self.unpointed.gathered(),
+            given: self.given.gathered(),
             #[cfg(test)]
             directories: self.directories.gathered(),
             pool_volumes: self.pool_volumes.gathered(),
@@ -447,6 +586,12 @@ impl super::Touched {
 }
 
 impl Derived {
+    /// The memory given to `worker` by the machines on it wanted running or
+    /// paused and by those moving to it.
+    pub fn given(&self, worker: &str) -> u64 {
+        self.given.sum(&worker.to_owned())
+    }
+
     /// What was taken of points that have no row of their own.
     pub fn unpointed(&self) -> &Unpointed {
         &self.unpointed

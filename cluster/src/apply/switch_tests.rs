@@ -413,6 +413,7 @@ fn a_switch_whose_worker_has_reported_since_is_refused_under_the_second_rules_on
 fn back() -> proto::Change {
     change(Change::BringBack(proto::BringBack {
         machine: String::from("m1"),
+        ..Default::default()
     }))
 }
 
@@ -432,6 +433,51 @@ fn a_switched_machine_is_arriving_under_the_second_rules_only() {
             from: String::from("w1")
         })
     );
+}
+
+fn back_naming(from: &str, to: &str) -> proto::Change {
+    change(Change::BringBack(proto::BringBack {
+        machine: String::from("m1"),
+        from: String::from(from),
+        to: String::from(to),
+    }))
+}
+
+#[test]
+fn from_the_fifth_rules_a_bring_back_is_refused_unless_it_names_the_arrival() {
+    for (from, to) in [
+        ("", ""),
+        ("w2", "w1"),
+        ("w1", "w1"),
+        ("w9", "w2"),
+        ("w1", "w9"),
+    ] {
+        let mut state = switched(5);
+        let before = state.clone();
+        let outcome = apply(&mut state, back_naming(from, to));
+        let Outcome::Refused(refusal) = outcome else {
+            panic!("a bring-back naming {from} to {to} goes through: {outcome:?}");
+        };
+        let not = proto::NotArriving::decode(refusal.detail.as_slice()).unwrap();
+        assert_eq!(not.machine, "m1");
+        assert!(state == before, "{from} to {to}: nothing changes");
+    }
+    let mut state = switched(5);
+    let placed: proto::Placed = done(apply(&mut state, back_naming("w1", "w2")))
+        .decode()
+        .unwrap();
+    assert_eq!(placed.on.as_deref(), Some("w1"), "the arrival it names");
+}
+
+#[test]
+fn below_the_fifth_rules_a_bring_back_is_taken_whatever_arrival_it_names() {
+    for rules in [2, 3, 4] {
+        for named in [back(), back_naming("w9", "w9")] {
+            let mut state = switched(rules);
+            let placed: proto::Placed = done(apply(&mut state, named)).decode().unwrap();
+            assert_eq!(placed.on.as_deref(), Some("w1"), "rules {rules}");
+        }
+    }
 }
 
 #[test]

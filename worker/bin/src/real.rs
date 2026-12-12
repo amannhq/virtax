@@ -2372,11 +2372,17 @@ impl Cluster for Real {
         }
     }
 
-    async fn bring_back(&self, machine: &MachineId) -> Result<(), crate::cluster::Unbrought> {
+    async fn bring_back(
+        &self,
+        machine: &MachineId,
+        to: &NodeName,
+    ) -> Result<(), crate::cluster::Unbrought> {
         use crate::cluster::Unbrought;
         let change = cluster::Change {
             change: Some(cluster::change::Change::BringBack(cluster::BringBack {
                 machine: machine.0.clone(),
+                from: self.node().0.clone(),
+                to: to.0.clone(),
             })),
         };
         let proposer = Arc::clone(self.cluster.proposer());
@@ -2752,7 +2758,7 @@ fn placed_at(state: &Agreed, node: &NodeName, address: &str) -> Option<cluster::
     let wanted: std::net::IpAddr = address.parse().ok()?;
     state
         .table::<virtax_cluster::state::Machines>()
-        .in_order()
+        .by_in_order::<virtax_cluster::state::MachineOn>(node.0.clone()..=node.0.clone())
         .find(|placed| {
             placed.on.as_deref() == Some(node.0.as_str())
                 && placed
@@ -3158,9 +3164,15 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             continue;
         }
         let tied = agreed
-            .table::<virtax_cluster::state::Machines>()
-            .in_order()
-            .find(|placed| placed.from.as_deref() == Some(found.point.as_str()));
+            .in_taken_order::<virtax_cluster::state::Machines>(
+                agreed
+                    .table::<virtax_cluster::state::Machines>()
+                    .by_in_order::<virtax_cluster::state::MachineFrom>(
+                        found.point.clone()..=found.point.clone(),
+                    ),
+            )
+            .into_iter()
+            .next();
         if let Some(point) = taken_point(agreed, found, tied, fitted) {
             state.points.insert(found.point.as_str().into(), point);
         }

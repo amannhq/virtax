@@ -273,6 +273,7 @@ held!(
     networks_taken: Table<TakenOf<Networks>>,
     ports_taken: Table<TakenOf<Ports>>,
     gateways_taken: Table<TakenOf<Gateways>>,
+    machines_taken: Table<TakenOf<Machines>>,
     hosts_taken: Table<TakenOf<Hosts>>,
     zones_taken: Table<TakenOf<Zones>>,
     certificates_taken: Table<TakenOf<Certificates>>,
