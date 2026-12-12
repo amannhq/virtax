@@ -202,11 +202,14 @@ async fn a_control_node_whose_build_cannot_apply_the_agreed_rules_takes_no_part(
         let mut machine = Machine::open_applying(
             &keep.join("state.sqlite"),
             &mut log,
-            proto::Applies { from: 1, to: 5 },
+            proto::Applies {
+                from: 1,
+                to: crate::APPLIES.to + 1,
+            },
         )
         .await
         .expect("the state opens");
-        machine.kept.state.set_rules(5);
+        machine.kept.state.set_rules(crate::APPLIES.to + 1);
         machine.keep().expect("kept as a newer build left it");
     }
     let common: crate::Common = toml::from_str(
@@ -215,7 +218,10 @@ async fn a_control_node_whose_build_cannot_apply_the_agreed_rules_takes_no_part(
     .expect("the configuration reads");
     let control = common.controls[0].clone();
     match crate::Cluster::start(crate::Node::Control(control), common, &keep).await {
-        Err(crate::Unstarted::Held(why)) => assert!(why.contains("rules 5"), "{why}"),
+        Err(crate::Unstarted::Held(why)) => assert!(
+            why.contains(&format!("rules {}", crate::APPLIES.to + 1)),
+            "{why}"
+        ),
         Err(other) => panic!("refused for another reason: {other:?}"),
         Ok(_) => panic!("a control node of an older build started on rules it cannot apply"),
     }
