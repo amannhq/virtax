@@ -441,9 +441,6 @@ pub struct Derived {
     /// and images; memory layers by points taken and machines' regions;
     /// state layers by points, points taken and what is carried.
     pub(super) layers: Counted<LayerRef>,
-    /// The places listed on each pool volume, by their use, each listing
-    /// counted: fed by the list of the pool's places.
-    pub(super) places: Counted<(String, super::places::PlaceUse)>,
     /// What was taken of points that have no row of their own.
     pub(super) unpointed: Unpointed,
     /// The memory given to each worker, by name: by the machines on it
@@ -513,7 +510,6 @@ impl Derived {
     pub(super) fn gathering() -> Self {
         Self {
             layers: Counted::gathering(),
-            places: Counted::gathering(),
             unpointed: Unpointed::gathering(),
             given: Summed::gathering(),
             #[cfg(test)]
@@ -540,7 +536,6 @@ impl Derived {
     pub(super) fn gathered(self) -> Self {
         Self {
             layers: self.layers.gathered(),
-            places: self.places.gathered(),
             unpointed: self.unpointed.gathered(),
             given: self.given.gathered(),
             #[cfg(test)]
@@ -602,17 +597,6 @@ impl Derived {
 /// layer feeds `layers` (volumes' chains and images, points taken and
 /// machines' regions, points, points taken and what is carried), so a layer
 /// no row counts is referred to by none.
-impl Derived {
-    /// How many places are listed on each pool volume, by their use, each
-    /// listing counted: one entry for each volume and use that has some, in
-    /// the order of the volumes.
-    pub fn places(&self) -> impl Iterator<Item = (&str, super::places::PlaceUse, u64)> {
-        self.places
-            .values()
-            .map(|((on, used), count)| (on.as_str(), *used, count))
-    }
-}
-
 impl Derived {
     /// Whether some row refers to `layer`.
     pub(crate) fn referenced(&self, layer: &proto::StoredLayerName) -> bool {
