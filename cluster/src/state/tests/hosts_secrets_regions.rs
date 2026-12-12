@@ -1481,3 +1481,50 @@ fn a_report_of_the_regions_as_they_stand_writes_none() {
         ]
     );
 }
+
+/// From the fifth rules a report of a machine's regions as they stand by
+/// key writes nothing, wherever its group stands; below them the same report
+/// is written and puts the group last.
+#[test]
+fn from_the_fifth_rules_a_report_of_the_regions_by_key_writes_none_wherever_they_stand() {
+    for (rules, written) in [(4, true), (crate::rules::fifth::RULES, false)] {
+        let mut state = crate::apply::held::with(
+            proto::State {
+                rules,
+                ..Default::default()
+            },
+            ["m1", "m2"].map(|id| proto::Placed {
+                id: String::from(id),
+                ..Default::default()
+            }),
+        );
+        done(&mut state, report_regions("m1", &[7, 8]));
+        done(&mut state, report_regions("m2", &[1]));
+        let before = state.clone();
+        let _ = state.take_touched();
+        let noted = crate::apply::apply_noting(
+            &mut state,
+            proto::Change {
+                change: Some(report_regions("m1", &[7, 8])),
+            },
+        );
+        assert!(matches!(noted.outcome, Outcome::Done(_)), "rules {rules}");
+        assert_eq!(
+            noted.touched.kinds().any(|kind| kind == "regions"),
+            written,
+            "rules {rules}: regions written"
+        );
+        if written {
+            assert_eq!(
+                regions_in_order(&state),
+                [
+                    (String::from("m2"), 1, 0),
+                    (String::from("m1"), 7, 0),
+                    (String::from("m1"), 8, 1)
+                ]
+            );
+        } else {
+            assert_eq!(placed::<Regions>(&before), placed::<Regions>(&state));
+        }
+    }
+}
