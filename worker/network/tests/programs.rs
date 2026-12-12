@@ -1927,12 +1927,9 @@ const PROBES: [u8; 3] = [SYN | ACK, ACK, ACK | PSH];
 fn what_claims_to_answer_a_node_that_opened_nothing_is_dropped() {
     let mut kernel = Kernel::new();
     for flags in [ACK, ACK | PSH, SYN | ACK, FIN | ACK] {
-        delivered_to_tap(&kernel.sent_by_this_host(&from_this_host(
-            THIS_HOST,
-            SENDER,
-            protocol::TCP,
-            flags,
-        )));
+        let mut elsewhere = from_this_host(THIS_HOST, SENDER, protocol::TCP, flags);
+        elsewhere[36..38].copy_from_slice(&(MACHINE_PORT + 1).to_be_bytes());
+        delivered_to_tap(&kernel.sent_by_this_host(&elsewhere));
     }
     for flags in PROBES {
         for node in [THIS_HOST, CARD_ADDRESS, GATEWAY] {

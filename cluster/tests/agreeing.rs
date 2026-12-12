@@ -238,7 +238,6 @@ async fn a_learner_whose_copy_was_lost_learns_everything_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "the build applies rules 1 to 4 until the frame of rules 5 raises APPLIES"]
 async fn from_rules_five_a_learner_is_sent_the_state_row_by_row_into_a_store_of_its_own() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
         let keep = tempfile::tempdir().expect("a directory");

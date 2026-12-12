@@ -167,14 +167,17 @@ fn a_key_given_twice_or_held_before_keeps_its_place_as_a_put_of_each_in_turn_doe
 fn keys_taken_out_at_once_are_what_a_delete_of_each_in_turn_makes() {
     for seed in 1..=300_u64 {
         let mut dice = Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
-        let mut state = held(&mut dice);
-        for row in drawn(&mut dice, 3, 30) {
-            let _ = state.put::<Clashing>(row);
+        let base = held(&mut dice);
+        let earlier = drawn(&mut dice, 3, 30);
+        let [mut state, mut in_turn] = [base.clone(), base];
+        for copy in [&mut state, &mut in_turn] {
+            for row in &earlier {
+                let _ = copy.put::<Clashing>(row.clone());
+            }
         }
         let keys: Vec<String> = (0..dice.roll(30))
             .map(|_| format!("i{}", dice.roll(50)))
             .collect();
-        let mut in_turn = state.clone();
         let taken = keys
             .iter()
             .filter(|key| in_turn.delete::<Clashing>(key).is_some())
