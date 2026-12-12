@@ -6,7 +6,8 @@ Figures, at the start and at the end (all reading only, except the no-op changes
   that is included already (a change the cluster agrees and applies, and that changes nothing: no event either);
   control_read_ms: as many timed `vx node get W`, what vx and the API cost without a change;
 - control_memory_mib (the control program's resident memory), control_log_mib (its raft log on disk),
-  control_state_mib (its kept state on disk);
+  control_state_mib (its kept state on disk: the whole copy in state.sqlite and, from rules 5, the rows in
+  state.rows);
 - per host (each worker and ctl-0, the name with "_" for "-"): load_H (the 1-minute load), cpu_pressure_H,
   io_pressure_H and memory_pressure_H (the share of the last minute some task waited, in %), card_drops_H (the
   physical cards' receive, missed and transmit drops since the host started), and tcp_retransmit_percent_ctl_0
@@ -63,7 +64,7 @@ CONTROL_READ = r"""
 p=$(cat {keep}/ctl-0.pid 2>/dev/null)
 [ -n "$p" ] && awk '/^VmRSS:/ {{ print "control_rss_kib", $2 }} /^RssAnon:/ {{ print "control_anon_kib", $2 }}' /proc/$p/status
 du -sk {keep}/ctl-0/control/log 2>/dev/null | awk '{{ print "control_log_kib", $1 }}'
-du -sk {keep}/ctl-0/control/state.sqlite* 2>/dev/null | awk '{{ n += $1 }} END {{ if (NR) print "control_state_kib", n }}'
+du -sk {keep}/ctl-0/control/state.sqlite* {keep}/ctl-0/control/state.rows 2>/dev/null | awk '{{ n += $1 }} END {{ if (NR) print "control_state_kib", n }}'
 """
 
 TIMED = r"""
