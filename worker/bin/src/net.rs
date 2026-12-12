@@ -178,8 +178,7 @@ pub fn routes(
 ) -> Routes {
     let workers: Vec<(&str, Ipv4Addr, HostKind)> = members(state).collect();
     let nets = state
-        .table::<virtax_cluster::state::Machines>()
-        .in_order()
+        .taken_order::<virtax_cluster::state::Machines>()
         .filter_map(|machine| Some((machine, machine.on.as_deref()?)))
         .flat_map(|(machine, on)| {
             let devices = machine
