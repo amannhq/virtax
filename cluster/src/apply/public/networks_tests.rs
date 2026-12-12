@@ -62,6 +62,9 @@ fn placed<K: Held>(state: &State) -> BTreeMap<u64, K::Row> {
 /// A copy of `before`'s rows of `K`, kept by place, with what `touched`
 /// says of `K` applied to it and nothing else, is `after`'s rows.
 fn follows<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
+    if crate::rules::fifth(after) {
+        return follows_by_key::<K>(before, after, touched, what);
+    }
     assert_eq!(
         touched.kinds().any(|kind| kind == K::FIELD),
         placed::<K>(before) != placed::<K>(after),
@@ -86,6 +89,50 @@ fn follows<K: Held>(before: &State, after: &State, touched: &Touched, what: &str
     assert_eq!(
         kept,
         placed::<K>(after),
+        "{what}: {} followed by what it touched",
+        K::FIELD
+    );
+}
+
+/// The rows of `K` by key: from the fifth rules a table's rows have no
+/// place, so what a change touched is followed by key.
+fn keyed<K: Held>(state: &State) -> BTreeMap<K::Key, K::Row> {
+    state
+        .table::<K>()
+        .in_order()
+        .map(|row| (K::key(row), row.clone()))
+        .collect()
+}
+
+/// [`follows`] from the fifth rules: a copy of `before`'s rows of `K` by
+/// key, with what `touched` says of `K` applied to it, is `after`'s rows.
+fn follows_by_key<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
+    assert_eq!(
+        touched.kinds().any(|kind| kind == K::FIELD),
+        keyed::<K>(before) != keyed::<K>(after),
+        "{what}: {} is listed as touched exactly when its rows changed",
+        K::FIELD
+    );
+    let mut kept = keyed::<K>(before);
+    match touched.of::<K>() {
+        None => {}
+        Some(Rows::Whole) => panic!("{what}: a change never takes {} in whole", K::FIELD),
+        Some(Rows::Changed(changed)) => {
+            for (key, wrote) in changed {
+                match &wrote.after {
+                    Some(made) => {
+                        kept.insert(key.clone(), made.row.clone());
+                    }
+                    None => {
+                        kept.remove(key);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        kept,
+        keyed::<K>(after),
         "{what}: {} followed by what it touched",
         K::FIELD
     );

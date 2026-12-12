@@ -66,10 +66,16 @@ const ORDER_WORDS: &[&str] = &[
 
 /// Fields of an answer named by one of [`ORDER_WORDS`] that carry no order
 /// of things, each with why.
-const NOT_AN_ORDER: &[(&str, &str)] = &[(
-    "virtax.control.cluster.Event.node_joined",
-    "what happened: a node joined; not where a thing stands",
-)];
+const NOT_AN_ORDER: &[(&str, &str)] = &[
+    (
+        "virtax.control.cluster.Event.node_joined",
+        "what happened: a node joined; not where a thing stands",
+    ),
+    (
+        "virtax.control.inside.Written.taken",
+        "the spec's Written: another caller joined the command, which runs on; not where a thing stands",
+    ),
+];
 
 /// No message an answer of the control API can carry is one the cluster
 /// keeps the order of things in, or has a field named for an order: a

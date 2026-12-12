@@ -478,6 +478,11 @@ impl<L: super::Listing> KeptRows for super::Listed<L> {
         self.positioned()
     }
 
+    fn keyed_after(&self, after: Option<&u64>) -> impl Iterator<Item = (u64, &L::Row)> {
+        let from = after.map_or(0, |after| after.saturating_add(1));
+        (from..self.listed()).map_while(move |at| self.get(at).map(|row| (at, row)))
+    }
+
     fn from_keyed(rows: Vec<(u64, L::Row)>) -> Result<Self, NotHeld> {
         for (at, (key, _)) in (0..).zip(&rows) {
             if *key != at {

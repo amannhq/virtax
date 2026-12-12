@@ -110,7 +110,8 @@ fn a_view_followed_through_machines_volumes_and_their_places_is_the_view_made_wh
     ]);
     let _ = start.take_touched();
     let mut states = vec![(start.clone(), Touched::default())];
-    let steps: Vec<Box<dyn Fn(&mut Agreed)>> = vec![
+    type Step<'a> = Box<dyn Fn(&mut Agreed) + 'a>;
+    let steps: Vec<Step<'_>> = vec![
         Box::new(|state| {
             let Ok(_) = state.put::<virtax_cluster::state::Machines>(placed("m-3", None));
         }),
@@ -151,7 +152,7 @@ fn a_view_does_not_follow_a_kind_taken_in_whole() {
         &fitted,
         &finish,
     );
-    let mut whole = Agreed::default();
+    let mut whole = Agreed::decode(&[]).expect("a state read in whole");
     let since = Since::of([Arc::new(whole.take_touched())]);
     assert!(
         !follower.follow(

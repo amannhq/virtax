@@ -21,6 +21,7 @@ export function pointOut(wire: W): Point {
     disks,
     ready: Boolean(wire["ready"]),
     ...(present(wire, "failed") && wire["failed"] !== "" ? { failed: wire["failed"] } : {}),
+    ...(present(wire, "doubtful") && wire["doubtful"] !== "" ? { doubtful: wire["doubtful"] } : {}),
     kind: shape.kind,
   } as Point;
 }

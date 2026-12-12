@@ -19,6 +19,9 @@ type Members = virtax_cluster::state::Members;
 type PoolPlaces = virtax_cluster::state::PoolPlaces;
 type SecretStores = virtax_cluster::state::Stores;
 
+/// Memory layers named, each with its place in the order a whole view takes them.
+type NamedMemory = Vec<(MemoryLayerName, (u8, u64, usize))>;
+
 /// What is made of the kinds' rows besides the view, so that a touched row's
 /// part of the view is taken out and made again without a walk.
 #[derive(Default)]
@@ -37,9 +40,9 @@ struct Index {
     /// rows, each by its place in blob order and its place in the row.
     memory_sizes: BTreeMap<MemoryLayerName, BTreeMap<(u8, u64, usize), u64>>,
     /// For each taken point, the memory layers its regions name, as indexed.
-    taken_memory: BTreeMap<String, Vec<(MemoryLayerName, (u8, u64, usize))>>,
+    taken_memory: BTreeMap<String, NamedMemory>,
     /// For each region's row, the memory layers it names, as indexed.
-    region_memory: BTreeMap<(String, u64), Vec<(MemoryLayerName, (u8, u64, usize))>>,
+    region_memory: BTreeMap<(String, u64), NamedMemory>,
     /// For each machine, its place and the point it starts from.
     machines: BTreeMap<String, (u64, Option<String>)>,
     /// For each point, the machines that start from it, by their places.
@@ -217,7 +220,7 @@ impl Index {
         source: u8,
         place: u64,
         dirty: &mut Dirty,
-    ) -> Vec<(MemoryLayerName, (u8, u64, usize))> {
+    ) -> NamedMemory {
         let mut indexed = Vec::new();
         for (at, (layer, size)) in regions.flat_map(region_sizes).enumerate() {
             let order = (source, place, at);
@@ -230,7 +233,7 @@ impl Index {
 
     fn unindex_sizes(
         sizes: &mut BTreeMap<MemoryLayerName, BTreeMap<(u8, u64, usize), u64>>,
-        indexed: Vec<(MemoryLayerName, (u8, u64, usize))>,
+        indexed: NamedMemory,
         dirty: &mut Dirty,
     ) {
         for (layer, order) in indexed {
@@ -244,25 +247,19 @@ impl Index {
         }
     }
 
-    fn index_taken(
-        &mut self,
-        key: &String,
-        place: u64,
-        row: &cluster::PointTaken,
-        dirty: &mut Dirty,
-    ) {
+    fn index_taken(&mut self, key: &str, place: u64, row: &cluster::PointTaken, dirty: &mut Dirty) {
         let regions = row
             .taken
             .iter()
             .flat_map(|taken| taken.memory.iter().map(region));
         let indexed = Self::index_sizes(&mut self.memory_sizes, regions, 0, place, dirty);
-        self.taken_memory.insert(key.clone(), indexed);
+        self.taken_memory.insert(key.to_owned(), indexed);
         let machine = String::from(taken_of(row));
         self.taken_of
             .entry(machine.clone())
             .or_default()
-            .insert(key.clone());
-        self.taken.insert(key.clone(), machine);
+            .insert(key.to_owned());
+        self.taken.insert(key.to_owned(), machine);
     }
 
     fn unindex_taken(&mut self, key: &String, dirty: &mut Dirty) {
@@ -302,21 +299,16 @@ impl Index {
         }
     }
 
-    fn index_machine(
-        &mut self,
-        key: &String,
-        place: u64,
-        row: &cluster::Placed,
-        dirty: &mut Dirty,
-    ) {
+    fn index_machine(&mut self, key: &str, place: u64, row: &cluster::Placed, dirty: &mut Dirty) {
         if let Some(from) = &row.from {
             self.started_from
                 .entry(from.clone())
                 .or_default()
-                .insert((place, key.clone()));
+                .insert((place, key.to_owned()));
             dirty.points.insert(from.clone());
         }
-        self.machines.insert(key.clone(), (place, row.from.clone()));
+        self.machines
+            .insert(key.to_owned(), (place, row.from.clone()));
     }
 
     fn unindex_machine(&mut self, key: &String, dirty: &mut Dirty) {
