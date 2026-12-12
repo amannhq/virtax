@@ -70,7 +70,22 @@ async fn up(common: &Common, n: usize, keep: &Path) -> Up {
         SocketAddr::new(address, ports::NODES),
         stop.clone(),
     ));
+    listening(SocketAddr::new(address, ports::REPLICA)).await;
+    listening(SocketAddr::new(address, ports::NODES)).await;
     Up { cluster, stop }
+}
+
+/// Waits until `at` takes a connection: the servers [`up`] spawns bind
+/// only when their tasks first run, which a loaded machine can put off
+/// past a test's first call.
+async fn listening(at: SocketAddr) {
+    tokio::time::timeout(PATIENCE, async {
+        while tokio::net::TcpStream::connect(at).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the node listens");
 }
 
 fn network(id: &str) -> Change {
