@@ -44,6 +44,11 @@ pub const AT_THE_RAISE: &[Step] = &[
         run: crate::apply::addresses_held_once,
     },
     Step {
+        name: "the machines numbered in the order they were made in",
+        owner: "machines",
+        run: crate::state::taken::numbered::<crate::state::Machines>,
+    },
+    Step {
         name: "the networks numbered in the order they stand in",
         owner: "networks, gateways, listeners, ports, ranges",
         run: crate::state::taken::numbered::<crate::state::Networks>,
@@ -89,6 +94,11 @@ pub const AT_THE_RAISE: &[Step] = &[
         run: crate::state::taken::numbered::<crate::state::Credentials>,
     },
     Step {
+        name: "the points numbered in the order they were captured in",
+        owner: "points and taken",
+        run: crate::state::taken::numbered::<crate::state::Points>,
+    },
+    Step {
         name: "each person kept as their newest session names them",
         owner: "sessions",
         run: crate::state::people_of_sessions,
@@ -114,28 +124,11 @@ pub struct Waiting {
 /// none is left, and only once no list of the agreed state stands in the
 /// rest (`proto::LISTS_IN_THE_REST`): a build whose `APPLIES` says 5 before
 /// both are empty does not compile.
-pub const WAITING: &[Waiting] = &[
-    Waiting {
-        kind: "machines",
-        carrier: "a kind beside it: the number of its making, counted the same way; of the machines waiting for a place the one made first is placed first, and the machines list",
-        owner: "machines",
-    },
-    Waiting {
-        kind: "points",
-        carrier: "a kind beside it: the number it was taken in under, for the points list",
-        owner: "points and taken",
-    },
-    Waiting {
-        kind: "segments",
-        carrier: "the pool's places as runs: which place listed twice counts",
-        owner: "the pool's places",
-    },
-    Waiting {
-        kind: "regions",
-        carrier: "the key, the machine and the region's place in its report, written as a group",
-        owner: "regions, with reports as what changed",
-    },
-];
+pub const WAITING: &[Waiting] = &[Waiting {
+    kind: "segments",
+    carrier: "the pool's places as runs: which place listed twice counts",
+    owner: "the pool's places",
+}];
 
 const _: () = assert!(
     crate::APPLIES.to < RULES || WAITING.is_empty(),
@@ -165,7 +158,7 @@ pub(crate) fn raised_to(state: &mut State, to: u32) {
         }
         state.stand_by_key();
     }
-    state.rules = to;
+    state.set_rules(to);
 }
 
 /// `state` raised to the fifth rules as the raise's change does, without

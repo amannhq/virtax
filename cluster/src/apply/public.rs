@@ -581,11 +581,18 @@ pub(super) fn create_gateway(state: &mut State, change: proto::CreateGateway) ->
     for key in change.keys {
         fresh(state, &key.id)?;
         let key = ssh_key(key)?;
-        if !keys
+        match keys
             .iter()
-            .any(|kept| kept.fingerprint == key.fingerprint || kept.id == key.id)
+            .find(|kept| kept.fingerprint == key.fingerprint || kept.id == key.id)
         {
-            keys.push(key);
+            None => keys.push(key),
+            Some(twice) if crate::rules::fifth(state) => {
+                return Err(proto::KeyTwice {
+                    key: twice.id.clone(),
+                }
+                .into());
+            }
+            Some(_) => {}
         }
     }
     let (address, port) = allocated(state, &ask)?;
@@ -2423,6 +2430,28 @@ mod tests {
             sealed_host_key: vec![1, 2, 3],
             ..Default::default()
         })
+    }
+
+    /// One key there may be only one of: from the fifth rules a gateway
+    /// asked for with the same key twice is refused at its change, naming
+    /// the first; below them it keeps the key once.
+    #[test]
+    fn a_gateway_asked_with_one_key_twice_is_refused_from_the_fifth_rules() {
+        for rules in [4, 5] {
+            let mut state = cluster();
+            state.set_rules(rules);
+            let outcome = run(&mut state, gateway("g-1", Some("m-1")));
+            match crate::rules::fifth(&state) {
+                true => assert_eq!(
+                    refused(outcome).decode::<proto::KeyTwice>().unwrap().key,
+                    String::from("k-1")
+                ),
+                false => {
+                    let made: proto::Gateway = done(outcome);
+                    assert_eq!(made.keys.len(), 1);
+                }
+            }
+        }
     }
 
     #[test]

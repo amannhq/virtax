@@ -251,12 +251,6 @@ impl Repository {
         )
     }
 
-    /// The agreed state with this node's own changes on top; see
-    /// [`Repository::merged`].
-    pub fn state(&self) -> crate::proto::State {
-        self.merged().rest()
-    }
-
     /// The agreed state with this node's own changes on top: what this node
     /// would see if its changes still on their way were applied, in their
     /// order, to the version it has. It is not a prediction of what they come
@@ -558,6 +552,7 @@ mod merged_tests {
             change: Some(proto::change::Change::Reported(proto::Reported {
                 reported: Some(proto::reported::Reported::Granted(
                     proto::reported::Granted {
+                        runs: Vec::new(),
                         granted: Some(proto::Segment {
                             on: "pool".into(),
                             at,
@@ -652,6 +647,7 @@ mod light_tests {
     fn granted(at: u64) -> Change {
         report(proto::reported::Reported::Granted(
             proto::reported::Granted {
+                runs: Vec::new(),
                 granted: Some(proto::Segment {
                     on: "pool".into(),
                     at,
@@ -669,6 +665,7 @@ mod light_tests {
     fn given_back(at: u64) -> Change {
         report(proto::reported::Reported::GivenBack(
             proto::reported::GivenBack {
+                runs: Vec::new(),
                 layer: Some(proto::StoredLayerName {
                     name: Some(proto::stored_layer_name::Name::Disk("lyr_0".into())),
                 }),

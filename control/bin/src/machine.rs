@@ -568,7 +568,7 @@ impl Service for Api {
         if !virtax_cluster::rules::second(&state) {
             return Err(self.rules_not_agreed(&state, 2));
         }
-        let (Some(_), Some(on)) = (machine.arriving.as_ref(), machine.on.clone()) else {
+        let (Some(arriving), Some(on)) = (machine.arriving.clone(), machine.on.clone()) else {
             return Err(not_arriving(request.machine));
         };
         let silent = request.silent.unwrap_or(false);
@@ -622,6 +622,8 @@ impl Service for Api {
         }
         self.propose(Change::BringBack(virtax_cluster::proto::BringBack {
             machine: request.machine,
+            from: arriving.from,
+            to: on,
         }))
         .await
         .map_err(as_back_answers)
@@ -754,9 +756,20 @@ pub fn held_still(span: Option<i64>) -> Result<Option<u64>, Status> {
 
 /// The machines `request` asks for, in the order they were made.
 fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Placed> {
+    let machines = state.table::<virtax_cluster::state::Machines>();
+    let found: Box<dyn Iterator<Item = &Placed>> = match (&request.on, &request.disk) {
+        (Some(on), _) => Box::new(
+            machines.by_in_order::<virtax_cluster::state::MachineOn>(on.clone()..=on.clone()),
+        ),
+        (None, Some(disk)) => Box::new(
+            machines.by_in_order::<virtax_cluster::state::MachineDisk>(disk.clone()..=disk.clone()),
+        ),
+        (None, None) => Box::new(machines.in_order()),
+    };
     state
-        .table::<virtax_cluster::state::Machines>()
-            .in_order().filter(|&machine| request.on.as_ref().is_none_or(|on| machine.on.as_ref() == Some(on))).filter(|&machine| request.phase.is_none_or(|phase| machine.phase == phase))
+        .in_taken_order::<virtax_cluster::state::Machines>(found)
+        .into_iter()
+            .filter(|&machine| request.on.as_ref().is_none_or(|on| machine.on.as_ref() == Some(on))).filter(|&machine| request.phase.is_none_or(|phase| machine.phase == phase))
             .filter(|machine| {
                 request.kind.is_none_or(|kind| machine.shape.as_ref().is_some_and(|shape| shape.kind == kind))
             })

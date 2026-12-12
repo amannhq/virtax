@@ -87,6 +87,7 @@ fn step(step: u64, made: &mut Vec<u64>, dice: &mut Dice) -> Vec<Change> {
                 }),
                 transition(step, Phase::Running),
                 reported(Reported::Granted(proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(proto::Segment {
                         on: String::from("pool-a"),
                         at: step << 26,
@@ -206,7 +207,7 @@ fn a_run_of_changes_ends_in_the_same_state_under_rules_two_and_three() {
             assert_eq!(a, b, "seed {seed}, change {n}: the same answer");
             refused += usize::from(matches!(a, Outcome::Refused(_)));
             let mut seen = third.clone();
-            seen.rules = 2;
+            seen.set_rules(2);
             assert!(
                 seen == second,
                 "seed {seed}, change {n}: the same state but for the rules"

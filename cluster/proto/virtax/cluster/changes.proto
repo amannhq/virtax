@@ -758,9 +758,14 @@ message Applies {
 // The cluster's rules are raised to `to`: every change agreed after this one
 // is applied by them. The leader proposes it by itself once every node can.
 // A machine that is arriving is on the worker it came from again, which
-// holds it still and lets it run on: under the second rules only.
+// holds it still and lets it run on: under the second rules only. From the
+// fifth rules it names the arrival it was asked about, the worker the
+// machine comes from and the one it arrives on, and is refused for any
+// other; below them both are read as not there.
 message BringBack {
   string machine = 1;
+  string from = 2;
+  string to = 3;
 }
 
 message RaiseRules {
@@ -810,6 +815,14 @@ message PoolFull {}
 message SegmentAt {
   string on = 1;
   uint64 at = 2;
+}
+
+// Places side by side on one pool volume, 64 MiB apart: `length` places
+// from `at` on. Read from the fifth rules on, never below them.
+message PlaceRun {
+  string on = 1;
+  uint64 at = 2;
+  uint64 length = 3;
 }
 
 message PoolStretch {

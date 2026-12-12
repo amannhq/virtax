@@ -176,7 +176,7 @@ pub fn settle(state: &mut State) {
             continue;
         };
         let stem = parsed.stem();
-        let fresh = mint(&mut state.image_names, &stem);
+        let fresh = mint(state.image_names_mut(), &stem);
         let Some(Ok(old)) = state.update::<Images, _>(&digest, |image| {
             let old = std::mem::replace(&mut image.layer, fresh.clone());
             image.generation += 1;
@@ -263,7 +263,7 @@ pub fn resolved(state: &mut State, resolved: proto::reported::Resolved) -> Appli
     let image = match state.table::<Images>().get(&resolved.digest).cloned() {
         Some(image) => image,
         None => {
-            let layer = mint(&mut state.image_names, &digest.stem());
+            let layer = mint(state.image_names_mut(), &digest.stem());
             let image = proto::ImageLayer {
                 digest: resolved.digest.clone(),
                 generation: 1,
@@ -408,7 +408,7 @@ pub fn unreadable(state: &mut State, report: proto::reported::Unreadable) -> App
 }
 
 fn give_up(state: &mut State, digest: &str, why: &str) -> Result<(), Refusal> {
-    let next = mint(&mut state.image_names, &Digest::parse(digest)?.stem());
+    let next = mint(state.image_names_mut(), &Digest::parse(digest)?.stem());
     let Some(Ok(())) = state.update::<Images, _>(&digest.to_owned(), |known| {
         known.generation += 1;
         known.layer = next;

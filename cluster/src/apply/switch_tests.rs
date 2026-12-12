@@ -136,6 +136,7 @@ fn moving() -> State {
                 "w1",
                 sequence,
                 Reported::Granted(proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(place(at)),
                     to: Some(disk_layer(LIVE)),
                     by: String::from("w1"),
@@ -375,7 +376,7 @@ fn a_call_off_that_reaches_the_cluster_after_the_switch_was_agreed_is_refused_an
 fn a_switch_whose_worker_has_reported_since_is_refused_under_the_second_rules_only() {
     let since = |rules: u32| {
         let mut state = moving();
-        state.rules = rules;
+        state.set_rules(rules);
         done(apply(
             &mut state,
             report(
@@ -412,12 +413,13 @@ fn a_switch_whose_worker_has_reported_since_is_refused_under_the_second_rules_on
 fn back() -> proto::Change {
     change(Change::BringBack(proto::BringBack {
         machine: String::from("m1"),
+        ..Default::default()
     }))
 }
 
 fn switched(rules: u32) -> State {
     let mut state = moving();
-    state.rules = rules;
+    state.set_rules(rules);
     done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));
     state
 }
@@ -431,6 +433,51 @@ fn a_switched_machine_is_arriving_under_the_second_rules_only() {
             from: String::from("w1")
         })
     );
+}
+
+fn back_naming(from: &str, to: &str) -> proto::Change {
+    change(Change::BringBack(proto::BringBack {
+        machine: String::from("m1"),
+        from: String::from(from),
+        to: String::from(to),
+    }))
+}
+
+#[test]
+fn from_the_fifth_rules_a_bring_back_is_refused_unless_it_names_the_arrival() {
+    for (from, to) in [
+        ("", ""),
+        ("w2", "w1"),
+        ("w1", "w1"),
+        ("w9", "w2"),
+        ("w1", "w9"),
+    ] {
+        let mut state = switched(5);
+        let before = state.clone();
+        let outcome = apply(&mut state, back_naming(from, to));
+        let Outcome::Refused(refusal) = outcome else {
+            panic!("a bring-back naming {from} to {to} goes through: {outcome:?}");
+        };
+        let not = proto::NotArriving::decode(refusal.detail.as_slice()).unwrap();
+        assert_eq!(not.machine, "m1");
+        assert!(state == before, "{from} to {to}: nothing changes");
+    }
+    let mut state = switched(5);
+    let placed: proto::Placed = done(apply(&mut state, back_naming("w1", "w2")))
+        .decode()
+        .unwrap();
+    assert_eq!(placed.on.as_deref(), Some("w1"), "the arrival it names");
+}
+
+#[test]
+fn below_the_fifth_rules_a_bring_back_is_taken_whatever_arrival_it_names() {
+    for rules in [2, 3, 4] {
+        for named in [back(), back_naming("w9", "w9")] {
+            let mut state = switched(rules);
+            let placed: proto::Placed = done(apply(&mut state, named)).decode().unwrap();
+            assert_eq!(placed.on.as_deref(), Some("w1"), "rules {rules}");
+        }
+    }
 }
 
 #[test]
@@ -1037,6 +1084,7 @@ fn a_second_copy_right_after_the_first_while_its_worker_still_holds_the_disk_wai
             "w1",
             3,
             Reported::Granted(proto::reported::Granted {
+                runs: Vec::new(),
                 granted: Some(place(11)),
                 to: Some(disk_layer("d2-live")),
                 by: String::from("w1"),
@@ -1191,7 +1239,7 @@ fn told_phase(sequence: u64, to: Phase) -> proto::Change {
 /// it: still arriving from w1, though w2 runs it, or holds it paused.
 fn switched_in(rules: u32, phase: Phase) -> State {
     let mut state = moving();
-    state.rules = rules;
+    state.set_rules(rules);
     held::change(&mut state, 0, |machine| machine.set_phase(phase));
     held::change(&mut state, 0, |machine| machine.set_wanted(phase));
     done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));

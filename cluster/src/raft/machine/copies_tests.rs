@@ -207,6 +207,7 @@ impl Story {
         self.place += 1;
         reported(proto::reported::Reported::Granted(
             proto::reported::Granted {
+                runs: Vec::new(),
                 granted: Some(proto::Segment {
                     on: String::from("pool-a"),
                     at: self.place << 26,
@@ -645,7 +646,7 @@ async fn a_copy_that_ends_elsewhere_is_never_silent() {
     machine
         .spares
         .iter_mut()
-        .for_each(|(_, spare)| Arc::make_mut(spare).rules = 99);
+        .for_each(|(_, spare)| Arc::make_mut(spare).set_rules(99));
     machine.behind = true;
     machine.ready();
 }
@@ -912,6 +913,7 @@ fn regions(layer: &str) -> Kind {
             size: 1 << 20,
             layers: vec![String::from(layer)],
         }],
+        ..Default::default()
     }))
 }
 

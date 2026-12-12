@@ -51,7 +51,7 @@ fn by(by: &str, sequence: u64, reported: Reported) -> proto::Change {
 
 fn at(rules: u32, state: &State) -> State {
     let mut state = state.clone();
-    state.rules = rules;
+    state.set_rules(rules);
     state
 }
 
@@ -193,6 +193,7 @@ fn moving() -> State {
                 "w1",
                 sequence,
                 Reported::Granted(proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(place(at)),
                     to: Some(disk_layer(LIVE)),
                     by: String::from("w1"),
@@ -210,7 +211,7 @@ fn moving() -> State {
             draining: String::new(),
         })),
     ));
-    state.rules = 3;
+    state.set_rules(3);
     state
 }
 
@@ -557,6 +558,7 @@ fn kept_state(state: &mut State, point: &str) {
     done(apply(
         state,
         reported(Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(place(100)),
             to: Some(proto::StoredLayerName {
                 name: Some(proto::stored_layer_name::Name::State(String::from(point))),
@@ -606,6 +608,7 @@ fn a_failed_point_becomes_ready_under_the_third_rules_and_never_under_the_fourth
     done(apply(
         &mut third,
         reported(Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(place(50)),
             to: Some(disk_layer("d1-base")),
             by: String::from("w1"),

@@ -41,7 +41,7 @@ fn hidden_points(state: &State) -> Vec<String> {
         .collect()
 }
 
-fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
+pub(super) fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
     layer.name.is_none() || state.derived().referenced(layer)
 }
 
@@ -123,8 +123,52 @@ fn named_first(layer: &proto::StoredLayerName) -> bool {
 }
 
 pub fn given_back(state: &mut State, report: &proto::reported::GivenBack) -> super::Applied {
-    state.give_back(&report.node, report.layer.as_ref(), &report.segments);
+    let runs = places_of_runs(state, &report.runs)?;
+    let places: Vec<proto::SegmentAt> = report
+        .segments
+        .iter()
+        .cloned()
+        .chain(runs.into_iter().map(|(on, at)| proto::SegmentAt { on, at }))
+        .collect();
+    state.give_back(&report.node, report.layer.as_ref(), &places);
     Ok(super::Answer::of(&proto::Noted {}))
+}
+
+/// The most places a change may name by runs.
+const MOST_PLACES_BY_RUNS: u64 = 1 << 16;
+
+/// The places `runs` name, each run's one by one, 64 MiB apart: none below
+/// the fifth rules, which never read a report's runs, as a build that does
+/// not know them does not. A run that names no place, more places than a
+/// change may, or a place past the end of a volume is malformed.
+pub(super) fn places_of_runs(
+    state: &State,
+    runs: &[proto::PlaceRun],
+) -> Result<Vec<(String, u64)>, super::Refusal> {
+    if crate::rules_of(state) < 5 {
+        return Ok(Vec::new());
+    }
+    let mut places = Vec::new();
+    for run in runs {
+        let fits = run.length > 0
+            && u64::try_from(places.len())
+                .ok()
+                .and_then(|named| named.checked_add(run.length))
+                .is_some_and(|named| named <= MOST_PLACES_BY_RUNS)
+            && (run.length - 1)
+                .checked_mul(crate::state::runs::PLACE)
+                .and_then(|last| run.at.checked_add(last))
+                .is_some();
+        if run.on.is_empty() || !fits {
+            return Err(super::malformed_for_runs(
+                "runs of places that each name at least one place, within a volume and the most a change may name",
+            ));
+        }
+        places.extend(
+            (0..run.length).map(|n| (run.on.clone(), run.at + n * crate::state::runs::PLACE)),
+        );
+    }
+    Ok(places)
 }
 
 #[cfg(test)]
@@ -155,9 +199,19 @@ pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> sup
             "the worker whose storage tells what it keeps",
         ));
     }
+    if local.changed && !crate::rules::fifth(state) {
+        return Err(super::malformed(
+            "what a worker's storage no longer keeps, said as what changed below rules 5",
+        ));
+    }
     let freed: Vec<u64> = {
         let referenced = Referenced::of(state);
         let kept: HashSet<&proto::StoredLayerName> = local.layers.iter().collect();
+        let not_kept: HashSet<&proto::StoredLayerName> = local.not_kept.iter().collect();
+        let let_go = |layer: &proto::StoredLayerName| match local.changed {
+            true => not_kept.contains(layer),
+            false => !kept.contains(layer),
+        };
         state
             .segments()
             .held_by_holder(by)
@@ -168,7 +222,7 @@ pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> sup
                     && let Some(layer) = held.layer.as_ref()
                     && matches!(layer.name, Some(Name::Memory(_) | Name::State(_)))
                     && !referenced.holds(layer)
-                    && !kept.contains(layer)
+                    && let_go(layer)
                 {
                     return true;
                 }
@@ -192,7 +246,7 @@ pub fn collect(state: &mut State) -> Collected {
     let sizes = (
         state.table::<Taken>().len(),
         state.table::<PointsOn>().len(),
-        state.image_names,
+        state.image_names(),
         state.table::<Images>().len(),
         state.table::<Layers>().len(),
     );
@@ -246,7 +300,7 @@ fn collect_agreed(state: &mut State, sizes: (usize, usize, u64, usize, usize)) -
     let now = (
         state.table::<Taken>().len(),
         state.table::<PointsOn>().len(),
-        state.image_names,
+        state.image_names(),
         state.table::<Images>().len(),
         state.table::<Layers>().len(),
     );
@@ -417,6 +471,26 @@ pub enum Collected {
 
 /// Forgets which worker holds a point once the point is ready or gone.
 pub(super) fn forget_point_on(state: &mut State) {
+    if let (Some(points), Some(on)) = (
+        super::written::<Points>(state),
+        super::written::<PointsOn>(state),
+    ) {
+        let gone: Vec<String> = points
+            .union(&on)
+            .filter(|point| state.table::<PointsOn>().get(*point).is_some())
+            .filter(|point| {
+                !state
+                    .table::<Points>()
+                    .get(*point)
+                    .is_some_and(|point| !point.ready)
+            })
+            .cloned()
+            .collect();
+        for point in gone {
+            state.delete::<PointsOn>(&point);
+        }
+        return;
+    }
     let points = state.table::<Points>();
     let gone: Vec<String> = state
         .table::<PointsOn>()
@@ -439,21 +513,15 @@ pub(super) fn forget_taken(state: &mut State, carried: &[String]) {
     }
     let carried: HashSet<&str, Quickly> = carried.iter().map(String::as_str).collect();
     let made = state.table::<Machines>().clone();
-    let machines: HashSet<&str, Quickly> =
-        made.in_order().map(|machine| machine.id.as_str()).collect();
-    let carried_on: HashSet<&str, Quickly> = made
-        .in_order()
-        .filter_map(|machine| machine.from.as_deref())
-        .collect();
-    let moving = made.in_order().any(|machine| machine.moving.is_some());
+    let moving = made.by::<crate::state::MachineMoving>(..).next().is_some();
     let gone: Vec<String> = state
         .table::<Taken>()
         .in_order_of(&alone)
         .filter(|taken| {
             !(carried.contains(taken.point.as_str())
                 || (moving && taken.machine.is_empty())
-                || (!taken.machine.is_empty() && machines.contains(taken.machine.as_str()))
-                || carried_on.contains(taken.point.as_str()))
+                || (!taken.machine.is_empty() && made.get(&taken.machine).is_some())
+                || made.count::<crate::state::MachineFrom>(&taken.point) > 0)
         })
         .map(|taken| taken.point.clone())
         .collect();

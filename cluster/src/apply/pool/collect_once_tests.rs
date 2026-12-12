@@ -257,6 +257,7 @@ fn disk_layer(name: String) -> proto::StoredLayerName {
 
 fn granted(at: u64, to: proto::StoredLayerName) -> Change {
     reported(Reported::Granted(proto::reported::Granted {
+        runs: Vec::new(),
         granted: Some(proto::Segment {
             on: String::from("pool-a"),
             at,
@@ -366,6 +367,7 @@ fn next(state: &State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Change> {
         (4, Some(machine)) => vec![reported(Reported::Regions(proto::Regions {
             machine,
             are: vec![region(vec![memory_name])],
+            ..Default::default()
         }))],
         (5, Some(machine)) => vec![
             Change::HibernateMachine(proto::HibernateMachine {

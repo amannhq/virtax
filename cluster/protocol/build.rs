@@ -88,12 +88,14 @@ const HELD: &[&str] = &[
     "networks_taken",
     "ports_taken",
     "gateways_taken",
+    "machines_taken",
     "hosts_taken",
     "zones_taken",
     "certificates_taken",
     "stores_taken",
     "keys_taken",
     "credentials_taken",
+    "points_taken",
     "disks_taken",
 ];
 

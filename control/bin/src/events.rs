@@ -118,21 +118,26 @@ impl Log {
     }
 
     pub async fn record(self: Arc<Self>, repository: Arc<Repository>, stop: CancellationToken) {
-        let (mut position, mut before) = repository.agreed();
+        let (mut position, mut before, mut version) = {
+            let (at, state, lineage) = repository.agreed_followed();
+            (at, state, lineage.version)
+        };
         self.add(Some(position.0), Vec::new());
         loop {
             let found = tokio::select! {
                 () = stop.cancelled() => return,
                 found = repository.until(|_| {
-                    let (at, state) = repository.agreed();
-                    (at > position).then_some((at, state))
+                    let (at, state, lineage) = repository.agreed_followed();
+                    (at > position).then_some((at, state, lineage))
                 }) => found,
             };
-            let Some((at, after)) = found else {
+            let Some((at, after, lineage)) = found else {
                 return;
             };
             let time = now();
-            let events = crate::cluster::differences(&before, &after)
+            let since = lineage.since(version);
+            version = lineage.version;
+            let events = crate::cluster::differences_since(&before, &after, since.as_ref())
                 .into_iter()
                 .map(|what| Event {
                     at: at.0,

@@ -112,6 +112,7 @@ fn local(state: &mut State, kept: &[proto::StoredLayerName]) -> Outcome {
                 layers: kept.to_vec(),
                 incarnation: 1,
                 sequence: 9,
+                ..Default::default()
             }),
         ),
     )
@@ -125,6 +126,7 @@ fn a_memory_layer_s_place_is_given_back_by_the_worker_that_holds_it_and_only_by_
             by,
             at,
             Reported::GivenBack(proto::reported::GivenBack {
+                runs: Vec::new(),
                 layer: Some(memory("m-half")),
                 segments: vec![proto::SegmentAt {
                     on: String::from("pool"),
@@ -232,6 +234,7 @@ fn granted(reporter: &str, sequence: u64, at: u64, to: proto::StoredLayerName) -
         reporter,
         sequence,
         Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(proto::Segment {
                 on: String::from("pool"),
                 at,
@@ -252,6 +255,7 @@ fn local_at(sequence: u64, agreed: u64, kept: &[proto::StoredLayerName]) -> prot
             layers: kept.to_vec(),
             incarnation: 1,
             sequence: agreed,
+            ..Default::default()
         }),
     )
 }

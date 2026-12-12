@@ -595,6 +595,7 @@ fn a_grant_of_a_taken_place_is_refused_though_the_map_names_a_free_row() {
             change: Some(proto::change::Change::Reported(proto::Reported {
                 reported: Some(proto::reported::Reported::Granted(
                     proto::reported::Granted {
+                        runs: Vec::new(),
                         granted: Some(place("storage-1", 2 * GRID, None)),
                         to: Some(proto::StoredLayerName {
                             name: Some(proto::stored_layer_name::Name::Disk(String::from("d9"))),
@@ -854,6 +855,154 @@ fn the_places_indexes_agree_with_a_scan_after_every_write_and_in_every_copy() {
 }
 
 #[test]
+fn what_the_places_feed_is_what_their_rows_make_after_every_write() {
+    use crate::state::derived::PlaceTaken;
+    use crate::state::tests::derived::fed_by_writes_is_built_again;
+    let layer = |n: u64| proto::StoredLayerName {
+        name: Some(proto::stored_layer_name::Name::Disk(format!("d{n}"))),
+    };
+    fed_by_writes_is_built_again(
+        2_000,
+        |state, dice| {
+            let on = format!("storage-{}", dice.roll(2));
+            let at = dice.roll(30) * GRID + if dice.roll(9) == 0 { 4096 } else { 0 };
+            let by = format!("w{}", dice.roll(2));
+            let named = layer(dice.roll(4));
+            match dice.roll(5) {
+                0 | 1 => state.hold(
+                    &on,
+                    at,
+                    &held(&by, &format!("d{}", dice.roll(4))).expect("held"),
+                ),
+                2 => state.give_back(&by, Some(&named), &[proto::SegmentAt { on, at }]),
+                3 => state.seal_layer(&named),
+                _ => state.free_layer(&named, dice.roll(2) == 0),
+            }
+        },
+        |state| {
+            let mut wanted = crate::state::Derived::default();
+            for place in state.segments().iter() {
+                wanted.pool_volumes.add(place.on.clone());
+                let taken = match place.r#use {
+                    Some(Use::Held(_)) => Some(PlaceTaken::Held),
+                    Some(Use::Sealed(_)) => Some(PlaceTaken::Sealed),
+                    Some(Use::Free(_)) | None => None,
+                };
+                if let Some(taken) = taken {
+                    wanted.pool_uses.add((place.on.clone(), taken));
+                    wanted
+                        .pool_chunks
+                        .add((place.on.clone(), place.at / super::CHUNK));
+                }
+            }
+            wanted
+        },
+    );
+}
+
+fn listed_by_scan(places: &Places, on: &str, from: u64, to: u64) -> Vec<u64> {
+    places
+        .positioned()
+        .filter(|(_, row)| row.on == on && (from..to).contains(&row.at))
+        .map(|(position, _)| position)
+        .collect()
+}
+
+fn listed(places: &Places, on: &str, from: u64, to: u64) -> Vec<u64> {
+    let mut positions: Vec<u64> = places
+        .listed_in(on, from, to)
+        .map(|(position, _)| position)
+        .collect();
+    positions.sort_unstable();
+    positions
+}
+
+#[test]
+fn the_places_listed_in_a_stretch_are_every_listing_a_scan_finds_however_the_list_was_made() {
+    for seed in 1..=24_u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let rows: Vec<proto::Segment> = (0..dice.roll(600))
+            .map(|_| {
+                let (on, at) = match seed % 2 {
+                    0 => drawn(&mut dice),
+                    _ => (format!("storage-{}", dice.roll(2)), GRID * dice.roll(150)),
+                };
+                place(&on, at, free())
+            })
+            .collect();
+        let mut pushed = Places::default();
+        for row in &rows {
+            pushed.push(row.clone());
+        }
+        let gathered: Places = rows.iter().cloned().collect();
+        for _ in 0..200 {
+            let (on, from) = drawn(&mut dice);
+            let (_, end) = drawn(&mut dice);
+            let (from, to) = (from.min(end), from.max(end).saturating_add(dice.roll(3)));
+            let scanned = listed_by_scan(&pushed, &on, from, to);
+            assert_eq!(
+                listed(&pushed, &on, from, to),
+                scanned,
+                "seed {seed}: listed one by one, {on} from {from} to {to}"
+            );
+            assert_eq!(
+                listed(&gathered, &on, from, to),
+                scanned,
+                "seed {seed}: taken in whole, {on} from {from} to {to}"
+            );
+        }
+    }
+}
+
+#[test]
+fn many_writes_into_one_chunk_in_one_change_copy_it_once() {
+    use crate::state::tests::allocations::counted;
+    const WRITES: u64 = 32;
+    const ROWS_OF_A_CHUNK: u64 = 64;
+    let places: Vec<proto::Segment> = (0..1_000_u64)
+        .map(|n| place("storage-1", n * GRID, held("w1", &format!("d{n}"))))
+        .collect();
+    let sealed = || {
+        Some(Use::Sealed(proto::segment::Sealed {
+            layer: Some(proto::StoredLayerName {
+                name: Some(proto::stored_layer_name::Name::Disk(String::from("d0"))),
+            }),
+        }))
+    };
+    let mut one_at_a_time = State::from_ordered(around(), places.clone());
+    let mut at_once = State::from_ordered(around(), places);
+    let _ = one_at_a_time.take_touched();
+    let _ = at_once.take_touched();
+    let single = counted(|| {
+        for position in 0..WRITES {
+            one_at_a_time.use_place(position, sealed());
+        }
+    });
+    let batched = counted(|| at_once.use_places((0..WRITES).map(|position| (position, sealed()))));
+    assert!(
+        one_at_a_time
+            .segments()
+            .iter()
+            .eq(at_once.segments().iter()),
+        "the same places"
+    );
+    assert_eq!(
+        one_at_a_time.derived(),
+        at_once.derived(),
+        "the same counts"
+    );
+    assert_eq!(
+        one_at_a_time.take_touched().of::<PoolPlaces>(),
+        at_once.take_touched().of::<PoolPlaces>(),
+        "the same writes noted"
+    );
+    assert!(
+        batched + (WRITES - 1) * ROWS_OF_A_CHUNK <= single,
+        "{WRITES} writes into one chunk at once copy it once, one at a time {WRITES} times: at once {batched}, one at a time {single} allocations"
+    );
+}
+
+#[test]
 fn places_written_together_are_what_writing_them_one_at_a_time_makes() {
     for seed in 1..=32_u64 {
         let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
@@ -972,4 +1121,60 @@ fn a_map_that_names_another_place_finds_a_place_listed_twice_where_it_is_first_l
         "the scan after a miss answers the first listing, not the last"
     );
     assert_eq!(super::missed_here() - before, 1);
+}
+
+#[test]
+fn the_runs_kept_beside_the_places_are_the_runs_the_places_make_after_every_write() {
+    use crate::state::runs::{Run, RunKey, Runs, Wrote};
+    for seed in 1..=16_u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
+        let mut state = State::from_ordered(around(), some_places(1 + dice.roll(200)));
+        let mut kept: std::collections::BTreeMap<RunKey, Run> = state
+            .runs()
+            .rows()
+            .map(|(key, run)| (key.clone(), run.clone()))
+            .collect();
+        let _ = state.take_ran();
+        for step in 0..300 {
+            let on = format!("storage-{}", 1 + dice.roll(2));
+            let at = dice.roll(60) * GRID;
+            let named = proto::StoredLayerName {
+                name: Some(proto::stored_layer_name::Name::Disk(format!(
+                    "d{}",
+                    dice.roll(5)
+                ))),
+            };
+            match dice.roll(5) {
+                0 | 1 => state.hold(
+                    &on,
+                    at,
+                    &held("w1", &format!("d{}", dice.roll(5))).expect("held"),
+                ),
+                2 => state.give_back("w1", Some(&named), &[proto::SegmentAt { on, at }]),
+                3 => state.seal_layer(&named),
+                _ => state.free_layer(&named, dice.roll(2) == 0),
+            }
+            assert_eq!(
+                state.runs(),
+                &Runs::of(state.segments().iter()),
+                "seed {seed} step {step}: the runs kept"
+            );
+            for wrote in state.take_ran() {
+                match wrote {
+                    Wrote::Put(key, run) => {
+                        kept.insert(key, run);
+                    }
+                    Wrote::Gone(key) => {
+                        kept.remove(&key);
+                    }
+                }
+            }
+            let held: std::collections::BTreeMap<RunKey, Run> = state
+                .runs()
+                .rows()
+                .map(|(key, run)| (key.clone(), run.clone()))
+                .collect();
+            assert_eq!(kept, held, "seed {seed} step {step}: the runs written");
+        }
+    }
 }

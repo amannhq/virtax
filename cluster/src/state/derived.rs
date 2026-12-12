@@ -124,6 +124,15 @@ impl<V: Ord + Clone> Counted<V> {
         self.counts.is_empty()
     }
 
+    /// The values in `values` some row stands for, with their counts, in
+    /// value order: each value read.
+    pub fn within(&self, values: impl std::ops::RangeBounds<V>) -> impl Iterator<Item = (&V, u64)> {
+        self.counts.range(values).map(|(value, count)| {
+            super::table::tally(1, 0, 0);
+            (value, *count)
+        })
+    }
+
     /// Every value some row stands for, with its count, in value order: a
     /// walk of the whole count.
     pub fn values(&self) -> impl Iterator<Item = (&V, u64)> {
@@ -258,6 +267,139 @@ impl Unpointed {
     }
 }
 
+/// A sum kept for each value as rows are put and deleted, with how many
+/// rows add to it: copies share every part they did not change. A sum is
+/// read whole and given at most `u64::MAX`, as a saturating sum of the same
+/// amounts in any order is.
+pub struct Summed<V: Ord + Clone> {
+    sums: RedBlackTreeMapSync<V, (u128, u64)>,
+    /// While a whole state is taken in: the sums gathered in a plain map,
+    /// made shared once by [`Summed::gathered`].
+    gathering: Option<std::collections::BTreeMap<V, (u128, u64)>>,
+}
+
+impl<V: Ord + Clone> Summed<V> {
+    /// One more row adds `amount` to `value`.
+    pub fn add(&mut self, value: V, amount: u64) {
+        if let Some(gathering) = &mut self.gathering {
+            let (sum, rows) = gathering.entry(value).or_default();
+            *sum += u128::from(amount);
+            *rows += 1;
+            return;
+        }
+        let (sum, rows) = self.sums.get(&value).copied().unwrap_or((0, 0));
+        self.sums
+            .insert_mut(value, (sum + u128::from(amount), rows + 1));
+    }
+
+    /// One row that added `amount` to `value` no longer does; a value no row
+    /// adds to is gone.
+    ///
+    /// # Panics
+    ///
+    /// When no row added to `value`, or less than `amount` stands: what
+    /// feeds the sum is out of step with the rows, as for [`Counted::take`].
+    pub fn take(&mut self, value: &V, amount: u64) {
+        let taken = |(sum, rows): (u128, u64)| -> Option<(u128, u64)> {
+            let sum = sum
+                .checked_sub(u128::from(amount))
+                .expect("a sum taken below what rows added to it");
+            (rows > 1).then_some((sum, rows - 1))
+        };
+        if let Some(gathering) = &mut self.gathering {
+            let stood = gathering
+                .remove(value)
+                .expect("a sum taken from a value no row added to");
+            if let Some(left) = taken(stood) {
+                gathering.insert(value.clone(), left);
+            }
+            return;
+        }
+        let stood = self
+            .sums
+            .get(value)
+            .copied()
+            .expect("a sum taken from a value no row added to");
+        match taken(stood) {
+            Some(left) => self.sums.insert_mut(value.clone(), left),
+            None => {
+                self.sums.remove_mut(value);
+            }
+        }
+    }
+
+    /// Moves a row's amounts from `gone` to `made`.
+    pub fn moved(
+        &mut self,
+        gone: impl IntoIterator<Item = (V, u64)>,
+        made: impl IntoIterator<Item = (V, u64)>,
+    ) {
+        for (value, amount) in made {
+            self.add(value, amount);
+        }
+        for (value, amount) in gone {
+            self.take(&value, amount);
+        }
+    }
+
+    /// What the rows add to `value`, at most `u64::MAX`.
+    pub fn sum(&self, value: &V) -> u64 {
+        super::table::tally(1, 0, 0);
+        self.sums
+            .get(value)
+            .map_or(0, |(sum, _)| u64::try_from(*sum).unwrap_or(u64::MAX))
+    }
+
+    /// An empty sum that gathers in a plain map, for a whole state taken
+    /// in: read nothing of it before [`Summed::gathered`] makes it.
+    pub(super) fn gathering() -> Self {
+        Self {
+            sums: RedBlackTreeMapSync::new_sync(),
+            gathering: Some(std::collections::BTreeMap::new()),
+        }
+    }
+
+    /// What was gathered, made shared once.
+    pub(super) fn gathered(mut self) -> Self {
+        if let Some(gathering) = self.gathering.take() {
+            for (value, stood) in gathering {
+                self.sums.insert_mut(value, stood);
+            }
+        }
+        self
+    }
+}
+
+impl<V: Ord + Clone> Default for Summed<V> {
+    fn default() -> Self {
+        Self {
+            sums: RedBlackTreeMapSync::new_sync(),
+            gathering: None,
+        }
+    }
+}
+
+impl<V: Ord + Clone> Clone for Summed<V> {
+    fn clone(&self) -> Self {
+        Self {
+            sums: self.sums.clone(),
+            gathering: self.gathering.clone(),
+        }
+    }
+}
+
+impl<V: Ord + Clone> PartialEq for Summed<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.sums == other.sums && self.gathering == other.gathering
+    }
+}
+
+impl<V: Ord + Clone + std::fmt::Debug> std::fmt::Debug for Summed<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.sums.iter()).finish()
+    }
+}
+
 /// A stored layer as the rows that refer to it name it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LayerRef {
@@ -304,10 +446,65 @@ pub struct Derived {
     pub(super) places: Counted<(String, super::places::PlaceUse)>,
     /// What was taken of points that have no row of their own.
     pub(super) unpointed: Unpointed,
+    /// The memory given to each worker, by name: by the machines on it
+    /// wanted running or paused, and by those moving to it. Fed by the
+    /// machines table; what placement asks of a worker's room.
+    pub(super) given: Summed<String>,
     /// Accounts by directory, fed by the accounts table: the hook's own
     /// proof until a real feeder is converted.
     #[cfg(test)]
     pub(super) directories: Counted<String>,
+    /// The pool's places by pool volume, every place listed counted, free
+    /// ones too: fed by the places.
+    pub(super) pool_volumes: Counted<String>,
+    /// The pool's places held and sealed, by pool volume and use, each place
+    /// listed counted: fed by the places.
+    pub(super) pool_uses: Counted<(String, PlaceTaken)>,
+    /// The pool's places held and sealed, by pool volume and the chunk of
+    /// the grid they lie in, each place listed counted: fed by the places.
+    pub(super) pool_chunks: Counted<(String, u64)>,
+}
+
+/// How a place of the pool that is not free is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PlaceTaken {
+    Held,
+    Sealed,
+}
+
+/// What is counted of the pool's places, for the pool's figures and for
+/// the room a stretch of it has.
+impl Derived {
+    /// The pool volumes some place is listed on, by name.
+    pub fn pool_volumes(&self) -> impl Iterator<Item = &str> {
+        self.pool_volumes
+            .values()
+            .map(|(volume, _)| volume.as_str())
+    }
+
+    /// How many places of pool volume `on` are used as `taken`.
+    pub fn pool_used(&self, on: &str, taken: PlaceTaken) -> u64 {
+        self.pool_uses.count(&(String::from(on), taken))
+    }
+
+    /// How many places of pool volume `on` in the chunks `from` up to `to`
+    /// of its grid are held or sealed, each place listed counted: the
+    /// chunks' counts read.
+    pub fn pool_taken_chunks(&self, on: &str, from: u64, to: u64) -> u64 {
+        if from >= to {
+            return 0;
+        }
+        self.pool_chunks
+            .within((String::from(on), from)..(String::from(on), to))
+            .map(|(_, count)| count)
+            .sum()
+    }
+
+    /// How many places of pool volume `on` are held or sealed, each place
+    /// listed counted.
+    pub fn pool_taken_on(&self, on: &str) -> u64 {
+        self.pool_used(on, PlaceTaken::Held) + self.pool_used(on, PlaceTaken::Sealed)
+    }
 }
 
 impl Derived {
@@ -318,8 +515,12 @@ impl Derived {
             layers: Counted::gathering(),
             places: Counted::gathering(),
             unpointed: Unpointed::gathering(),
+            given: Summed::gathering(),
             #[cfg(test)]
             directories: Counted::gathering(),
+            pool_volumes: Counted::gathering(),
+            pool_uses: Counted::gathering(),
+            pool_chunks: Counted::gathering(),
         }
     }
 
@@ -329,6 +530,9 @@ impl Derived {
         self.layers.gather();
         #[cfg(test)]
         self.directories.gather();
+        self.pool_volumes.gather();
+        self.pool_uses.gather();
+        self.pool_chunks.gather();
         self
     }
 
@@ -338,8 +542,12 @@ impl Derived {
             layers: self.layers.gathered(),
             places: self.places.gathered(),
             unpointed: self.unpointed.gathered(),
+            given: self.given.gathered(),
             #[cfg(test)]
             directories: self.directories.gathered(),
+            pool_volumes: self.pool_volumes.gathered(),
+            pool_uses: self.pool_uses.gathered(),
+            pool_chunks: self.pool_chunks.gathered(),
         }
     }
 }
@@ -378,6 +586,12 @@ impl super::Touched {
 }
 
 impl Derived {
+    /// The memory given to `worker` by the machines on it wanted running or
+    /// paused and by those moving to it.
+    pub fn given(&self, worker: &str) -> u64 {
+        self.given.sum(&worker.to_owned())
+    }
+
     /// What was taken of points that have no row of their own.
     pub fn unpointed(&self) -> &Unpointed {
         &self.unpointed
