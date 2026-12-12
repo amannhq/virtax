@@ -211,7 +211,10 @@ if [ -x "$B" ] && [ -x "$H" ]; then
             for f in "r$maps.h" "r$maps.hb" "r$maps.b" "r$maps.bh" "r$maps.run.b" "r$maps.run.h"; do
                 timeout 600 "$H" canon "$f" "$f.canon" || exit 1
             done
-            "$H" rows "rich$maps" >"rich$maps.rows"
+            # BASE0 writes the rich state, so it holds BASE0's kinds; the
+            # kinds HEAD added since are listed apart, not compared.
+            "$B" rows "rich$maps" >"rich$maps.rows"
+            "$H" rows "rich$maps" >"rich$maps.head-rows"
         done
     ) >"$logs/g3-run.log" 2>&1 || fail G3 "the example failed (see g3-run.log)"
     : >"$logs/g3.txt"
@@ -230,6 +233,7 @@ if [ -x "$B" ] && [ -x "$H" ]; then
     info "(b) rich2 BASE0->HEAD" "$g3/r2.b" "$g3/r2.bh"
     awk '$2=="0"||$2=="1"||$2=="-"{print "rich2 has fewer than two of: "$0}' "$g3/rich2.rows" >>"$logs/g3.txt"
     grep -q 'fewer than two' "$logs/g3.txt" && fail G3 "the rich state lacks a kind"
+    echo "kinds HEAD added since BASE0 (not in a state BASE0 writes): $(awk 'NR==FNR{known[$1]=1; next} !($1 in known){printf "%s ", $1}' "$g3/rich2.rows" "$g3/rich2.head-rows")" >>"$logs/g3.txt"
     cat "$logs/g3.txt" >>"$logs/gate.log"
 fi
 fi
