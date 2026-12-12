@@ -803,5 +803,7 @@ test("a net's given address no net may have is refused at the door, on a network
     }
     const machine = await client.machine.create({ cpus: 1, memory: GiB(1), from, devices: [client.machine.device.net({ network, ip: fits })] });
     expect(machine.devices.find((device) => device.kind === "net")).toMatchObject({ ip: fits });
+    await client.machine.stop(machine, { wait: true });
+    await client.machine.remove(machine);
   }
 });

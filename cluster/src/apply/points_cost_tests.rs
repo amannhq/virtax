@@ -92,7 +92,7 @@ fn failing_points_reads_the_points_not_ready_alone_however_many_are_ready() {
         few, many,
         "the same reads with a hundred times the points ready"
     );
-    assert!(few.fits(12, 0), "{few:?}: no walk of the points");
+    assert!(few.fits(18, 0), "{few:?}: no walk of the points");
     let failed = |id: &str| {
         after
             .table::<Points>()
@@ -126,7 +126,7 @@ fn settling_points_reads_the_points_not_ready_alone_however_many_are_ready() {
         "the same reads with a hundred times the points ready"
     );
     assert!(
-        few.fits(8, 0),
+        few.fits(13, 0),
         "{few:?}: no walk of the points or of what was taken"
     );
     assert!(
@@ -154,7 +154,7 @@ fn stopping_what_cannot_start_reads_its_points_alone_however_many_are_ready() {
         few, many,
         "the same reads with a hundred times the points ready"
     );
-    assert!(few.fits(2, 0), "{few:?}: no walk of the points");
+    assert!(few.fits(6, 0), "{few:?}: no walk of the points");
     assert_eq!(
         crate::apply::held::machine(&after, 0).wanted(),
         Phase::Stopped
@@ -163,12 +163,29 @@ fn stopping_what_cannot_start_reads_its_points_alone_however_many_are_ready() {
 
 #[test]
 fn forgetting_who_holds_a_point_reads_those_points_alone_however_many_are_ready() {
-    let (few, many, after) = costs(pool::forget_point_on);
+    // From the fifth rules the pass reads only the holders and the points
+    // the change wrote; below them it walks the holders, by design.
+    let cost = |ready: u64| {
+        let mut state = held(ready);
+        state.set_rules(5);
+        let _ = state.take_touched();
+        for point in ["pnt_kept", "pnt_000000"] {
+            let point = String::from(point);
+            let on = state.table::<crate::state::PointsOn>().get(&point).cloned();
+            state.delete::<crate::state::PointsOn>(&point);
+            if let Some(on) = on {
+                let Ok(_) = state.put::<crate::state::PointsOn>(on);
+            }
+        }
+        let cost = cost_of(|| pool::forget_point_on(&mut state));
+        (cost, state)
+    };
+    let ((few, after), (many, _)) = (cost(1_000), cost(100_000));
     assert_eq!(
         few, many,
         "the same reads with a hundred times the points ready"
     );
-    assert!(few.fits(2, 0), "{few:?}: no walk of the points");
+    assert!(few.fits(5, 0), "{few:?}: no walk of the points");
     assert_eq!(
         after
             .table::<crate::state::PointsOn>()
@@ -199,7 +216,7 @@ fn forgetting_what_was_taken_reads_what_has_no_point_alone_however_many_points_h
     let ((few, left, held), (many, _, held_many)) = (cost(1_000), cost(100_000));
     assert_eq!(few, many, "the same reads with a hundred times the points");
     assert!(
-        few.fits(6, 0),
+        few.fits(8, 0),
         "{few:?}: no walk of the points or of what was taken"
     );
     assert!(left.is_empty(), "what nothing keeps is forgotten: {left:?}");

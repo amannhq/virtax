@@ -69,7 +69,7 @@ type Wrote<K> = (
 impl Clone for State {
     fn clone(&self) -> Self {
         Self {
-            agreed: self.agreed.clone(),
+            agreed: self.agreed,
             tables: self.tables.clone(),
             derived: self.derived.clone(),
             touched: Touched::default(),
@@ -112,7 +112,7 @@ impl State {
     /// [`State::into_rest`], copied.
     #[cfg(any(test, feature = "from-rest"))]
     pub fn rest(&self) -> proto::State {
-        self.agreed.clone()
+        self.agreed
     }
 
     /// The agreed state written whole: the rest as prost writes it, with each
