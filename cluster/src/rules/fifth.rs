@@ -78,6 +78,11 @@ pub const AT_THE_RAISE: &[Step] = &[
         owner: "sessions",
         run: crate::state::people_of_sessions,
     },
+    Step {
+        name: "the disks numbered in the order they were made in",
+        owner: "disks",
+        run: crate::state::taken::numbered::<crate::state::Disks>,
+    },
 ];
 
 /// An order that decides an outcome below the fifth rules, by where a row
@@ -95,11 +100,6 @@ pub struct Waiting {
 /// rest (`proto::LISTS_IN_THE_REST`): a build whose `APPLIES` says 5 before
 /// both are empty does not compile.
 pub const WAITING: &[Waiting] = &[
-    Waiting {
-        kind: "disks",
-        carrier: "a kind beside it: the number it was taken in under, for the disks list",
-        owner: "disks",
-    },
     Waiting {
         kind: "networks",
         carrier: "a kind beside it: the number it was taken in under, for the networks list",
@@ -119,11 +119,6 @@ pub const WAITING: &[Waiting] = &[
         kind: "gateways",
         carrier: "a kind beside it: the number it was taken in under, for the gateways list",
         owner: "networks, gateways, listeners, ports, ranges",
-    },
-    Waiting {
-        kind: "images",
-        carrier: "the key, the digest: which image a fresh layer name goes to",
-        owner: "images and making",
     },
     Waiting {
         kind: "segments",

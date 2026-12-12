@@ -158,6 +158,7 @@ pub const KEPT_BESIDE: &[&str] = &[
     <Taken<super::Stores> as Field>::FIELD,
     <Taken<super::Keys> as Field>::FIELD,
     <Taken<super::Credentials> as Field>::FIELD,
+    <Taken<super::Disks> as Field>::FIELD,
 ];
 
 /// The ordered kinds, by field: each takes its order for an answer or a
@@ -171,6 +172,7 @@ pub const ORDERED: &[&str] = &[
     <super::Stores as Field>::FIELD,
     <super::Keys as Field>::FIELD,
     <super::Credentials as Field>::FIELD,
+    <super::Disks as Field>::FIELD,
 ];
 
 /// What a write of the layer did to a thing of an ordered kind.
