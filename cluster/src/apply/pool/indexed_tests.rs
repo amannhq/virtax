@@ -317,8 +317,10 @@ fn the_pool_s_figures_read_the_places_they_count_and_walk_none() {
             to: 8 << 26,
         }],
     );
+    assert!(super::super::pool_of(&state, "w1").is_some());
+    let stretches = stretches_of(&state, "w1");
     let free = cost_of(|| {
-        assert!(super::super::pool_of(&state, "w1").is_some());
+        let _ = super::super::taken_in(state.segments(), &stretches, None);
     });
     assert!(
         free.fits(8, 0),

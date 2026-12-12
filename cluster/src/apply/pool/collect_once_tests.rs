@@ -199,8 +199,8 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
     let mut before = state.clone();
     collect_at_f18a98c6(&mut before, &members);
     let start = state.clone();
-    let mut now = start.clone();
-    collect(&mut now);
+    collect(state);
+    let now = state.clone();
     assert!(
         now == before,
         "{case}: the collection leaves the state as before"

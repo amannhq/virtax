@@ -27,45 +27,30 @@ impl Field for PoolPlaces {
     type Row = proto::Segment;
 }
 
-/// What a place listed is used for, as the places of a pool volume are
-/// counted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PlaceUse {
-    Free,
-    Held,
-    Sealed,
-}
-
-impl PlaceUse {
-    pub fn of(place: &proto::Segment) -> Self {
-        match place.r#use {
-            Some(Use::Held(_)) => Self::Held,
-            Some(Use::Sealed(_)) => Self::Sealed,
-            Some(Use::Free(_)) | None => Self::Free,
-        }
-    }
-}
-
-/// Every place listed counts on its pool volume by its use, each listing
-/// once: what a volume has listed, held and sealed is read off the counts.
+/// Every place listed counts on its pool volume, and a place held or
+/// sealed by its use and by the chunk of the grid it lies in, each listing
+/// once.
 impl Feeds for PoolPlaces {
     fn feed(derived: &mut super::Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
-        let counted = |place: Option<&proto::Segment>| {
-            place
-                .map(|place| (place.on.clone(), PlaceUse::of(place)))
-                .into_iter()
-                .collect::<Vec<_>>()
-        };
-        derived.places.moved(counted(before), counted(after));
-        let volume = |place: &proto::Segment| place.on.clone();
+        let same_place =
+            matches!((before, after), (Some(before), Some(after)) if before.on == after.on);
+        if !same_place {
+            let volume = |place: &proto::Segment| place.on.clone();
+            derived
+                .pool_volumes
+                .moved(before.map(volume), after.map(volume));
+        }
         let taken = |place: &proto::Segment| match place.r#use {
             Some(Use::Held(_)) => Some(PlaceTaken::Held),
             Some(Use::Sealed(_)) => Some(PlaceTaken::Sealed),
             Some(Use::Free(_)) | None => None,
         };
-        derived
-            .pool_volumes
-            .moved(before.map(volume), after.map(volume));
+        let taken_at = |place: Option<&proto::Segment>| {
+            place.and_then(|place| taken(place).map(|taken| (place.at, taken)))
+        };
+        if same_place && taken_at(before) == taken_at(after) {
+            return;
+        }
         let used = |place: Option<&proto::Segment>| {
             place.and_then(|place| taken(place).map(|taken| (place.on.clone(), place.at, taken)))
         };
@@ -170,22 +155,6 @@ impl Default for Chunk {
 }
 
 impl Chunk {
-    /// Every slot that holds a position, with what it holds, in slot order.
-    fn held(&self) -> Vec<(usize, u32)> {
-        match self {
-            Self::Few(taken) => taken
-                .iter()
-                .map(|(slot, stored)| (usize::from(*slot), *stored))
-                .collect(),
-            Self::Many(slots) => slots
-                .iter()
-                .enumerate()
-                .filter(|(_, stored)| **stored != 0)
-                .map(|(slot, stored)| (slot, *stored))
-                .collect(),
-        }
-    }
-
     /// What slot `within` holds; 0 when it holds none.
     fn get(&self, within: usize) -> u32 {
         match self {
@@ -279,35 +248,6 @@ fn slot(at: u64) -> Option<(u64, usize)> {
 }
 
 impl Firsts {
-    /// Where each place of pool volume `on` from `from` up to `to` is first
-    /// listed, in the order the places lie: the volume's chunks of slots in
-    /// that stretch and its places off the grid, never another volume's.
-    fn within(&self, on: &str, from: u64, to: u64) -> Vec<(u64, u64)> {
-        let mut found: Vec<(u64, u64)> = Vec::new();
-        let chunk_of = |at: u64| at / GRID / SLOTS as u64;
-        if let Some(chunks) = self.grid.get(on)
-            && from < to
-        {
-            for (chunk, slots) in chunks.range(chunk_of(from)..=chunk_of(to - 1)) {
-                for (slot, stored) in slots.held() {
-                    let at = (chunk * SLOTS as u64 + slot as u64) * GRID;
-                    if (from..to).contains(&at) {
-                        found.push((at, u64::from(stored) - 1));
-                    }
-                }
-            }
-        }
-        if let Some(places) = self.off.get(on) {
-            found.extend(
-                places
-                    .range(from..to)
-                    .map(|(at, position)| (*at, *position)),
-            );
-        }
-        found.sort_unstable();
-        found
-    }
-
     fn first(&self, on: &str, at: u64) -> Option<u64> {
         let gridded = slot(at).and_then(|(chunk, within)| {
             let stored = self.grid.get(on)?.get(&chunk)?.get(within);
@@ -631,28 +571,26 @@ impl Listed<PoolPlaces> {
             .filter_map(|position| self.get(position).map(|place| (position, place)))
     }
 
-    /// Every place of pool volume `on` from `from` up to `to`, with its
-    /// position, in the order the places lie, read off the map of first
-    /// places: only the places of that stretch are read. `None` when some
-    /// place is listed twice, as the map holds the first listing alone: the
-    /// caller then reads every place, as before.
-    pub fn stretch(&self, on: &str, from: u64, to: u64) -> Option<Vec<(u64, &proto::Segment)>> {
-        if self.beside().again > 0 {
-            return None;
-        }
-        Some(
-            self.beside()
-                .within(on, from, to)
-                .into_iter()
-                .filter_map(|(_, position)| Some((position, self.get(position)?)))
-                .collect(),
-        )
-    }
-
     /// The first place listed at `at` of `on`, with its position. Every
     /// position the map of first places names is checked against its row:
     /// one that names another row is a fault of the map, said, and the place
     /// is then looked for in every row, so that no wrong row is ever given.
+    /// [`Listed::first`], checked against its row the same way, but saying
+    /// and counting no miss: for what a write keeps beside the places after
+    /// the write's own lookup has said any miss of the map.
+    pub(crate) fn first_quietly(&self, on: &str, at: u64) -> Option<(u64, &proto::Segment)> {
+        let position = self.beside().first(on, at)?;
+        match self.get(position) {
+            Some(row) if row.on == on && row.at == at => Some(
+                self.listed_before(on, at, position)
+                    .unwrap_or((position, row)),
+            ),
+            _ => self
+                .positioned()
+                .find(|(_, row)| row.on == on && row.at == at),
+        }
+    }
+
     pub fn first(&self, on: &str, at: u64) -> Option<(u64, &proto::Segment)> {
         let Some(position) = self.beside().first(on, at) else {
             debug_assert!(
