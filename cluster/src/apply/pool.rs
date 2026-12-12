@@ -325,6 +325,9 @@ struct Looked {
 
 impl Looked {
     fn of(state: &State) -> Option<Self> {
+        if !state.is_settled() {
+            return None;
+        }
         let touched = state.touched();
         if touched.of::<crate::state::Members>().is_some() {
             return None;

@@ -53,6 +53,10 @@ fn placed<K: Held>(state: &State) -> BTreeMap<u64, K::Row> {
 }
 
 pub(super) fn follows<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
+    if crate::rules::fifth(after) {
+        by_key::<K>(before, after, touched, what);
+        return;
+    }
     assert_eq!(
         touched.kinds().any(|kind| kind == K::FIELD),
         placed::<K>(before) != placed::<K>(after),
@@ -77,6 +81,43 @@ pub(super) fn follows<K: Held>(before: &State, after: &State, touched: &Touched,
     assert_eq!(
         kept,
         placed::<K>(after),
+        "{what}: {} followed by what it touched",
+        K::FIELD
+    );
+}
+
+/// [`follows`] from the fifth rules, where the tables stand by key and keep
+/// no place in blob order: the rows by key, followed by what was touched.
+fn by_key<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
+    let rows = |state: &State| -> BTreeMap<K::Key, K::Row> {
+        state
+            .table::<K>()
+            .in_order()
+            .map(|row| (K::key(row), row.clone()))
+            .collect()
+    };
+    assert_eq!(
+        touched.kinds().any(|kind| kind == K::FIELD),
+        rows(before) != rows(after),
+        "{what}: {} is listed as touched exactly when its rows changed",
+        K::FIELD
+    );
+    let mut kept = rows(before);
+    match touched.of::<K>() {
+        None => {}
+        Some(Rows::Whole) => panic!("{what}: a change never takes {} in whole", K::FIELD),
+        Some(Rows::Changed(changed)) => {
+            for (key, wrote) in changed {
+                match &wrote.after {
+                    Some(made) => kept.insert(key.clone(), made.row.clone()),
+                    None => kept.remove(key),
+                };
+            }
+        }
+    }
+    assert_eq!(
+        kept,
+        rows(after),
         "{what}: {} followed by what it touched",
         K::FIELD
     );
@@ -529,6 +570,7 @@ fn settling_after_a_change_reads_the_images_it_touched_alone_however_many_there_
             let Ok(_) = state.put::<Images>(image(&format!("sha256:{at:064x}"), &format!("l{at}")));
         }
         let _ = state.take_touched();
+        state.mark_settled();
         let Ok(_) = state.put::<Images>(proto::ImageLayer {
             made: true,
             ..image(&digest(15), "idle")
