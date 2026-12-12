@@ -78,6 +78,11 @@ struct Log {
     /// Whether a machine hibernated is now and then kept and captured as
     /// well ([`generated_holding_every_kind`]).
     every_kind: bool,
+    /// How many of each thing that shares a container are made where one
+    /// is ([`generated_scaled`]): 1 in every other log.
+    scale: u64,
+    /// The places in `changes` of what the scale added.
+    extras: Vec<usize>,
     /// Every disk asked to be made from an image, with the image.
     from_image: Vec<(String, u64)>,
     /// Every point a capture was asked for, with the worker it was taken on.
@@ -95,6 +100,36 @@ impl Log {
         self.changes.push(Change {
             change: Some(change),
         });
+    }
+
+    /// Pushes a change the scale adds: one that rolls no dice, so that the
+    /// log goes on as the log of scale 1 does.
+    fn push_extra(&mut self, change: C) {
+        self.extras.push(self.changes.len());
+        self.push(change);
+    }
+
+    /// `scale - 1` more hosts in `zone`, made like a host of the log but
+    /// with no certificate, nothing described and no dice rolled.
+    fn more_hosts_in(&mut self, zone: u64, machine: &str) {
+        for _ in 1..self.scale {
+            let id = self.another(HOSTS);
+            self.push_extra(C::CreateHost(proto::CreateHost {
+                id: format!("host{id}"),
+                made: self.time(),
+                hostname: format!("h{id}.zone{zone}.example"),
+                mode: proto::Mode::Http as i32,
+                to: Some(proto::HostTarget {
+                    machine: String::from(machine),
+                    port: 8080,
+                }),
+                certificate: None,
+                from: None,
+                proxy_protocol: None,
+                described: None,
+                wakes: None,
+            }));
+        }
     }
 
     fn report(&mut self, reported: Reported) {
@@ -766,7 +801,22 @@ impl Log {
 
 /// The log of `seed`: workers joined, a network, then `steps` things done.
 pub fn generated(seed: u64, steps: usize, rules: u32) -> Vec<Change> {
-    logged(seed, steps, rules, false)
+    logged(seed, steps, rules, false, 1).0
+}
+
+/// [`generated`] with `scale` hosts made where it makes one, in the same
+/// zone, and `scale` records set where it sets one: each change marked
+/// `true` where the scale added it. Without those, the changes are those of
+/// [`generated`] one for one, of the same kinds, since what is added rolls
+/// no dice; they name other things only where they pick one of the hosts.
+#[allow(dead_code, reason = "only the written test uses it")]
+pub fn generated_scaled(seed: u64, steps: usize, rules: u32, scale: u64) -> Vec<(Change, bool)> {
+    let (changes, extras) = logged(seed, steps, rules, false, scale.max(1));
+    changes
+        .into_iter()
+        .enumerate()
+        .map(|(at, change)| (change, extras.binary_search(&at).is_ok()))
+        .collect()
 }
 
 /// [`generated`] with, before its coverage at the end, a control node's
@@ -777,10 +827,16 @@ pub fn generated(seed: u64, steps: usize, rules: u32) -> Vec<Change> {
 /// state. The same_state logs never use it.
 #[allow(dead_code, reason = "only the snapshot test in agreeing.rs uses it")]
 pub fn generated_holding_every_kind(seed: u64, steps: usize) -> Vec<Change> {
-    logged(seed, steps, 4, true)
+    logged(seed, steps, 4, true, 1).0
 }
 
-fn logged(seed: u64, steps: usize, rules: u32, every_kind: bool) -> Vec<Change> {
+fn logged(
+    seed: u64,
+    steps: usize,
+    rules: u32,
+    every_kind: bool,
+    scale: u64,
+) -> (Vec<Change>, Vec<usize>) {
     let mut log = Log {
         rules,
         changes: Vec::new(),
@@ -795,6 +851,8 @@ fn logged(seed: u64, steps: usize, rules: u32, every_kind: bool) -> Vec<Change> 
         from_image: Vec::new(),
         captured: Vec::new(),
         every_kind,
+        scale,
+        extras: Vec::new(),
     };
     for (at, worker) in WORKERS.iter().enumerate() {
         log.join(worker);
@@ -845,7 +903,7 @@ fn logged(seed: u64, steps: usize, rules: u32, every_kind: bool) -> Vec<Change> 
         log.step();
     }
     log.coverage();
-    log.changes
+    (log.changes, log.extras)
 }
 
 const NETWORKS: usize = 0;
@@ -1538,7 +1596,7 @@ impl Log {
                     },
                     mode: mode as i32,
                     to: Some(proto::HostTarget {
-                        machine,
+                        machine: machine.clone(),
                         port: 8080,
                     }),
                     certificate,
@@ -1547,6 +1605,7 @@ impl Log {
                     described,
                     wakes: None,
                 }));
+                self.more_hosts_in(zone, &machine);
             }
             _ => {
                 let host = self.some(HOSTS);
@@ -1579,6 +1638,15 @@ impl Log {
                     values: vec![format!("192.0.2.{}", 1 + self.dice.roll(200))],
                     ttl: 300,
                 }));
+                for more in 1..self.scale {
+                    self.push_extra(C::SetRecord(proto::SetRecord {
+                        zone: format!("zone{zone}"),
+                        name: format!("r{}.zone{zone}.example", 4 + more),
+                        kind: proto::RecordKind::A as i32,
+                        values: vec![String::from("192.0.2.250")],
+                        ttl: 300,
+                    }));
+                }
             }
             3 => {
                 let zone = self.some(ZONES);
@@ -3531,6 +3599,7 @@ impl Log {
             described: None,
             wakes: Some(true),
         }));
+        self.more_hosts_in(zone_id, machine);
         for which in [host.clone(), format!("host{other}"), String::from("nohost")] {
             let described = self.described();
             self.push(C::UpdateHost(proto::UpdateHost {
