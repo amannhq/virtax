@@ -492,6 +492,9 @@ impl State {
         fill: impl FnOnce(&mut Tables) -> Result<(), E>,
     ) -> Result<Self, E> {
         fill(&mut self.tables)?;
+        if at_the_fifth(&self.agreed) {
+            self.tables.stand_by_key(crate::rules::fifth::waits);
+        }
         self.derived = self.tables.derived();
         self.runs = runs_of(&self.tables);
         Ok(self)
@@ -510,7 +513,11 @@ impl State {
 
     /// The pool's places as the state lists them, in the state's order.
     pub fn segments(&self) -> crate::apply::Segments<'_> {
-        crate::apply::Segments::of(PoolPlaces::holding(&self.tables), &self.derived)
+        crate::apply::Segments::of(
+            PoolPlaces::holding(&self.tables),
+            &self.derived,
+            self.places_as_runs(),
+        )
     }
 
     /// Every table in the order of its keys from now on, but the kinds
