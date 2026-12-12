@@ -202,13 +202,13 @@ mod tests {
     const MOVED: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 31);
     const QUICK: Duration = Duration::from_millis(20);
 
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Held by every test that runs [`Resolved::keep`], so that the one that
     /// counts warnings sees its own alone: a callsite another thread uses
     /// at once is not seen by a subscriber set for this thread.
-    fn alone() -> std::sync::MutexGuard<'static, ()> {
-        lock(&ONE_AT_A_TIME)
+    async fn alone() -> tokio::sync::MutexGuard<'static, ()> {
+        ONE_AT_A_TIME.lock().await
     }
 
     async fn settled(resolved: &Resolved, names: &[&str], name: &str, wanted: &[Ipv4Addr]) {
@@ -258,7 +258,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_is_resolved_aside_and_its_addresses_follow_the_answer() {
-        let _alone = alone();
+        let _alone = alone().await;
         let resolved = Arc::new(Resolved::default());
         let answers = answering(&[("ctl.example", Answer::Addresses(&[CONTROL]))]);
         let changes = Arc::new(AtomicUsize::new(0));
@@ -316,19 +316,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_resolver_that_fails_keeps_the_last_addresses() {
-        let _alone = alone();
+        let _alone = alone().await;
         keeps_the_last_addresses_when(Answer::Fails).await;
     }
 
     #[tokio::test]
     async fn a_name_that_gives_no_ipv4_address_keeps_the_last_addresses() {
-        let _alone = alone();
+        let _alone = alone().await;
         keeps_the_last_addresses_when(Answer::Addresses(&[])).await;
     }
 
     #[tokio::test]
     async fn a_name_that_takes_too_long_keeps_the_last_addresses() {
-        let _alone = alone();
+        let _alone = alone().await;
         keeps_the_last_addresses_when(Answer::Hangs).await;
     }
 
@@ -354,25 +354,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_that_fails_is_asked_again_at_the_next_round_and_not_before() {
-        let _alone = alone();
+        let _alone = alone().await;
         a_name_without_addresses_waits_for_the_next_round(Answer::Fails).await;
     }
 
     #[tokio::test]
     async fn a_name_with_no_ipv4_address_is_asked_again_at_the_next_round_and_not_before() {
-        let _alone = alone();
+        let _alone = alone().await;
         a_name_without_addresses_waits_for_the_next_round(Answer::Addresses(&[])).await;
     }
 
     #[tokio::test]
     async fn a_name_that_takes_too_long_is_asked_again_at_the_next_round_and_not_before() {
-        let _alone = alone();
+        let _alone = alone().await;
         a_name_without_addresses_waits_for_the_next_round(Answer::Hangs).await;
     }
 
     #[tokio::test]
     async fn a_name_is_asked_once_at_a_time() {
-        let _alone = alone();
+        let _alone = alone().await;
         let resolved = Arc::new(Resolved::default());
         let asked = Arc::new(AtomicUsize::new(0));
         resolved.addresses(["hangs.example"]);
@@ -392,7 +392,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lookup_that_ends_without_an_answer_is_asked_again() {
-        let _alone = alone();
+        let _alone = alone().await;
         let resolved = Arc::new(Resolved::default());
         let asked = Arc::new(AtomicUsize::new(0));
         resolved.addresses(["ctl.example"]);
@@ -419,7 +419,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failing_name_given_up_and_wanted_again_is_asked_at_once() {
-        let _alone = alone();
+        let _alone = alone().await;
         let resolved = Arc::new(Resolved::default());
         let asked = Arc::new(AtomicUsize::new(0));
         resolved.addresses(["nx.example"]);
@@ -471,7 +471,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lookup_longer_than_a_round_is_asked_once_a_time_and_warned_once_a_streak() {
-        let _alone = alone();
+        let _alone = alone().await;
         let warned = Arc::new(AtomicUsize::new(0));
         let _counting = tracing::subscriber::set_default(Warnings(Arc::clone(&warned)));
         tracing::callsite::rebuild_interest_cache();
@@ -505,7 +505,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_that_hangs_holds_up_no_other() {
-        let _alone = alone();
+        let _alone = alone().await;
         let resolved = Arc::new(Resolved::default());
         let answers = answering(&[
             ("hangs.example", Answer::Hangs),

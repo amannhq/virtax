@@ -234,8 +234,9 @@ pub struct Machine {
     /// Whether the next keep puts a store filled anew in place of the one
     /// there, as after a snapshot installed: never one write of it all.
     store_anew: bool,
-    /// The state as applied, which is kept on disk only now and then.
-    kept: Kept,
+    /// The state as applied, which is kept on disk only now and then: held
+    /// apart, so that the futures that carry the machine stay small.
+    kept: Box<Kept>,
     shared: Arc<Shared>,
     /// The position of the state last kept on disk.
     on_disk: Option<LogIdOf<Types>>,
@@ -626,7 +627,7 @@ impl Machine {
             store_at,
             store,
             store_anew: false,
-            kept,
+            kept: Box::new(kept),
             shared: Arc::new(Shared {
                 current,
                 agreed: crate::agreed::Sender::new(),
@@ -1246,7 +1247,7 @@ impl RaftStateMachine<Types> for Machine {
         if self.set_aside.is_some() {
             self.forget_aside()?;
         }
-        self.kept = Kept::whole(meta.last_log_id, meta.last_membership.clone(), state);
+        *self.kept = Kept::whole(meta.last_log_id, meta.last_membership.clone(), state);
         self.store_anew = !received && (self.store.is_some() || self.keeping.is_some());
         self.base = None;
         self.next = None;

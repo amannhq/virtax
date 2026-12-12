@@ -106,7 +106,7 @@ fn a_wrong_row_written_straight_into_the_store_is_found_and_written_again() {
         )
         .collect();
     assert_eq!(found.len(), 1, "found once in a cycle: {found:?}");
-    assert_eq!(found[0].differing, [key.clone()]);
+    assert_eq!(found[0].differing, std::slice::from_ref(&key));
     assert!(state == before, "the version is as it was");
     let (position, accounts) = accounts_kept(&keeper);
     assert_eq!(position, at(1), "the same position");
