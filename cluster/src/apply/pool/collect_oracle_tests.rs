@@ -640,7 +640,7 @@ fn the_cheap_collection_leaves_every_state_as_the_old_one_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         before(&mut old);
-        let mut new = start.held();
+        let mut new = taken_in(&start);
         collect(&mut new);
         assert!(new == old.held(), "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
@@ -659,7 +659,7 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         settled_before(&mut old);
-        let mut new = start.held();
+        let mut new = taken_in(&start);
         crate::apply::settle(&mut new);
         assert!(new == old.held(), "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
@@ -708,4 +708,11 @@ fn the_collection_says_it_changed_something_exactly_when_it_did() {
         changed > 1_000 && unchanged > 1_000,
         "{changed} collections changed the state, {unchanged} did not"
     );
+}
+
+/// The state a node holds with `old`'s rows, taken in whole as a node takes
+/// a state in: nothing of it was collected yet, so the collection looks at
+/// every layer, not only those a change touched.
+fn taken_in(old: &Old) -> State {
+    State::decode(&old.held().encode()).expect("a state written out reads")
 }

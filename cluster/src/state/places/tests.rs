@@ -216,7 +216,6 @@ fn around() -> proto::State {
     proto::State {
         rules: 4,
         image_names: 3,
-        ..Default::default()
     }
 }
 
@@ -1058,7 +1057,8 @@ fn a_layer_s_places_written_in_one_change_copy_each_chunk_of_them_once() {
     let _ = state.take_touched();
     let handed: std::collections::HashSet<proto::StoredLayerName> =
         [layer.clone()].into_iter().collect();
-    let writes: [(&str, Box<dyn Fn(&mut State)>); 3] = [
+    type Write<'a> = (&'a str, Box<dyn Fn(&mut State) + 'a>);
+    let writes: [Write<'_>; 3] = [
         (
             "hand_over",
             Box::new(|state| state.hand_over("w1", "w2", &handed)),
@@ -1315,7 +1315,7 @@ fn what_is_counted_of_the_places_answers_what_a_walk_of_them_answers_after_every
                 3 => state.seal_layer(&named),
                 4 => state.free_layer(&named, dice.roll(2) == 0),
                 5 => state.seal_at(&on, at, &named),
-                _ if state.segments().len() > 0 => {
+                _ if !state.segments().is_empty() => {
                     let position = dice.roll(state.segments().len());
                     let r#use = drawn_use(&mut dice);
                     state.use_place(position, r#use);

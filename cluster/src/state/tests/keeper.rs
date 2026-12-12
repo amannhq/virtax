@@ -423,7 +423,10 @@ fn every_keep_reads_back_as_the_state_and_writes_what_was_touched() {
             if index > 1 {
                 assert_eq!(wrote.put + wrote.removed, rows, "seed {seed}, keep {index}");
             }
-            assert_eq!(wrote.rest, state.encode_but(KEPT).len() as u64);
+            assert_eq!(
+                wrote.rest,
+                state.encode_but(&super::super::keeper::apart()).len() as u64
+            );
             let (kept_at, kept) = read(&keeper);
             assert_eq!(kept_at, at(index));
             assert_eq!(keeper.position().expect("reads"), Some(at(index)));
@@ -567,7 +570,10 @@ fn each_kinds_rows_are_kept_under_its_own_name() {
         serde_json::from_slice::<KeptAt>(&meta[0].1[1..]).expect("JSON"),
         at(1)
     );
-    assert_eq!(meta[1].1[1..], state.encode_but(KEPT));
+    assert_eq!(
+        meta[1].1[1..],
+        state.encode_but(&super::super::keeper::apart())
+    );
 }
 
 /// The names and first bytes of the store are its format: a test names

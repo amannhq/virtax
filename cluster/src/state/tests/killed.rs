@@ -94,7 +94,9 @@ fn keeping_until_killed() {
     let mut keeper = Keeper::open(&place).expect("a store");
     let mut state = start();
     state.take_touched();
-    for n in 1.. {
+    let mut n = 0;
+    loop {
+        n += 1;
         let Ok(_) = state.put::<Accounts>(account(&format!("k{n:08}"), "d", 1));
         let touched = state.take_touched();
         keeper.keep(&at(n), &touched, &state).expect("kept");

@@ -37,7 +37,7 @@ fn steps(seed: u64) -> usize {
         _ => STEPS,
     }
 }
-const RULES: [u32; 4] = [1, 2, 3, 4];
+const RULES: [u32; 5] = [1, 2, 3, 4, 5];
 /// The runs whose last state is kept whole as well, in the canonical form.
 const WHOLE: [(u64, u32); 2] = [(1, 4), (2, 1)];
 const WRITE: &str = "VIRTAX_WRITE_SAME_STATE";
