@@ -937,6 +937,11 @@ pub(crate) fn malformed_for_tests(what: &str) -> Refusal {
     malformed(what)
 }
 
+/// [`malformed`], for the places named by runs.
+pub(crate) fn malformed_for_runs(what: &str) -> Refusal {
+    malformed(what)
+}
+
 fn malformed(what: &str) -> Refusal {
     proto::Malformed {
         what: String::from(what),
@@ -4008,21 +4013,23 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 return Err(malformed("the segment and the layer it is granted to"));
             };
             given(&granted.by, "the worker the segment is granted to")?;
-            let places: Vec<proto::Segment> =
-                std::iter::once(segment).chain(granted.also).collect();
-            for (at, segment) in places.iter().enumerate() {
-                if let Some((_, known)) = state.segments().at(&segment.on, segment.at)
+            let runs = pool::places_of_runs(state, &granted.runs)?;
+            let places: Vec<(String, u64)> = std::iter::once(segment)
+                .chain(granted.also)
+                .map(|segment| (segment.on, segment.at))
+                .chain(runs)
+                .collect();
+            let mut named: HashSet<(&str, u64)> = HashSet::new();
+            for (on, at) in &places {
+                if let Some((_, known)) = state.segments().at(on, *at)
                     && !matches!(known.r#use, None | Some(proto::segment::Use::Free(_)))
                 {
                     return Err(segment_taken(known));
                 }
-                if places[..at]
-                    .iter()
-                    .any(|before| before.on == segment.on && before.at == segment.at)
-                {
+                if !named.insert((on.as_str(), *at)) {
                     return Err(proto::SegmentTaken {
-                        on: segment.on.clone(),
-                        at: segment.at,
+                        on: on.clone(),
+                        at: *at,
                     }
                     .into());
                 }
@@ -4048,9 +4055,7 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             if point_state(&layer).is_none() {
                 known_layer(state, layer);
             }
-            for segment in places {
-                state.hold(&segment.on, segment.at, &held);
-            }
+            state.hold_all(places.iter().map(|(on, at)| (on.as_str(), *at)), &held);
             noted()
         }
         Some(Reported::Whole(layer)) => {
@@ -4887,6 +4892,30 @@ pub fn segment_of(state: &State, pool: &proto::WorkerPool) -> u64 {
         .unwrap_or(SEGMENT)
 }
 
+/// How many places held or sealed lie in `stretches` (on `pool` alone when
+/// given), each place listed counted once however many of the stretches it
+/// lies in: the places in them read, no other.
+pub fn taken_in(places: Segments<'_>, stretches: &[proto::PoolStretch], pool: Option<&str>) -> u64 {
+    let mut spans: Vec<(&str, u64, u64)> = stretches
+        .iter()
+        .filter(|stretch| pool.is_none_or(|pool| stretch.pool == pool))
+        .filter(|stretch| stretch.from < stretch.to)
+        .map(|stretch| (stretch.pool.as_str(), stretch.from, stretch.to))
+        .collect();
+    spans.sort_unstable();
+    let mut merged: Vec<(&str, u64, u64)> = Vec::with_capacity(spans.len());
+    for (on, from, to) in spans {
+        match merged.last_mut() {
+            Some(last) if last.0 == on && from <= last.2 => last.2 = last.2.max(to),
+            _ => merged.push((on, from, to)),
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(on, from, to)| u64::try_from(places.used_in(on, from, to)).unwrap_or(u64::MAX))
+        .fold(0, u64::saturating_add)
+}
+
 pub fn pool_of(state: &State, worker: &str) -> Option<(u64, u64)> {
     let pool = state.table::<Pools>().get(&String::from(worker))?.pool();
     let total: u64 = pool
@@ -4894,16 +4923,8 @@ pub fn pool_of(state: &State, worker: &str) -> Option<(u64, u64)> {
         .iter()
         .map(|stretch| stretch.to.saturating_sub(stretch.from))
         .fold(0, u64::saturating_add);
-    let held = state
-        .segments()
-        .taken()
-        .filter(|(on, at)| {
-            pool.stretches
-                .iter()
-                .any(|stretch| stretch.pool == *on && (stretch.from..stretch.to).contains(at))
-        })
-        .count();
-    let used = (held as u64).saturating_mul(segment_of(state, pool));
+    let held = taken_in(state.segments(), &pool.stretches, None);
+    let used = held.saturating_mul(segment_of(state, pool));
     Some((total, total.saturating_sub(used)))
 }
 
@@ -5413,6 +5434,7 @@ mod tests {
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Granted(proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(proto::Segment {
                         on: String::from("pool-a"),
                         at: 0,
@@ -5465,6 +5487,7 @@ mod tests {
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Granted(proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(proto::Segment {
                         on: String::from("pool-a"),
                         at: 1,
@@ -5492,6 +5515,7 @@ mod tests {
         done::<proto::Noted>(report(
             state,
             Reported::Granted(proto::reported::Granted {
+                runs: Vec::new(),
                 granted: Some(segment(at)),
                 to: Some(to.clone()),
                 by: String::from("w1"),
@@ -6733,6 +6757,7 @@ mod tests {
         let mut state = cluster();
         let grant = |by: &str| {
             Reported::Granted(proto::reported::Granted {
+                runs: Vec::new(),
                 granted: Some(proto::Segment {
                     on: String::from("pool-0"),
                     at: 7,
