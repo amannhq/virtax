@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
 import * as grpc from "@grpc/grpc-js";
 import protobuf from "protobufjs";
-import { dialWith, outsideNow, outsideWith, protos } from "../internal/wire.js";
+import { dialWith, lookedUp, outsideNow, outsideWith, protos } from "../internal/wire.js";
 import { byReason, kebab, renamed } from "../internal/failures.js";
 
 export type Handler = (call: any, callback?: grpc.sendUnaryData<unknown>) => unknown;
@@ -54,7 +54,7 @@ export class Failed extends Error {
     const { root } = protos();
     let detail: protobuf.Type | undefined;
     try {
-      detail = root.lookupType(type);
+      detail = lookedUp(root, type);
     } catch {
       detail = undefined;
     }
