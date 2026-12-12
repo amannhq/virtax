@@ -240,7 +240,7 @@ function words(type: protobuf.Type, value: Record<string, unknown>): Record<stri
 }
 
 /** A failure's type by its name; one of init's, which control passes on under init's name, by the same message the control API declares for it. */
-function lookedUp(root: protobuf.Root, name: string): protobuf.Type {
+export function lookedUp(root: protobuf.Root, name: string): protobuf.Type {
   try {
     return root.lookupType(name);
   } catch (missing) {
