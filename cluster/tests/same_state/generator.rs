@@ -224,11 +224,11 @@ impl Log {
         }
         let stamped = self.dice.roll(3) != 0;
         let granted = proto::reported::Granted {
-            runs: Vec::new(),
             granted: Some(first.clone()),
             to: Some(layer),
             by: String::from(by),
             also: also.clone(),
+            ..Default::default()
         };
         let layer = granted.to.clone().expect("a layer");
         match stamped {
@@ -371,11 +371,11 @@ impl Log {
         self.stamped(
             by,
             Reported::Granted(proto::reported::Granted {
-                runs: Vec::new(),
                 granted: Some(first.clone()),
                 to: Some(layer.clone()),
                 by: String::from(by),
                 also: also.to_vec(),
+                ..Default::default()
             }),
             None,
         );
@@ -399,10 +399,10 @@ impl Log {
             segments.push(Log::at(&stray));
         }
         self.report(Reported::GivenBack(proto::reported::GivenBack {
-            runs: Vec::new(),
             layer: Some(layer),
             segments,
             node,
+            ..Default::default()
         }));
     }
 
@@ -431,7 +431,7 @@ impl Log {
                 machine: machine.clone(),
                 to: to.clone(),
                 held_still_at_most: None,
-                draining: String::new(),
+                ..Default::default()
             }));
             let live = disk_layer(&format!("{disk}-live"));
             let held: Vec<proto::Segment> = self
@@ -520,7 +520,7 @@ impl Log {
                 machine: machine.clone(),
                 to: to.clone(),
                 held_still_at_most: None,
-                draining: String::new(),
+                ..Default::default()
             }));
             self.report(Reported::Moved(proto::reported::Moved {
                 machine,
@@ -578,10 +578,10 @@ impl Log {
                     })
                     .collect();
                 self.report(Reported::GivenBack(proto::reported::GivenBack {
-                    runs: Vec::new(),
                     layer: Some(layer),
                     segments,
                     node: String::from(node),
+                    ..Default::default()
                 }));
             }
             9 => {
@@ -694,7 +694,7 @@ impl Log {
                     machine: machine.clone(),
                     to: String::from(to),
                     held_still_at_most: None,
-                    draining: String::new(),
+                    ..Default::default()
                 }));
                 match self.dice.roll(3) {
                     0 => {
@@ -1881,10 +1881,10 @@ impl Log {
         let layer = memory_layer("room-mem");
         self.grant_these(layer.clone(), "w1", vec![place.clone()]);
         self.report(Reported::GivenBack(proto::reported::GivenBack {
-            runs: Vec::new(),
             layer: Some(layer),
             segments: vec![Log::at(&place)],
             node: String::from("w1"),
+            ..Default::default()
         }));
         self.report(Reported::RoomGiven(proto::reported::RoomGiven {
             node: String::from("w1"),
@@ -2149,6 +2149,10 @@ impl Log {
 /// off the grid of every worker's segments and one beyond a pebibyte.
 pub fn start(rules: u32, seed: u64) -> Vec<u8> {
     if seed == 9 {
+        #[allow(
+            clippy::needless_update,
+            reason = "a build before, which make and fit build this with, has fields this one does not"
+        )]
         let state = proto::State {
             rules,
             image_names: 3,
@@ -3309,7 +3313,7 @@ impl Log {
                 machine: m(),
                 to: String::from(to),
                 held_still_at_most: None,
-                draining: String::new(),
+                ..Default::default()
             }));
             self.report(Reported::Stayed(proto::reported::Stayed {
                 machine: m(),
@@ -3819,8 +3823,7 @@ impl Log {
                 hostnames,
                 expires: self.later(90 * 86_400),
                 described: None,
-                certificate_read: Vec::new(),
-                key_read: Vec::new(),
+                ..Default::default()
             }));
         }
         self.push(C::CertifyHost(proto::CertifyHost {

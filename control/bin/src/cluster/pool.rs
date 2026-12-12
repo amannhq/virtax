@@ -42,11 +42,12 @@ pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
         .highest::<virtax_cluster::state::BySegment>()
         .copied()
         .unwrap_or(virtax_cluster::apply::SEGMENT);
+    let pools: Vec<_> = state.table::<Pools>().in_order().collect();
     let names: BTreeSet<&str> = state
         .table::<PoolSizes>()
         .in_order()
         .map(|row| row.volume.as_str())
-        .chain(state.table::<Pools>().in_order().flat_map(|row| {
+        .chain(pools.iter().flat_map(|row| {
             row.pool()
                 .stretches
                 .iter()
@@ -57,7 +58,7 @@ pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
     let mut volumes = Vec::new();
     for name in names {
         let mut by: BTreeMap<&str, PoolHandedTo> = BTreeMap::new();
-        for row in state.table::<Pools>().in_order() {
+        for row in &pools {
             let (node, pool) = (&row.node, row.pool());
             let handed: u64 = pool
                 .stretches
@@ -80,7 +81,7 @@ pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
         let mut used = 0;
         let mut in_stretches = 0;
         let mut earlier: Vec<(u64, u64)> = Vec::new();
-        for row in state.table::<Pools>().in_order() {
+        for row in &pools {
             let (node, pool) = (&row.node, row.pool());
             let own: Vec<(u64, u64)> = pool
                 .stretches

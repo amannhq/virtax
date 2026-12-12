@@ -73,7 +73,7 @@ const NOT_AN_ORDER: &[(&str, &str)] = &[
     ),
     (
         "virtax.control.inside.Written.taken",
-        "the last word to a caller whose kept command another caller took over",
+        "the spec's Written: another caller joined the command, which runs on; not where a thing stands",
     ),
 ];
 

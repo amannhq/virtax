@@ -165,71 +165,228 @@ impl Runs {
         })
     }
 
+    /// The run before the key `(on, at)` in key order, on `on`.
+    fn before(&self, on: &str, at: u64) -> Option<(RunKey, Run)> {
+        self.rows
+            .range((String::from(on), 0)..(String::from(on), at))
+            .next_back()
+            .map(|(key, run)| (key.clone(), run.clone()))
+    }
+
+    /// The run after the key `(on, at)` in key order, on `on`.
+    fn after(&self, on: &str, at: u64) -> Option<(RunKey, Run)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.rows
+            .range::<RunKey, _>((Excluded((String::from(on), at)), Unbounded))
+            .next()
+            .filter(|(key, _)| key.0 == on)
+            .map(|(key, run)| (key.clone(), run.clone()))
+    }
+
+    fn put(&mut self, key: RunKey, run: Run, wrote: &mut Vec<Wrote>) {
+        self.rows.insert_mut(key.clone(), run.clone());
+        wrote.push(Wrote::Put(key, run));
+    }
+
+    fn gone(&mut self, key: RunKey, wrote: &mut Vec<Wrote>) {
+        self.rows.remove_mut(&key);
+        wrote.push(Wrote::Gone(key));
+    }
+
+    /// Gives the `count` places side by side from `from` of `on` the use
+    /// `r#use` (free: no use), as [`Runs::set`] of each in turn would: the
+    /// runs about the stretch read and written, not each place. Place by
+    /// place when a run kept in the stretch does not lie on its places.
+    pub fn set_range(&mut self, on: &str, from: u64, count: u64, r#use: Option<Use>) -> Vec<Wrote> {
+        let Some(to) = count
+            .checked_mul(PLACE)
+            .and_then(|length| from.checked_add(length))
+        else {
+            return Vec::new();
+        };
+        let lies_on = |start: u64| start.abs_diff(from).is_multiple_of(PLACE);
+        let mut overlapping: Vec<(RunKey, Run)> = self
+            .rows
+            .range((String::from(on), from)..(String::from(on), to))
+            .map(|(key, run)| (key.clone(), run.clone()))
+            .collect();
+        if let Some((key, run)) = self.before(on, from)
+            && run.end(key.1).is_none_or(|end| end > from)
+        {
+            overlapping.insert(0, (key, run));
+        }
+        if count < 2 || overlapping.iter().any(|((_, start), _)| !lies_on(*start)) {
+            let mut wrote = Vec::new();
+            for n in 0..count {
+                wrote.extend(self.set(on, from + n * PLACE, r#use.clone()));
+            }
+            return settled(wrote);
+        }
+        let mut wrote = Vec::new();
+        for (key, run) in overlapping {
+            self.gone(key.clone(), &mut wrote);
+            let end = run.end(key.1).unwrap_or(u64::MAX);
+            if key.1 < from {
+                self.put(
+                    key.clone(),
+                    Run {
+                        length: (from - key.1) / PLACE,
+                        r#use: run.r#use.clone(),
+                    },
+                    &mut wrote,
+                );
+            }
+            if end > to {
+                self.put(
+                    (String::from(on), to),
+                    Run {
+                        length: (end - to) / PLACE,
+                        r#use: run.r#use.clone(),
+                    },
+                    &mut wrote,
+                );
+            }
+        }
+        match r#use.filter(|r#use| !is_free(Some(r#use))) {
+            None => {
+                if let Some((before_key, before)) = self.before(on, from)
+                    && let Some((after_key, after)) = self.after(on, to.saturating_sub(1))
+                    && before.end(before_key.1) == Some(after_key.1)
+                    && before.r#use == after.r#use
+                {
+                    self.gone(after_key, &mut wrote);
+                    self.put(
+                        before_key,
+                        Run {
+                            length: before.length + after.length,
+                            r#use: before.r#use,
+                        },
+                        &mut wrote,
+                    );
+                }
+            }
+            Some(r#use) => {
+                let (mut start, mut length) = (from, count);
+                if let Some((key, run)) = self.before(on, from)
+                    && run.end(key.1) == Some(from)
+                    && run.r#use == r#use
+                {
+                    self.gone(key.clone(), &mut wrote);
+                    start = key.1;
+                    length += run.length;
+                }
+                if let Some((key, run)) = self.after(on, to.saturating_sub(1))
+                    && key.1 == to
+                    && run.r#use == r#use
+                {
+                    self.gone(key, &mut wrote);
+                    length += run.length;
+                }
+                self.put((String::from(on), start), Run { length, r#use }, &mut wrote);
+            }
+        }
+        settled(wrote)
+    }
+
     /// Gives the place at `at` of `on` the use `r#use` (free: no use),
-    /// splitting the run it lay in and joining the runs beside it that have
-    /// the same use; answers the rows written, at most five.
+    /// as [`Runs::of`] would make the runs of the places then: a run is
+    /// the rows that follow one another in key order, each a place after
+    /// the last, with one use. So the run the place lay in is split, a run
+    /// that lay across it without holding it is split at it, and the rows
+    /// before and after it in key order are joined to it, or to each other
+    /// once it is gone, where they follow on with the same use. Answers the
+    /// rows written, a few.
     pub fn set(&mut self, on: &str, at: u64, r#use: Option<Use>) -> Vec<Wrote> {
         let mut wrote = Vec::new();
+        let new = r#use.filter(|r#use| !is_free(Some(r#use)));
         if let Some((key, run)) = self
             .run_of(on, at)
             .map(|(key, run)| (key.clone(), run.clone()))
         {
-            if Some(&run.r#use) == r#use.as_ref() {
+            if Some(&run.r#use) == new.as_ref() {
                 return wrote;
             }
-            self.rows.remove_mut(&key);
-            wrote.push(Wrote::Gone(key.clone()));
+            self.gone(key.clone(), &mut wrote);
             let before = (at - key.1) / PLACE;
             if before > 0 {
                 let left = Run {
                     length: before,
                     r#use: run.r#use.clone(),
                 };
-                self.rows.insert_mut(key.clone(), left.clone());
-                wrote.push(Wrote::Put(key.clone(), left));
+                self.put(key.clone(), left, &mut wrote);
             }
             let after = run.length - before - 1;
             if after > 0 {
-                let right_key = (String::from(on), at + PLACE);
                 let right = Run {
                     length: after,
                     r#use: run.r#use.clone(),
                 };
-                self.rows.insert_mut(right_key.clone(), right.clone());
-                wrote.push(Wrote::Put(right_key, right));
+                self.put((String::from(on), at + PLACE), right, &mut wrote);
             }
-        }
-        let Some(r#use) = r#use.filter(|r#use| !is_free(Some(r#use))) else {
-            return settled(wrote);
-        };
-        let mut start = at;
-        let mut length = 1;
-        if let Some(before) = at.checked_sub(PLACE)
-            && let Some((key, run)) = self
-                .run_of(on, before)
-                .map(|(key, run)| (key.clone(), run.clone()))
-            && run.r#use == r#use
-            && run.end(key.1) == Some(at)
+        } else if new.is_some()
+            && let Some((key, run)) = self.before(on, at)
+            && run.end(key.1).is_none_or(|end| end > at)
         {
-            self.rows.remove_mut(&key);
-            wrote.push(Wrote::Gone(key.clone()));
-            start = key.1;
-            length += run.length;
-        }
-        if let Some(next) = at.checked_add(PLACE) {
-            let next_key = (String::from(on), next);
-            if let Some(run) = self.rows.get(&next_key).cloned()
-                && run.r#use == r#use
-            {
-                self.rows.remove_mut(&next_key);
-                wrote.push(Wrote::Gone(next_key));
-                length += run.length;
+            let left = (at - key.1).div_ceil(PLACE);
+            self.gone(key.clone(), &mut wrote);
+            self.put(
+                key.clone(),
+                Run {
+                    length: left,
+                    r#use: run.r#use.clone(),
+                },
+                &mut wrote,
+            );
+            if run.length > left {
+                self.put(
+                    (String::from(on), key.1 + left * PLACE),
+                    Run {
+                        length: run.length - left,
+                        r#use: run.r#use.clone(),
+                    },
+                    &mut wrote,
+                );
             }
         }
-        let key = (String::from(on), start);
-        let run = Run { length, r#use };
-        self.rows.insert_mut(key.clone(), run.clone());
-        wrote.push(Wrote::Put(key, run));
+        match new {
+            None => {
+                if let Some((before_key, before)) = self.before(on, at)
+                    && let Some((after_key, after)) = self.after(on, at)
+                    && before.end(before_key.1) == Some(after_key.1)
+                    && before.r#use == after.r#use
+                {
+                    self.gone(after_key, &mut wrote);
+                    self.put(
+                        before_key,
+                        Run {
+                            length: before.length + after.length,
+                            r#use: before.r#use,
+                        },
+                        &mut wrote,
+                    );
+                }
+            }
+            Some(r#use) => {
+                let mut start = at;
+                let mut length = 1;
+                if let Some((key, run)) = self.before(on, at)
+                    && run.end(key.1) == Some(at)
+                    && run.r#use == r#use
+                {
+                    self.gone(key.clone(), &mut wrote);
+                    start = key.1;
+                    length += run.length;
+                }
+                if let Some((key, run)) = self.after(on, at)
+                    && at.checked_add(PLACE) == Some(key.1)
+                    && run.r#use == r#use
+                {
+                    self.gone(key, &mut wrote);
+                    length += run.length;
+                }
+                self.put((String::from(on), start), Run { length, r#use }, &mut wrote);
+            }
+        }
         settled(wrote)
     }
 }

@@ -69,7 +69,7 @@ async fn the_published_state_is_the_new_one_and_a_reader_of_the_old_one_reads_it
     applied(&mut log, &mut machine, 7, 9).await;
     let now = machine.shared().current();
     assert_eq!(now.at, Position(9));
-    assert!(*now.state == machine.kept.state);
+    assert!(*now.state == *machine.kept.state);
     assert_eq!(names(&now.state).len(), 9);
     assert_eq!(held.at, Position(3));
     assert!(*held.state == before, "the old state is read whole");

@@ -653,7 +653,7 @@ fn pool_volumes(state: &crate::state::State) -> BTreeMap<&str, (u64, u64, u64)> 
             entry.0 = entry.0.max(stretch.to);
         }
     }
-    for (on, counted) in state.place_counts() {
+    for (on, counted) in state.segments().counts() {
         let entry = volumes.entry(on).or_insert((0, 0, 0));
         entry.1 = entry
             .1

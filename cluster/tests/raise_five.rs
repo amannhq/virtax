@@ -339,7 +339,6 @@ impl Message for Raw {
 /// What the comparison needs of the protocol: the canonical shape, and for
 /// each held kind its field number, its record's message and its order.
 struct Compared {
-    pool: prost_reflect::DescriptorPool,
     shape: canonical::Shape,
     held: Vec<(u32, String, Order)>,
 }
@@ -362,7 +361,6 @@ impl Compared {
             .collect();
         Self {
             shape: canonical::Shape::of(&pool),
-            pool,
             held,
         }
     }
