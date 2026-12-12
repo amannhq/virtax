@@ -575,6 +575,22 @@ impl Listed<PoolPlaces> {
     /// position the map of first places names is checked against its row:
     /// one that names another row is a fault of the map, said, and the place
     /// is then looked for in every row, so that no wrong row is ever given.
+    /// [`Listed::first`], checked against its row the same way, but saying
+    /// and counting no miss: for what a write keeps beside the places after
+    /// the write's own lookup has said any miss of the map.
+    pub(crate) fn first_quietly(&self, on: &str, at: u64) -> Option<(u64, &proto::Segment)> {
+        let position = self.beside().first(on, at)?;
+        match self.get(position) {
+            Some(row) if row.on == on && row.at == at => Some(
+                self.listed_before(on, at, position)
+                    .unwrap_or((position, row)),
+            ),
+            _ => self
+                .positioned()
+                .find(|(_, row)| row.on == on && row.at == at),
+        }
+    }
+
     pub fn first(&self, on: &str, at: u64) -> Option<(u64, &proto::Segment)> {
         let Some(position) = self.beside().first(on, at) else {
             debug_assert!(

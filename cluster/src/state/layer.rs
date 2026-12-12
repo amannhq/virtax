@@ -553,7 +553,7 @@ impl State {
     fn rerun(&mut self, on: &str, at: u64) {
         let r#use = untallied(|| {
             PoolPlaces::holding(&self.tables)
-                .first(on, at)
+                .first_quietly(on, at)
                 .and_then(|(_, place)| place.r#use.clone())
         });
         let wrote = self.runs.set(on, at, r#use);
@@ -768,7 +768,7 @@ fn rerun_all(
         .into_iter()
         .map(|(on, at)| {
             let r#use = holding
-                .first(on, at)
+                .first_quietly(on, at)
                 .and_then(|(_, place)| place.r#use.as_ref());
             (on, at, r#use)
         })
