@@ -56,6 +56,14 @@ pub trait Kind: Field {
     fn taken_in(rows: Vec<Self::Row>) -> Vec<Self::Row> {
         rows
     }
+
+    /// A row a store kept under `key`, read back from its bytes: as it is,
+    /// unless the key holds what the row's bytes do not (a region's
+    /// ordinal), which it is given back.
+    fn kept_under(key: &Self::Key, row: Self::Row) -> Self::Row {
+        let _ = key;
+        row
+    }
 }
 
 /// One index a kind declares: the values a row is found under. Derived and

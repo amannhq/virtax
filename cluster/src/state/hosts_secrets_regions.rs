@@ -378,6 +378,14 @@ impl Kind for Regions {
         (row.region.machine.clone(), row.ordinal)
     }
 
+    /// A region's ordinal is in its key alone, never in its bytes.
+    fn kept_under(key: &(String, u64), row: Region) -> Region {
+        Region {
+            ordinal: key.1,
+            ..row
+        }
+    }
+
     fn taken_in(rows: Vec<Region>) -> Vec<Region> {
         let mut next: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         rows.into_iter()

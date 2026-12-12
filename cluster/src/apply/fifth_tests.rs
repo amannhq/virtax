@@ -242,7 +242,7 @@ fn a_tie_in_placement_goes_to_the_worker_that_joined_first_from_the_fifth_rules(
         cpus: 1,
         memory: 1 << 30,
     };
-    for rules in [4, 5] {
+    for raise in [false, true] {
         let mut state = State::from(proto::State {
             rules: 4,
             ..Default::default()
@@ -250,13 +250,13 @@ fn a_tie_in_placement_goes_to_the_worker_that_joined_first_from_the_fifth_rules(
         for name in ["w9", "w1"] {
             let Ok(_) = state.put::<crate::state::Members>(worker(name));
         }
-        if rules == 5 {
+        if raise {
             crate::rules::fifth::raised(&mut state);
         }
         assert_eq!(
             place::pick(&state, need, None).ok().as_deref(),
             Some("w9"),
-            "at rules {rules}"
+            "raised: {raise}"
         );
     }
 }

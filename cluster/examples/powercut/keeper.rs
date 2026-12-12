@@ -188,7 +188,9 @@ pub struct Found {
 /// Opens what `dir` holds and checks it against the plan, given that the
 /// keeps up to change `acknowledged` were acknowledged before the cut: the
 /// store must hold one of the plan's keeps, none older than that, and the
-/// state at it, every row of it and nothing else.
+/// state at it, every row of it and nothing else: from rules 5 as the state's
+/// own equality says, which a node's compare is, and below them in the
+/// canonical form with each kind's rows in one order.
 pub fn check(dir: &Path, plan: &Plan, acknowledged: u64) -> Result<Found, String> {
     let started = Instant::now();
     let keeper = Keeper::open(dir).map_err(|error| format!("does not open: {error}"))?;
@@ -240,12 +242,17 @@ pub fn check(dir: &Path, plan: &Plan, acknowledged: u64) -> Result<Found, String
     for change in changes.into_iter().take(at_change) {
         apply_noting(&mut state, change);
     }
-    let unordered = canonical::Shape::of(&canonical::descriptors()).unordered();
-    if canonical::canonical_unordered(&unordered, &Whole(kept.encode()))
-        != canonical::canonical_unordered(&unordered, &Whole(state.encode()))
-    {
+    let same = if plan.rules >= 5 {
+        kept == state
+    } else {
+        let unordered = canonical::Shape::of(&canonical::descriptors()).unordered();
+        canonical::canonical_unordered(&unordered, &Whole(kept.encode()))
+            == canonical::canonical_unordered(&unordered, &Whole(state.encode()))
+    };
+    if !same {
         return Ok(found(Some(format!(
-            "TORN: the state read back is not the state at change {holds}"
+            "TORN: the state read back is not the state at change {holds}: {:?}",
+            kept.differing_tables(&state)
         ))));
     }
     Ok(found(None))
