@@ -5,9 +5,9 @@
 //! log purged to it, as raft does after a snapshot, the first APPLIED changes are applied
 //! and the state kept there (as a node keeps before a snapshot of it), and
 //! every change is in the log and committed, so a start after it replays the
-//! rest. MODE then: `plain`, nothing more; `aside`, a snapshot at rules 5,
-//! which no build applies, is sent to the node at the kept index, and the
-//! node sets it aside; `worker`, the keep of a worker, a learner: the leader
+//! rest. MODE then: `plain`, nothing more; `aside-RULES`, a snapshot at
+//! RULES, which the build before does not apply, is sent to the node at the
+//! kept index, and the node sets it aside; `worker`, the keep of a worker, a learner: the leader
 //! (a node of its own, beside it) applies a membership of three voters with
 //! worker-0 a learner and the first SENT of the APPLIED changes, and sends
 //! its snapshot; worker-0 installs it, its log begins after it with a second
@@ -49,7 +49,7 @@ async fn main() -> std::io::Result<()> {
     let mode = args[3].as_str();
     let out = std::path::PathBuf::from(&args[4]);
     std::fs::create_dir_all(&out)?;
-    let changes = generator::generated(seed, 1_500, rules);
+    let changes = generator::generated(seed, 1_500);
     let entries = || {
         changes.iter().enumerate().map(|(at, change)| {
             EntryOf::<Types>::new_normal(
@@ -95,13 +95,14 @@ async fn main() -> std::io::Result<()> {
     machine.get_current_snapshot().await?;
     match mode {
         "plain" => {}
-        "aside" => {
+        aside if aside.starts_with("aside-") => {
+            let at: u32 = aside["aside-".len()..].parse().expect("aside-RULES");
             let meta = SnapshotMetaOf::<Types> {
                 last_log_id: Some(id(applied as u64 + 1)),
                 last_membership: openraft::StoredMembership::new(Some(id(1)), membership(&[])),
             };
             machine
-                .install_snapshot(&meta, generator::start(5, seed))
+                .install_snapshot(&meta, generator::start(at, seed))
                 .await?;
             log.purge(id(applied as u64 + 1)).await?;
         }

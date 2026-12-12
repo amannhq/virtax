@@ -5,7 +5,11 @@
 //! seeds, with part of each run applied and kept and the rest only in its
 //! log, each beside the state that build's node came to at the log's end:
 //! one plain, one cut where every kind held as a table has rows, one with a
-//! snapshot set aside, and a worker's.
+//! snapshot set aside at rules 6 (which no build applies), one with a
+//! snapshot set aside at rules 5 (which the released build does not apply
+//! and this one does), and a worker's. The keeps are written with a pinned
+//! harness, so what they are held to is read from them and from the state
+//! the released build's node came to, never from today's generator.
 //! The tool fails closed: every keep it cannot judge whole fails it, with
 //! words of its own and none of the passing line's words, and it never
 //! writes into the copy it was given nor says a string read from it.
@@ -35,8 +39,9 @@ fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/takes-in")
 }
 
-/// SEED, RULES and APPLIED of the fixture `name`, as it was written.
-fn written(name: &str) -> (u64, u32, usize) {
+/// SEED, RULES, APPLIED and the changes in the log of the fixture `name`,
+/// as it was written.
+fn written(name: &str) -> (u64, u32, usize, usize) {
     let lines = std::fs::read_to_string(fixture().join("written-by")).expect("written-by");
     let words: Vec<&str> = lines
         .lines()
@@ -47,6 +52,7 @@ fn written(name: &str) -> (u64, u32, usize) {
         words[3].parse().expect("seed"),
         words[5].parse().expect("rules"),
         words[7].parse().expect("applied"),
+        words[11].parse().expect("changes"),
     )
 }
 
@@ -65,13 +71,12 @@ fn unpacked(name: &str, into: &Path) -> (PathBuf, Option<PathBuf>) {
     (into.join("keep"), end.exists().then_some(end))
 }
 
-/// The rows of every kind the run of `seed` at `rules` leaves at this build.
-fn last_rows(seed: u64, rules: u32) -> std::collections::BTreeMap<&'static str, usize> {
-    let mut state = adapter::hold_whole(&generator::start(rules, seed));
-    for change in generator::generated(seed, 1_500, rules) {
-        adapter::apply(&mut state, change);
-    }
-    takes_in::rows(&prost::Message::encode_to_vec(&adapter::whole(&state)))
+/// The rows of every kind of the state the released build's node came to at
+/// the log's end, as this build takes it in.
+fn end_rows(end: &Path) -> std::collections::BTreeMap<&'static str, usize> {
+    let bytes = std::fs::read(end).expect("the end state");
+    let state = virtax_cluster::state::State::decode(&bytes).expect("the end state reads");
+    takes_in::rows(&state.encode())
 }
 
 fn number_of(field: &str) -> u32 {
@@ -201,7 +206,7 @@ async fn the_keeps_of_the_released_build_are_taken_in_over_every_entry_of_their_
         ("keep-wide", 1851, 1299),
         ("keep-worker", 1771, 1279),
     ] {
-        let (seed, rules, applied) = written(name);
+        let (_, _, applied, changes) = written(name);
         let directory = tempfile::tempdir().expect("a directory");
         let (keep, end) = unpacked(name, directory.path());
         let end = end.expect("an end state");
@@ -217,11 +222,10 @@ async fn the_keeps_of_the_released_build_are_taken_in_over_every_entry_of_their_
         );
         assert_eq!(
             report.started,
-            Some(last_rows(seed, rules)),
+            Some(end_rows(&end)),
             "{name}: {:#?}",
             report.lines
         );
-        let changes = generator::generated(seed, 1_500, rules).len();
         assert_eq!(report.replayed as usize, changes - applied, "{name}");
         assert_eq!(
             (report.control, report.learner),
@@ -235,14 +239,15 @@ async fn the_keeps_of_the_released_build_are_taken_in_over_every_entry_of_their_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_wide_keep_holds_rows_of_every_kind_held_as_a_table() {
+async fn the_wide_keep_holds_rows_of_every_kind_held_as_a_table_that_the_released_build_writes() {
     let directory = tempfile::tempdir().expect("a directory");
-    let (keep, _) = unpacked("keep-wide", directory.path());
+    let (keep, end) = unpacked("keep-wide", directory.path());
     let report = taken(&keep, &directory.path().join("scratch"), None).await;
     let kept = &report.rows_of[&Which::Kept];
+    let written = end_rows(&end.expect("an end state"));
     let empty: Vec<&&str> = proto::HELD_FIELDS
         .iter()
-        .filter(|kind| kept[**kind] == 0)
+        .filter(|kind| written[**kind] > 0 && kept[**kind] == 0)
         .collect();
     assert!(
         empty.is_empty(),
@@ -273,7 +278,7 @@ async fn two_rows_of_one_member_planted_in_the_kept_state_are_refused_and_no_nod
 async fn on_a_snapshot_set_aside_a_real_control_node_refuses_and_a_real_worker_runs_held_up() {
     let directory = tempfile::tempdir().expect("a directory");
     let (keep, _) = unpacked("keep-aside", directory.path());
-    let held = "the cluster applies changes by rules 5, and this node's build applies rules 1 to 4: it applies nothing more until it is given a build that can";
+    let held = "the cluster applies changes by rules 6, and this node's build applies rules 1 to 5: it applies nothing more until it is given a build that can";
     let report = fails(
         &keep,
         &directory.path().join("scratch"),
@@ -293,6 +298,32 @@ async fn on_a_snapshot_set_aside_a_real_control_node_refuses_and_a_real_worker_r
     assert!(report.lines.contains(&format!(
         "by node kind, a real start of each: control: REFUSES: {held}; worker or ingress: RUNS HELD UP"
     )));
+}
+
+/// The released build sets aside a snapshot at rules 5, which it does not
+/// apply; this build applies rules 5, so its node installs it at start and
+/// replays the log after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_the_released_build_set_aside_at_rules_this_build_applies_is_installed_and_taken_in()
+ {
+    let (_, _, applied, changes) = written("keep-aside-5");
+    let directory = tempfile::tempdir().expect("a directory");
+    let (keep, _) = unpacked("keep-aside-5", directory.path());
+    let report = taken(&keep, &directory.path().join("scratch"), None).await;
+    assert!(!report.failed(), "{:#?}", report.lines);
+    assert!(
+        report.rows_of.contains_key(&Which::Aside),
+        "{:#?}",
+        report.lines
+    );
+    assert_eq!(report.to_end, Some(FromBase::Same), "{:#?}", report.lines);
+    assert_eq!(report.replayed as usize, changes - applied);
+    assert_eq!(
+        (report.control, report.learner),
+        (Some(Starts::Opens), Some(Starts::Opens))
+    );
+    let (code, last) = ran(&keep, &directory.path().join("ran"), None).await;
+    assert_eq!(code, 0, "{last}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
