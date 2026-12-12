@@ -648,15 +648,88 @@ fn the_cheap_collection_leaves_every_state_as_the_old_one_did() {
     assert!(changed > 1_000, "only {changed} states were changed at all");
 }
 
+/// `old` made to hold a stuck image: an image not made, under a name of the
+/// old form, that a volume's chain names, with no place held or sealed for
+/// its layer and every volume that names it being made. Settling renames
+/// such an image's volumes; a state drawn at random holds one about once in
+/// five hundred.
+fn stuck(old: &mut Old, dice: &mut Dice) {
+    const OLD_NAME: &str = "image-000000000000000000000000-7";
+    let digest = String::from(dice.of(&DIGESTS[..2]));
+    old.images
+        .retain(|image| image.digest != digest && image.layer != OLD_NAME);
+    old.images.push(proto::ImageLayer {
+        digest: digest.clone(),
+        layer: String::from(OLD_NAME),
+        made: false,
+        ..Default::default()
+    });
+    if old.volumes.is_empty() {
+        old.volumes.push(proto::Volume {
+            name: String::from(dice.of(&VOLUMES)),
+            ..Default::default()
+        });
+    }
+    let chosen = usize::try_from(dice.roll(old.volumes.len() as u64)).expect("a few volumes");
+    old.volumes[chosen].chain.push(proto::ChainLayer {
+        layer: String::from(OLD_NAME),
+        is: 0,
+    });
+    for volume in &old.volumes {
+        if !volume.chain.iter().any(|layer| layer.layer == OLD_NAME)
+            || old.making.iter().any(|making| making.disk == volume.name)
+        {
+            continue;
+        }
+        if old
+            .rest
+            .table::<crate::state::Disks>()
+            .get(&volume.name)
+            .is_none()
+        {
+            crate::apply::put_disk(
+                &mut old.rest,
+                virtax_machine::proto::Disk {
+                    id: volume.name.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        old.making.push(proto::Making {
+            disk: volume.name.clone(),
+            digest: digest.clone(),
+            ..Default::default()
+        });
+    }
+    let layer = crate::apply::disk_layer(OLD_NAME);
+    let places: Vec<proto::Segment> = old
+        .rest
+        .segments()
+        .iter()
+        .cloned()
+        .filter(|place| super::layer_of(place) != Some(&layer))
+        .collect();
+    old.rest.list_places_anew(places);
+}
+
+/// Drawn states, and states drawn and then made to hold a stuck image
+/// ([`stuck`]): random states reach the renaming of a stuck image's volumes
+/// so seldom that 60,000 of them were once drawn to rename a hundred, where
+/// six thousand reach every other pass a hundred times over.
 #[test]
 fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
+    const DRAWN: u32 = 6_000;
+    const STUCK: u32 = 500;
     let mut dice = Dice(11);
     let mut changed = 0;
     let mut copies = 0;
     let mut images = 0;
     let mut renamed = 0;
-    for _ in 0..60_000 {
-        let start = state(&mut dice);
+    for drawn in 0..DRAWN + STUCK {
+        let mut start = state(&mut dice);
+        if drawn >= DRAWN {
+            stuck(&mut start, &mut dice);
+        }
         let mut old = start.clone();
         settled_before(&mut old);
         let mut new = taken_in(&start);

@@ -323,6 +323,7 @@ fn refused_changes_on_their_way() {
 /// new versions.
 #[test]
 fn the_two_views_read_out_of_step() {
+    const STEPS: u64 = 800;
     let (shared, repository) = start();
     let mut pending: Vec<Change> = Vec::new();
     let mut dice = 0x9e3779b97f4a7c15u64;
@@ -333,7 +334,8 @@ fn the_two_views_read_out_of_step() {
         dice % sides
     };
     let (mut whole_reads, mut light_reads) = (0, 0);
-    for step in 0..3_000u64 {
+    let (mut forgets, mut twins, mut versions) = (0, 0, 0);
+    for step in 0..STEPS {
         match roll(10) {
             0 | 1 if !pending.is_empty() => {
                 // forget() takes out the first change equal to the one named:
@@ -344,9 +346,12 @@ fn the_two_views_read_out_of_step() {
                     .position(|change| *change == gone)
                     .expect("there");
                 pending.remove(first);
+                forgets += 1;
+                twins += usize::from(pending.contains(&gone));
                 repository.forget(&gone);
             }
             2 => {
+                versions += 1;
                 let mut next =
                     State::decode(&shared.current().state.encode()).expect("a deep copy");
                 let _ = apply::apply_to(
@@ -392,5 +397,16 @@ fn the_two_views_read_out_of_step() {
             differs(&view, &want, &format!("step {step}: the light view"));
         }
     }
-    println!("rv: 3000 steps, {whole_reads} reads of the view, {light_reads} of the light view");
+    println!(
+        "rv: {STEPS} steps, {whole_reads} reads of the view, {light_reads} of the light view, {forgets} forgets ({twins} of a change with a twin still on its way), {versions} versions"
+    );
+    assert!(
+        whole_reads > 100 && light_reads > 100,
+        "the views are read often"
+    );
+    assert!(
+        forgets > 50 && twins > 10,
+        "changes are forgotten, twins among them"
+    );
+    assert!(versions > 30, "the agreed state moves on under the views");
 }

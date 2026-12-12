@@ -39,6 +39,13 @@ pub struct State {
     runs: super::runs::Runs,
     /// The runs written since they were last taken.
     ran: Vec<super::runs::Wrote>,
+    /// Whether every pass that follows a change ran over this state since
+    /// it was taken in: only then are the rows a change touches all it can
+    /// leave to settle or collect. A state taken in, or held anew, was
+    /// settled by whichever build kept it, or by none, so the first change
+    /// after it settles and collects by a whole walk, as the builds before
+    /// did at every change.
+    settled: bool,
 }
 
 /// One write of [`State::write_places`]: a use given to the place listed
@@ -74,6 +81,7 @@ impl Clone for State {
             touched: Touched::default(),
             runs: self.runs.clone(),
             ran: Vec::new(),
+            settled: self.settled,
         }
     }
 }
@@ -97,6 +105,7 @@ impl State {
             ran: Vec::new(),
             tables,
             touched,
+            settled: false,
         })
     }
 
@@ -514,6 +523,17 @@ impl State {
         Ok(self)
     }
 
+    /// Whether every pass that follows a change ran over this state since
+    /// it was taken in or held anew: each change's passes mark it.
+    pub fn is_settled(&self) -> bool {
+        self.settled
+    }
+
+    /// Every pass that follows a change has run over this state.
+    pub(crate) fn mark_settled(&mut self) {
+        self.settled = true;
+    }
+
     /// What the writes touched since the last take, or since the state was
     /// taken in whole.
     pub fn touched(&self) -> &Touched {
@@ -692,6 +712,7 @@ impl State {
         self.touched.whole::<K>();
         self.derived = self.tables.derived();
         self.runs = runs_of(&self.tables);
+        self.settled = false;
     }
 }
 
@@ -750,6 +771,7 @@ impl From<proto::State> for State {
             ran: Vec::new(),
             tables,
             touched,
+            settled: false,
         }
     }
 }
