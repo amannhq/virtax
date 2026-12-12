@@ -150,7 +150,7 @@ pub(crate) enum StoreUnreadable {
 
 /// What the rest written whole leaves out: every kind kept row by row, and
 /// the pool's places, kept as runs.
-fn apart() -> Vec<&'static str> {
+pub(crate) fn apart() -> Vec<&'static str> {
     KEPT.iter().copied().chain([places::PLACES]).collect()
 }
 
