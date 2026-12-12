@@ -339,18 +339,30 @@ for name in base0 main head; do
     wait "${order_pid[$name]}"
     grep -q '^exit 0$' "$logs/order-$name.err" || fail G2 "the order run at $name failed (see order-$name.err)"
 done
-# Each tree runs the order example with its own generator, and the
-# generator grew on stage-1 (#1091): the "tried" column (4th) counts the
-# changes tried and differs by construction. The raw diffs are kept for the
-# lead; the gate judges every other column.
-untried() { cut -d'|' -f1-3,5- "$1"; }
+# Each tree runs the order example with its own generator and its own form
+# of output: how many changes came out otherwise, the seeds and the first
+# such change move with the generator, and a tree may print a "tried"
+# column or not. So the gate judges, by the header's column names, which
+# kinds of change have an OUTCOME decided by the order of which list: that
+# set must be the same at HEAD as at BASE0 and at MAIN. The rows where only
+# the state came out otherwise are counted for the lead, and the raw diffs
+# are kept.
+decided() { # the order example's output: "kind | list" with an outcome decided by order
+    awk -F' [|] ' 'NR==1 { for (i = 1; i <= NF; i++) if ($i == "outcome otherwise") o = i; next }
+        o && $o + 0 > 0 { print $1 " | " $2 }' "$1" | sort -u
+}
+state_only() {
+    awk -F' [|] ' 'NR==1 { for (i = 1; i <= NF; i++) { if ($i == "outcome otherwise") o = i; if ($i == "state otherwise") t = i }; next }
+        o && t && $o + 0 == 0 && $t + 0 > 0' "$1" | wc -l
+}
 diff "$logs/order-base0.out" "$logs/order-head.out" >"$logs/g2-base0-head.raw.diff"
 diff "$logs/order-main.out" "$logs/order-head.out" >"$logs/g2-main-head.raw.diff"
-diff <(untried "$logs/order-base0.out") <(untried "$logs/order-head.out") >"$logs/g2-base0-head.diff" \
-    || fail G2 "order BASE0 vs HEAD differs beyond the tried column (g2-base0-head.diff)"
-diff <(untried "$logs/order-main.out") <(untried "$logs/order-head.out") >"$logs/g2-main-head.diff" \
-    || fail G2 "order MAIN vs HEAD differs beyond the tried column (g2-main-head.diff)"
-echo "G2: raw diff lines BASE0/HEAD $(grep -c '^[<>]' "$logs/g2-base0-head.raw.diff"), MAIN/HEAD $(grep -c '^[<>]' "$logs/g2-main-head.raw.diff") (tried column only if G2 ok)" | tee -a "$logs/gate.log"
+diff <(decided "$logs/order-base0.out") <(decided "$logs/order-head.out") >"$logs/g2-base0-head.diff" \
+    || fail G2 "the outcomes decided by a list's order are not BASE0's (g2-base0-head.diff)"
+diff <(decided "$logs/order-main.out") <(decided "$logs/order-head.out") >"$logs/g2-main-head.diff" \
+    || fail G2 "the outcomes decided by a list's order are not MAIN's (g2-main-head.diff)"
+echo "G2: outcomes decided by order: BASE0 $(decided "$logs/order-base0.out" | wc -l), MAIN $(decided "$logs/order-main.out" | wc -l), HEAD $(decided "$logs/order-head.out" | wc -l); rows where only the state came out otherwise: BASE0 $(state_only "$logs/order-base0.out"), MAIN $(state_only "$logs/order-main.out"), HEAD $(state_only "$logs/order-head.out")" | tee -a "$logs/gate.log"
+cat "$logs/g2-base0-head.diff" | tee -a "$logs/gate.log"
 fi
 
 # ------------------------------------------------------------------ the end

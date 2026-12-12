@@ -106,14 +106,21 @@ impl Table<Zones> {
     /// holds the name.
     pub fn over(&self, name: &str) -> impl DoubleEndedIterator<Item = &proto::Zone> {
         let labels: Vec<&str> = name.split('.').rev().collect();
-        let mut keys: Vec<String> = Vec::new();
+        let mut found: Vec<&proto::Zone> = Vec::new();
+        let mut domains = 0;
         for last in 1..=labels.len() {
-            keys.extend(
-                self.on::<ZoneByDomain>(&labels[..last].join("."))
-                    .map(|zone| zone.id.clone()),
-            );
+            let domain = labels[..last].join(".");
+            let before = found.len();
+            found.extend(self.by_in_order::<ZoneByDomain>(domain.clone()..=domain));
+            if found.len() > before {
+                domains += 1;
+            }
         }
-        self.in_order_of(&keys).collect::<Vec<_>>().into_iter()
+        if domains > 1 {
+            let keys: Vec<String> = found.iter().map(|zone| zone.id.clone()).collect();
+            found = self.in_order_of(&keys).collect();
+        }
+        found.into_iter()
     }
 
     /// The zones `domain` is under or that are under it, in blob order.
@@ -369,6 +376,14 @@ impl Kind for Regions {
 
     fn key(row: &Region) -> (String, u64) {
         (row.region.machine.clone(), row.ordinal)
+    }
+
+    /// A region's ordinal is in its key alone, never in its bytes.
+    fn kept_under(key: &(String, u64), row: Region) -> Region {
+        Region {
+            ordinal: key.1,
+            ..row
+        }
     }
 
     fn taken_in(rows: Vec<Region>) -> Vec<Region> {

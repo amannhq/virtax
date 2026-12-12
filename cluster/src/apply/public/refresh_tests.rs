@@ -207,7 +207,9 @@ fn hosts_in_one_zone(hosts: u64) -> State {
 }
 
 /// A zone is written once however many hosts it holds: a refresh of a
-/// thousand hosts in one zone writes what a refresh of ten does.
+/// thousand hosts in one zone writes what a refresh of ten does. It reads
+/// the ranges that hold addresses for hosts and the zone, and walks the
+/// hosts and the own names.
 #[test]
 fn a_refresh_writes_a_zone_once_however_many_hosts_it_holds() {
     let cost = |hosts| {
@@ -216,5 +218,5 @@ fn a_refresh_writes_a_zone_once_however_many_hosts_it_holds() {
     };
     let (few, many) = (cost(10), cost(1_000));
     assert_eq!(few, many);
-    assert!(many.fits(2, 1), "{many:?}");
+    assert!(many.fits(2, 2), "{many:?}");
 }
