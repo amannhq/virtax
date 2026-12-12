@@ -628,12 +628,15 @@ fn the_stores_names_and_forms_are_the_format() {
             "networks_taken",
             "ports_taken",
             "gateways_taken",
+            "machines_taken",
             "hosts_taken",
             "zones_taken",
             "certificates_taken",
             "stores_taken",
             "keys_taken",
-            "credentials_taken"
+            "credentials_taken",
+            "points_taken",
+            "disks_taken"
         ]
     );
     let dir = tempfile::tempdir().expect("a directory");
@@ -660,6 +663,7 @@ fn names_with(meta: &str) -> Vec<&str> {
         "credentials",
         "credentials_taken",
         "disks",
+        "disks_taken",
         "gateways",
         "gateways_taken",
         "hosts",
@@ -670,6 +674,7 @@ fn names_with(meta: &str) -> Vec<&str> {
         "layers",
         "listeners",
         "machines",
+        "machines_taken",
         "making",
         "members",
         "members_taken",
@@ -681,6 +686,7 @@ fn names_with(meta: &str) -> Vec<&str> {
         "people",
         "point_on",
         "points",
+        "points_taken",
         "pool_sizes",
         "pools",
         "ports",
@@ -1313,4 +1319,97 @@ fn a_store_received_takes_the_place_of_the_kept_one_and_a_stop_between_is_put_ri
     let (position, _) = read(&keeper);
     assert_eq!(position, at(9), "the store moved aside is put back");
     assert!(!old.try_exists().expect("looked"));
+}
+
+/// Every kind held as a table is kept apart from the rest: as rows of its
+/// own, or as the places' runs.
+#[test]
+fn every_kind_held_as_a_table_is_kept_apart_from_the_rest() {
+    let apart: BTreeSet<&str> = super::super::keeper::apart().into_iter().collect();
+    let held: BTreeSet<&str> = proto::HELD_FIELDS.iter().copied().collect();
+    assert_eq!(
+        held.difference(&apart).collect::<Vec<_>>(),
+        Vec::<&&str>::new(),
+        "kinds held as tables that a keep writes whole with the rest"
+    );
+    assert_eq!(
+        apart.difference(&held).collect::<Vec<_>>(),
+        Vec::<&&str>::new(),
+        "kinds kept apart that are no table"
+    );
+}
+
+/// The field numbers of the agreed state a message's bytes hold.
+fn fields_in(mut bytes: &[u8]) -> BTreeSet<u32> {
+    let mut found = BTreeSet::new();
+    while !bytes.is_empty() {
+        let (number, wire) = prost::encoding::decode_key(&mut bytes).expect("a key");
+        found.insert(number);
+        prost::encoding::skip_field(
+            wire,
+            number,
+            &mut bytes,
+            prost::encoding::DecodeContext::default(),
+        )
+        .expect("a field");
+    }
+    found
+}
+
+/// From the fifth rules, a keep of a state with a thing of each ordered kind
+/// writes every row it touched as a row, counts them, and writes no field
+/// of a kind held as a table in the rest.
+#[test]
+fn the_rest_a_keep_writes_holds_no_kind_held_as_a_table() {
+    use virtax_machine::proto as model;
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut keeper = Keeper::open(&dir.path().join("state")).expect("a store");
+    let mut state = State::from(proto::State {
+        rules: 5,
+        ..Default::default()
+    });
+    let _ = state.take_touched();
+    let Ok(_) = state.put::<super::super::Machines>(proto::Placed {
+        id: String::from("mch_1"),
+        ..Default::default()
+    });
+    let Ok(_) = state.put::<super::super::Points>(model::Point {
+        id: String::from("pnt_1"),
+        ..Default::default()
+    });
+    let Ok(_) = state.put::<super::super::Disks>(model::Disk {
+        id: String::from("dsk_1"),
+        ..Default::default()
+    });
+    let Ok(_) = state.put::<Accounts>(account("a", "d", 1));
+    let touched = state.take_touched();
+    let wrote = keeper.keep(&at(1), &touched, &state).expect("kept");
+    assert_eq!(
+        wrote.put,
+        touched_rows(&touched),
+        "a keep counts every row it writes: {wrote:?}"
+    );
+    assert!(
+        wrote.put >= 4,
+        "the machine, the point, the disk and the account at least: {wrote:?}"
+    );
+    let held: BTreeMap<u32, &str> = proto::STATE_FIELDS
+        .iter()
+        .filter(|(name, _)| proto::HELD_FIELDS.contains(name))
+        .map(|(name, number)| (*number, *name))
+        .collect();
+    let rest = state.encode_but(&super::super::keeper::apart());
+    let whole: Vec<&str> = fields_in(&rest)
+        .into_iter()
+        .filter_map(|number| held.get(&number).copied())
+        .collect();
+    assert_eq!(
+        whole,
+        Vec::<&str>::new(),
+        "kinds held as tables written whole with the rest at every keep"
+    );
+    let Some((_, kept)) = keeper.read().expect("reads") else {
+        panic!("the store holds nothing");
+    };
+    assert!(kept == state, "{:?}", kept.differing_tables(&state));
 }

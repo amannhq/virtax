@@ -440,12 +440,15 @@ kept!(
     super::TakenOf<super::Networks>,
     super::TakenOf<super::Ports>,
     super::TakenOf<super::Gateways>,
+    super::TakenOf<super::Machines>,
     super::TakenOf<super::Hosts>,
     super::TakenOf<super::Zones>,
     super::TakenOf<super::Certificates>,
     super::TakenOf<super::Stores>,
     super::TakenOf<super::Keys>,
-    super::TakenOf<super::Credentials>;
+    super::TakenOf<super::Credentials>,
+    super::TakenOf<super::Points>,
+    super::TakenOf<super::Disks>;
     #[cfg(test)] tests:
     super::tests::holdings::Clashing,
     super::tests::holdings::Numbered,
