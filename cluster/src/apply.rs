@@ -537,7 +537,9 @@ fn settle(state: &mut State) -> Collected {
     for (_, pass) in passes {
         pass(state);
     }
-    pool::collect(state)
+    let collected = pool::collect(state);
+    state.mark_settled();
+    collected
 }
 
 fn tell_stranded(state: &mut State) {
@@ -1184,7 +1186,7 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     if state.table::<Listeners>().get(&change.node).is_some() {
         let before = listeners(state);
         state.delete::<Listeners>(&change.node);
-        public::refresh_name_servers(state, &before);
+        public::refresh_name_servers(state, &before, None);
     }
     Ok(Answer::of(&proto::Left { left: change.node }))
 }
@@ -2098,7 +2100,7 @@ fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
             dns: Some(dns),
         });
     }
-    public::refresh_name_servers(state, &before);
+    public::refresh_name_servers(state, &before, None);
     let mut rows: Vec<proto::Range> = state
         .table::<Ranges>()
         .by_in_order::<RangeByHolder>(&hold.node..=&hold.node)
@@ -3214,6 +3216,9 @@ fn record_never_written(state: &mut State, let_go: &[&str]) {
 mod machine_indexes_tests;
 #[cfg(test)]
 mod machines_tests;
+#[cfg(test)]
+mod settled_tests;
+
 #[cfg(test)]
 mod start_tests;
 

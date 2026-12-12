@@ -111,10 +111,13 @@ fn a_grant_and_a_layer_s_reads_cost_by_the_places_they_touch_not_by_the_pool() {
     }
 }
 
-/// What the collection of the places reads, once the images are settled:
-/// the images' own steps read the images and are held to their cost by
-/// their own tests.
+/// What the collection of the places reads, once the images are settled,
+/// of a state taken as settled before (as every change
+/// leaves it; at the fifth rules, as below them the collection walks
+/// whole, as the builds before did): the images' own steps read the images and are held to their cost
+/// by their own tests.
 fn places_collected(state: &mut State) -> crate::state::Cost {
+    state.mark_settled();
     let cost = cost_of(|| {
         crate::apply::images::settle(state);
         crate::apply::images::forget_unmade(state);
@@ -129,6 +132,8 @@ fn the_collection_reads_the_places_of_layers_nothing_refers_to_and_walks_only_th
     let mut costs = Vec::new();
     for layers in [10, 1_000] {
         let mut state = many(layers);
+        crate::rules::fifth::raised(&mut state);
+        let _ = state.take_touched();
         let quiet = places_collected(&mut state);
         assert!(
             quiet.fits(0, 0),
