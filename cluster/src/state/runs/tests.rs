@@ -198,3 +198,34 @@ fn places_named_by_runs_are_the_places_the_runs_were_made_of() {
         );
     }
 }
+
+#[test]
+fn a_stretch_given_one_use_makes_the_runs_its_places_given_it_one_by_one_make() {
+    for seed in 1..=64_u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
+        let mut together = Runs::default();
+        let mut one_by_one = Runs::default();
+        for step in 0..300 {
+            let on = format!("storage-{}", dice.roll(2));
+            let r#use = drawn_use(&mut dice);
+            if dice.roll(5) == 0 {
+                let at = dice.roll(40) * PLACE + 4096;
+                together.set(&on, at, r#use.clone());
+                one_by_one.set(&on, at, r#use);
+            } else {
+                let from = dice.roll(40) * PLACE;
+                let count = 1 + dice.roll(8);
+                together.set_range(&on, from, count, r#use.clone());
+                for n in 0..count {
+                    one_by_one.set(&on, from + n * PLACE, r#use.clone());
+                }
+            }
+            assert_eq!(together, one_by_one, "seed {seed} step {step}");
+            assert_eq!(
+                together,
+                Runs::of(together.places().collect::<Vec<_>>().iter()),
+                "seed {seed} step {step}: the runs the places make"
+            );
+        }
+    }
+}

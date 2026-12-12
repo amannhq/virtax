@@ -545,7 +545,7 @@ async fn started(
     copied(own, at)?;
     let node = virtax_cluster::NodeName::from(name.to_owned());
     let network = virtax_cluster::raft::Network::new(virtax_cluster::proof::NodeProof::new(None));
-    match virtax_cluster::raft::start(&node, at, network).await {
+    match Box::pin(virtax_cluster::raft::start(&node, at, network)).await {
         Ok((raft, shared)) => {
             let held = shared.held();
             let current = shared.current();
@@ -749,7 +749,7 @@ async fn taken(
     };
     let installed = aside_at.filter(|_| decoded.contains_key(&Which::Aside));
     let (mut state, rest) = match installed {
-        Some(aside) if aside > kept => {
+        Some(aside) if aside >= kept => {
             let mut log = Log::open(&own.join("log"))?;
             let rest = match entries_of(&mut log, aside + 1, end).await? {
                 Ok(rest) => rest,
@@ -762,7 +762,7 @@ async fn taken(
         }
         _ => (to.clone(), after_kept),
     };
-    let from_at = installed.filter(|aside| *aside > kept).unwrap_or(kept);
+    let from_at = installed.filter(|aside| *aside >= kept).unwrap_or(kept);
     let (_, _, read) = replayed(&mut state, rest)?;
     report.replayed = read;
     let at = current.at.0;

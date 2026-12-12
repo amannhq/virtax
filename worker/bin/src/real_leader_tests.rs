@@ -886,7 +886,7 @@ async fn a_public_port_of_the_state_held_gives_the_worker_its_reply_route() {
 async fn the_worker_reads_its_machines_through_its_calls_in_the_order_they_were_made() {
     use crate::cluster::Cluster as _;
     use virtax_machine::proto as model;
-    let bench = Bench::up(100, 1).await;
+    let bench = Bench::up(112, 1).await;
     bench
         .propose(Change::CreateNetwork(cluster::CreateNetwork {
             id: "net_a".to_owned(),

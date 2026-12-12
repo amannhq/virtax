@@ -83,7 +83,7 @@ fn rolled(dice: &mut Rolls, hosts: u64) -> State {
         let mut state = State::from(proto::State {
             ..Default::default()
         });
-        for row in vec![proto::Range {
+        let Ok(_) = state.put::<crate::state::Ranges>(proto::Range {
             name: String::from("r"),
             r#use: proto::RangeUse::Hosts as i32,
             blocks: vec![
@@ -92,15 +92,11 @@ fn rolled(dice: &mut Rolls, hosts: u64) -> State {
             ],
             held: vec![held("203.0.113.1"), held("2001:db8::1")],
             ..Default::default()
-        }] {
-            let Ok(_) = state.put::<crate::state::Ranges>(row);
-        }
-        for row in vec![proto::OwnName {
+        });
+        let Ok(_) = state.put::<crate::state::OwnNames>(proto::OwnName {
             hostname: String::from("api.a.test"),
             ..Default::default()
-        }] {
-            let Ok(_) = state.put::<crate::state::OwnNames>(row);
-        }
+        });
         state
     };
     let zones = ["a", "b", "c"];
@@ -173,7 +169,7 @@ fn hosts_in_one_zone(hosts: u64) -> State {
         let mut state = State::from(proto::State {
             ..Default::default()
         });
-        for row in vec![proto::Range {
+        let Ok(_) = state.put::<crate::state::Ranges>(proto::Range {
             name: String::from("r"),
             r#use: proto::RangeUse::Hosts as i32,
             blocks: vec![String::from("203.0.113.0/28")],
@@ -182,9 +178,7 @@ fn hosts_in_one_zone(hosts: u64) -> State {
                 ..Default::default()
             }],
             ..Default::default()
-        }] {
-            let Ok(_) = state.put::<crate::state::Ranges>(row);
-        }
+        });
         state
     };
     assert!(
