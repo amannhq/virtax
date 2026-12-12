@@ -645,9 +645,12 @@ impl Real {
                 "the cluster records this worker's pieces of the pool; the stretches it was started with are not used"
             );
         }
-        state.making = match maker(agreed.table::<virtax_cluster::state::Members>().in_order())
-            == Some(self.node.0.as_str())
-        {
+        let first_worker = agreed
+            .table::<virtax_cluster::state::Members>()
+            .scan(..)
+            .filter(|member| virtax_cluster::state::is_worker(member))
+            .take(1);
+        state.making = match maker(first_worker) == Some(self.node.0.as_str()) {
             true => making
                 .iter()
                 .map(|(volume, making)| {

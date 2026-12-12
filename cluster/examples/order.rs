@@ -12,11 +12,11 @@
 //!
 //! cargo run --release -p virtax-cluster --example order [STEPS [RULES...]]
 //!
-//! RULES are the rules the runs start at (1 and 4 when not given); a run at
-//! the fifth rules or later is sent its log as a build of those rules sends
-//! it (`lifted`), and its tables stand in key order from the start, so a
-//! kind put in another order by its own writes stands where it stood: only
-//! the kinds whose order waits for a carrier can show.
+//! RULES are the rules the runs start at (1 and 4 when not given); each run
+//! is sent the log the generator makes for its rules. A run at the fifth
+//! rules or later has its tables in key order from the start, so a kind put
+//! in another order by its own writes stands where it stood: only the kinds
+//! whose order waits for a carrier, and the ordered kinds, can show.
 //!
 //! It prints, for each kind of change and each list, how many of the changes
 //! tried came out otherwise, with the first such change, and the lists that
@@ -42,8 +42,6 @@ mod adapter;
 mod canonical;
 #[path = "../tests/same_state/generator.rs"]
 mod generator;
-#[path = "../tests/same_state/lifted.rs"]
-mod lifted;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,8 +53,6 @@ use virtax_machine::proto as model;
 
 const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 const RULES: [u32; 2] = [1, 4];
-/// The newest rules the generated logs' nodes say they apply.
-const GENERATED: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum How {
@@ -234,15 +230,8 @@ fn run(
     let mut tally = Tally::new();
     let mut state = adapter::hold_whole(&generator::start(rules, seed));
     let mut dice = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let pool = canonical::descriptors();
-    let lift = virtax_cluster::rules::fifth(&state);
-    let generated = generator::generated(seed, steps, rules)
-        .into_iter()
-        .map(|change| match lift {
-            true => lifted::lifted(&pool, &change, GENERATED),
-            false => change,
-        });
-    for (at, change) in generated.enumerate() {
+    let generated = generator::generated(seed, steps, rules);
+    for (at, change) in generated.into_iter().enumerate() {
         let mut after = state.clone();
         let outcome = apply_to(&mut after, change.clone());
         let want = (
