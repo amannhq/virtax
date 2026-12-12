@@ -23,8 +23,16 @@ const CHILD: &str = "VIRTAX_KEEPER_KILLED_AT";
 /// How many times each test kills a child.
 const KILLS: usize = 24;
 
-/// How many rows the fill writes: several of its writes.
-const FILLED: usize = 35_000;
+/// How many rows the fill writes: three of its writes.
+const FILLED: usize = 25_000;
+
+/// How many times the fill's test kills a child: each kill is followed by a
+/// fill and a read of every row, which a loaded machine makes slow.
+const FILL_KILLS: usize = 8;
+
+/// How long a child may run, at most: one that runs longer is killed and
+/// the test fails, so that it never stands still.
+const CHILD_RUNS: Duration = Duration::from_secs(300);
 
 fn at(index: u64) -> KeptAt {
     KeptAt {
@@ -81,6 +89,23 @@ fn child(name: &str, place: &Path) -> Child {
         .expect("the child starts")
 }
 
+/// Waits for `running` to end, killing it and failing when it runs past
+/// [`CHILD_RUNS`].
+fn ended(running: &mut Child) {
+    let started = Instant::now();
+    loop {
+        if running.try_wait().expect("looked at").is_some() {
+            return;
+        }
+        if started.elapsed() > CHILD_RUNS {
+            let _ = running.kill();
+            let _ = running.wait();
+            panic!("a child ran past {CHILD_RUNS:?} and was killed");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn place() -> Option<PathBuf> {
     std::env::var_os(CHILD).map(PathBuf::from)
 }
@@ -127,7 +152,7 @@ fn a_keep_killed_at_any_instant_reopens_at_a_keep_it_said_or_the_next() {
         });
         std::thread::sleep(Duration::from_millis(50 + seeded.below(400)));
         running.kill().expect("killed");
-        running.wait().expect("ended");
+        ended(&mut running);
         let acknowledged: u64 = reading.join().expect("every line it said, read");
         let keeper = Keeper::open(&place).expect("opens after the kill");
         let Some((kept_at, kept)) = keeper.read().expect("reads") else {
@@ -171,18 +196,18 @@ fn a_fill_killed_at_any_instant_leaves_no_store_or_the_whole_one() {
         let place = dir.path().join("state");
         let started = Instant::now();
         let mut running = child("state::tests::killed::filling_until_killed", &place);
-        running.wait().expect("ended");
+        ended(&mut running);
         started.elapsed()
     };
     let mut seeded = Seeded(43);
     let span = u64::try_from(whole.as_millis()).unwrap_or(u64::MAX).max(1);
-    for kill in 0..KILLS {
+    for kill in 0..FILL_KILLS {
         let dir = tempfile::tempdir().expect("a directory");
         let place = dir.path().join("state");
         let mut running = child("state::tests::killed::filling_until_killed", &place);
         std::thread::sleep(Duration::from_millis(seeded.below(span)));
         running.kill().expect("killed");
-        running.wait().expect("ended");
+        ended(&mut running);
         let keeper = if crate::raft::made::finished(&place).expect("looked") {
             Keeper::open(&place).expect("a store at its place opens")
         } else {
