@@ -100,6 +100,7 @@ pub async fn drain(api: Api, stop: CancellationToken) {
             continue;
         }
         let state = api.state();
+        let fifth = virtax_cluster::rules::fifth(&state);
         moved(&state, |machine, from| {
             let api = api.clone();
             async move {
@@ -116,6 +117,10 @@ pub async fn drain(api: Api, stop: CancellationToken) {
                         machine: machine.clone(),
                         to: String::new(),
                         held_still_at_most: None,
+                        draining: match fifth {
+                            true => from.clone(),
+                            false => String::new(),
+                        },
                     }))
                     .instrument(span)
                     .await

@@ -320,6 +320,7 @@ fn over_a_random_run_of_changes_every_machine_index_is_its_scan_and_reads_in_blo
                             machine: machine.id.clone(),
                             to: String::from(dice.pick(&["w1", "w2", "w3"])),
                             held_still_at_most: None,
+                            ..Default::default()
                         }),
                     );
                 }

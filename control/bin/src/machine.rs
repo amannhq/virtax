@@ -279,6 +279,7 @@ pub(crate) async fn moved(agrees: &impl Agrees, request: MoveRequest) -> Result<
             machine: request.machine,
             to: request.to.unwrap_or_default(),
             held_still_at_most,
+            draining: String::new(),
         }))
         .await
 }

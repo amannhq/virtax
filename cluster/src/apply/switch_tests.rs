@@ -150,6 +150,7 @@ fn moving() -> State {
             machine: String::from("m1"),
             to: String::from("w2"),
             held_still_at_most: None,
+            draining: String::new(),
         })),
     ));
     state
@@ -732,6 +733,7 @@ fn a_block_plugged_into_a_running_machine_is_open_on_its_worker_and_moves_with_i
             machine: String::from("m1"),
             to: String::from("w2"),
             held_still_at_most: None,
+            draining: String::new(),
         })),
     ));
     let mut both = switch(&[7, 9]);
@@ -968,6 +970,7 @@ fn an_unplugged_disk_stays_held_by_its_worker_until_it_lets_it_go_and_no_other_w
             machine: String::from("m1"),
             to: String::from("w2"),
             held_still_at_most: None,
+            draining: String::new(),
         })),
     ));
     done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));

@@ -653,6 +653,7 @@ fn a_change_that_writes_a_machine_in_place_answers_the_machine_as_it_wrote_it() 
             machine: machine(),
             to: String::from("w2"),
             held_still_at_most: Some(5),
+            draining: String::new(),
         }),
     );
     answers_as_written(

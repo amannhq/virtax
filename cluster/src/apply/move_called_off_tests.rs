@@ -134,6 +134,7 @@ fn moving() -> State {
             machine: String::from("m1"),
             to: String::from("w2"),
             held_still_at_most: None,
+            draining: String::new(),
         })),
     ));
     done::<proto::Noted>(report(
