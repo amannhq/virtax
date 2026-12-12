@@ -4,7 +4,12 @@
 //! in one order (each row read back decoded, so a map inside a row counts by
 //! its entries, never by the order they were written in), and so is a store
 //! opened again; and a keep writes exactly the rows the changes since the
-//! last keep touched, beside the rest written whole.
+//! last keep touched, beside the rest written whole. The pool's places are
+//! compared as runs, at every rules: the store keeps them as runs, which is
+//! what they are from the fifth rules, where a node restarted from its store
+//! lists them otherwise than one that was not; below the fifth rules the
+//! store holds no node's state, so there is no list of a node's to hold it
+//! to.
 
 #[path = "../../../tests/same_state/canonical.rs"]
 #[allow(
@@ -61,8 +66,25 @@ impl prost::Message for Whole {
     }
 }
 
+/// The state written out but its pool's places, which are compared as runs.
 fn whole(state: &State) -> Whole {
-    Whole(state.encode())
+    Whole(state.encode_but(&[<super::super::PoolPlaces as super::super::Field>::FIELD]))
+}
+
+/// How many run rows a keep writes when the places' runs were `before` and
+/// are `after`: a run new or changed is put, a run gone is taken out.
+fn runs_written(before: &super::super::runs::Runs, after: &super::super::runs::Runs) -> u64 {
+    let before: std::collections::BTreeMap<_, _> = before.rows().collect();
+    let after: std::collections::BTreeMap<_, _> = after.rows().collect();
+    let put = after
+        .iter()
+        .filter(|(key, run)| before.get(*key) != Some(*run))
+        .count();
+    let removed = before
+        .keys()
+        .filter(|key| !after.contains_key(*key))
+        .count();
+    (put + removed) as u64
 }
 
 const STEPS: usize = 1_500;
@@ -153,6 +175,7 @@ fn run(unordered: &canonical::Shape, seed: u64, rules: u32) -> Ran {
         rows: 0,
         rest: 0,
     };
+    let mut runs_kept = super::super::runs::Runs::default();
     let changes = generator::generated(seed, steps(seed), rules);
     let last = changes.len();
     for (index, change) in (1..).zip(changes) {
@@ -165,7 +188,8 @@ fn run(unordered: &canonical::Shape, seed: u64, rules: u32) -> Ran {
         until = 0;
         keep_after = every.next();
         let touched = std::mem::take(&mut pending);
-        let rows = written_rows(&touched, &state);
+        let rows = written_rows(&touched, &state) + runs_written(&runs_kept, state.runs());
+        runs_kept = state.runs().clone();
         let wrote = keeper
             .keep(&at(index as u64), &touched, &state)
             .expect("kept");
@@ -190,6 +214,11 @@ fn run(unordered: &canonical::Shape, seed: u64, rules: u32) -> Ran {
             canonical::canonical_unordered(unordered, &whole(&state)),
             "seed {seed}, rules {rules}, change {index}: the store read back is the state"
         );
+        assert_eq!(
+            kept.runs(),
+            state.runs(),
+            "seed {seed}, rules {rules}, change {index}: the places read back are the state's runs"
+        );
     }
     drop(keeper);
     let keeper = Keeper::open(&place).expect("opens again");
@@ -200,6 +229,11 @@ fn run(unordered: &canonical::Shape, seed: u64, rules: u32) -> Ran {
         canonical::canonical_unordered(unordered, &whole(&kept)),
         canonical::canonical_unordered(unordered, &whole(&state)),
         "seed {seed}, rules {rules}: the store opened again is the last state"
+    );
+    assert_eq!(
+        kept.runs(),
+        state.runs(),
+        "seed {seed}, rules {rules}: the places opened again are the last state's runs"
     );
     ran
 }
