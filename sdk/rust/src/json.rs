@@ -333,6 +333,7 @@ impl Serialize for Disk {
             } => out.field("waiting", waiting)?,
             DiskState::Making { waiting: None } | DiskState::Ready => {}
         }
+        out.maybe("doubtful", self.doubtful.as_ref())?;
         out.end()
     }
 }
@@ -375,6 +376,7 @@ impl Serialize for Point {
         if let PointState::Failed { why } = &self.state {
             out.field("failed", why)?;
         }
+        out.maybe("doubtful", self.doubtful.as_ref())?;
         out.end()
     }
 }
@@ -585,6 +587,7 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
             out.field("disk", disk)?;
             out.field("worker", worker)
         }
+        Conflict::DiskInDoubt { disk } => out.field("disk", disk),
         Conflict::DiskNotWhole { disk, worker } => {
             out.field("disk", disk)?;
             match worker {
