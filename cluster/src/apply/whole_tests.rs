@@ -629,3 +629,65 @@ fn a_whole_naming_hundreds_of_places_among_thousands_of_segments_seals_as_a_smal
     );
     assert_eq!(misfit.segments().len(), SEGMENTS + 1);
 }
+
+/// From the fifth rules a whole naming a place another layer holds leaves
+/// every disk and point that shares the layer doubtful, and such a disk is
+/// not copied; below them nothing is said.
+#[test]
+fn a_whole_naming_another_layers_place_leaves_its_disks_and_points_doubtful_from_the_fifth_rules() {
+    let mut state = with(
+        "w1",
+        vec![place(1, held("w1", LAYER)), place(2, sealed("other"))],
+    );
+    for id in ["d1", "d2"] {
+        let _ = state.put::<crate::state::Disks>(model::Disk {
+            id: String::from(id),
+            ready: true,
+            ..Default::default()
+        });
+    }
+    let _ = state.put::<crate::state::Points>(model::Point {
+        id: String::from("p1"),
+        disks: vec![model::PointDisk {
+            name: String::from("boot"),
+            disk: String::from("d1"),
+        }],
+        ..Default::default()
+    });
+    let doubtful = |state: &State| {
+        (
+            state
+                .table::<crate::state::Disks>()
+                .get(&String::from("d1"))
+                .and_then(|disk| disk.doubtful.clone()),
+            state
+                .table::<crate::state::Disks>()
+                .get(&String::from("d2"))
+                .and_then(|disk| disk.doubtful.clone()),
+            state
+                .table::<crate::state::Points>()
+                .get(&String::from("p1"))
+                .and_then(|point| point.doubtful.clone()),
+        )
+    };
+    let report = whole("w1", Some(&[1, 2]));
+    let mut fourth = ruled(4, state.clone());
+    assert!(matches!(
+        apply(&mut fourth, report.clone()),
+        Outcome::Done(_)
+    ));
+    assert_eq!(doubtful(&fourth), (None, None, None));
+    let mut fifth = ruled(5, state);
+    assert!(matches!(apply(&mut fifth, report), Outcome::Done(_)));
+    let (d1, d2, p1) = doubtful(&fifth);
+    assert!(d1.is_some(), "d1 stands on {LAYER}");
+    assert_eq!(d2, None, "d2 has no volume on it");
+    assert_eq!(p1, d1, "the point of d1 says the same");
+    let refusal = crate::apply::copy_refused(&fifth, "d1").expect("refused");
+    assert_eq!(
+        refusal.decode::<proto::DiskInDoubt>().ok(),
+        Some(proto::DiskInDoubt {
+            disk: String::from("d1")
+        })
+    );
+}
