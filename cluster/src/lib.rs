@@ -194,8 +194,12 @@ impl Cluster {
 
     pub async fn start(node: Node, common: Common, keep: &Path) -> Result<Self, Unstarted> {
         let proof = NodeProof::new(common.node_key.as_ref());
-        let (raft, shared) =
-            raft::start(node.name(), keep, raft::Network::new(proof.clone())).await?;
+        let (raft, shared) = Box::pin(raft::start(
+            node.name(),
+            keep,
+            raft::Network::new(proof.clone()),
+        ))
+        .await?;
         if let Node::Control(_) = node
             && let Some(why) = shared.held()
         {
