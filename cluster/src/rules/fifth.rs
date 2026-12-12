@@ -39,6 +39,11 @@ pub const AT_THE_RAISE: &[Step] = &[
         run: crate::state::taken::numbered::<crate::state::Members>,
     },
     Step {
+        name: "every address held by one node only, the first that held it, which from then on is refused to any other",
+        owner: "networks, gateways, listeners, ports, ranges",
+        run: crate::apply::addresses_held_once,
+    },
+    Step {
         name: "the networks numbered in the order they stand in",
         owner: "networks, gateways, listeners, ports, ranges",
         run: crate::state::taken::numbered::<crate::state::Networks>,
@@ -129,11 +134,6 @@ pub const WAITING: &[Waiting] = &[
         kind: "regions",
         carrier: "the key, the machine and the region's place in its report, written as a group",
         owner: "regions, with reports as what changed",
-    },
-    Waiting {
-        kind: "ranges",
-        carrier: "one holder of an address, refused at the change: which holder a gateway names",
-        owner: "only one, at the change",
     },
 ];
 
