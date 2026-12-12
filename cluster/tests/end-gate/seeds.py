@@ -46,16 +46,29 @@ def seeded(fault):
 class Unjudged(Exception):
     pass
 
-def builds(group):
+def applied(group):
+    """Applies the faults of `group` one after another to the tree; answers
+    those whose substitution changed its file there."""
     clean()
+    took = []
     for fault in group:
-        open(os.path.join(tree, fault["file"]), "wb").write(fault["seeded"])
+        path = os.path.join(tree, fault["file"])
+        before = open(path, "rb").read()
+        run("perl", "-0pi", "-e", fault["sub"], path)
+        if open(path, "rb").read() != before:
+            took.append(fault)
+    return took
+
+def builds(group):
+    took = applied(group)
+    assert len(took) == len(group), "a fault of the group did not apply beside the others"
     crates = sorted({f["crate"] for f in group} | {"virtax-cluster"})
     args = ["cargo", "check", "--quiet", "--tests", "--examples", "--target-dir", target]
     for crate in crates:
         args += ["-p", crate]
     r = run(*args, cwd=tree)
     clean()
+    print(f"  built {len(group)} together: {'ok' if r.returncode == 0 else 'not'}", flush=True)
     if r.returncode == 0:
         return True
     if "error[E" in r.stderr or "could not compile" in r.stderr:
@@ -83,14 +96,19 @@ for fault in faults:
     if fault["seeded"] is None:
         not_seeded.append(fault)
 ready = [f for f in faults if f["seeded"] is not None]
+# Groups of up to GROUP faults applied one after another; a fault whose
+# substitution no longer matches beside the others waits for a later group.
+GROUP = 40
 groups = []
-for fault in ready:
-    for group in groups:
-        if all(g["file"] != fault["file"] for g in group):
-            group.append(fault)
-            break
-    else:
-        groups.append([fault])
+pending = list(ready)
+while pending:
+    took = applied(pending[:GROUP])
+    if not took:
+        took = pending[:1]
+    groups.append(took)
+    pending = [f for f in pending if all(f is not t for t in took)]
+clean()
+print(f"{len(ready)} faults seed alone; built in {len(groups)} groups", flush=True)
 broken = []
 try:
     for group in groups:
