@@ -172,7 +172,8 @@ export interface Process extends Duplex {
   readonly errors: AsyncIterable<Uint8Array>;
   resize(size: { columns: number; rows: number }): Promise<void>;
   signal(signal: "INT" | "TERM" | "KILL" | "HUP"): Promise<void>;
-  readonly exit: Promise<{ code: number } | { signal: string }>;
+  /** How the command ended, or `{ taken: true }` when another caller joined it (`join`): it runs on, for them. */
+  readonly exit: Promise<{ code: number } | { signal: string } | { taken: true }>;
 }
 
 export interface ExecOptions extends Cancel {
@@ -183,6 +184,10 @@ export interface ExecOptions extends Cancel {
   user?: string;
   terminal?: { columns: number; rows: number };
   timeout?: Seconds;
+  /** A name the command is joined again by (`join`) once the call that started it has broken; it means something only with `keep`. */
+  as?: string;
+  /** Leave the command running when whoever asked for it goes away. Unless said, a command whose caller is gone is asked to end, and ended three seconds later if it still runs. */
+  keep?: boolean;
 }
 
 /**
@@ -336,6 +341,8 @@ export interface Machines {
     options?: ExecOptions & { input?: Uint8Array | string },
   ): Promise<{ code: number; output: Uint8Array; errors: Uint8Array }>;
   spawn(machine: Inside, command: readonly string[], options?: ExecOptions): Promise<Process>;
+  /** Joins again a kept command by the name it was given (`as`): what is written to it from now on is its input, and what it writes comes here. The caller that had it is told `{ taken: true }`. */
+  join(machine: Inside, as: string, options?: Cancel): Promise<Process>;
   connect(machine: Inside, options?: { shell?: string; user?: string; terminal?: { columns: number; rows: number } } & Cancel): Promise<Process>;
   tunnel(machine: Inside, port: number, options?: Cancel): Promise<Duplex>;
 

@@ -44,7 +44,14 @@ fn image(digest: &str, layer: &str, made: bool) -> proto::ImageLayer {
     }
 }
 
+/// `state` after a change that changes nothing, taken in whole first as a
+/// node takes a state in: a collection after a change looks only at what the
+/// change touched, and every state a node holds was collected after the last
+/// one, but these states are built without a change, so the collection is
+/// made to look at every layer.
 fn collected(mut state: State) -> State {
+    let places: Vec<proto::Segment> = state.segments().iter().cloned().collect();
+    state.list_places_anew(places);
     let noop = proto::Change {
         change: Some(Change::LeaderElected(Default::default())),
     };
@@ -54,7 +61,7 @@ fn collected(mut state: State) -> State {
 
 fn is_free(state: &State, at: u64) -> bool {
     state
-        .segments
+        .segments()
         .iter()
         .find(|segment| segment.at == at)
         .is_some_and(|segment| matches!(segment.r#use, Some(Use::Free(_))))
@@ -62,21 +69,26 @@ fn is_free(state: &State, at: u64) -> bool {
 
 #[test]
 fn a_live_worker_s_segment_of_a_disk_layer_nothing_names_is_given_back() {
-    let state = collected(State::from(proto::State {
-        members: vec![worker("w1")],
-        segments: vec![
+    let state = collected(crate::apply::state_of(
+        crate::state::members::with_members(
+            proto::State {
+                ..Default::default()
+            },
+            vec![worker("w1")],
+        )
+        .with_places(vec![
             held(0, "w1", Name::Disk(String::from("lyr_gone"))),
             held(1, "w1", Name::State(String::from("pnt_gone"))),
             held(2, "w1", Name::Memory(String::from("mem_coming"))),
             held(3, "w1", Name::Disk(String::from("lyr_kept"))),
-        ],
-        volumes: vec![proto::Volume {
+        ]),
+        vec![proto::Volume {
             name: String::from("dsk_1"),
             chain: vec![chain_layer("lyr_kept", proto::chain_layer::Is::Live)],
             ..Default::default()
         }],
-        ..Default::default()
-    }));
+        Vec::new(),
+    ));
     assert!(is_free(&state, 0));
     assert!(
         !is_free(&state, 1),
@@ -91,19 +103,9 @@ fn a_live_worker_s_segment_of_a_disk_layer_nothing_names_is_given_back() {
 
 #[test]
 fn an_image_that_is_not_made_and_that_no_disk_makes_or_names_is_forgotten() {
-    let state = collected(State::from(proto::State {
-        images: vec![
-            image("sha256:aa", "image-aa-n9", false),
-            image("sha256:bb", "image-bb-n10", false),
-            image("sha256:cc", "image-cc-n11", true),
-            image("sha256:dd", "image-dd-n12", false),
-        ],
-        making: vec![proto::Making {
-            disk: String::from("dsk_2"),
-            digest: String::from("sha256:bb"),
-            ..Default::default()
-        }],
-        volumes: vec![
+    let mut state = crate::apply::state_of(
+        State::default(),
+        vec![
             proto::Volume {
                 name: String::from("dsk_2"),
                 chain: vec![chain_layer("image-bb-n10", proto::chain_layer::Is::Frozen)],
@@ -118,11 +120,25 @@ fn an_image_that_is_not_made_and_that_no_disk_makes_or_names_is_forgotten() {
                 ..Default::default()
             },
         ],
+        Vec::new(),
+    );
+    for image in [
+        image("sha256:aa", "image-aa-n9", false),
+        image("sha256:bb", "image-bb-n10", false),
+        image("sha256:cc", "image-cc-n11", true),
+        image("sha256:dd", "image-dd-n12", false),
+    ] {
+        let Ok(_) = state.put::<crate::state::Images>(image);
+    }
+    let Ok(_) = state.put::<crate::state::Makings>(proto::Making {
+        disk: String::from("dsk_2"),
+        digest: String::from("sha256:bb"),
         ..Default::default()
-    }));
+    });
+    let state = collected(state);
     let left: Vec<&str> = state
-        .images
-        .iter()
+        .table::<crate::state::Images>()
+        .in_order()
         .map(|image| image.digest.as_str())
         .collect();
     assert_eq!(left, ["sha256:bb", "sha256:cc", "sha256:dd"]);

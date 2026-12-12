@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Checks out BASE at TREE (a new worktree) and fits it with this tree's
+# harness, so that the commit before can run this tree's same_state test and
+# its tools: the test, its generator and canonical form, the bytes example,
+# and an adapter for BASE. BASE keeps its own adapter when it holds kinds as
+# tables; a commit before any kind was held as a table (no cluster/src/state/
+# directory) is given adapter-before-tables.rs in its place; a commit with
+# tables whose adapter cannot take a start in as bytes, or cannot say why
+# it refuses one, is given the hold_whole and taken_in every commit since
+# #1048 can have, as it has State::decode; and a commit before
+# rules::fifth_number is given it.
+#
+#   cluster/tests/same-state/fit BASE TREE
+set -euo pipefail
+
+base=$(git rev-parse --verify "${1:?the commit to fit}^{commit}")
+tree=${2:?where to check it out}
+root=$(git rev-parse --show-toplevel)
+here="$root/cluster/tests/same-state"
+
+if [ -z "$(git -C "$root" ls-tree "$base" cluster/src/state.rs)" ]; then
+    echo "fit: $base has no cluster/src/state.rs, and no adapter here reaches a node's state there" >&2
+    exit 2
+fi
+
+git -C "$root" worktree add --quiet --detach "$tree" "$base"
+mkdir -p "$tree/cluster/tests/same_state"
+cp "$root/cluster/tests/same_state.rs" "$tree/cluster/tests/"
+cp "$root/cluster/examples/bytes.rs" "$tree/cluster/examples/"
+adapter="$tree/cluster/tests/same_state/adapter.rs"
+for file in "$root"/cluster/tests/same_state/*.rs; do
+    name=$(basename "$file")
+    if [ "$name" = adapter.rs ] && [ -f "$adapter" ]; then
+        continue
+    fi
+    cp "$file" "$tree/cluster/tests/same_state/"
+done
+if [ ! -d "$tree/cluster/src/state" ]; then
+    cp "$here/adapter-before-tables.rs" "$adapter"
+else
+    if ! grep -q 'pub fn hold_whole' "$adapter"; then
+        cat >> "$adapter" <<'RUST'
+
+/// The state a node holds, taken in from the agreed state written whole.
+pub fn hold_whole(whole: &[u8]) -> Held {
+    State::decode(whole).expect("a start the harness wrote reads")
+}
+RUST
+    fi
+    if ! grep -q 'pub fn taken_in' "$adapter"; then
+        cat >> "$adapter" <<'RUST'
+
+/// The state a node holds, taken in from the agreed state written whole, or
+/// the words in which the build refuses it.
+pub fn taken_in(whole: &[u8]) -> Result<Held, String> {
+    State::decode(whole).map_err(|unread| unread.to_string())
+}
+RUST
+    fi
+fi
+# The generator asks whether a log's rules are the fifth through the one
+# predicate every part asks it through; a commit before the predicate is
+# given it, as it stands since.
+rules="$tree/cluster/src/rules.rs"
+if [ -f "$rules" ] && ! grep -q 'pub fn fifth_number' "$rules"; then
+    cat >> "$rules" <<'RUST'
+
+/// Whether `rules` are the fifth or newer.
+pub fn fifth_number(rules: u32) -> bool {
+    rules.max(1) >= 5
+}
+RUST
+fi
+for crate in prost-reflect protox sha2; do
+    if ! grep -q "^$crate" "$tree/cluster/Cargo.toml"; then
+        sed -i "/^\[dev-dependencies\]/a $crate.workspace = true" "$tree/cluster/Cargo.toml"
+    fi
+done

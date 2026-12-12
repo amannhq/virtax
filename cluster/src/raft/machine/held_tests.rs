@@ -71,8 +71,8 @@ fn unknown(index: u64) -> EntryOf<Types> {
 
 fn names(state: &State) -> Vec<String> {
     state
-        .members
-        .iter()
+        .table::<crate::state::Members>()
+        .in_order()
         .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
             proto::learner::Kind::Worker(worker) => Some(worker.name.clone()),
             proto::learner::Kind::Ingress(_) => None,
@@ -202,11 +202,14 @@ async fn a_control_node_whose_build_cannot_apply_the_agreed_rules_takes_no_part(
         let mut machine = Machine::open_applying(
             &keep.join("state.sqlite"),
             &mut log,
-            proto::Applies { from: 1, to: 5 },
+            proto::Applies {
+                from: 1,
+                to: crate::APPLIES.to + 1,
+            },
         )
         .await
         .expect("the state opens");
-        machine.kept.state.rules = 5;
+        machine.kept.state.set_rules(crate::APPLIES.to + 1);
         machine.keep().expect("kept as a newer build left it");
     }
     let common: crate::Common = toml::from_str(
@@ -215,18 +218,21 @@ async fn a_control_node_whose_build_cannot_apply_the_agreed_rules_takes_no_part(
     .expect("the configuration reads");
     let control = common.controls[0].clone();
     match crate::Cluster::start(crate::Node::Control(control), common, &keep).await {
-        Err(crate::Unstarted::Held(why)) => assert!(why.contains("rules 5"), "{why}"),
+        Err(crate::Unstarted::Held(why)) => assert!(
+            why.contains(&format!("rules {}", crate::APPLIES.to + 1)),
+            "{why}"
+        ),
         Err(other) => panic!("refused for another reason: {other:?}"),
         Ok(_) => panic!("a control node of an older build started on rules it cannot apply"),
     }
 }
 
 fn snapshot_at(index: u64, rules: u32) -> (SnapshotMetaOf<Types>, Vec<u8>) {
-    let mut state = proto::State {
+    let mut state = crate::state::State::from(proto::State {
         rules,
         ..Default::default()
-    };
-    state.members.push(proto::Member {
+    });
+    let Ok(_) = state.put::<crate::state::Members>(proto::Member {
         node: Some(proto::Learner {
             kind: Some(proto::learner::Kind::Worker(proto::Worker {
                 name: String::from("w9"),
@@ -262,7 +268,7 @@ async fn a_snapshot_a_held_node_cannot_follow_is_set_aside_told_as_applied_and_i
             .expect("applied");
         let (meta, bytes) = snapshot_at(10, 2);
         machine
-            .install_snapshot(&meta, bytes)
+            .install_snapshot(&meta, bytes.into())
             .await
             .expect("a snapshot it cannot follow is taken, set aside");
         assert!(
@@ -393,7 +399,7 @@ async fn a_raft_node_whose_snapshot_was_set_aside_and_its_log_purged_starts_agai
             .expect("applied up to 5: the snapshot at 10 comes from ahead of it");
         let (meta, bytes) = snapshot_at(10, 2);
         machine
-            .install_snapshot(&meta, bytes)
+            .install_snapshot(&meta, bytes.into())
             .await
             .expect("set aside");
         log.purge(id(10))
@@ -513,7 +519,7 @@ async fn a_replay_of_a_copy_with_a_snapshot_set_aside_says_it_starts_from_that_s
         machine.keep().expect("kept at 1, the replay base");
         let (meta, bytes) = snapshot_at(10, 2);
         machine
-            .install_snapshot(&meta, bytes)
+            .install_snapshot(&meta, bytes.into())
             .await
             .expect("set aside by a build that cannot follow it");
         assert!(machine.set_aside.is_some());

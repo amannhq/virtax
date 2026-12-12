@@ -263,6 +263,8 @@ pub enum Invalid {
     OverLimit {
         /// What is too long or too many.
         what: Limited,
+        /// The API's own sentence, as control sent it.
+        sentence: String,
     },
     /// A part of a rule cannot be read: its action or protocol is none a
     /// rule may have, its block of addresses is none, or it names a port
@@ -397,6 +399,11 @@ pub enum Invalid {
         /// The addresses the cluster gives machines.
         addresses: String,
     },
+    /// A block of addresses given is not one.
+    NotABlock {
+        /// The block as given.
+        block: String,
+    },
     /// The address asked for a net is not one of its network's range.
     NotOfTheNetwork {
         /// The address given.
@@ -462,9 +469,7 @@ impl Invalid {
             }
             Self::NotSmaller { .. } => "a disk can be made larger, never smaller",
             Self::NotASignal { .. } => "this is not the name of a signal",
-            Self::OverLimit { .. } => {
-                "a name, a label or a tag is longer than it may be, or there are too many of something"
-            }
+            Self::OverLimit { sentence, .. } => sentence,
             Self::RuleNotRead { .. } => "a part of a rule cannot be read",
             Self::NotGiven { .. } => "the request leaves out a field",
             Self::NotAName { .. } => {
@@ -504,6 +509,7 @@ impl Invalid {
             Self::NotInAddresses { .. } => {
                 "the range is not within the addresses the cluster gives machines, or holds the gateway's address"
             }
+            Self::NotABlock { .. } => "this is not a block of addresses",
             Self::NotOfTheNetwork { .. } => "the address is not one of the network's range",
             Self::NoApi { .. } => "no API was given, and the variable that names it is not set",
             Self::NotReadable { .. } => "the variable does not hold what it stands for",
@@ -554,7 +560,7 @@ impl fmt::Display for Invalid {
             Self::NothingToRun { disk } => Said::new(self.reason()).field("disk", disk),
             Self::NotSmaller { size } => Said::new(self.reason()).field("size", size),
             Self::NotASignal { signal } => Said::new(self.reason()).field("signal", signal),
-            Self::OverLimit { what } => Said::new(self.reason()).field("what", what),
+            Self::OverLimit { what, .. } => Said::new(self.reason()).field("what", what),
             Self::RuleNotRead { rule, what } => Said::new(self.reason())
                 .field("rule", rule)
                 .field("what", what),
@@ -615,6 +621,7 @@ impl fmt::Display for Invalid {
             Self::NotInAddresses { range, addresses } => Said::new(self.reason())
                 .field("range", range)
                 .field("addresses", addresses),
+            Self::NotABlock { block } => Said::new(self.reason()).field("block", block),
             Self::NotOfTheNetwork { address, range } => Said::new(self.reason())
                 .field("address", address)
                 .field("range", range),
@@ -737,6 +744,11 @@ pub enum Missing {
     },
     /// Nothing listens there inside the machine.
     NothingListens,
+    /// No command of that name is kept in the machine.
+    NoSuchExec {
+        /// The name given.
+        exec: String,
+    },
     /// The machine has no such guest service.
     NoSuchService {
         /// The service named.
@@ -799,6 +811,7 @@ impl Missing {
             Self::NoSuchIssuer { .. } => "the configuration has no such issuer",
             Self::NoSuchCertificate { .. } => "no such certificate",
             Self::NothingListens => "nothing listens there inside the machine",
+            Self::NoSuchExec { .. } => "no command of that name is kept in the machine",
             Self::NoSuchService { .. } => "the machine has no such guest service",
             Self::NoSuchGuestService { .. } => "the configuration has no such guest service",
             Self::NoSuchHostService { .. } => "the configuration has no such host service",
@@ -843,6 +856,7 @@ impl fmt::Display for Missing {
                 Said::new(self.reason()).field("certificate", certificate)
             }
             Self::NothingListens => Said::new(self.reason()),
+            Self::NoSuchExec { exec } => Said::new(self.reason()).field("exec", exec),
             Self::NoSuchGuestService { service }
             | Self::NoSuchHostService { service }
             | Self::NoSuchService { service } => Said::new(self.reason()).field("service", service),
@@ -900,6 +914,12 @@ pub enum Conflict {
         disk: DiskId,
         /// The worker that still has it open.
         worker: NodeName,
+    },
+    /// What the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer
+    /// holds. It is not copied, and no machine is started from it. From rules 5.
+    DiskInDoubt {
+        /// The disk.
+        disk: DiskId,
     },
     /// The disk was let go by a move that did not finish, and its newest
     /// writes were never made whole in the pool: start its machine and stop it
@@ -1040,6 +1060,11 @@ pub enum Conflict {
         /// The key it has.
         key: SshKeyId,
     },
+    /// A command of that name runs in the machine already.
+    ExecNameTaken {
+        /// The name given.
+        exec: String,
+    },
     /// The machine is not moving.
     NotMoving {
         /// The machine.
@@ -1124,6 +1149,9 @@ impl Conflict {
             }
             Self::DiskHeld { .. } => "a point still has the disk",
             Self::DiskNotLetGo { .. } => "another worker has not let the disk go yet",
+            Self::DiskInDoubt { .. } => {
+                "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds"
+            }
             Self::DiskNotWhole { .. } => {
                 "the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool"
             }
@@ -1157,6 +1185,7 @@ impl Conflict {
                 "the range shares addresses with another network's range, or holds an address a net already has"
             }
             Self::KeyTwice { .. } => "the gateway has this key already",
+            Self::ExecNameTaken { .. } => "a command of that name runs in the machine already",
             Self::NotMoving { .. } => "the machine is not moving",
             Self::CannotFollow { .. } => {
                 "the node's build cannot apply the rules the cluster has agreed to"
@@ -1191,6 +1220,7 @@ impl fmt::Display for Conflict {
             Self::DiskNotLetGo { disk, worker } => Said::new(self.reason())
                 .field("disk", disk)
                 .field("worker", worker),
+            Self::DiskInDoubt { disk } => Said::new(self.reason()).field("disk", disk),
             Self::DiskNotWhole { disk, worker } => {
                 let said = Said::new(self.reason()).field("disk", disk);
                 match worker {
@@ -1246,6 +1276,7 @@ impl fmt::Display for Conflict {
                 .maybe("network", network.as_ref())
                 .maybe("address", address.as_ref()),
             Self::KeyTwice { key } => Said::new(self.reason()).field("key", key),
+            Self::ExecNameTaken { exec } => Said::new(self.reason()).field("exec", exec),
             Self::NotMoving { machine } => Said::new(self.reason()).field("machine", machine),
             Self::CannotFollow { applies, agreed } => Said::new(self.reason())
                 .field("applies", format!("{}-{}", applies.from, applies.to))
@@ -1286,8 +1317,11 @@ impl fmt::Display for Conflict {
 pub enum Exhausted {
     /// No worker has room for the machine: the machine's `waiting` says what every worker lacks.
     NoRoom,
-    /// Every address machines can be given is taken.
-    NoAddressFree,
+    /// No address of the machines' block is free.
+    NoAddressFree {
+        /// The block that is full: the network's range, or the range every net's address is picked from when the network has none.
+        block: String,
+    },
     /// The pool has no room left to hand out.
     PoolFull,
     /// No port is free.
@@ -1315,7 +1349,7 @@ impl Exhausted {
     pub fn reason(&self) -> &str {
         match self {
             Self::NoRoom { .. } => "no worker has room for the machine",
-            Self::NoAddressFree { .. } => "every address machines can be given is taken",
+            Self::NoAddressFree { .. } => "no address of the machines' block is free",
             Self::PoolFull { .. } => "the pool has no room left to hand out",
             Self::NoFreePort { .. } => "no port is free",
             Self::NoSpace { .. } => "the file system is full",
@@ -1328,7 +1362,7 @@ impl fmt::Display for Exhausted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoRoom => Said::new(self.reason()),
-            Self::NoAddressFree => Said::new(self.reason()),
+            Self::NoAddressFree { block } => Said::new(self.reason()).field("block", block),
             Self::PoolFull => Said::new(self.reason()),
             Self::NoFreePort { address } => {
                 Said::new(self.reason()).maybe("address", address.as_ref())
@@ -1622,7 +1656,7 @@ fn limited(value: i32) -> Option<Limited> {
     })
 }
 
-fn known(name: &str, bytes: &[u8]) -> Option<Error> {
+fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
     let failure = match name {
         "virtax.control.access.NotAdmitted" => {
             let it: api::access::NotAdmitted = decoded(bytes)?;
@@ -1743,6 +1777,7 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             let it: model::OverLimit = decoded(bytes)?;
             Error::Invalid(Invalid::OverLimit {
                 what: limited(it.what)?,
+                sentence: sentence.to_owned(),
             })
         }
         "virtax.machine.RuleNotRead" => {
@@ -1895,6 +1930,12 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
                 worker: it.worker.into(),
             })
         }
+        "virtax.cluster.DiskInDoubt" => {
+            let it: cluster::DiskInDoubt = decoded(bytes)?;
+            Error::Conflict(Conflict::DiskInDoubt {
+                disk: it.disk.into(),
+            })
+        }
         "virtax.machine.DiskNotWhole" => {
             let it: model::DiskNotWhole = decoded(bytes)?;
             Error::Conflict(Conflict::DiskNotWhole {
@@ -1963,7 +2004,10 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             })
         }
         "virtax.machine.NoRoom" => Error::Exhausted(Exhausted::NoRoom),
-        "virtax.cluster.NoAddressFree" => Error::Exhausted(Exhausted::NoAddressFree),
+        "virtax.cluster.NoAddressFree" => {
+            let it: cluster::NoAddressFree = decoded(bytes)?;
+            Error::Exhausted(Exhausted::NoAddressFree { block: it.block })
+        }
         "virtax.cluster.PoolFull" => Error::Exhausted(Exhausted::PoolFull),
         "virtax.control.access.Unproven" => Error::Forbidden(Forbidden::Unproven),
         "virtax.control.access.NeedsPerson" => Error::Forbidden(Forbidden::NeedsPerson),
@@ -2169,6 +2213,14 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
                 certificate: it.certificate.into(),
             })
         }
+        "virtax.init.NoSuchExec" => {
+            let it: api::inside::NoSuchExec = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchExec { exec: it.exec })
+        }
+        "virtax.init.ExecNameTaken" => {
+            let it: api::inside::ExecNameTaken = decoded(bytes)?;
+            Error::Conflict(Conflict::ExecNameTaken { exec: it.exec })
+        }
         "virtax.init.NothingListens" => {
             let _: api::inside::NothingListens = decoded(bytes)?;
             Error::Missing(Missing::NothingListens)
@@ -2260,6 +2312,10 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
                 addresses: it.addresses,
             })
         }
+        "virtax.cluster.NotABlock" => {
+            let it: cluster::NotABlock = decoded(bytes)?;
+            Error::Invalid(Invalid::NotABlock { block: it.block })
+        }
         "virtax.machine.NotOfTheNetwork" => {
             let it: model::NotOfTheNetwork = decoded(bytes)?;
             Error::Invalid(Invalid::NotOfTheNetwork {
@@ -2325,7 +2381,7 @@ impl From<tonic::Status> for Error {
             .next()
             .unwrap_or_default()
             .to_owned();
-        known(&name, &detail.value)
+        known(&name, &detail.value, status.message())
             .unwrap_or_else(|| other(class, name, status.message().to_owned()))
     }
 }

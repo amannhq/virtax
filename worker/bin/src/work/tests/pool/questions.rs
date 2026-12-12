@@ -34,6 +34,10 @@ async fn the_questions_a_wait_asks_are_answered_as_the_view_answers_them() {
         viewed(&writer).is_some()
     })
     .await;
+    assert!(
+        asked(&writer).is_some(),
+        "the cluster's stored layers hold the layer granted"
+    );
     assert_eq!(asked(&writer), viewed(&writer));
     let nothing = MemoryLayerName::from("mch_questions.none");
     assert_eq!(writer.memory_layer(&nothing), None);

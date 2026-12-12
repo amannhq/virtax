@@ -14,8 +14,8 @@ fn live() -> AnyLayer {
     AnyLayer::Disk(LayerName::from(LIVE))
 }
 
-fn held_for(agreed: &cluster::State, place: &(PoolVolumeName, u64)) -> bool {
-    agreed.segments.iter().any(|segment| {
+fn held_for(agreed: &virtax_cluster::state::State, place: &(PoolVolumeName, u64)) -> bool {
+    agreed.segments().iter().any(|segment| {
         segment.on == place.0.0
             && segment.at == place.1
             && matches!(&segment.r#use, Some(cluster::segment::Use::Held(held))
@@ -40,8 +40,14 @@ async fn up(place: u8) -> (Pool, Arc<crate::real::Real>) {
     .await;
     pool.until("the disk is made", |pool| {
         let agreed = pool.agreed();
-        !agreed.making.iter().any(|making| making.disk == "dsk-u")
-            && agreed.volumes.iter().any(|volume| volume.name == "dsk-u")
+        agreed
+            .table::<virtax_cluster::state::Makings>()
+            .get(&String::from("dsk-u"))
+            .is_none()
+            && agreed
+                .table::<virtax_cluster::state::Volumes>()
+                .get(&String::from("dsk-u"))
+                .is_some()
     })
     .await;
     pool.until(
@@ -170,7 +176,7 @@ async fn a_place_whose_grant_is_being_made_is_never_found() {
         tokio::spawn(async move { writer.grant(&live()).await })
     };
     pool.until("the grant is agreed", |pool| {
-        pool.agreed().segments.iter().any(|segment| {
+        pool.agreed().segments().iter().any(|segment| {
             matches!(&segment.r#use, Some(cluster::segment::Use::Held(held))
                 if held.by == "worker-1"
                     && matches!(held.layer.as_ref().and_then(|name| name.name.as_ref()),

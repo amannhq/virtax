@@ -4,9 +4,10 @@
 //! states are the same when their rests are and their tables hold the same
 //! rows in the same order; the indexes are never encoded nor compared.
 //!
-//! The pool's places (the state's segments) are read and written only
-//! through [`State::segments`] and the calls of `apply::pool`, so that what
-//! keeps them can change without the code that applies changes.
+//! The pool's places (the state's segments) are held as a list, each known
+//! by its position ([`places`]): read through [`State::segments`] and
+//! written only by the calls of `apply::pool`, each write through
+//! [`State::write`].
 //!
 //! The rest, the tables, what is derived from them and what the writes
 //! touched are private to the module that holds the state (`layer`), so a
@@ -46,7 +47,13 @@
 //!    `cluster/examples/order.rs`, and the parts listed in
 //!    `cluster/examples/same.rs` and `cluster/examples/raise_copy.rs`), and
 //!    the snapshot test in `cluster/tests/agreeing.rs` makes a row of the
-//!    kind (it fails until one is made);
+//!    kind (it fails until one is made). The state's own tests name every
+//!    field of the rest: the literal of
+//!    `bytes::with_every_field_filled_each_is_written_once_in_number_order`
+//!    leaves the field and its rows are given with the tables'; and the
+//!    order run's test (`cluster/examples/order.rs`) takes a seed and a
+//!    length that hold two rows of the kind, or says the kind was never
+//!    reordered;
 //! 2. declare it, in a module of the group's own (its rows, its [`Kind`]:
 //!    field, key, row, indexes, `keyed` when a row can lack its key,
 //!    `taken_in` when its rows are worked out from the list, and its
@@ -107,23 +114,89 @@
 //! `assert!(cost_of(|| list()).fits(20, 0))`, at most 20 rows and no
 //! walk of a whole kind.
 
+pub mod access;
 pub mod declare;
 pub mod derived;
+pub mod disks;
+pub mod hosts_secrets_regions;
+pub mod images;
+mod keeper;
+mod keys;
 pub mod kinds;
 mod layer;
+pub mod listed;
+pub mod machines;
+pub mod maps;
+pub mod members;
+pub mod networks;
+pub mod places;
+pub mod points;
+#[cfg(feature = "keeper-rig")]
+pub mod rig;
+pub mod runs;
+mod streamed;
 pub mod table;
+pub mod taken;
 pub mod touched;
+pub mod volumes;
 
-pub use derived::{Counted, Derived, LayerRef};
+pub(crate) use access::people_of_sessions;
+pub use access::{
+    AttemptByUntil, AttemptIndexes, Attempts, ChallengeByCertificate, ChallengeIndexes, Challenges,
+    OwnNameByCertificate, OwnNameIndexes, OwnNames, PairingByCode, PairingByUntil, PairingIndexes,
+    Pairings, People, SessionByPerson, SessionByUntil, SessionIndexes, Sessions, Until,
+};
+pub use derived::{Counted, Derived, LayerRef, PlaceTaken, Unpointed};
+pub use disks::{DiskByState, DiskSettling, DiskState, DiskWaiting, Disks};
+pub use hosts_secrets_regions::{
+    CertificateByAlone, CertificateBySecret, CertificateByState, CertificateIndexes,
+    CertificateIssuedByExpiry, Certificates, CredentialBySecret, CredentialIndexes, Credentials,
+    HostByCertificate, HostByHostname, HostByMachine, HostByZone, HostIndexes, Hosts, KeyByHash,
+    KeyByOf, KeyIndexes, Keys, Region, Regions, Stores, ZoneByDomain, ZoneIndexes, Zones,
+};
+pub use images::{
+    ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
+    UnmadeImage,
+};
+pub(crate) use keeper::{Keeper, KeptAt};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
-pub use layer::State;
+pub use layer::{PlaceWrite, Refused, State};
+pub use listed::{Beside, Listed, Listing};
+pub use machines::{
+    MachineAddress, MachineDisk, MachineEnvFrom, MachineFrom, MachineHibernatedToStop,
+    MachineIndexes, MachineMoving, MachineNetwork, MachineOn, MachineSecret, MachineStartingFrom,
+    MachineStranded, MachineUnsettled, Machines, waits_for_room,
+};
+pub use maps::{
+    AskOn, AskedOn, ByHidden, BySegment, CallOff, CallsOff, Carried, CarriedPoint, ControlApplied,
+    ControlApplies, ControlBuild, ControlBuilds, Entry, PointOn, PointsOn, Pool, PoolSize,
+    PoolSizes, Pools,
+};
+pub use members::{
+    MemberByMembership, MemberIndexes, MemberTakingMachines, Members, is_worker, member_name,
+    takes_machines,
+};
+pub use networks::{
+    GatewayByAddress, GatewayByKey, GatewayByMachine, GatewayByRange, GatewayIndexes, Gateways,
+    ListenerByAddress, ListenerByName, ListenerIndexes, Listeners, Networks, PortByAddress,
+    PortByMachine, PortByRange, PortIndexes, Ports, RangeByAddress, RangeByHolder, RangeByUse,
+    RangeIndexes, Ranges,
+};
+pub use places::{Places, PoolPlaces, first_places_missed};
+pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
+pub(crate) use streamed::{PIECE_BYTES, Summed, each_row};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
     Changed, Clash, ClashOf, Cost, Cursor, Entries, Field, Has, Index, Indexes, Kind, NoIndexes,
-    Paged, Pairs, Table, Untaken, Values,
+    Order, Paged, Pairs, Table, Untaken, Values,
 };
-pub use touched::{Placed, Rows, Touched, Written, Wrote};
+pub use taken::{
+    Beside as KeptBeside, Counters, KEPT_BESIDE, ORDERED, Ordered, Taken as TakenOf, TakenIndexes,
+    TakenThing, Taking,
+};
+pub use touched::{Placed, Rows, Since, Touched, TouchedKeys, Written, Wrote};
+pub use volumes::{LayerKey, Layers, VolumeByHolder, VolumeByLayer, Volumes};
 
 #[cfg(test)]
 pub(crate) mod tests;

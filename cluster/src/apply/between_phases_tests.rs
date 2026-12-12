@@ -144,6 +144,7 @@ fn moved() -> Change {
         machine: String::from("m1"),
         to: String::new(),
         held_still_at_most: None,
+        draining: String::new(),
     })
 }
 
@@ -158,7 +159,7 @@ fn made() -> State {
 fn the_cli_run_create_hibernate_wake_move_is_refused_while_the_machine_is_between_phases() {
     let mut state = made();
     assert_eq!(
-        state.machines[0].phase(),
+        held::machine(&state, 0).phase(),
         Phase::Stopped,
         "on its way to running"
     );
@@ -178,7 +179,7 @@ fn the_cli_run_create_hibernate_wake_move_is_refused_while_the_machine_is_betwee
     }
     wrong_phase(ask(&mut state, wake()));
     wrong_phase(ask(&mut state, moved()));
-    assert_eq!(state.machines[0].moving, None);
+    assert_eq!(held::machine(&state, 0).moving, None);
     transition(&mut state, "m1", Phase::Running);
     done::<proto::Wanted>(ask(&mut state, hibernate()));
     wrong_phase(ask(&mut state, wake()));
@@ -187,7 +188,8 @@ fn the_cli_run_create_hibernate_wake_move_is_refused_while_the_machine_is_betwee
     done::<proto::Wanted>(ask(&mut state, wake()));
     wrong_phase(ask(&mut state, moved()));
     assert_eq!(
-        state.machines[0].moving, None,
+        held::machine(&state, 0).moving,
+        None,
         "moving is never set for a machine that is not running"
     );
 }
@@ -196,12 +198,12 @@ fn the_cli_run_create_hibernate_wake_move_is_refused_while_the_machine_is_betwee
 fn a_late_report_of_a_hibernation_leaves_the_machine_on_its_worker_for_what_is_wanted_now() {
     let mut state = made();
     assert_eq!(
-        state.machines[0].phase(),
+        held::machine(&state, 0).phase(),
         Phase::Stopped,
         "on its way to running, as in the cli run"
     );
     transition(&mut state, "m1", Phase::Hibernated);
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(
         (machine.phase(), machine.wanted()),
         (Phase::Hibernated, Phase::Running)
@@ -216,16 +218,17 @@ fn a_late_report_of_a_hibernation_leaves_the_machine_on_its_worker_for_what_is_w
 #[test]
 fn a_machine_left_wanted_running_on_no_worker_and_moving_is_placed_and_no_longer_moves() {
     let mut state = made();
-    let machine = &mut state.machines[0];
-    machine.set_phase(Phase::Hibernated);
-    machine.set_wanted(Phase::Running);
-    machine.on = None;
-    machine.moving = Some(String::from("w1"));
+    held::change(&mut state, 0, |machine| {
+        machine.set_phase(Phase::Hibernated);
+        machine.set_wanted(Phase::Running);
+        machine.on = None;
+        machine.moving = Some(String::from("w1"));
+    });
     done::<proto::Noted>(apply(
         &mut state,
         change(Change::LeaderElected(Default::default())),
     ));
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(machine.moving, None);
     assert_eq!(
         machine.on.as_deref(),
@@ -248,7 +251,7 @@ fn a_machine_wanted_stopped_that_ends_up_hibernated_on_no_worker_is_stopped() {
         }),
     ));
     transition(&mut state, "m1", Phase::Hibernated);
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(
         (machine.phase(), machine.wanted(), machine.on.as_deref()),
         (Phase::Stopped, Phase::Stopped, None)
@@ -333,7 +336,7 @@ fn a_paused_machine_that_is_moved_arrives_paused_and_is_at_rest_where_it_landed(
             from: String::from("m1.move.1"),
         }),
     ));
-    assert_eq!(state.machines[0].from.as_deref(), Some("m1.move.1"));
+    assert_eq!(held::machine(&state, 0).from.as_deref(), Some("m1.move.1"));
     done::<proto::Placed>(report(
         &mut state,
         Reported::Transition(proto::Transition {
@@ -342,7 +345,7 @@ fn a_paused_machine_that_is_moved_arrives_paused_and_is_at_rest_where_it_landed(
             on: String::from("w2"),
         }),
     ));
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(
         (
             machine.phase(),
@@ -357,7 +360,7 @@ fn a_paused_machine_that_is_moved_arrives_paused_and_is_at_rest_where_it_landed(
     done::<proto::Wanted>(ask(&mut state, hibernate()));
     taken(&mut state, "m1.hibernate.1", "m1.b");
     assert_eq!(
-        state.machines[0].from.as_deref(),
+        held::machine(&state, 0).from.as_deref(),
         Some("m1.hibernate.1"),
         "its next hibernation gets its point"
     );
@@ -369,7 +372,7 @@ fn a_paused_machine_that_is_moved_arrives_paused_and_is_at_rest_where_it_landed(
             on: String::from("w2"),
         }),
     ));
-    assert_eq!(state.machines[0].phase(), Phase::Hibernated);
+    assert_eq!(held::machine(&state, 0).phase(), Phase::Hibernated);
     done::<proto::Wanted>(ask(
         &mut state,
         Change::WakeMachine(proto::WakeMachine {
@@ -377,5 +380,5 @@ fn a_paused_machine_that_is_moved_arrives_paused_and_is_at_rest_where_it_landed(
             on: String::new(),
         }),
     ));
-    assert_eq!(state.machines[0].wanted(), Phase::Running);
+    assert_eq!(held::machine(&state, 0).wanted(), Phase::Running);
 }

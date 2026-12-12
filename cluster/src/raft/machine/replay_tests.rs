@@ -60,12 +60,13 @@ fn uncrashed(through: u64) -> (State, StoredMembershipOf<Types>, Option<LogIdOf<
     let mut kept = Kept {
         applied: None,
         membership: StoredMembershipOf::<Types>::default(),
-        state: State::default(),
+        state: Box::default(),
+        touched: Default::default(),
     };
     for index in 1..=through {
         applied_one(&mut kept, &crate::told::Told::default(), entry(index)).expect("applied");
     }
-    (kept.state, kept.membership, kept.applied)
+    (*kept.state, kept.membership, kept.applied)
 }
 
 struct Dice(u64);
@@ -132,7 +133,7 @@ impl Node {
         let (at, kept_membership) = self.machine.applied_state().await.expect("read");
         assert_eq!(at, applied, "{case}: the position");
         assert_eq!(kept_membership, membership, "{case}: the membership");
-        assert!(self.machine.kept.state == state, "{case}: the state");
+        assert!(*self.machine.kept.state == state, "{case}: the state");
         assert!(
             *self.machine.shared.current().state == state,
             "{case}: the state the node starts with is what it had applied"

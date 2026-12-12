@@ -118,6 +118,7 @@ fn grant(state: &mut State, at: u64, layer: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(proto::Segment {
                 on: String::from("pool-a"),
                 at,
@@ -144,13 +145,14 @@ fn regions(state: &mut State, machine: &str, layers: &[&str]) {
                 size: 1 << 30,
                 layers: layers.iter().map(|layer| String::from(*layer)).collect(),
             }],
+            ..Default::default()
         }),
     ));
 }
 
 fn use_at(state: &State, at: u64) -> &'static str {
     match state
-        .segments
+        .segments()
         .iter()
         .find(|segment| segment.at == at)
         .and_then(|segment| segment.r#use.as_ref())
@@ -214,9 +216,8 @@ fn the_layers_a_merge_replaces_are_given_back_once_nothing_has_them() {
         "the merged layer is kept"
     );
     assert!(
-        state
-            .layers
-            .iter()
+        crate::apply::listed_layers(&state)
+            .into_iter()
             .all(|known| known.layer != Some(memory_layer("m1.a"))),
         "the cluster forgets a layer it gave back"
     );
@@ -232,7 +233,7 @@ fn a_replaced_layer_a_point_or_another_machine_has_under_it_stays() {
         "10.1.0.2",
         &[("m1.a", 0), ("m1.b", SEGMENT)],
     );
-    let captured: Vec<proto::CapturedDisk> = blocks(state.machines[0].shape.as_ref())
+    let captured: Vec<proto::CapturedDisk> = blocks(held::machine(&state, 0).shape.as_ref())
         .map(|block| proto::CapturedDisk {
             name: block.name.clone(),
             disk: String::from("p1-disk"),
@@ -249,7 +250,10 @@ fn a_replaced_layer_a_point_or_another_machine_has_under_it_stays() {
         })),
     );
     assert!(
-        state.points.iter().any(|point| point.id == "p1"),
+        state
+            .table::<Points>()
+            .in_order()
+            .any(|point| point.id == "p1"),
         "the point is captured"
     );
     done::<proto::Noted>(report(
@@ -308,6 +312,7 @@ fn a_replaced_layer_still_being_written_stays_with_its_worker_until_it_gives_it_
     done::<proto::Noted>(report(
         &mut state,
         Reported::GivenBack(proto::reported::GivenBack {
+            runs: Vec::new(),
             layer: Some(memory_layer("m1.top")),
             segments: vec![proto::SegmentAt {
                 on: String::from("pool-a"),

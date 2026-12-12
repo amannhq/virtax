@@ -72,9 +72,9 @@ fn name(text: &str) -> Option<LowerName> {
 }
 
 impl Directory {
-    pub fn new(state: &cluster::State) -> Self {
+    pub fn new(state: &virtax_cluster::state::State) -> Self {
         let mut directory = Self::default();
-        for machine in &state.machines {
+        for machine in state.taken_order::<virtax_cluster::state::Machines>() {
             let answering = answers(machine);
             for net in nets(machine) {
                 let Some(address) = net
@@ -98,6 +98,14 @@ impl Directory {
             }
         }
         directory
+    }
+
+    /// The addresses `asked` has on the network of `from`, for the tests
+    /// that read a worker's directory whole.
+    #[cfg(test)]
+    pub(crate) fn addresses_of(&self, from: Ipv4Addr, asked: &str) -> Option<Vec<Ipv4Addr>> {
+        let network = self.network(from)?;
+        self.named(network, &name(asked)?).map(<[Ipv4Addr]>::to_vec)
     }
 
     fn network(&self, from: Ipv4Addr) -> Option<&str> {
@@ -503,8 +511,11 @@ mod tests {
 
     fn directory() -> Directory {
         use model::Phase::{Paused, Running, Stopped};
-        Directory::new(&cluster::State {
-            machines: vec![
+        Directory::new(&crate::machines_held::with(
+            cluster::State {
+                ..Default::default()
+            },
+            vec![
                 machine(
                     "mch_a",
                     Running,
@@ -517,8 +528,7 @@ mod tests {
                 machine("mch_d", Running, "net_b", "10.64.0.5", &["db", "only.b."]),
                 machine("mch_e", Running, "net_a", "10.64.0.6", &[]),
             ],
-            ..Default::default()
-        })
+        ))
     }
 
     fn looked_up(from: Ipv4Addr, asked: &str) -> Option<Vec<Ipv4Addr>> {
@@ -560,6 +570,26 @@ mod tests {
         assert_eq!(looked_up(ASKER, "only.b"), None);
         assert_eq!(looked_up(a(5), "api.internal"), None);
         assert_eq!(looked_up(Ipv4Addr::new(10, 64, 0, 99), "db"), None);
+    }
+
+    #[test]
+    fn a_name_held_by_several_answers_their_addresses_in_the_order_the_machines_were_made() {
+        use model::Phase::Running;
+        let directory = Directory::new(&crate::machines_held::with(
+            cluster::State::default(),
+            vec![
+                machine("mch_z", Running, "net_a", "10.64.0.9", &["web"]),
+                machine("mch_a", Running, "net_a", "10.64.0.5", &["web"]),
+            ],
+        ));
+        let network = directory
+            .network(Ipv4Addr::new(10, 64, 0, 9))
+            .expect("the asker's network");
+        assert_eq!(
+            directory.named(network, &name("web").expect("a name")),
+            Some(&[Ipv4Addr::new(10, 64, 0, 9), Ipv4Addr::new(10, 64, 0, 5)][..]),
+            "made first first, not by id nor by address"
+        );
     }
 
     #[test]
@@ -679,11 +709,13 @@ mod tests {
                     &["many"],
                 )
             })
-            .collect();
-        let directory = Directory::new(&cluster::State {
+            .collect::<Vec<_>>();
+        let directory = Directory::new(&crate::machines_held::with(
+            cluster::State {
+                ..Default::default()
+            },
             machines,
-            ..Default::default()
-        });
+        ));
         let asker = Ipv4Addr::new(10, 64, 1, 2);
         let cut = answered(respond(
             &directory,
@@ -793,8 +825,11 @@ mod tests {
     #[tokio::test]
     async fn a_machine_asking_over_udp_hears_our_names_and_the_world_s() {
         let (upstream, serving) = fake_upstream().await;
-        let directory = Directory::new(&cluster::State {
-            machines: vec![
+        let directory = Directory::new(&crate::machines_held::with(
+            cluster::State {
+                ..Default::default()
+            },
+            vec![
                 machine(
                     "mch_a",
                     model::Phase::Running,
@@ -804,8 +839,7 @@ mod tests {
                 ),
                 machine("mch_e", model::Phase::Running, "net_a", "127.0.0.1", &[]),
             ],
-            ..Default::default()
-        });
+        ));
         let (_keep, current) = watch::channel(Arc::new(directory));
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let at = socket.local_addr().unwrap();

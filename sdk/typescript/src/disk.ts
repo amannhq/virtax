@@ -19,6 +19,8 @@ export interface Disk extends Described {
   readonly own?: Bytes;
   /** Why a disk that is not ready yet is waiting, in plain words, while it waits. */
   readonly waiting?: string;
+  /** Why what the disk holds cannot be vouched for: a layer it shares was told whole naming a place in the pool that another layer holds. Such a disk is not copied and no machine is started from it (`disk-in-doubt`). */
+  readonly doubtful?: string;
 }
 
 export interface Disks {

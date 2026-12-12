@@ -4,7 +4,7 @@ use super::{
     Answer, Applied, Is, Phase, Refusal, blocks, disk_layer, given, machine_at, proto,
     settle_drains, worker_at,
 };
-use crate::state::State;
+use crate::state::{State, Volumes};
 
 fn refused(machine: &str, why: &str) -> Refusal {
     proto::NotSwitched {
@@ -24,8 +24,7 @@ fn held_by<'a>(
 
 /// Whether the state is as the switch expects it; why not, when it is not.
 fn expected(state: &State, switch: &proto::Switch) -> Result<(), &'static str> {
-    let machine =
-        &state.machines[machine_at(state, &switch.machine).map_err(|_| "no such machine")?];
+    let machine = machine_at(state, &switch.machine).map_err(|_| "no such machine")?;
     if machine.on.as_deref() != Some(switch.from.as_str()) {
         return Err("the machine is not on the worker it leaves");
     }
@@ -36,15 +35,13 @@ fn expected(state: &State, switch: &proto::Switch) -> Result<(), &'static str> {
         return Err("the machine neither runs nor is paused");
     }
     let to = worker_at(state, &switch.to).map_err(|_| "the worker it moves to is not a member")?;
-    if !super::place::takes_machines(&state.members[to]) {
+    if !super::place::takes_machines(to) {
         return Err("the worker it moves to takes no machines");
     }
     let told = (switch.incarnation, switch.sequence);
     let applied = state
-        .reported
-        .iter()
-        .find(|known| known.node == switch.from)
-        .map(|known| (known.incarnation, known.sequence));
+        .table::<crate::state::ReportedUpTo>()
+        .told(&switch.from);
     if told != (0, 0) && applied.is_none_or(|applied| applied < told) {
         return Err("a report the worker made before the switch is not applied yet");
     }
@@ -66,11 +63,8 @@ fn expected(state: &State, switch: &proto::Switch) -> Result<(), &'static str> {
         return Err("the switch does not name each of the machine's volumes once");
     }
     for told in &switch.volumes {
-        let volume = state
-            .volumes
-            .iter()
-            .find(|volume| volume.name == told.volume)
-            .ok_or("a volume of the machine is not known")?;
+        let volume =
+            super::volume(state, &told.volume).ok_or("a volume of the machine is not known")?;
         if volume.open.as_deref() != Some(switch.from.as_str()) {
             return Err("a volume of the machine is not open on the worker it leaves");
         }
@@ -108,25 +102,21 @@ pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
     given(&switch.to, "the worker the machine moves to")?;
     machine_at(state, &switch.machine)?;
     expected(state, &switch).map_err(|why| refused(&switch.machine, why))?;
-    let at = machine_at(state, &switch.machine)?;
     let second = crate::rules::second(state);
-    let machine = &mut state.machines[at];
-    machine.on = Some(switch.to.clone());
-    machine.moving = None;
-    if second {
-        machine.arriving = Some(proto::Arriving {
-            from: switch.from.clone(),
-        });
-    }
-    machine.called_off = None;
-    let carried = machine.from.take();
-    let answer = Answer::of(&*machine);
+    let (carried, answer) = super::change_machine(state, &switch.machine, |machine| {
+        machine.on = Some(switch.to.clone());
+        machine.moving = None;
+        if second {
+            machine.arriving = Some(proto::Arriving {
+                from: switch.from.clone(),
+            });
+        }
+        machine.called_off = None;
+        let carried = machine.from.take();
+        (carried, Answer::of(&*machine))
+    })?;
     for told in &switch.volumes {
-        if let Some(volume) = state
-            .volumes
-            .iter_mut()
-            .find(|volume| volume.name == told.volume)
-        {
+        state.update::<Volumes, _>(&String::from(&told.volume), |volume| {
             volume.open = Some(switch.to.clone());
             volume.held = Some(switch.to.clone());
             volume.left = Some(proto::LiveLeft {
@@ -134,19 +124,15 @@ pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
                 end: told.end,
                 sequence: told.sequence,
             });
-        }
+        });
         let layer = disk_layer(&told.live);
         state.hand_over(&switch.from, &switch.to, &HashSet::from([layer]));
     }
-    state.called_off.remove(&switch.machine);
+    state.delete::<crate::state::CallsOff>(&switch.machine);
     if let Some(point) = carried {
-        state
-            .taken
-            .retain(|known| known.point != point || known.machine != switch.machine);
+        super::drop_taken_tied(state, &point, &switch.machine);
     }
-    state
-        .regions
-        .retain(|region| region.machine != switch.machine);
+    super::forget_regions(state, &switch.machine);
     settle_drains(state);
     Ok(answer)
 }

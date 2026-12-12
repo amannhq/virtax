@@ -145,6 +145,31 @@ impl Reach for Fake {
         else {
             return Err(Status::invalid_argument("no start"));
         };
+        if start.method == "/virtax.init.Init/Join" {
+            let Some(call_request::Request::Chunk(first)) =
+                said.message().await?.and_then(|next| next.request)
+            else {
+                return Err(Status::invalid_argument("no join"));
+            };
+            let asked = init::JoinRequest::decode(first.bytes.as_slice())
+                .expect("the control node sends a join request");
+            if asked.exec == "gone" {
+                return Err(detailed(
+                    Code::NotFound,
+                    "no command of that name is kept in the machine",
+                    "virtax.init.NoSuchExec",
+                    &init::NoSuchExec { exec: asked.exec },
+                ));
+            }
+            let joined = init::Written {
+                written: Some(init::written::Written::Output(
+                    format!("joined {}", asked.exec).into_bytes(),
+                )),
+            };
+            return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(Chunk {
+                bytes: joined.encode_to_vec(),
+            })]))));
+        }
         if start.method == "/virtax.init.Init/Exec" {
             let Some(call_request::Request::Chunk(first)) =
                 said.message().await?.and_then(|next| next.request)
@@ -483,6 +508,51 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
                 "as and keep reach init as given, and taken comes back"
             );
         }
+        let join = |exec: &str| inside::JoinRequest {
+            request: Some(inside::join_request::Request::Start(inside::JoinStart {
+                machine: placed.id.clone(),
+                exec: exec.to_owned(),
+            })),
+        };
+        let joined: Vec<inside::Written> = inside
+            .join(tokio_stream::iter([join("shell")]))
+            .await
+            .unwrap()
+            .into_inner()
+            .map(|written| written.expect("init's answer comes back"))
+            .collect()
+            .await;
+        assert_eq!(
+            joined,
+            [inside::Written {
+                written: Some(inside::written::Written::Output(b"joined shell".to_vec())),
+            }],
+            "a join reaches init's join with the command's name"
+        );
+        let gone = match inside.join(tokio_stream::iter([join("gone")])).await {
+            Err(refused) => refused,
+            Ok(answers) => refused(answers.into_inner()).await,
+        };
+        assert_eq!(
+            virtax_program::failure_detail::<inside::NoSuchExec>(&gone, "virtax.init.NoSuchExec"),
+            Some(inside::NoSuchExec {
+                exec: "gone".to_owned()
+            }),
+            "init's NoSuchExec passes under its own name"
+        );
+        let answers = inside
+            .join(tokio_stream::iter([inside::JoinRequest {
+                request: Some(inside::join_request::Request::Start(inside::JoinStart {
+                    machine: placed.id.clone(),
+                    exec: String::new(),
+                })),
+            }]))
+            .await;
+        let left_out = match answers {
+            Err(refused) => refused,
+            Ok(answers) => refused(answers.into_inner()).await,
+        };
+        not_given("start.exec", left_out);
         let answers = inside
             .tunnel(tokio_stream::iter([
                 inside::TunnelRequest {

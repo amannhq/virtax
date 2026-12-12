@@ -98,7 +98,7 @@ function devicesWithin(devices: readonly W[] | undefined, at: (index: number) =>
 /** What control's apply refuses of a name, labels and tags, in its order: the name, how many labels, a key, a value, how many tags, a tag. */
 function limited(described: W | null | undefined): void {
   if (!described) return;
-  const over = (what: string) => new Failed("invalid", "a name, a label or a tag is longer than it may be, or there are too many of something", { what }, "virtax.machine.OverLimit");
+  const over = overLimit;
   const long = (text: string, most: number) => [...text].length > most;
   if (typeof described["name"] === "string" && long(described["name"], limits.name)) throw over("WHAT_NAME");
   const labels: Record<string, string> | undefined = described["labels"]?.["labels"];
@@ -114,37 +114,95 @@ function limited(described: W | null | undefined): void {
   }
 }
 
-function pem(bytes: Uint8Array): { label: string; der: Buffer } | undefined {
+function pems(bytes: Uint8Array): { label: string; der: Buffer }[] | undefined {
   const lines = new TextDecoder().decode(bytes).split(/\r?\n/);
-  const begin = lines.findIndex((line) => line.startsWith("-----BEGIN "));
-  if (begin < 0) return undefined;
-  const end = lines.findIndex((line, at) => at > begin && line.startsWith("-----END "));
-  if (end < 0) return undefined;
-  const body = lines.slice(begin + 1, end).join("").trim();
-  if (body.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(body)) return undefined;
-  return { label: lines[begin]!.slice("-----BEGIN ".length).replace(/-+$/, ""), der: Buffer.from(body, "base64") };
+  const found: { label: string; der: Buffer }[] = [];
+  for (let at = 0; at < lines.length; at += 1) {
+    if (!lines[at]!.startsWith("-----BEGIN ")) continue;
+    const label = lines[at]!.slice("-----BEGIN ".length).replace(/-+\s*$/, "");
+    const end = lines.findIndex((line, after) => after > at && line.startsWith(`-----END ${label}-----`));
+    if (end < 0) return undefined;
+    const body = lines.slice(at + 1, end).join("").trim();
+    if (body.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(body)) return undefined;
+    found.push({ label, der: Buffer.from(body, "base64") });
+    at = end;
+  }
+  return found;
 }
 
-/** A private key as the ingress loads it (rustls on ring): RSA of 2048 to 8192 bits, ECDSA on P-256 or P-384, or Ed25519. */
+type Tlv = { tag: number; body: number; end: number };
+
+function tlv(der: Buffer, at: number): Tlv | undefined {
+  if (at + 2 > der.length) return undefined;
+  let length = der[at + 1]!;
+  let body = at + 2;
+  if (length & 0x80) {
+    const count = length & 0x7f;
+    if (count < 1 || count > 4 || body + count > der.length) return undefined;
+    length = 0;
+    for (let byte = 0; byte < count; byte += 1) length = length * 256 + der[body + byte]!;
+    body += count;
+  }
+  return body + length > der.length ? undefined : { tag: der[at]!, body, end: body + length };
+}
+
+function inside(der: Buffer, of: Tlv): Tlv[] {
+  const parts: Tlv[] = [];
+  for (let at = of.body; at < of.end; ) {
+    const part = tlv(der, at);
+    if (part === undefined) return [];
+    parts.push(part);
+    at = part.end;
+  }
+  return parts;
+}
+
+/** An EC private key (SEC1) that names its curve, when it says one, and holds its public key. */
+function ecHeld(der: Buffer, of: Tlv | undefined): boolean {
+  if (of?.tag !== 0x30) return false;
+  const parts = inside(der, of);
+  const curve = parts.find((part) => part.tag === 0xa0);
+  if (curve !== undefined && inside(der, curve)[0]?.tag !== 0x06) return false;
+  return parts.some((part) => part.tag === 0xa1);
+}
+
+/** Whether an EC key names its curve and holds its public key, in PKCS#8 or SEC1. */
+function ecNamedAndHeld(der: Buffer, pkcs8: boolean): boolean {
+  if (!pkcs8) return ecHeld(der, tlv(der, 0));
+  const top = tlv(der, 0);
+  if (top?.tag !== 0x30) return false;
+  const [, algorithm, key] = inside(der, top);
+  if (algorithm?.tag !== 0x30 || key?.tag !== 0x04) return false;
+  if (inside(der, algorithm)[1]?.tag !== 0x06) return false;
+  return ecHeld(der, tlv(der, key.body));
+}
+
+const keyTypes: Record<string, "pkcs8" | "pkcs1" | "sec1"> = { "PRIVATE KEY": "pkcs8", "RSA PRIVATE KEY": "pkcs1", "EC PRIVATE KEY": "sec1" };
+
+/** The key of a given pair, as the spec's "a certificate made elsewhere is taken only as every ingress node can serve it" (ingress/certificates.ts) says: the first key block, of a kind it names. */
 function servedKey(key: Uint8Array): KeyObject | undefined {
+  const block = pems(key)?.find((one) => keyTypes[one.label] !== undefined);
+  if (block === undefined) return undefined;
+  const type = keyTypes[block.label]!;
   let loaded: KeyObject;
   try {
-    loaded = createPrivateKey({ key: Buffer.from(key), format: "pem" });
+    loaded = createPrivateKey({ key: block.der, format: "der", type });
   } catch {
     return undefined;
   }
   const details = loaded.asymmetricKeyDetails ?? {};
   const served =
-    (loaded.asymmetricKeyType === "rsa" && (details.modulusLength ?? 0) >= 2048 && (details.modulusLength ?? 0) <= 8192) ||
-    (loaded.asymmetricKeyType === "ec" && ["prime256v1", "secp384r1"].includes(details.namedCurve ?? "")) ||
-    loaded.asymmetricKeyType === "ed25519";
+    (loaded.asymmetricKeyType === "rsa" && type !== "sec1" && (details.modulusLength ?? 0) >= 2048 && (details.modulusLength ?? 0) <= 4096) ||
+    (loaded.asymmetricKeyType === "ec" && type !== "pkcs1" && ["prime256v1", "secp384r1"].includes(details.namedCurve ?? "") && ecNamedAndHeld(block.der, type === "pkcs8")) ||
+    (loaded.asymmetricKeyType === "ed25519" && type === "pkcs8");
   return served ? loaded : undefined;
 }
 
+/** A given pair as the spec says the ingress serves it: the certificate is the first block labelled CERTIFICATE, any other block passed over; its key is the certificate's own. */
 function readCertificate(certificate: Uint8Array, key: Uint8Array): { hostnames: string[]; expires: number } | undefined {
   const own = servedKey(key);
   if (own === undefined) return undefined;
-  const der = pem(certificate)?.der;
+  const der = pems(certificate)?.find((one) => one.label === "CERTIFICATE")?.der;
   if (der === undefined) return undefined;
   let parsed: X509Certificate;
   try {
@@ -254,6 +312,7 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Host.Point": ["host", "to.machine", "to.port"],
   "Port.Allocate": ["range", "address", "port.port_or_range", "port.port", "port.ports.from", "port.ports.to", "to.machine", "to.net", "to.port"],
   "Port.Point": ["port", "to.machine", "to.net", "to.port"],
+  "Machine.Names": ["machine", "net", "names[]"],
   "Gateway.Create": ["range", "address", "port.port_or_range", "port.port", "port.ports.from", "port.ports.to", "to", "keys[].key", "keys[].users[]"],
   "Gateway.List": ["range", "machine"],
   "Gateway.Authorize": ["gateway", "key", "users[]"],
@@ -314,8 +373,11 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Secret.UpdateStore": ["store"],
   "Secret.RemoveStore": ["store"],
   "Secret.List": ["store"],
+  "Access.Finish": ["attempt", "answer"],
+  "Access.Pairing": ["code"],
   "Access.Approve": ["code"],
   "Access.Paired": ["pairing"],
+  "Access.GetKey": ["key"],
   "Access.UpdateKey": ["key"],
   "Access.RevokeKey": ["key"],
   "Cluster.Drain": ["node"],
@@ -442,6 +504,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     zones: new Map<string, W>(),
     certificates: new Map<string, W>(),
     keys: new Map<string, W>(),
+    attempts: new Set<string>(),
     credentials: new Map<string, W>(),
     files: new Map<string, Map<string, W>>(),
     events: [] as W[],
@@ -482,11 +545,15 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
 
   const get = (kind: string, map: Map<string, W>, id: string): W => {
     const found = map.get(id);
-    if (!found) throw missing(kind, id);
+    if (!found) throw kind === "port" ? missing(kind, id, "no such public port") : missing(kind, id);
     return found;
   };
 
   const machine = (id: string) => get("machine", state.machines, id);
+  const inDoubt = (disks: string[]) => {
+    const doubted = disks.find((id) => state.disks.get(id)?.["doubtful"]);
+    if (doubted !== undefined) throw new Failed("conflict", "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds", { disk: doubted }, "virtax.cluster.DiskInDoubt");
+  };
   const disk = (id: string) => get("disk", state.disks, id);
 
   const pointSettles = 20;
@@ -581,6 +648,17 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     }
   };
 
+  const givenAddressesFit = (devices: W[]) => {
+    for (const device of devices) {
+      const given: string | undefined = device?.["net"]?.["address"];
+      if (!given) continue;
+      const range: string = state.networks.get(device["net"]["network"])?.["range"] ?? ADDRESSES;
+      const [first, last] = block(range);
+      const at = isIP(given) === 4 ? given.split(".").reduce((all, part) => all * 256 + Number(part), 0) : -1;
+      if (at < first + 2 || at >= last) throw new Failed("invalid", "the address is not one of the network's range", { address: given, range }, "virtax.machine.NotOfTheNetwork");
+    }
+  };
+
   const setPhase = (m: W, phase: string) => {
     if (m["phase"] !== phase) happen({ machine_phase: { machine: m["id"], from: m["phase"], to: phase } });
     m["phase"] = phase;
@@ -659,7 +737,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   };
   const blocksOf = (request: W): string[] => {
     const blocks: string[] = request["from"]?.["blocks"] ?? [];
-    if (!blocks.every(aBlock)) throw new Failed("invalid", "the change does not carry what applying it needs", { what: "address blocks such as 203.0.113.0/28" }, "virtax.cluster.Malformed");
+    const wrong = blocks.find((block) => !aBlock(block));
+    if (wrong !== undefined) throw new Failed("invalid", "this is not a block of addresses", { block: wrong }, "virtax.cluster.NotABlock");
     return blocks;
   };
   const notAKey = () => new Failed("invalid", "this is not a public key in OpenSSH's form", {}, "virtax.cluster.NotAKey");
@@ -766,6 +845,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       }
     });
   };
+
+  /** Commands kept under a name, by machine and name, as init keeps them: the call that has each now, and how to run it again for a caller that joins. */
+  const kept = new Map<string, { call: any; command: string[]; terminal: boolean }>();
 
   const bytesOf = (said: string | Uint8Array) => (typeof said === "string" ? encoder.encode(said) : said);
 
@@ -953,6 +1035,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       if (never !== undefined) throw new Failed("conflict", "the disk could not be made, and never becomes ready", { disk: request["disk"], why: never });
       if (disk(request["disk"])["ready"] === false) throw new Failed("conflict", "it is still being made", { disk: request["disk"] });
       const source = disk(request["disk"]);
+      inDoubt([source["id"]]);
       return newDisk(request, { size: source["size"], says: source["says"], ...inherit(request, source) });
     },
     "Disk.Grow": ({ request }) => {
@@ -981,8 +1064,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Machine.Create": ({ request }) => {
+      if (!request["start"]?.["from"]) throw new Failed("invalid", "the request leaves out start", { field: "start" }, "virtax.NotGiven");
       devicesWithin(request["devices"], (index) => `devices[${index}]`);
       limited(request["described"]);
+      givenAddressesFit(request["devices"] ?? []);
       const start: W = request["start"];
       const m: W = {
         id: newId("mch"),
@@ -1066,6 +1151,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Machine.Start": ({ request }) => {
       const m = machine(request["machine"]);
+      inDoubt((m["shape"]["devices"] as W[]).filter((device) => device["block"]).map((device) => device["block"]["disk"]));
       running(m, "PHASE_STOPPED");
       return setPhase(m, "PHASE_RUNNING");
     },
@@ -1119,6 +1205,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Machine.Plug": ({ request }) => {
       devicesWithin([request["device"]], () => "device");
+      givenAddressesFit([request["device"]]);
       const m = machine(request["machine"]);
       plugDevice(m, request["device"]);
       return m;
@@ -1284,8 +1371,44 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
             return reject(error);
           }
           const exec: W = request["start"]["exec"];
+          const named = exec["keep"] && exec["as"] ? `${request["start"]["machine"]}/${exec["as"]}` : undefined;
+          if (named !== undefined) {
+            if (kept.has(named)) {
+              return reject(new Failed("conflict", "a command of that name runs in the machine already", { exec: exec["as"] }, "virtax.init.ExecNameTaken"));
+            }
+            kept.set(named, { call, command: exec["command"], terminal: Boolean(exec["terminal"]) });
+            call.on("finish", () => {
+              if (kept.get(named)?.call === call) kept.delete(named);
+            });
+          }
           if (scripted) run(call, request["start"]["machine"], exec);
           else shell(call, exec["command"], Boolean(exec["terminal"]));
+          call.on("finish", () => resolve());
+          call.on("cancelled", () => resolve());
+        });
+      }),
+    "Inside.Join": (call) =>
+      new Promise<void>((resolve, reject) => {
+        call.sendMetadata(new grpc.Metadata());
+        call.once("data", (request: W) => {
+          const start: W = request["start"];
+          try {
+            const m = machine(start["machine"]);
+            oci(m);
+            running(m, "PHASE_RUNNING");
+          } catch (error) {
+            return reject(error);
+          }
+          const named = `${start["machine"]}/${start["exec"]}`;
+          const had = kept.get(named);
+          if (!had) return reject(new Failed("missing", "no command of that name is kept in the machine", { exec: start["exec"] }, "virtax.init.NoSuchExec"));
+          had.call.write({ taken: {} });
+          had.call.end();
+          kept.set(named, { ...had, call });
+          call.on("finish", () => {
+            if (kept.get(named)?.call === call) kept.delete(named);
+          });
+          shell(call, had.command, true);
           call.on("finish", () => resolve());
           call.on("cancelled", () => resolve());
         });
@@ -1415,11 +1538,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       askedAPort(request);
       pointedAPort(request["to"]);
       fromWithin(request);
+      const from = blocksOf(request);
       const protocol = request["protocol"];
       const range = rangeOf(request);
       limited(request["described"]);
       const to = target(request["to"]);
-      const from = blocksOf(request);
       const { address, port } = allocate(range, request, protocol);
       const made = { id: newId("prt"), range: request["range"], address, port, protocol, to, from, ...describedOf(request), made: now() };
       state.ports.set(made.id, made);
@@ -1438,8 +1561,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Port.Allow": ({ request }) => {
       fromWithin(request);
+      const from = blocksOf(request);
       const p = get("port", state.ports, request["port"]);
-      p["from"] = request["from"]?.["blocks"] ?? [];
+      p["from"] = from;
       return p;
     },
     "Port.Release": ({ request }) => {
@@ -1451,11 +1575,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Gateway.Create": ({ request }) => {
       askedAPort(request);
       fromWithin(request);
+      blocksOf(request);
       const range = rangeOf(request);
       if ((request["keys"] ?? []).some((key: W) => !aKey(key["key"]))) throw notAKey();
       limited(request["described"]);
       if (request["to"]) oci(machine(request["to"]));
-      blocksOf(request);
       for (const key of request["keys"] ?? []) limited(key["name"] === undefined || key["name"] === null ? undefined : { name: key["name"] });
       const { address, port } = allocate(range, request, "PROTOCOL_TCP");
       const made = {
@@ -1501,8 +1625,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Gateway.Update": ({ request }) => redescribe(get("gateway", state.gateways, request["gateway"]), request),
     "Gateway.Allow": ({ request }) => {
       fromWithin(request);
+      const from = blocksOf(request);
       const g = get("gateway", state.gateways, request["gateway"]);
-      g["from"] = request["from"]?.["blocks"] ?? [];
+      g["from"] = from;
       return g;
     },
     "Gateway.Remove": ({ request }) => {
@@ -1514,6 +1639,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Host.Create": ({ request }) => {
       pointedAPort(request["to"]);
       fromWithin(request);
+      const from = blocksOf(request);
       const mode = request["mode"] ?? "MODE_HTTP";
       const choice: W | null = request["certificate"];
       if (mode === "MODE_PASS" && choice) throw new Failed("invalid", "a host that passes TLS through has no certificate", {});
@@ -1525,7 +1651,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
         machine(request["to"]["machine"]);
         portNumber(request["to"]["port"]);
       }
-      const from = blocksOf(request);
       let certificate: string | undefined;
       if (issuer === undefined && choice?.["choice"] === "certificate") {
         const found = get("certificate", state.certificates, choice["certificate"]);
@@ -1571,8 +1696,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Host.Allow": ({ request }) => {
       fromWithin(request);
+      const from = blocksOf(request);
       const h = get("host", state.hosts, request["host"]);
-      h["from"] = request["from"]?.["blocks"] ?? [];
+      h["from"] = from;
       return h;
     },
     "Host.ProxyProtocol": ({ request }) => {
@@ -1660,6 +1786,28 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return { removed: request["certificate"] };
     },
 
+    "Access.Provider": () => ({ issuer: "https://accounts.virtax.example" }),
+    "Access.Begin": () => {
+      const attempt = newId("att");
+      state.attempts.add(attempt);
+      return { attempt, at: `https://accounts.virtax.example/auth?state=${attempt}` };
+    },
+    "Access.Finish": ({ request }) => {
+      if (!state.attempts.delete(request["attempt"])) throw new Failed("missing", "no such sign-in is under way; it may have taken too long", {}, "virtax.control.access.NoSuchAttempt");
+      if (!String(request["answer"]).includes("code=")) throw new Failed("invalid", "the provider's answer does not vouch for anyone", {}, "virtax.control.access.Refused");
+      return { token: "session-token", person: { id: "person-1", email: "ada@example.com", name: "Ada" }, until: { seconds: Math.floor(Date.now() / 1000) + 30 * 86400, nanos: 0 } };
+    },
+    "Access.Pairing": (call) => {
+      const proof = call.metadata.get("authorization")[0]?.toString();
+      if (proof !== undefined && proof !== "Bearer session-token") throw new Failed("forbidden", "only a person who is signed in can do this, not an API key", {});
+      if (call.request["code"] !== "ABCD-EFGH") throw new Failed("missing", "no program is waiting with this code; it may have taken too long", {}, "virtax.control.access.NoSuchPairing");
+      return { what: "vx on build-7", since: now() };
+    },
+    "Access.GetKey": ({ request }) => {
+      const key = state.keys.get(request["key"]);
+      if (!key) throw new Failed("missing", "no such API key", { key: request["key"] }, "virtax.control.access.NoSuchKey");
+      return key;
+    },
     "Access.Pair": () => ({ pairing: "pairing-1", code: "ABCD-EFGH", at: "https://console.virtax.example/pair" }),
     "Access.Paired": () => ({ token: "session-token", person: { id: "person-1", email: "ada@example.com", name: "Ada" }, until: { seconds: Math.floor(Date.now() / 1000) + 30 * 86400, nanos: 0 } }),
     "Access.Me": (call) => {
@@ -1733,6 +1881,9 @@ function entryOf(path: string, entry: W): W {
     gid: 1000,
   };
 }
+
+/** The addresses the fake gives machines, as control's configuration names them. */
+const ADDRESSES = "10.232.0.0/16";
 
 function block(range: string): [number, number] {
   const [address = "", bits = "32"] = range.split("/");

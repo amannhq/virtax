@@ -328,6 +328,10 @@ impl Kernel {
         counts.get(&why, 0).expect("the count").iter().sum()
     }
 
+    fn counts(&mut self) -> Vec<u64> {
+        (0..reason::MOST).map(|why| self.counted(why)).collect()
+    }
+
     fn seen(&mut self, address: Address) -> Option<u64> {
         self.hash::<Address, u64>(names::SEEN).get(&address, 0).ok()
     }
@@ -1923,12 +1927,9 @@ const PROBES: [u8; 3] = [SYN | ACK, ACK, ACK | PSH];
 fn what_claims_to_answer_a_node_that_opened_nothing_is_dropped() {
     let mut kernel = Kernel::new();
     for flags in [ACK, ACK | PSH, SYN | ACK, FIN | ACK] {
-        delivered_to_tap(&kernel.sent_by_this_host(&from_this_host(
-            THIS_HOST,
-            SENDER,
-            protocol::TCP,
-            flags,
-        )));
+        let mut elsewhere = from_this_host(THIS_HOST, SENDER, protocol::TCP, flags);
+        elsewhere[36..38].copy_from_slice(&(MACHINE_PORT + 1).to_be_bytes());
+        delivered_to_tap(&kernel.sent_by_this_host(&elsewhere));
     }
     for flags in PROBES {
         for node in [THIS_HOST, CARD_ADDRESS, GATEWAY] {
@@ -2406,4 +2407,186 @@ fn the_networks_broadcast_is_its_last_address_whatever_its_width() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn every_dropped_packet_is_counted_under_its_reason_and_nothing_else_is() {
+    let mut kernel = Kernel::new();
+    let before = kernel.counts();
+    let mut expected = vec![0_u64; before.len()];
+    let mut sent = |run: Run, why: u32| {
+        dropped(&run, why);
+        expected[usize::try_from(why).expect("a slot")] += 1;
+    };
+    sent(
+        kernel.sent_by_the_machine(&frame(
+            hardware(GATEWAY),
+            hardware(SENDER),
+            ETHERNET_IPV4,
+            &ipv4(NEIGHBOUR, OUTSIDE, protocol::TCP, &tcp(40000, 443)),
+        )),
+        reason::SPOOFED,
+    );
+    sent(
+        kernel.sent_by_the_machine(&frame(
+            hardware(GATEWAY),
+            hardware(SENDER),
+            ETHERNET_IPV6,
+            &[0x60; 40],
+        )),
+        reason::NOT_IPV4,
+    );
+    sent(
+        kernel.sent_by_the_machine(&arp_request(hardware(SENDER), SENDER, SENDER)),
+        reason::ARP,
+    );
+    sent(
+        kernel.sent_by_the_machine(&frame(
+            hardware(GATEWAY),
+            hardware(SENDER),
+            ETHERNET_IPV4,
+            &[0x45; 4],
+        )),
+        reason::SHORT,
+    );
+    for _ in 0..2 {
+        sent(
+            kernel.sent_by_the_machine(&from_machine(
+                SENDER,
+                [224, 0, 0, 251],
+                protocol::UDP,
+                &udp(5353, 5353, &[0; 8]),
+            )),
+            reason::NODE,
+        );
+    }
+    sent(
+        kernel.sent_by_the_machine(&tcp_from_sender(CARD_ADDRESS, 22)),
+        reason::NODE,
+    );
+    sent(
+        kernel.sent_by_this_host(&wrapped_packet(THIS_HOST, OUTSIDE)),
+        reason::NO_ROUTE,
+    );
+    sent(
+        kernel.sent_by_another_host(
+            &wrapped_packet(INGRESS, FAR_OUTSIDE),
+            INGRESS,
+            wrapped::NORMAL,
+        ),
+        reason::NO_ROUTE,
+    );
+    kernel.enter_by(4242);
+    sent(
+        kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)),
+        reason::UNLOOKED,
+    );
+    kernel.enter_by(DEVICE);
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)));
+    let after = kernel.counts();
+    let counted: Vec<u64> = after
+        .iter()
+        .zip(&before)
+        .map(|(after, before)| after - before)
+        .collect();
+    assert_eq!(counted, expected);
+    assert_eq!(counted.iter().sum::<u64>(), 10);
+}
+
+fn answered(kernel: &mut Kernel, flags: u8) -> Run {
+    kernel.sent_by_the_machine(&back_to(SENDER, THIS_HOST, protocol::TCP, flags, b""))
+}
+
+fn node_sends(kernel: &mut Kernel, flags: u8) {
+    delivered_to_tap(&kernel.sent_by_this_host(&from_this_host(
+        THIS_HOST,
+        SENDER,
+        protocol::TCP,
+        flags,
+    )));
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_connection_the_node_closes_first_ends_its_record_at_the_nodes_last_acknowledgement() {
+    let mut kernel = Kernel::new();
+    node_sends(&mut kernel, SYN);
+    into_the_host(&answered(&mut kernel, SYN | ACK));
+    node_sends(&mut kernel, FIN | ACK);
+    into_the_host(&answered(&mut kernel, ACK));
+    into_the_host(&answered(&mut kernel, FIN | ACK));
+    node_sends(&mut kernel, ACK);
+    dropped(&answered(&mut kernel, ACK), reason::NODE);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_connection_the_machine_closes_first_ends_its_record_once_the_machines_last_acknowledgement_passed()
+ {
+    let mut kernel = Kernel::new();
+    node_sends(&mut kernel, SYN);
+    into_the_host(&answered(&mut kernel, SYN | ACK));
+    into_the_host(&answered(&mut kernel, FIN | ACK));
+    node_sends(&mut kernel, ACK);
+    into_the_host(&answered(&mut kernel, ACK | PSH));
+    node_sends(&mut kernel, FIN | ACK);
+    into_the_host(&answered(&mut kernel, ACK));
+    dropped(&answered(&mut kernel, ACK), reason::NODE);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_reset_from_either_side_ends_the_record_at_once() {
+    let mut kernel = Kernel::new();
+    node_sends(&mut kernel, SYN);
+    into_the_host(&answered(&mut kernel, ACK));
+    node_sends(&mut kernel, RST);
+    dropped(&answered(&mut kernel, ACK), reason::NODE);
+
+    node_sends(&mut kernel, SYN);
+    into_the_host(&answered(&mut kernel, ACK));
+    into_the_host(&answered(&mut kernel, RST));
+    dropped(&answered(&mut kernel, ACK), reason::NODE);
+
+    wrapped_to(
+        &kernel.sent_by_this_host(&from_this_host(THIS_HOST, REMOTE, protocol::TCP, SYN)),
+        OTHER_WORKER,
+        wrapped::NORMAL,
+    );
+    into_the_host(&kernel.sent_by_another_host(
+        &wrapped_back_to(REMOTE, THIS_HOST, protocol::TCP, RST | ACK),
+        OTHER_WORKER,
+        wrapped::NORMAL,
+    ));
+    dropped(
+        &kernel.sent_by_another_host(
+            &wrapped_back_to(REMOTE, THIS_HOST, protocol::TCP, ACK),
+            OTHER_WORKER,
+            wrapped::NORMAL,
+        ),
+        reason::NODE,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_flow_put_out_of_the_record_is_recorded_again_by_the_nodes_next_segment() {
+    let mut kernel = Kernel::new();
+    node_sends(&mut kernel, SYN);
+    into_the_host(&answered(&mut kernel, ACK));
+    kernel
+        .hash::<FlowKey, u64>(names::BY_NODES)
+        .remove(&FlowKey {
+            machine: SENDER,
+            caller: THIS_HOST,
+            machine_port: MACHINE_PORT.to_be_bytes(),
+            caller_port: NODE_PORT.to_be_bytes(),
+            protocol: protocol::TCP,
+            _pad: [0; 3],
+        })
+        .expect("the flow is put out, as a full record does");
+    dropped(&answered(&mut kernel, ACK), reason::NODE);
+    node_sends(&mut kernel, ACK | PSH);
+    into_the_host(&answered(&mut kernel, ACK));
 }

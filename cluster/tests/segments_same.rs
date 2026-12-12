@@ -28,6 +28,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::{Outcome, apply_to as apply};
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
+use virtax_cluster::state::{State, Taken};
 use virtax_machine::proto as model;
 
 struct Dice(u64);
@@ -185,6 +186,7 @@ impl Log {
         }
         let stamped = self.dice.roll(3) != 0;
         let granted = proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(first.clone()),
             to: Some(layer),
             by: String::from(by),
@@ -309,6 +311,7 @@ impl Log {
             segments.push(Log::at(&stray));
         }
         self.report(Reported::GivenBack(proto::reported::GivenBack {
+            runs: Vec::new(),
             layer: Some(layer),
             segments,
             node,
@@ -330,6 +333,7 @@ impl Log {
                 machine: machine.clone(),
                 to: to.clone(),
                 held_still_at_most: None,
+                draining: String::new(),
             }));
             let live = disk_layer(&format!("{disk}-live"));
             let held: Vec<proto::Segment> = self
@@ -355,6 +359,7 @@ impl Log {
             match self.dice.roll(3) {
                 0 => self.push(C::BringBack(proto::BringBack {
                     machine: machine.clone(),
+                    ..Default::default()
                 })),
                 _ => {
                     self.transition(&machine, model::Phase::Running, &to);
@@ -391,6 +396,7 @@ impl Log {
                 machine: machine.clone(),
                 to: to.clone(),
                 held_still_at_most: None,
+                draining: String::new(),
             }));
             self.report(Reported::Moved(proto::reported::Moved {
                 machine,
@@ -443,6 +449,7 @@ impl Log {
                     })
                     .collect();
                 self.report(Reported::GivenBack(proto::reported::GivenBack {
+                    runs: Vec::new(),
                     layer: Some(layer),
                     segments,
                     node: String::from(node),
@@ -459,6 +466,7 @@ impl Log {
                         layers,
                         incarnation: 1,
                         sequence: at,
+                        ..Default::default()
                     })),
                     by: String::from(by),
                     incarnation: 1,
@@ -478,6 +486,7 @@ impl Log {
                         size: 1 << 30,
                         layers,
                     }],
+                    ..Default::default()
                 }));
             }
             11 => {
@@ -553,6 +562,7 @@ impl Log {
                     machine: machine.clone(),
                     to: String::from(to),
                     held_still_at_most: None,
+                    draining: String::new(),
                 }));
                 match self.dice.roll(3) {
                     0 => {
@@ -581,7 +591,10 @@ impl Log {
                             sequence: 0,
                         }));
                     }
-                    _ => self.push(C::BringBack(proto::BringBack { machine })),
+                    _ => self.push(C::BringBack(proto::BringBack {
+                        machine,
+                        ..Default::default()
+                    })),
                 }
             }
             15 => {
@@ -695,7 +708,7 @@ fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
             Outcome::Refused(refusal) => refusal.detail_type,
         };
         let now: Vec<(String, u64)> = state
-            .segments
+            .segments()
             .iter()
             .map(|segment| (segment.on.clone(), segment.at))
             .collect();
@@ -707,7 +720,7 @@ fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
         let mut next = Sha256::new();
         next.update(chain);
         next.update(line.as_bytes());
-        next.update(without_maps(&state).encode_to_vec());
+        next.update(without_maps(&state).encode());
         chain = next.finalize().into();
     }
     (
@@ -718,15 +731,22 @@ fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
 
 /// The parts of `state` that hold no map, as a state of their own, as
 /// `apply_log` digests them: a map is encoded in no set order.
-fn without_maps(state: &proto::State) -> proto::State {
-    proto::State {
-        segments: state.segments.clone(),
-        layers: state.layers.clone(),
-        volumes: state.volumes.clone(),
-        taken: state.taken.clone(),
-        regions: state.regions.clone(),
-        ..Default::default()
+fn without_maps(state: &State) -> State {
+    use virtax_cluster::state::{Layers, Regions, Volumes};
+    let mut parts = State::from_ordered(proto::State::default(), state.segments().iter().cloned());
+    for taken in state.table::<Taken>().in_order() {
+        let Ok(_) = parts.put::<Taken>(taken.clone());
     }
+    for layer in state.table::<Layers>().in_order() {
+        let Ok(_) = parts.put::<Layers>(layer.clone());
+    }
+    for volume in state.table::<Volumes>().in_order() {
+        let Ok(_) = parts.put::<Volumes>(volume.clone());
+    }
+    for region in state.table::<Regions>().in_order() {
+        let Ok(_) = parts.put::<Regions>(region.clone());
+    }
+    parts
 }
 
 const STEPS: usize = 1_200;

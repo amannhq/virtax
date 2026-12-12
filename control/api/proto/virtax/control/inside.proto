@@ -8,6 +8,7 @@ import "virtax/cluster/cluster.proto";
 
 service Inside {
   rpc Exec(stream ExecRequest) returns (stream Written);
+  rpc Join(stream JoinRequest) returns (stream Written);
   rpc Tunnel(stream TunnelRequest) returns (stream Chunk);
   rpc Logs(LogsRequest) returns (stream Line);
   rpc Call(stream CallRequest) returns (stream Chunk);
@@ -98,6 +99,27 @@ message ExecRequest {
     ExecStart start = 1;
     Typed typed = 2;
   }
+}
+
+message JoinStart {
+  string machine = 1;
+  // The name the kept command was given with as.
+  string exec = 2;
+}
+
+message JoinRequest {
+  oneof request {
+    JoinStart start = 1;
+    Typed typed = 2;
+  }
+}
+
+message ExecNameTaken {
+  string exec = 1;
+}
+
+message NoSuchExec {
+  string exec = 1;
 }
 
 message Port {

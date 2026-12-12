@@ -1,7 +1,7 @@
 pub(crate) mod entry;
 mod log;
 mod machine;
-mod made;
+pub(crate) mod made;
 #[cfg(feature = "telemetry")]
 pub mod metrics;
 #[cfg(not(feature = "telemetry"))]
@@ -20,6 +20,8 @@ pub mod metrics {
 
     pub fn copy_differed() {}
 
+    pub fn places_first_missed() {}
+
     pub fn copy_brought_up() {}
 
     pub fn copy_copied() {}
@@ -36,7 +38,8 @@ use crate::apply::Outcome;
 use crate::node::NodeName;
 
 pub use log::Log;
-pub use machine::{Current, Machine, Shared};
+pub(crate) use machine::receiving_place;
+pub use machine::{Current, Machine, Shared, Snapshot};
 pub use network::Network;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,7 +215,19 @@ pub async fn replay(keep: &Path) -> std::io::Result<(Option<u64>, u64, crate::st
 }
 
 /// `start`, for a build that applies `applies`.
+///
+/// Its work is boxed here, so that a caller's future holds a pointer to it
+/// and no caller has to box it to fit a thread's stack.
 pub(crate) async fn start_applying(
+    name: &NodeName,
+    keep: &Path,
+    network: Network,
+    applies: crate::proto::Applies,
+) -> Result<(Raft, Arc<Shared>), Unstarted> {
+    Box::pin(started(name, keep, network, applies)).await
+}
+
+async fn started(
     name: &NodeName,
     keep: &Path,
     network: Network,
@@ -220,9 +235,13 @@ pub(crate) async fn start_applying(
 ) -> Result<(Raft, Arc<Shared>), Unstarted> {
     std::fs::create_dir_all(keep).map_err(Unstarted::Log)?;
     let mut log = Log::open(&keep.join("log")).map_err(Unstarted::Log)?;
-    let machine = Machine::open_applying(&keep.join("state.sqlite"), &mut log, applies)
-        .await
-        .map_err(Unstarted::State)?;
+    let machine = Box::pin(Machine::open_applying(
+        &keep.join("state.sqlite"),
+        &mut log,
+        applies,
+    ))
+    .await
+    .map_err(Unstarted::State)?;
     let shared = machine.shared();
     let config = openraft::Config {
         cluster_name: "virtax".to_owned(),
@@ -236,7 +255,7 @@ pub(crate) async fn start_applying(
     .validate()
     .map_err(|error| Unstarted::Raft(error.into()))?;
     let network = network.following(log.rules());
-    let raft = Raft::new(id(name), Arc::new(config), network, log, machine)
+    let raft = Box::pin(Raft::new(id(name), Arc::new(config), network, log, machine))
         .await
         .map_err(|error| Unstarted::Raft(error.into()))?;
     Ok((raft, shared))

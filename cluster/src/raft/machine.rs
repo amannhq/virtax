@@ -1,5 +1,5 @@
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -17,13 +17,45 @@ use tokio_stream::StreamExt;
 
 use super::{Applied, Log, Types, io};
 use crate::proto::Change;
-use crate::state::State;
+use crate::state::{Keeper, KeptAt, State, Touched};
 use crate::{Agreed, Position, apply};
+
+mod keeping;
+
+/// A snapshot of the state, as openraft hands it between the machine and
+/// the network: what a sender sends and a receiver installs.
+#[derive(Debug, Clone)]
+pub enum Snapshot {
+    /// The whole state's bytes: what a node at rules below 5 sends and
+    /// receives, and what a node sets aside.
+    Whole(Vec<u8>),
+    /// A version of the state as applied, which never changes: what a node
+    /// at rules 5 or higher sends row by row.
+    Version(Arc<State>),
+    /// A store written from a state sent row by row, at this path, whole
+    /// and checked: what the receiver installs.
+    Received(PathBuf),
+}
+
+impl From<Vec<u8>> for Snapshot {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Whole(bytes)
+    }
+}
+
+/// Where a node writes a state sent to it row by row, beside the store it
+/// keeps its state in: `keep` is the directory the node keeps in.
+pub(crate) fn receiving_place(keep: &Path) -> PathBuf {
+    store_place(&keep.join("state.sqlite")).with_extension("receiving")
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Current {
     pub at: Position,
     pub state: Arc<State>,
+    /// Which copy this is, and what the changes since the copies handed
+    /// before touched.
+    pub lineage: crate::lineage::Lineage,
 }
 
 pub struct Shared {
@@ -50,6 +82,7 @@ impl Shared {
             current: watch::Sender::new(Current {
                 at: Position(1),
                 state: Arc::new(state.into()),
+                lineage: crate::lineage::Lineage::alone(),
             }),
             agreed: crate::agreed::Sender::new(),
             stopped: watch::Sender::new(false),
@@ -74,6 +107,7 @@ impl Shared {
         self.current.send_replace(Current {
             at: Position(at),
             state: Arc::new(state.into()),
+            lineage: crate::lineage::Lineage::alone(),
         });
     }
 
@@ -115,7 +149,37 @@ impl Shared {
 struct Kept {
     applied: Option<LogIdOf<Types>>,
     membership: StoredMembershipOf<Types>,
-    state: State,
+    /// Boxed, so that the machine that holds it, moved by value through
+    /// the futures that start raft, stays small.
+    state: Box<State>,
+    /// What the changes applied since the state was last kept touched, laid
+    /// over one another: what the next keep into the store writes.
+    touched: Touched,
+}
+
+impl Kept {
+    /// The state `state` at `applied`, taken in whole: its next keep into
+    /// the store writes every row.
+    fn whole(
+        applied: Option<LogIdOf<Types>>,
+        membership: StoredMembershipOf<Types>,
+        mut state: State,
+    ) -> Self {
+        let touched = state.take_touched();
+        Self {
+            applied,
+            membership,
+            state: Box::new(state),
+            touched,
+        }
+    }
+}
+
+/// Where a node keeps its state row by row from the rules where every kind
+/// stands in the order of its keys: beside the database it keeps it whole
+/// in before then.
+fn store_place(at: &Path) -> PathBuf {
+    at.with_extension("rows")
 }
 
 /// How many entries a node applies before it keeps its state again, at most.
@@ -161,8 +225,18 @@ impl Dropper {
 
 pub struct Machine {
     connection: Arc<Mutex<Connection>>,
-    /// The state as applied, which is kept on disk only now and then.
-    kept: Kept,
+    /// Where the state is kept row by row from the rules where every kind
+    /// stands in the order of its keys.
+    store_at: PathBuf,
+    /// The store, once the first keep at those rules has filled it: from
+    /// then on the state is kept there alone.
+    store: Option<Keeper>,
+    /// Whether the next keep puts a store filled anew in place of the one
+    /// there, as after a snapshot installed: never one write of it all.
+    store_anew: bool,
+    /// The state as applied, which is kept on disk only now and then: held
+    /// apart, so that the futures that carry the machine stay small.
+    kept: Box<Kept>,
     shared: Arc<Shared>,
     /// The position of the state last kept on disk.
     on_disk: Option<LogIdOf<Types>>,
@@ -208,6 +282,10 @@ pub struct Machine {
     /// that ended on an error, so that no change applied is ever left out of
     /// the batches a spare is brought up by.
     unpublished: Vec<(Change, apply::Collected)>,
+    /// What each change of [`Machine::unpublished`] touched, in order.
+    touched: Vec<crate::state::Touched>,
+    /// The lineage of the copies readers are handed.
+    following: crate::lineage::Following,
     /// How large the state was encoded when it was last kept, for
     /// [`compares`].
     kept_bytes: usize,
@@ -221,6 +299,9 @@ pub struct Machine {
     brought_up: u64,
     /// How many times the state was copied whole.
     copied: u64,
+    /// The keeper of the store, once the store is filled: from then on the
+    /// state is kept there on the keeper's thread, off the apply step.
+    keeping: Option<keeping::Keeping>,
 }
 
 /// A state under this many bytes encoded has every copy brought up to date
@@ -293,7 +374,7 @@ fn applied_one(
     told: &crate::told::Told,
     entry: EntryOf<Types>,
 ) -> io::Result<(Option<apply::Outcome>, Option<Agreed>)> {
-    applied_one_noting(kept, told, entry).map(|(outcome, agreed, _)| (outcome, agreed))
+    applied_one_noting(kept, told, entry).map(|(outcome, agreed, _, _)| (outcome, agreed))
 }
 
 /// Applies one entry as [`applied_one`] does, and says whether the
@@ -302,20 +383,38 @@ fn applied_one_noting(
     kept: &mut Kept,
     told: &crate::told::Told,
     entry: EntryOf<Types>,
-) -> io::Result<(Option<apply::Outcome>, Option<Agreed>, apply::Collected)> {
+) -> io::Result<(
+    Option<apply::Outcome>,
+    Option<Agreed>,
+    apply::Collected,
+    crate::state::Touched,
+)> {
     let at = entry.log_id.index;
     let applied = match entry.payload {
-        EntryPayload::Blank => (None, None, apply::Collected::Nothing),
+        EntryPayload::Blank => (
+            None,
+            None,
+            apply::Collected::Nothing,
+            crate::state::Touched::default(),
+        ),
         EntryPayload::Membership(membership) => {
             kept.membership = StoredMembershipOf::<Types>::new(Some(entry.log_id), membership);
-            (None, None, apply::Collected::Nothing)
+            (
+                None,
+                None,
+                apply::Collected::Nothing,
+                crate::state::Touched::default(),
+            )
         }
         EntryPayload::Normal(proposal) => {
             let change = Change::decode(proposal.change.as_slice()).map_err(io)?;
             let repeats = crate::told::repeats(&kept.state, &change);
             let apply::Noted {
-                outcome, collected, ..
+                outcome,
+                collected,
+                touched,
             } = apply::apply_noting(&mut kept.state, change.clone());
+            kept.touched.then(touched.clone());
             (
                 Some(told.answered(&change, &repeats, outcome)),
                 Some(Agreed {
@@ -324,6 +423,7 @@ fn applied_one_noting(
                     trace: proposal.trace.map(Into::into),
                 }),
                 collected,
+                touched,
             )
         }
     };
@@ -387,21 +487,46 @@ impl Machine {
             .optional()
             .map_err(io)?;
         let mut kept = match row {
-            Some((applied, membership, state)) => Kept {
-                applied: serde_json::from_str(&applied).map_err(io)?,
-                membership: serde_json::from_str(&membership).map_err(io)?,
-                state: State::decode(&state).map_err(|unread| {
+            Some((applied, membership, state)) => Kept::whole(
+                serde_json::from_str(&applied).map_err(io)?,
+                serde_json::from_str(&membership).map_err(io)?,
+                State::decode(&state).map_err(|unread| {
                     io::Error::other(format!(
                         "the kept state cannot be read: {unread}; it is not opened, and a person must look at it"
                     ))
                 })?,
-            },
-            None => Kept {
-                applied: None,
-                membership: StoredMembershipOf::<Types>::default(),
-                state: State::default(),
-            },
+            ),
+            None => Kept::whole(
+                None,
+                StoredMembershipOf::<Types>::default(),
+                State::default(),
+            ),
         };
+        let store_at = store_place(at);
+        let mut store = None;
+        Keeper::recovered(&store_at)?;
+        if crate::raft::made::finished(&store_at)? {
+            let keeper = Keeper::open(&store_at)?;
+            match keeper.read() {
+                Ok(Some((position, mut state))) => {
+                    state.take_touched();
+                    kept = Kept {
+                        applied: position.applied,
+                        membership: position.membership,
+                        state: Box::new(state),
+                        touched: Touched::default(),
+                    };
+                    store = Some(keeper);
+                }
+                Ok(None) => store = None,
+                Err(unreadable) => {
+                    return Err(io::Error::other(format!(
+                        "the state kept at {} cannot be read: {unreadable}; it is not opened, and a person must look at it",
+                        store_at.display()
+                    )));
+                }
+            }
+        }
         let aside = connection
             .query_row("SELECT meta, snapshot FROM set_aside", [], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
@@ -416,11 +541,7 @@ impl Machine {
             if let Ok(state) = state
                 && can_follow(applies, crate::rules_of(&state)).is_ok()
             {
-                kept = Kept {
-                    applied: meta.last_log_id,
-                    membership: meta.last_membership.clone(),
-                    state,
-                };
+                kept = Kept::whole(meta.last_log_id, meta.last_membership.clone(), state);
                 installed_aside = true;
             } else {
                 set_aside = Some((meta, snapshot));
@@ -447,8 +568,16 @@ impl Machine {
                 .filter(|base| purged.is_none_or(|purged| purged <= *base))
                 .filter(|base| on_disk.is_some_and(|kept| *base <= kept.index)))
         };
-        let base = at("replay_base")?;
-        let next = at("replay_next")?.filter(|next| base.is_some_and(|base| base < *next));
+        let (base, next) = match store {
+            Some(_) => (None, None),
+            None => {
+                let base = at("replay_base")?;
+                (
+                    base,
+                    at("replay_next")?.filter(|next| base.is_some_and(|base| base < *next)),
+                )
+            }
+        };
         let committed = log.read_committed().await?;
         let told = crate::told::Told::default();
         let mut replayed = 0;
@@ -483,9 +612,11 @@ impl Machine {
                 "the state is brought from where it was kept to what was applied"
             );
         }
+        let following = crate::lineage::Following::default();
         let (current, _) = watch::channel(Current {
             at: Position(kept.applied.as_ref().map_or(0, |id| id.index)),
-            state: Arc::new(kept.state.clone()),
+            state: Arc::new(State::clone(&kept.state)),
+            lineage: following.lineage(),
         });
         let kept_at = log.kept();
         let rules = log.rules();
@@ -493,7 +624,10 @@ impl Machine {
         kept_at.store(purge_bound(on_disk.as_ref(), base), Ordering::Release);
         let mut machine = Self {
             connection: Arc::new(Mutex::new(connection)),
-            kept,
+            store_at,
+            store,
+            store_anew: false,
+            kept: Box::new(kept),
             shared: Arc::new(Shared {
                 current,
                 agreed: crate::agreed::Sender::new(),
@@ -520,12 +654,18 @@ impl Machine {
             spares: Vec::new(),
             batches: std::collections::VecDeque::new(),
             unpublished: Vec::new(),
+            touched: Vec::new(),
+            following,
             kept_bytes: 0,
             compared: None,
             bringing_up: true,
             brought_up: 0,
             copied: 0,
+            keeping: None,
         };
+        if machine.store.is_some() && machine.held.is_none() {
+            machine.start_keeping()?;
+        }
         if let Some(why) = &machine.held {
             tracing::error!(at = ?machine.kept.applied, "this node is held up: {why}");
         }
@@ -547,6 +687,61 @@ impl Machine {
     /// the new one, never a part of either.
     fn keep(&mut self) -> io::Result<()> {
         self.ready();
+        if crate::rules::fifth(&self.kept.state) {
+            let at = KeptAt {
+                applied: self.kept.applied,
+                membership: self.kept.membership.clone(),
+            };
+            if self.store_anew {
+                if let Some(mut keeping) = self.keeping.take() {
+                    keeping.stop();
+                }
+                let store = match self.store.take() {
+                    Some(store) => store,
+                    None => Keeper::open(&self.store_at)?,
+                };
+                match store.replaced(&self.store_at, &at, &self.kept.state) {
+                    Ok(store) => self.store = Some(store),
+                    Err(error) => {
+                        Keeper::recovered(&self.store_at)?;
+                        self.store = Some(Keeper::open(&self.store_at)?);
+                        self.start_keeping()?;
+                        return Err(error);
+                    }
+                }
+                self.store_anew = false;
+                self.kept.touched = Touched::default();
+                self.kept_on_disk();
+                self.start_keeping()?;
+                return Ok(());
+            }
+            if self.keeping.is_none() && self.store.is_some() {
+                self.start_keeping()?;
+            }
+            if self.keeping.is_some() {
+                self.hand();
+                if let Some(keeping) = &mut self.keeping {
+                    keeping.kept(&at)?;
+                }
+                self.kept_on_disk();
+                return Ok(());
+            }
+            let touched = std::mem::take(&mut self.kept.touched);
+            match Keeper::fill(&self.store_at, &at, &self.kept.state) {
+                Ok(store) => self.store = Some(store),
+                Err(error) => {
+                    let mut again = touched;
+                    again.then(std::mem::take(&mut self.kept.touched));
+                    self.kept.touched = again;
+                    return Err(error);
+                }
+            }
+            tracing::info!(
+                at = ?self.kept.applied,
+                store = %self.store_at.display(),
+                "the state is kept row by row from now on: the whole copy is written one last time"
+            );
+        }
         let applied = serde_json::to_string(&self.kept.applied).map_err(io)?;
         let membership = serde_json::to_string(&self.kept.membership).map_err(io)?;
         let state = self.kept.state.encode_to_vec();
@@ -607,6 +802,59 @@ impl Machine {
             }
         }
         drop(connection);
+        if self.store.is_some() {
+            self.base = None;
+            self.next = None;
+        }
+        self.kept_on_disk();
+        if self.store.is_some() && self.held.is_none() {
+            self.start_keeping()?;
+        }
+        Ok(())
+    }
+
+    /// Starts keeping the state in its store on the keeper's thread: from
+    /// now on a keep is handed there, and applying never waits for one.
+    fn start_keeping(&mut self) -> io::Result<()> {
+        let Some(store) = self.store.take() else {
+            return Ok(());
+        };
+        let durable = store.position().map_err(io::Error::from)?;
+        self.keeping = Some(keeping::Keeping::start(
+            store,
+            durable,
+            Arc::clone(&self.kept_at),
+        )?);
+        Ok(())
+    }
+
+    /// Hands the keeper what the changes since the last hand touched, with
+    /// the version readers hold when it stands where the state as applied
+    /// does (always, right after a batch is handed over), else a copy of the
+    /// state as applied. Never waits.
+    fn hand(&mut self) {
+        let Some(keeping) = &mut self.keeping else {
+            return;
+        };
+        let at = self.kept.applied.as_ref().map_or(0, |id| id.index);
+        let published = {
+            let current = self.shared.current.borrow();
+            (current.at.0 == at).then(|| Arc::clone(&current.state))
+        };
+        let state = published.unwrap_or_else(|| Arc::new(State::clone(&self.kept.state)));
+        keeping.hand(keeping::Hand {
+            at: KeptAt {
+                applied: self.kept.applied,
+                membership: self.kept.membership.clone(),
+            },
+            touched: std::mem::take(&mut self.kept.touched),
+            state,
+        });
+    }
+
+    /// Says the state as applied is kept: the log may be purged up to it,
+    /// or up to the replay base while the state is kept whole.
+    fn kept_on_disk(&mut self) {
         self.on_disk = self.kept.applied;
         self.kept_at.store(
             purge_bound(self.on_disk.as_ref(), self.base),
@@ -614,7 +862,6 @@ impl Machine {
         );
         self.since_kept = 0;
         self.kept_when = Instant::now();
-        Ok(())
     }
 
     /// Keeps `snapshot` aside on disk, as it came, for a build that can
@@ -664,6 +911,7 @@ impl Machine {
         self.behind = false;
         self.batches.clear();
         self.unpublished.clear();
+        self.touched.clear();
         for (_, spare) in self.spares.drain(..) {
             self.dropper.hand(spare);
         }
@@ -671,7 +919,8 @@ impl Machine {
             .store(crate::rules_of(&self.kept.state), Ordering::Release);
         let replaced = self.shared.current.send_replace(Current {
             at: Position(self.kept.applied.as_ref().map_or(0, |id| id.index)),
-            state: Arc::new(self.kept.state.clone()),
+            state: Arc::new(State::clone(&self.kept.state)),
+            lineage: self.following.anew(),
         });
         self.dropper.hand(replaced.state);
     }
@@ -691,13 +940,15 @@ impl Machine {
     /// for the second apply before it saw its answer.
     fn hand_over(&mut self) {
         let batch = std::mem::take(&mut self.unpublished);
+        let lineage = self.following.stepped(std::mem::take(&mut self.touched));
         let at = self.kept.applied.as_ref().map_or(0, |id| id.index);
         self.rules
             .store(crate::rules_of(&self.kept.state), Ordering::Release);
-        let state = Arc::new(std::mem::take(&mut self.kept.state));
+        let state = Arc::new(*std::mem::take(&mut self.kept.state));
         let replaced = self.shared.current.send_replace(Current {
             at: Position(at),
             state,
+            lineage,
         });
         self.spares.push((replaced.at.0, replaced.state));
         if self.spares.len() > SPARES {
@@ -793,12 +1044,12 @@ impl Machine {
                 return;
             }
         }
-        self.kept.state = state;
+        *self.kept.state = state;
     }
 
     /// Makes the state as applied a copy of what readers have.
     fn copy(&mut self, current: &State) {
-        self.kept.state = current.clone();
+        *self.kept.state = current.clone();
         self.copied += 1;
         crate::raft::metrics::copy_copied();
         tracing::debug!(
@@ -807,35 +1058,79 @@ impl Machine {
         );
     }
 
-    fn snapshot(&self) -> SnapshotOf<Types, Vec<u8>> {
+    /// A snapshot of the state as kept: from rules 5 a version of it, sent
+    /// row by row; below them its bytes. One set aside goes as it came.
+    fn snapshot(&self) -> SnapshotOf<Types, Snapshot> {
         if let Some((meta, snapshot)) = &self.set_aside {
-            return SnapshotOf::<Types, Vec<u8>> {
+            return SnapshotOf::<Types, Snapshot> {
                 meta: meta.clone(),
-                snapshot: snapshot.clone(),
+                snapshot: Snapshot::Whole(snapshot.clone()),
             };
         }
-        SnapshotOf::<Types, Vec<u8>> {
+        let snapshot = match crate::rules::fifth(&self.kept.state) {
+            true => Snapshot::Version(Arc::new(State::clone(&self.kept.state))),
+            false => Snapshot::Whole(self.kept.state.encode_to_vec()),
+        };
+        SnapshotOf::<Types, Snapshot> {
             meta: SnapshotMetaOf::<Types> {
                 last_log_id: self.kept.applied,
                 last_membership: self.kept.membership.clone(),
             },
-            snapshot: self.kept.state.encode_to_vec(),
+            snapshot,
         }
+    }
+
+    /// Installs the store a state sent row by row was written into at
+    /// `received`: it takes the place of the store this node keeps its
+    /// state in, which is let go of, and its state becomes the state as
+    /// applied, kept as it is.
+    fn install_received(
+        &mut self,
+        meta: &SnapshotMetaOf<Types>,
+        received: &Path,
+    ) -> io::Result<Option<State>> {
+        let store = Keeper::open(received)?;
+        let Some((at, mut state)) = store.read().map_err(io::Error::from)? else {
+            return Err(io::Error::other(
+                "the store received holds no state: it is not installed",
+            ));
+        };
+        if at.applied != meta.last_log_id {
+            return Err(io::Error::other(format!(
+                "the store received stands at {:?}, and the snapshot says {:?}",
+                at.applied, meta.last_log_id
+            )));
+        }
+        if let Err(why) = can_follow(self.applies, crate::rules_of(&state)) {
+            tracing::error!(at = ?meta.last_log_id, "this node is held up: the snapshot it was sent is set aside for a build that can follow it: {why}");
+            self.set_snapshot_aside(meta, state.encode_to_vec())?;
+            self.shared.held.send_replace(Some(why.clone()));
+            self.held = Some(why);
+            return Ok(None);
+        }
+        drop(store);
+        if let Some(mut keeping) = self.keeping.take() {
+            keeping.stop();
+        }
+        drop(self.store.take());
+        self.store = Some(Keeper::installed_from(&self.store_at, received)?);
+        state.take_touched();
+        Ok(Some(state))
     }
 }
 
-pub struct Builder(SnapshotOf<Types, Vec<u8>>);
+pub struct Builder(SnapshotOf<Types, Snapshot>);
 
 impl RaftSnapshotBuilder<Types> for Builder {
-    type SnapshotData = Vec<u8>;
+    type SnapshotData = Snapshot;
 
-    async fn build_snapshot(&mut self) -> Result<SnapshotOf<Types, Vec<u8>>, io::Error> {
+    async fn build_snapshot(&mut self) -> Result<SnapshotOf<Types, Snapshot>, io::Error> {
         Ok(self.0.clone())
     }
 }
 
 impl RaftStateMachine<Types> for Machine {
-    type SnapshotData = Vec<u8>;
+    type SnapshotData = Snapshot;
     type SnapshotBuilder = Builder;
 
     async fn applied_state(
@@ -876,11 +1171,12 @@ impl RaftStateMachine<Types> for Machine {
                 }
                 continue;
             }
-            let (outcome, told, collected) =
+            let (outcome, told, collected, touched) =
                 applied_one_noting(&mut self.kept, &self.shared.told, entry)?;
             if let Some(told) = &told {
                 self.unpublished.push((told.change.clone(), collected));
             }
+            self.touched.push(touched);
             agreed.extend(told);
             self.since_kept += 1;
             if let Some(responder) = responder {
@@ -888,6 +1184,10 @@ impl RaftStateMachine<Types> for Machine {
             }
         }
         self.hand_over();
+        if self.keeping.is_none() && self.store.is_some() && self.held.is_none() {
+            self.start_keeping()?;
+        }
+        self.hand();
         for agreed in agreed {
             self.shared.agreed.send(agreed);
         }
@@ -896,7 +1196,10 @@ impl RaftStateMachine<Types> for Machine {
         }
         tokio::task::yield_now().await;
         self.ready();
-        if self.since_kept >= self.keep_after_entries || self.kept_when.elapsed() >= KEEP_AFTER {
+        if self.keeping.is_none()
+            && (self.since_kept >= self.keep_after_entries
+                || self.kept_when.elapsed() >= KEEP_AFTER)
+        {
             self.keep()?;
         }
         Ok(())
@@ -915,35 +1218,50 @@ impl RaftStateMachine<Types> for Machine {
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMetaOf<Types>,
-        snapshot: Vec<u8>,
+        snapshot: Snapshot,
     ) -> Result<(), io::Error> {
-        let state = match State::decode(&snapshot) {
-            Err(crate::state::Unreadable::Bytes(error)) => return Err(io(error)),
-            Err(unread) => Err(format!("the snapshot: {unread}")),
-            Ok(state) => can_follow(self.applies, crate::rules_of(&state)).map(|()| state),
-        };
-        let state = match state {
-            Ok(state) => state,
-            Err(why) => {
-                tracing::error!(at = ?meta.last_log_id, "this node is held up: the snapshot it was sent is set aside for a build that can follow it: {why}");
-                self.set_snapshot_aside(meta, snapshot)?;
-                self.shared.held.send_replace(Some(why.clone()));
-                self.held = Some(why);
-                return Ok(());
+        let (state, received) = match snapshot {
+            Snapshot::Received(at) => match self.install_received(meta, &at)? {
+                Some(state) => (state, true),
+                None => return Ok(()),
+            },
+            Snapshot::Version(state) => (Arc::unwrap_or_clone(state), false),
+            Snapshot::Whole(snapshot) => {
+                let state = match State::decode(&snapshot) {
+                    Err(crate::state::Unreadable::Bytes(error)) => return Err(io(error)),
+                    Err(unread) => Err(format!("the snapshot: {unread}")),
+                    Ok(state) => can_follow(self.applies, crate::rules_of(&state)).map(|()| state),
+                };
+                match state {
+                    Ok(state) => (state, false),
+                    Err(why) => {
+                        tracing::error!(at = ?meta.last_log_id, "this node is held up: the snapshot it was sent is set aside for a build that can follow it: {why}");
+                        self.set_snapshot_aside(meta, snapshot)?;
+                        self.shared.held.send_replace(Some(why.clone()));
+                        self.held = Some(why);
+                        return Ok(());
+                    }
+                }
             }
         };
         if self.set_aside.is_some() {
             self.forget_aside()?;
         }
-        self.kept = Kept {
-            applied: meta.last_log_id,
-            membership: meta.last_membership.clone(),
-            state,
-        };
+        *self.kept = Kept::whole(meta.last_log_id, meta.last_membership.clone(), state);
+        self.store_anew = !received && (self.store.is_some() || self.keeping.is_some());
         self.base = None;
         self.next = None;
         self.behind = false;
-        self.keep()?;
+        match received {
+            true => {
+                self.kept.touched = Touched::default();
+                self.kept_on_disk();
+                if self.store.is_some() && self.held.is_none() {
+                    self.start_keeping()?;
+                }
+            }
+            false => self.keep()?,
+        }
         self.shared.installed.fetch_add(1, Ordering::AcqRel);
         self.publish();
         Ok(())
@@ -951,7 +1269,7 @@ impl RaftStateMachine<Types> for Machine {
 
     async fn get_current_snapshot(
         &mut self,
-    ) -> Result<Option<SnapshotOf<Types, Vec<u8>>>, io::Error> {
+    ) -> Result<Option<SnapshotOf<Types, Snapshot>>, io::Error> {
         self.ready();
         if self.unkept() {
             self.keep()?;
@@ -975,6 +1293,9 @@ impl Drop for Machine {
 mod agreed_tests;
 
 #[cfg(test)]
+mod keeping_tests;
+
+#[cfg(test)]
 mod versions_tests;
 
 #[cfg(test)]
@@ -991,6 +1312,12 @@ mod held_tests;
 
 #[cfg(test)]
 mod fourth_tests;
+
+#[cfg(test)]
+mod fifth_tests;
+
+#[cfg(test)]
+mod kept_rows_tests;
 
 #[cfg(test)]
 mod replay_tests;

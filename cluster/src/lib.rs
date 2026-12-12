@@ -1,12 +1,12 @@
 pub const BUILD: &str = env!("VIRTAX_CLUSTER_BUILD");
 
 /// The rules this build can apply changes by, oldest to newest.
-pub const APPLIES: proto::Applies = proto::Applies { from: 1, to: 4 };
+pub const APPLIES: proto::Applies = proto::Applies { from: 1, to: 5 };
 
 /// The rules `state` names; a state from before there were numbered rules
 /// names none, and is at the first.
-pub fn rules_of(state: &proto::State) -> u32 {
-    state.rules.max(1)
+pub fn rules_of(state: &state::State) -> u32 {
+    state.rules().max(1)
 }
 
 pub mod agreed;
@@ -14,6 +14,7 @@ pub mod apply;
 pub mod configuration;
 pub mod heard;
 pub mod kek;
+pub mod lineage;
 pub mod node;
 pub mod proof;
 pub mod proposer;
@@ -99,6 +100,9 @@ pub struct Cluster {
     helds: Helds,
     said: Said,
     heard: Arc<heard::Heard>,
+    /// Where a state sent to this node row by row is written; none on a node
+    /// that keeps no copy.
+    receiving: Option<std::path::PathBuf>,
     /// The control node this node takes to lead, followed once for every
     /// caller of [`Cluster::leading`]; none on a node that keeps no copy.
     leader: Option<tokio::sync::watch::Receiver<Option<u64>>>,
@@ -180,6 +184,7 @@ impl Cluster {
             helds: Helds::default(),
             said: Said::default(),
             heard,
+            receiving: None,
             leader: None,
             raise_due: RaiseDue::default(),
             raise_answer: RaiseAnswer::default(),
@@ -230,6 +235,7 @@ impl Cluster {
             helds: Helds::default(),
             said: Said::default(),
             heard,
+            receiving: Some(raft::receiving_place(keep)),
             leader: Some(leader),
             raise_due: RaiseDue::default(),
             raise_answer: RaiseAnswer::default(),
@@ -400,6 +406,7 @@ impl Cluster {
             proto::replica_server::ReplicaServer::new(replica::Replica::new(
                 self.raft.clone(),
                 Arc::clone(&self.heard),
+                self.receiving.clone().map(replica::Receiving::at),
             ))
             .max_decoding_message_size(LARGEST_MESSAGE)
             .max_encoding_message_size(LARGEST_MESSAGE),

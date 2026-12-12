@@ -154,6 +154,16 @@ unwrap_used = "warn"
 dbg_macro = "warn"
 significant_drop_in_scrutinee = "warn"
 
+[profile.dev.package.sha2]
+opt-level = 3
+
+# The cluster's tests build and compare whole states change after change (the
+# same-state tests build each afresh from its bytes); unoptimised they take
+# many minutes. Optimised as sha2 is, with debug assertions and overflow checks
+# still on, as every test build has them.
+[profile.test.package.virtax-cluster]
+opt-level = 2
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

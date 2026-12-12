@@ -93,48 +93,9 @@ fn by_field(a: &State, b: &State) -> Vec<&'static str> {
 fn listed(a: &State, b: &State) -> Vec<&'static str> {
     let mut differ = Vec::new();
     macro_rules! part {
-        ($($name:ident),*) => { $( if a.$name != b.$name { differ.push(stringify!($name)); } )* };
+        ($($name:ident),*) => { $( if a.$name() != b.$name() { differ.push(stringify!($name)); } )* };
     }
-    part!(
-        rules,
-        members,
-        machines,
-        networks,
-        disks,
-        points,
-        ranges,
-        ports,
-        gateways,
-        hosts,
-        zones,
-        certificates,
-        own_names,
-        stores,
-        keys,
-        challenges,
-        volumes,
-        segments,
-        layers,
-        taken,
-        regions,
-        sessions,
-        attempts,
-        pairings,
-        making,
-        images,
-        image_names,
-        listeners,
-        control_builds,
-        control_applies,
-        reported,
-        carried,
-        point_on,
-        credentials,
-        pools,
-        pool_sizes,
-        called_off,
-        asked_on
-    );
+    part!(rules, image_names);
     differ.extend(a.differing_tables(b));
     differ
 }
@@ -170,7 +131,7 @@ mod tests {
     fn two_states_differing_in_a_part_the_list_misses_are_still_different() {
         let a = with("le");
         let mut b = with("le");
-        b.rules = 5;
+        b = b.with_rules(5);
         let nothing = |_: &State, _: &State| Vec::new();
         assert_eq!(super::differing_by(&a, &b, nothing), ["rules"]);
         assert_eq!(super::differing_by(&a, &a, nothing), Vec::<&str>::new());

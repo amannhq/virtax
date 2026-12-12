@@ -1,28 +1,48 @@
 use super::{Answer, Applied, given, malformed, proto, start_session};
+use crate::state::{
+    AttemptByUntil, Attempts, PairingByCode, PairingByUntil, Pairings, SessionByUntil, Sessions,
+    State, Until,
+};
 
-fn later(until: Option<&prost_types::Timestamp>, made: Option<&prost_types::Timestamp>) -> bool {
-    let at = |time: Option<&prost_types::Timestamp>| time.map(|time| (time.seconds, time.nanos));
-    match (at(until), at(made)) {
-        (Some(until), Some(made)) => until > made,
-        (Some(_), None) => true,
-        (None, _) => false,
+fn prune(state: &mut State, made: Option<&prost_types::Timestamp>) {
+    let up_to = Until::of(made);
+    let gone: Vec<String> = state
+        .table::<Attempts>()
+        .by::<AttemptByUntil>(..=up_to)
+        .map(|attempt| attempt.id.clone())
+        .collect();
+    for id in &gone {
+        state.delete::<Attempts>(id);
+    }
+    let gone: Vec<String> = state
+        .table::<Pairings>()
+        .by::<PairingByUntil>(..=up_to)
+        .map(|pairing| pairing.id.clone())
+        .collect();
+    for id in &gone {
+        state.delete::<Pairings>(id);
+    }
+    if crate::rules::fifth(state) {
+        let ended: Vec<Vec<u8>> = state
+            .table::<Sessions>()
+            .by::<SessionByUntil>(..=up_to)
+            .map(|session| session.hash.clone())
+            .collect();
+        for hash in &ended {
+            state.delete::<Sessions>(hash);
+        }
     }
 }
 
-fn prune(state: &mut proto::State, made: Option<&prost_types::Timestamp>) {
-    state
-        .attempts
-        .retain(|attempt| later(attempt.until.as_ref(), made));
-    state
-        .pairings
-        .retain(|pairing| later(pairing.until.as_ref(), made));
+fn taken_pairing() -> super::Refusal {
+    malformed("a pairing id and code that no waiting pairing has")
 }
 
 fn not_waiting() -> Applied {
     Err(proto::NotWaiting {}.into())
 }
 
-pub fn begin_sign_in(state: &mut proto::State, change: proto::BeginSignIn) -> Applied {
+pub fn begin_sign_in(state: &mut State, change: proto::BeginSignIn) -> Applied {
     prune(state, change.made.as_ref());
     let attempt = change
         .attempt
@@ -32,25 +52,20 @@ pub fn begin_sign_in(state: &mut proto::State, change: proto::BeginSignIn) -> Ap
     if attempt.until.is_none() {
         return Err(malformed("when the sign-in is forgotten"));
     }
-    state.attempts.retain(|known| known.id != attempt.id);
-    state.attempts.push(attempt.clone());
+    state.delete::<Attempts>(&attempt.id);
+    let Ok(_) = state.put::<Attempts>(attempt.clone());
     Ok(Answer::of(&attempt))
 }
 
-pub fn take_sign_in(state: &mut proto::State, change: proto::TakeSignIn) -> Applied {
+pub fn take_sign_in(state: &mut State, change: proto::TakeSignIn) -> Applied {
     prune(state, change.made.as_ref());
-    let Some(at) = state
-        .attempts
-        .iter()
-        .position(|attempt| attempt.id == change.attempt)
-    else {
+    let Some(attempt) = state.delete::<Attempts>(&change.attempt) else {
         return not_waiting();
     };
-    let attempt = state.attempts.remove(at);
     Ok(Answer::of(&attempt))
 }
 
-pub fn pair(state: &mut proto::State, change: proto::Pair) -> Applied {
+pub fn pair(state: &mut State, change: proto::Pair) -> Applied {
     prune(state, change.made.as_ref());
     let pairing = change.pairing.ok_or_else(|| malformed("the pairing"))?;
     given(&pairing.id, "the pairing's id")?;
@@ -58,25 +73,25 @@ pub fn pair(state: &mut proto::State, change: proto::Pair) -> Applied {
     if pairing.until.is_none() || pairing.approved.is_some() {
         return Err(malformed("a pairing that waits, and when it is forgotten"));
     }
-    if state
-        .pairings
-        .iter()
-        .any(|known| known.id == pairing.id || known.code == pairing.code)
+    let pairings = state.table::<Pairings>();
+    if pairings.get(&pairing.id).is_some()
+        || pairings.on::<PairingByCode>(&pairing.code).next().is_some()
     {
-        return Err(malformed(
-            "a pairing id and code that no waiting pairing has",
-        ));
+        return Err(taken_pairing());
     }
-    state.pairings.push(pairing.clone());
+    state
+        .put::<Pairings>(pairing.clone())
+        .map_err(|_| taken_pairing())?;
     Ok(Answer::of(&pairing))
 }
 
-pub fn approve_pairing(state: &mut proto::State, change: proto::ApprovePairing) -> Applied {
+pub fn approve_pairing(state: &mut State, change: proto::ApprovePairing) -> Applied {
     prune(state, change.made.as_ref());
-    let Some(at) = state
-        .pairings
-        .iter()
-        .position(|pairing| pairing.code == change.code && pairing.approved.is_none())
+    let Some(id) = state
+        .table::<Pairings>()
+        .on::<PairingByCode>(&change.code)
+        .find(|pairing| pairing.approved.is_none())
+        .map(|pairing| pairing.id.clone())
     else {
         return not_waiting();
     };
@@ -88,24 +103,30 @@ pub fn approve_pairing(state: &mut proto::State, change: proto::ApprovePairing) 
         .ok_or_else(|| malformed("the session the program gets"))?;
     let (person, until) = (session.person.clone(), session.until);
     let answer = start_session(state, session)?;
-    state.pairings[at].approved = Some(proto::ApprovedPairing {
+    let approved = Some(proto::ApprovedPairing {
         person,
         until,
         token: change.token,
     });
-    Ok(answer)
+    match state.update::<Pairings, _>(&id, |pairing| pairing.approved = approved) {
+        Some(Ok(())) => Ok(answer),
+        Some(Err(_)) => Err(taken_pairing()),
+        None => not_waiting(),
+    }
 }
 
-pub fn take_pairing(state: &mut proto::State, change: proto::TakePairing) -> Applied {
+pub fn take_pairing(state: &mut State, change: proto::TakePairing) -> Applied {
     prune(state, change.made.as_ref());
-    let Some(at) = state
-        .pairings
-        .iter()
-        .position(|pairing| pairing.id == change.pairing && pairing.approved.is_some())
-    else {
+    if !state
+        .table::<Pairings>()
+        .get(&change.pairing)
+        .is_some_and(|pairing| pairing.approved.is_some())
+    {
+        return not_waiting();
+    }
+    let Some(pairing) = state.delete::<Pairings>(&change.pairing) else {
         return not_waiting();
     };
-    let pairing = state.pairings.remove(at);
     Ok(Answer::of(&pairing))
 }
 
@@ -178,7 +199,7 @@ mod tests {
             refused_with(run(&mut state, take("a-2", at(700)))),
             "virtax.cluster.NotWaiting"
         );
-        assert!(state.attempts.is_empty());
+        assert!(state.table::<Attempts>().is_empty());
     }
 
     #[test]
@@ -227,7 +248,7 @@ mod tests {
         );
         let started: proto::Started = done(run(&mut state, approve("AB12CD34")));
         assert_eq!(started.person.unwrap().id, "ada");
-        assert_eq!(state.sessions.len(), 1);
+        assert_eq!(state.table::<crate::state::Sessions>().len(), 1);
         assert_eq!(
             refused_with(run(&mut state, approve("AB12CD34"))),
             "virtax.cluster.NotWaiting"
@@ -238,6 +259,99 @@ mod tests {
             refused_with(run(&mut state, take)),
             "virtax.cluster.NotWaiting"
         );
-        assert!(state.pairings.is_empty());
+        assert!(state.table::<Pairings>().is_empty());
+    }
+
+    fn person(id: &str, email: &str) -> proto::Person {
+        proto::Person {
+            id: String::from(id),
+            email: String::from(email),
+            name: None,
+        }
+    }
+
+    fn start(hash: u8, who: proto::Person, until: Option<prost_types::Timestamp>) -> Change {
+        Change::StartSession(proto::StartSession {
+            person: Some(who),
+            hash: vec![hash; 32],
+            until,
+        })
+    }
+
+    fn take_nobody(made: i64) -> Change {
+        Change::TakeSignIn(proto::TakeSignIn {
+            attempt: String::from("nobody"),
+            made: at(made),
+        })
+    }
+
+    #[test]
+    fn below_the_fifth_rules_an_ended_session_stays_and_no_person_is_kept() {
+        use crate::state::{People, Sessions};
+        let mut state = State::default();
+        done::<proto::Started>(run(&mut state, start(1, person("ann", "a@x"), at(100))));
+        let _ = run(&mut state, take_nobody(200));
+        assert_eq!(state.table::<Sessions>().len(), 1);
+        assert!(state.table::<People>().is_empty());
+    }
+
+    #[test]
+    fn from_the_fifth_rules_a_waiting_change_removes_the_sessions_that_ended() {
+        use crate::state::Sessions;
+        let mut state = State::default();
+        crate::rules::fifth::raised(&mut state);
+        done::<proto::Started>(run(&mut state, start(1, person("ann", "a@x"), at(100))));
+        done::<proto::Started>(run(&mut state, start(2, person("ann", "a@x"), at(300))));
+        done::<proto::Started>(run(&mut state, start(3, person("bob", "b@x"), None)));
+        let _ = run(&mut state, take_nobody(100));
+        assert!(
+            state.table::<Sessions>().get(&vec![1; 32]).is_none(),
+            "ends at the change"
+        );
+        assert!(state.table::<Sessions>().get(&vec![2; 32]).is_some());
+        let _ = run(&mut state, take_nobody(10_000));
+        assert!(state.table::<Sessions>().get(&vec![2; 32]).is_none());
+        assert!(
+            state.table::<Sessions>().get(&vec![3; 32]).is_some(),
+            "a session that names no end never ends"
+        );
+    }
+
+    #[test]
+    fn from_the_fifth_rules_each_sign_in_keeps_the_person_as_it_names_them() {
+        use crate::state::People;
+        let mut state = State::default();
+        crate::rules::fifth::raised(&mut state);
+        done::<proto::Started>(run(&mut state, start(1, person("ann", "old@x"), at(100))));
+        done::<proto::Started>(run(&mut state, start(2, person("ann", "new@x"), at(100))));
+        let _ = run(&mut state, take_nobody(1_000));
+        assert_eq!(
+            state.table::<People>().get(&String::from("ann")),
+            Some(&person("ann", "new@x")),
+            "the latest sign-in's, kept after its session ended"
+        );
+    }
+
+    #[test]
+    fn the_raise_keeps_each_person_as_their_newest_session_names_them() {
+        use crate::state::People;
+        let mut state = State::default();
+        done::<proto::Started>(run(&mut state, start(9, person("ann", "first@x"), at(100))));
+        done::<proto::Started>(run(
+            &mut state,
+            start(1, person("ann", "newest@x"), at(100)),
+        ));
+        done::<proto::Started>(run(&mut state, start(5, person("bob", "b@x"), at(100))));
+        assert!(state.table::<People>().is_empty());
+        crate::rules::fifth::raised(&mut state);
+        assert_eq!(
+            state.table::<People>().get(&String::from("ann")),
+            Some(&person("ann", "newest@x")),
+            "the session started last, not the one first by key"
+        );
+        assert_eq!(
+            state.table::<People>().get(&String::from("bob")),
+            Some(&person("bob", "b@x"))
+        );
     }
 }

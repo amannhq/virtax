@@ -261,6 +261,10 @@ message MoveMachine {
   // The longest the machine may be held still for the switch, in
   // milliseconds, when the move asks for a span of its own.
   optional uint64 held_still_at_most = 3;
+  // The draining worker a drain asks the machine off, set only from the
+  // fifth rules: the move is refused unless the machine is still on it and
+  // it still drains. Empty for a move a caller asked for.
+  string draining = 4;
 }
 
 message ResizeMachine {
@@ -704,6 +708,11 @@ message GivenCertificate {
   repeated string hostnames = 5;
   google.protobuf.Timestamp expires = 6;
   virtax.machine.Described described = 7;
+  // The sealed values the certificate and its key were read from: from
+  // rules 5 the change is refused when either secret holds another value at
+  // the change. Left out, nothing is judged, as before.
+  bytes certificate_read = 8;
+  bytes key_read = 9;
 }
 
 message IssueCertificate {
@@ -749,9 +758,14 @@ message Applies {
 // The cluster's rules are raised to `to`: every change agreed after this one
 // is applied by them. The leader proposes it by itself once every node can.
 // A machine that is arriving is on the worker it came from again, which
-// holds it still and lets it run on: under the second rules only.
+// holds it still and lets it run on: under the second rules only. From the
+// fifth rules it names the arrival it was asked about, the worker the
+// machine comes from and the one it arrives on, and is refused for any
+// other; below them both are read as not there.
 message BringBack {
   string machine = 1;
+  string from = 2;
+  string to = 3;
 }
 
 message RaiseRules {
@@ -801,6 +815,14 @@ message PoolFull {}
 message SegmentAt {
   string on = 1;
   uint64 at = 2;
+}
+
+// Places side by side on one pool volume, 64 MiB apart: `length` places
+// from `at` on. Read from the fifth rules on, never below them.
+message PlaceRun {
+  string on = 1;
+  uint64 at = 2;
+  uint64 length = 3;
 }
 
 message PoolStretch {
@@ -862,6 +884,12 @@ message Proved {
 message WakeForHost {
   string host = 1;
   string machine = 2;
+}
+
+// What the disk holds cannot be vouched for: a layer it shares names a
+// place in the pool that another layer holds.
+message DiskInDoubt {
+  string disk = 1;
 }
 
 // The machine is not hibernated, or it is waking already.

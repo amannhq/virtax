@@ -7,7 +7,7 @@ use super::{Change, Repository, of_the_pool};
 use crate::apply;
 use crate::proto;
 use crate::raft::Shared;
-use crate::state::{Accounts, State};
+use crate::state::{Accounts, Carried, Machines, Points, PointsOn, PoolSizes, Pools, State, Taken};
 
 fn account(issuer: &str, credential: u8) -> Change {
     Change {
@@ -53,6 +53,7 @@ fn granted(at: u64) -> Change {
         change: Some(proto::change::Change::Reported(proto::Reported {
             reported: Some(proto::reported::Reported::Granted(
                 proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(proto::Segment {
                         on: "pool".into(),
                         at,
@@ -107,42 +108,74 @@ fn hold(repository: &Repository, shared: &Shared, pending: &[Change], what: &str
 /// Says how a view differs from what it must be, and fails if it does.
 #[allow(deprecated)]
 fn differs(view: &State, want: &State, what: &str) {
-    let (have, must) = (view.rest(), want.rest());
     if *view == *want {
         if view.encode() != want.encode() {
             println!("rv: {what}: the same state, written with its maps in another order");
         }
         return;
     }
-    macro_rules! part {
-        ($($name:ident),*) => { $( if have.$name != must.$name { println!("rv: {what}: differs in {}: view has {}, must have {}", stringify!($name), have.$name.len(), must.$name.len()); } )* };
-    }
     if view.table::<Accounts>() != want.table::<Accounts>() {
         println!("rv: {what}: differs in accounts");
     }
-    part!(
-        members, machines, networks, disks, points, volumes, segments, layers, taken, regions,
-        reported, carried, point_on, pools, pool_sizes
+    if view.table::<crate::state::Members>() != want.table::<crate::state::Members>() {
+        println!("rv: {what}: differs in members");
+    }
+    if view.table::<crate::state::Networks>() != want.table::<crate::state::Networks>() {
+        println!("rv: {what}: differs in networks");
+    }
+    if view.table::<Points>() != want.table::<Points>() {
+        println!("rv: {what}: differs in points");
+    }
+    if view.table::<Taken>() != want.table::<Taken>() {
+        println!("rv: {what}: differs in taken");
+    }
+    if view.table::<crate::state::Volumes>() != want.table::<crate::state::Volumes>() {
+        println!("rv: {what}: differs in volumes");
+    }
+    if view.table::<crate::state::Layers>() != want.table::<crate::state::Layers>() {
+        println!("rv: {what}: differs in layers");
+    }
+    if view.table::<crate::state::Disks>() != want.table::<crate::state::Disks>() {
+        println!("rv: {what}: differs in disks");
+    }
+    if view.table::<Machines>() != want.table::<Machines>() {
+        println!("rv: {what}: differs in machines");
+    }
+    if view.table::<crate::state::Regions>() != want.table::<crate::state::Regions>() {
+        println!("rv: {what}: differs in regions");
+    }
+    macro_rules! table {
+        ($($kind:ident),*) => { $( if view.table::<$kind>() != want.table::<$kind>() { println!("rv: {what}: differs in {}", stringify!($kind)); } )* };
+    }
+    table!(Carried, PointsOn, Pools, PoolSizes);
+    if view.table::<crate::state::ReportedUpTo>() != want.table::<crate::state::ReportedUpTo>() {
+        println!("rv: {what}: differs in reported");
+    }
+    let (have, must): (Vec<proto::Segment>, Vec<proto::Segment>) = (
+        view.segments().iter().cloned().collect(),
+        want.segments().iter().cloned().collect(),
     );
-    let mut have_sorted = have.segments.clone();
-    let mut must_sorted = must.segments.clone();
+    if have != must {
+        println!(
+            "rv: {what}: differs in segments: view has {}, must have {}",
+            have.len(),
+            must.len()
+        );
+    }
+    let mut have_sorted = have.clone();
+    let mut must_sorted = must.clone();
     have_sorted.sort_by_key(|s| (s.on.clone(), s.at));
     must_sorted.sort_by_key(|s| (s.on.clone(), s.at));
     println!(
         "rv: {what}: the segments are the same but for their order: {}",
         have_sorted == must_sorted
     );
-    if let Some(at) = have
-        .segments
-        .iter()
-        .zip(&must.segments)
-        .position(|(a, b)| a != b)
-    {
+    if let Some(at) = have.iter().zip(&must).position(|(a, b)| a != b) {
         println!(
             "rv: first differing place at {at} of {}: view {:?}, must be {:?}",
-            have.segments.len(),
-            have.segments[at],
-            must.segments[at]
+            have.len(),
+            have[at],
+            must[at]
         );
     }
     panic!("{what}: the view is not its changes applied to the version");
@@ -290,6 +323,7 @@ fn refused_changes_on_their_way() {
 /// new versions.
 #[test]
 fn the_two_views_read_out_of_step() {
+    const STEPS: u64 = 800;
     let (shared, repository) = start();
     let mut pending: Vec<Change> = Vec::new();
     let mut dice = 0x9e3779b97f4a7c15u64;
@@ -300,7 +334,8 @@ fn the_two_views_read_out_of_step() {
         dice % sides
     };
     let (mut whole_reads, mut light_reads) = (0, 0);
-    for step in 0..3_000u64 {
+    let (mut forgets, mut twins, mut versions) = (0, 0, 0);
+    for step in 0..STEPS {
         match roll(10) {
             0 | 1 if !pending.is_empty() => {
                 // forget() takes out the first change equal to the one named:
@@ -311,9 +346,12 @@ fn the_two_views_read_out_of_step() {
                     .position(|change| *change == gone)
                     .expect("there");
                 pending.remove(first);
+                forgets += 1;
+                twins += usize::from(pending.contains(&gone));
                 repository.forget(&gone);
             }
             2 => {
+                versions += 1;
                 let mut next =
                     State::decode(&shared.current().state.encode()).expect("a deep copy");
                 let _ = apply::apply_to(
@@ -359,5 +397,16 @@ fn the_two_views_read_out_of_step() {
             differs(&view, &want, &format!("step {step}: the light view"));
         }
     }
-    println!("rv: 3000 steps, {whole_reads} reads of the view, {light_reads} of the light view");
+    println!(
+        "rv: {STEPS} steps, {whole_reads} reads of the view, {light_reads} of the light view, {forgets} forgets ({twins} of a change with a twin still on its way), {versions} versions"
+    );
+    assert!(
+        whole_reads > 100 && light_reads > 100,
+        "the views are read often"
+    );
+    assert!(
+        forgets > 50 && twins > 10,
+        "changes are forgotten, twins among them"
+    );
+    assert!(versions > 30, "the agreed state moves on under the views");
 }

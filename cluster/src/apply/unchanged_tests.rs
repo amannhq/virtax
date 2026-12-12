@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::{ReportedUpTo, State};
 
 fn apply(state: &mut State, change: proto::Change) -> Outcome {
     apply_to(state, change)
@@ -125,7 +126,7 @@ fn agrees(state: &State, reported: &proto::Reported) -> bool {
     let cheap = unchanged::by(state, reported);
     let mut after = state.clone();
     let full = apply(&mut after, change(Change::Reported(reported.clone())));
-    after.reported.clone_from(&state.reported);
+    crate::state::images::reported_as(&mut after, state);
     if let Some(cheap) = &cheap {
         assert_eq!(*cheap, full, "{reported:?} on {state:?}");
         assert!(after == *state, "{reported:?} changed {state:?}");
@@ -164,22 +165,24 @@ fn a_transition_is_skipped_only_when_applying_it_changes_nothing() {
                     (None, false, Some("w2")),
                 ] {
                     let mut state = base.clone();
-                    let at = machine_at(&state, "m1").unwrap();
-                    let placed = &mut state.machines[at];
-                    placed.set_phase(phase);
-                    placed.set_wanted(wanted);
-                    placed.on = named(on);
-                    placed.moving = named(moving);
-                    placed.from = named(from);
-                    placed.arriving = arriving.map(|from| proto::Arriving {
-                        from: String::from(from),
+                    held::change_of(&mut state, "m1", |placed| {
+                        placed.set_phase(phase);
+                        placed.set_wanted(wanted);
+                        placed.on = named(on);
+                        placed.moving = named(moving);
+                        placed.from = named(from);
+                        placed.arriving = arriving.map(|from| proto::Arriving {
+                            from: String::from(from),
+                        });
                     });
-                    let at = volume_at(&state, "d1").unwrap();
-                    state.volumes[at].open = named(open);
-                    state.volumes[at].held = named(held);
+                    crate::apply::edit_volume(&mut state, "d1", |volume| {
+                        volume.open = named(open);
+                        volume.held = named(held);
+                    });
                     if draining {
-                        let at = worker_at(&state, "w2").unwrap();
-                        state.members[at].set_membership(proto::Membership::Draining);
+                        let mut member = worker_at(&state, "w2").unwrap().clone();
+                        member.set_membership(proto::Membership::Draining);
+                        let Ok(_) = state.put::<Members>(member);
                     }
                     let state = settled(state);
                     for to in PHASES {
@@ -219,15 +222,17 @@ fn a_machine_that_runs_where_it_says_is_skipped_and_one_that_arrives_is_not() {
         &state,
         &transition("w1", "m1", Phase::Running, "w2")
     ));
-    let at = machine_at(&state, "m1").unwrap();
-    state.machines[at].moving = Some(String::from("w1"));
+    held::change_of(&mut state, "m1", |machine| {
+        machine.moving = Some(String::from("w1"))
+    });
     assert!(!agrees(
         &state,
         &transition("w1", "m1", Phase::Running, "w1")
     ));
-    state.machines[at].moving = None;
-    let at = worker_at(&state, "w2").unwrap();
-    state.members[at].set_membership(proto::Membership::Draining);
+    held::change_of(&mut state, "m1", |machine| machine.moving = None);
+    let mut member = worker_at(&state, "w2").unwrap().clone();
+    member.set_membership(proto::Membership::Draining);
+    let Ok(_) = state.put::<Members>(member);
     assert!(
         !agrees(&state, &transition("w1", "m1", Phase::Running, "w1")),
         "a worker that drains with nothing on it is drained by the next transition"
@@ -252,7 +257,7 @@ fn a_report_from_a_worker_the_machine_is_not_on_is_refused_without_the_log() {
 #[test]
 fn a_report_not_newer_than_the_last_applied_is_noted() {
     let mut state = base();
-    state.reported.push(proto::ReportsUpTo {
+    let Ok(_) = state.put::<ReportedUpTo>(proto::ReportsUpTo {
         node: String::from("w1"),
         incarnation: 1,
         sequence: 1,
@@ -275,12 +280,12 @@ fn a_reason_to_wait_is_skipped_only_when_it_is_the_one_kept() {
         for on in [None, Some("w1")] {
             for ready in [true, false] {
                 let mut state = base.clone();
-                let at = machine_at(&state, "m1").unwrap();
-                state.machines[at].waiting = named(kept);
-                state.machines[at].on = named(on);
-                let at = disk_at(&state, "d1").unwrap();
-                state.disks[at].ready = ready;
-                state.disks[at].waiting = named(kept);
+                held::change_of(&mut state, "m1", |machine| machine.waiting = named(kept));
+                held::change_of(&mut state, "m1", |machine| machine.on = named(on));
+                let mut disk = disk_at(&state, "d1").unwrap().clone();
+                disk.ready = ready;
+                disk.waiting = named(kept);
+                put_disk(&mut state, disk);
                 let state = settled(state);
                 for why in whys {
                     for by in ["", "w1", "w2"] {
@@ -323,11 +328,15 @@ fn a_memory_layer_here_or_gone_is_skipped_only_when_the_record_says_so_already()
     for kept in [None, Some(vec![]), Some(vec!["w1"]), Some(vec!["w1", "w2"])] {
         let mut state = base.clone();
         if let Some(here) = kept {
-            state.layers.push(proto::StoredLayer {
-                layer: Some(memory_layer("m1.mem")),
-                whole: false,
-                here: here.into_iter().map(String::from).collect(),
-            });
+            assert!(
+                state
+                    .put::<crate::state::Layers>(proto::StoredLayer {
+                        layer: Some(memory_layer("m1.mem")),
+                        whole: false,
+                        here: here.into_iter().map(String::from).collect(),
+                    })
+                    .is_ok_and(|before| before.is_none())
+            );
         }
         let state = settled(state);
         for name in ["m1.mem", "other"] {
@@ -374,7 +383,7 @@ fn regions_are_skipped_only_when_they_are_already_the_last_kept() {
     let mut skipped = 0;
     for regions in kept {
         let mut state = base.clone();
-        state.regions = regions;
+        state.put_regions(regions);
         let state = settled(state);
         for are in [
             vec![],
@@ -391,6 +400,7 @@ fn regions_are_skipped_only_when_they_are_already_the_last_kept() {
                             Reported::Regions(proto::Regions {
                                 machine: String::from(machine),
                                 are: are.clone(),
+                                ..Default::default()
                             }),
                         ),
                     ));

@@ -118,6 +118,7 @@ fn grant(state: &mut State, at: u64, name: proto::stored_layer_name::Name) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(proto::Segment {
                 on: String::from("pool-a"),
                 at,
@@ -176,7 +177,7 @@ fn a_hibernated_machine_that_is_stopped_is_stopped_at_once_and_forgets_its_memor
         })),
     ));
     assert_eq!(stopped.wanted(), Phase::Stopped);
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(machine.phase(), Phase::Stopped);
     assert_eq!(machine.on, None);
     assert_eq!(
@@ -184,7 +185,7 @@ fn a_hibernated_machine_that_is_stopped_is_stopped_at_once_and_forgets_its_memor
         "what the hibernation kept is not started from"
     );
     assert_eq!(machine.gently, None);
-    assert!(state.taken.is_empty());
+    assert!(state.table::<Taken>().is_empty());
     done::<proto::Removed>(apply(
         &mut state,
         change(Change::RemoveMachine(proto::RemoveMachine {

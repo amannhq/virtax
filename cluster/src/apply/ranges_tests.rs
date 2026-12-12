@@ -106,8 +106,8 @@ fn allocate(
 #[test]
 fn an_address_in_a_hosts_range_and_a_ports_range_is_held_in_both_with_the_spans_given() {
     let state = shared(false);
-    let names: Vec<(&str, &str)> = state
-        .ranges
+    let ranges: Vec<&proto::Range> = state.table::<Ranges>().in_order().collect();
+    let names: Vec<(&str, &str)> = ranges
         .iter()
         .flat_map(|range| {
             range
@@ -117,8 +117,8 @@ fn an_address_in_a_hosts_range_and_a_ports_range_is_held_in_both_with_the_spans_
         })
         .collect();
     assert_eq!(names, vec![("public", SHARED), ("web", SHARED)]);
-    assert_eq!(state.ranges[0].only, staging());
-    assert!(state.ranges[1].only.is_empty());
+    assert_eq!(ranges[0].only, staging());
+    assert!(ranges[1].only.is_empty());
 }
 
 #[test]
@@ -278,7 +278,7 @@ fn an_address_with_hosts_and_a_dns_listener_never_gives_out_80_443_or_53() {
 #[test]
 fn a_port_a_gateway_has_on_a_shared_address_is_not_given() {
     let mut state = shared(false);
-    state.gateways.push(proto::KeptGateway {
+    let Ok(_) = state.put::<crate::state::Gateways>(proto::KeptGateway {
         gateway: Some(proto::Gateway {
             id: String::from("g-1"),
             address: String::from(SHARED),
@@ -319,4 +319,262 @@ fn a_dns_port_is_given_where_no_listener_is() {
         1,
     ));
     assert_eq!(port.port, 53);
+}
+
+struct Draws(u64);
+
+impl Draws {
+    fn below(&mut self, below: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % below as u64) as usize
+    }
+}
+
+fn drawn_hold(draws: &mut Draws) -> proto::HoldAddresses {
+    const NODES: [&str; 3] = ["ctl-0", "ctl-1", "ingress-0"];
+    const RANGES: [&str; 4] = ["public", "web", "edge", "spare"];
+    const USES: [proto::RangeUse; 2] = [proto::RangeUse::Hosts, proto::RangeUse::Ports];
+    let node = NODES[draws.below(NODES.len())];
+    let held = (0..draws.below(9))
+        .map(|_| proto::RangeHeld {
+            range: String::from(RANGES[draws.below(RANGES.len())]),
+            address: format!("198.51.100.{}", draws.below(6)),
+            r#use: USES[draws.below(USES.len())] as i32,
+            blocks: vec![format!("198.51.100.0/{}", 24 + draws.below(2))],
+            only: match draws.below(2) {
+                0 => Vec::new(),
+                _ => vec![span(20_000, 20_000 + draws.below(100) as u32)],
+            },
+        })
+        .collect();
+    let dns = (draws.below(3) == 0).then(|| proto::Dns {
+        address: format!("198.51.100.{}", draws.below(6)),
+        name: format!("ns.{node}.example.com"),
+    });
+    proto::HoldAddresses {
+        node: String::from(node),
+        held,
+        dns,
+    }
+}
+
+#[test]
+fn a_holding_leaves_the_state_a_write_per_address_left() {
+    for seed in [7_u64, 29, 141, 2_026] {
+        let mut draws = Draws(seed);
+        let mut gathered = State::default();
+        let mut per_address = State::default();
+        for step in 0..300 {
+            let hold = drawn_hold(&mut draws);
+            let one = hold_addresses(&mut gathered, hold.clone());
+            let other = held_per_address(&mut per_address, hold);
+            assert_eq!(one, other, "seed {seed}, step {step}");
+            assert_eq!(
+                gathered.encode(),
+                per_address.encode(),
+                "seed {seed}, step {step}"
+            );
+        }
+        let ranges = gathered.table::<Ranges>().in_order().count();
+        let holders = gathered
+            .table::<Ranges>()
+            .in_order()
+            .map(|range| range.held.len())
+            .sum::<usize>();
+        assert!(ranges == 4 && holders > 0, "seed {seed}: {ranges} ranges");
+    }
+}
+
+#[test]
+fn a_holding_writes_each_range_it_changes_once() {
+    let mut state = shared(false);
+    let held = (0..40)
+        .map(|at| proto::RangeHeld {
+            range: String::from(["public", "web"][at % 2]),
+            address: format!("198.51.100.{at}"),
+            r#use: proto::RangeUse::Hosts as i32,
+            blocks: vec![String::from("198.51.100.0/24")],
+            only: Vec::new(),
+        })
+        .collect();
+    let hold = proto::HoldAddresses {
+        node: String::from("ingress-0"),
+        held,
+        dns: None,
+    };
+    let nothing = proto::HoldAddresses {
+        node: String::from("ingress-1"),
+        held: Vec::new(),
+        dns: None,
+    };
+    let listener = crate::state::cost_of(|| {
+        let held = hold_addresses(&mut state.clone(), nothing);
+        assert!(held.is_ok(), "{held:?}");
+    });
+    let cost = crate::state::cost_of(|| {
+        let held = hold_addresses(&mut state, hold.clone());
+        assert!(held.is_ok(), "{held:?}");
+    });
+    assert_eq!(cost.written, listener.written + 2, "{cost:?}");
+    let again = crate::state::cost_of(|| {
+        let held = hold_addresses(&mut state, hold);
+        assert!(held.is_ok(), "{held:?}");
+    });
+    assert_eq!(again.written, listener.written, "{again:?}");
+}
+
+fn held_per_address(state: &mut State, hold: proto::HoldAddresses) -> Applied {
+    given(&hold.node, "the node that holds the addresses")?;
+    let before = listeners(state);
+    state.delete::<Listeners>(&hold.node);
+    if let Some(dns) = hold.dns {
+        let Ok(_) = state.put::<Listeners>(proto::Listener {
+            node: hold.node.clone(),
+            dns: Some(dns),
+        });
+    }
+    public::refresh_name_servers(state, &before, None);
+    let letting_go: Vec<String> = state
+        .table::<Ranges>()
+        .in_order()
+        .filter(|range| range.held.iter().any(|held| held.by == hold.node))
+        .map(|range| range.name.clone())
+        .collect();
+    for name in &letting_go {
+        let _ = state.update::<Ranges, ()>(name, |range| {
+            range.held.retain(|held| held.by != hold.node);
+        });
+    }
+    for held in hold.held {
+        let entry = proto::range::Held {
+            address: held.address,
+            by: hold.node.clone(),
+        };
+        if state.table::<Ranges>().get(&held.range).is_some() {
+            let _ = state.update::<Ranges, ()>(&held.range, |range| {
+                range.r#use = held.r#use;
+                range.blocks = held.blocks;
+                range.only = held.only;
+                range.held.push(entry);
+            });
+        } else {
+            let Ok(_) = state.put::<Ranges>(proto::Range {
+                name: held.range,
+                r#use: held.r#use,
+                blocks: held.blocks,
+                held: vec![entry],
+                only: held.only,
+            });
+        }
+    }
+    public::refresh_hosts(state);
+    noted()
+}
+
+fn holding(node: &str, range: &str, addresses: &[&str]) -> proto::HoldAddresses {
+    proto::HoldAddresses {
+        node: String::from(node),
+        held: addresses
+            .iter()
+            .map(|address| proto::RangeHeld {
+                range: String::from(range),
+                address: String::from(*address),
+                r#use: proto::RangeUse::Hosts as i32,
+                blocks: vec![String::from("198.51.100.0/24")],
+                only: Vec::new(),
+            })
+            .collect(),
+        dns: None,
+    }
+}
+
+fn holders(state: &State, address: &str) -> Vec<(String, String)> {
+    state
+        .table::<Ranges>()
+        .in_order()
+        .flat_map(|range| {
+            range
+                .held
+                .iter()
+                .filter(|held| held.address == address)
+                .map(|held| (range.name.clone(), held.by.clone()))
+        })
+        .collect()
+}
+
+/// From the fifth rules an address has one holder: the node that held it
+/// first keeps it, and another node's hold takes in nothing for it but
+/// takes in the rest. Below them both hold it.
+#[test]
+fn an_address_held_by_one_node_is_taken_in_by_no_other_from_the_fifth_rules() {
+    for fifth in [false, true] {
+        let mut state = State::default();
+        if fifth {
+            crate::rules::fifth::raised(&mut state);
+        }
+        let first = hold_addresses(&mut state, holding("ingress-0", "web", &["198.51.100.1"]));
+        assert!(first.is_ok(), "{first:?}");
+        let second = hold_addresses(
+            &mut state,
+            holding("ingress-1", "web", &["198.51.100.1", "198.51.100.2"]),
+        );
+        assert!(second.is_ok(), "{second:?}");
+        let web = |by: &str| (String::from("web"), String::from(by));
+        match fifth {
+            true => assert_eq!(holders(&state, "198.51.100.1"), [web("ingress-0")]),
+            false => assert_eq!(
+                holders(&state, "198.51.100.1"),
+                [web("ingress-0"), web("ingress-1")]
+            ),
+        }
+        assert_eq!(holders(&state, "198.51.100.2"), [web("ingress-1")]);
+        assert!(held_by_another(&state, "198.51.100.1", "ingress-1"));
+        assert_eq!(
+            held_by_another(&state, "198.51.100.1", "ingress-0"),
+            !fifth,
+            "below the fifth rules the second node holds it too"
+        );
+    }
+}
+
+/// At the raise an address held by several nodes keeps the holder a walk
+/// of the ranges in the order they stand found first, and only it, so the
+/// ranges can then stand in the order of their keys with no address naming
+/// another holder.
+#[test]
+fn the_raise_keeps_the_first_holder_of_an_address_held_twice() {
+    let mut state = State::default();
+    let one = hold_addresses(&mut state, holding("node-z", "web-z", &["198.51.100.1"]));
+    assert!(one.is_ok(), "{one:?}");
+    let two = hold_addresses(
+        &mut state,
+        holding("node-a", "web-a", &["198.51.100.1", "198.51.100.2"]),
+    );
+    assert!(two.is_ok(), "{two:?}");
+    assert_eq!(
+        holders(&state, "198.51.100.1"),
+        [
+            (String::from("web-z"), String::from("node-z")),
+            (String::from("web-a"), String::from("node-a")),
+        ]
+    );
+    crate::rules::fifth::raised(&mut state);
+    assert_eq!(
+        state
+            .table::<Ranges>()
+            .in_order()
+            .map(|range| range.name.clone())
+            .collect::<Vec<_>>(),
+        ["web-a", "web-z"]
+    );
+    assert_eq!(
+        holders(&state, "198.51.100.1"),
+        [(String::from("web-z"), String::from("node-z"))]
+    );
+    assert_eq!(
+        holders(&state, "198.51.100.2"),
+        [(String::from("web-a"), String::from("node-a"))]
+    );
 }

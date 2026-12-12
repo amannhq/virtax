@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -17,15 +18,140 @@ use crate::state::{
     SshKey, SshKeyId, View, Worker, Zone, ZoneId,
 };
 
-fn current(repository: &Repository, kek: Option<&SecretKey>, ranges: &[RangeConfig]) -> View {
+/// What the view made of each row of one kind, by the row's key.
+struct Kept<T>(HashMap<String, Option<T>>);
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<T: Clone> Kept<T> {
+    /// Forgets what was made of every row of `K` written from `before` to
+    /// `now`.
+    fn forget<K: virtax_cluster::state::Held<Key = String>>(
+        &mut self,
+        before: &virtax_cluster::state::State,
+        now: &virtax_cluster::state::State,
+    ) {
+        let pairs = virtax_cluster::state::Table::paired(before.table::<K>(), now.table::<K>());
+        for (key, _, _) in pairs.changed {
+            self.0.remove(key);
+        }
+        for (key, _) in pairs.gone {
+            self.0.remove(key);
+        }
+    }
+
+    /// What each row of `K` in `state` makes, in the rows' order: kept, or
+    /// made by `make` and kept.
+    fn made<K: virtax_cluster::state::Held<Key = String>>(
+        &mut self,
+        state: &virtax_cluster::state::State,
+        make: impl Fn(&K::Row) -> Option<T>,
+    ) -> Vec<T> {
+        state
+            .table::<K>()
+            .in_order()
+            .filter_map(|row| {
+                self.0
+                    .entry(K::key(row))
+                    .or_insert_with(|| make(row))
+                    .clone()
+            })
+            .collect()
+    }
+
+    /// What each of `rows` of `K` makes, in the order given: kept, or made
+    /// by `make` and kept.
+    fn made_of<'r, K: virtax_cluster::state::Held<Key = String>>(
+        &mut self,
+        rows: impl Iterator<Item = &'r K::Row>,
+        make: impl Fn(&K::Row) -> Option<T>,
+    ) -> Vec<T>
+    where
+        K::Row: 'r,
+    {
+        rows.filter_map(|row| {
+            self.0
+                .entry(K::key(row))
+                .or_insert_with(|| make(row))
+                .clone()
+        })
+        .collect()
+    }
+}
+
+/// What the view made of each row it shows, by kind and key, and the state
+/// it made them from: a view of a later state makes again only the rows
+/// written since, and every certificate when a store was written, as a
+/// certificate kept in secrets is read from its store.
+#[derive(Default)]
+struct Made {
+    from: Option<Arc<virtax_cluster::state::State>>,
+    ranges: Kept<Range>,
+    workers: Kept<Worker>,
+    machines: Kept<Machine>,
+    hosts: Kept<Host>,
+    zones: Kept<Zone>,
+    certificates: Kept<Certificate>,
+    gateways: Kept<Gateway>,
+    challenges: Kept<Challenge>,
+    ports: Kept<PublicPort>,
+    ingresses: Kept<Worker>,
+    own_names: Kept<OwnName>,
+}
+
+impl Made {
+    /// Forgets what was made of every row written from `before` to `now`.
+    fn forget_written(
+        &mut self,
+        before: &virtax_cluster::state::State,
+        now: &virtax_cluster::state::State,
+    ) {
+        use virtax_cluster::state::{
+            Certificates, Challenges, Gateways, Hosts, Machines, Members, OwnNames, Ports, Ranges,
+            Stores, Table, Zones,
+        };
+        self.ranges.forget::<Ranges>(before, now);
+        self.workers.forget::<Members>(before, now);
+        self.machines.forget::<Machines>(before, now);
+        self.hosts.forget::<Hosts>(before, now);
+        self.zones.forget::<Zones>(before, now);
+        self.gateways.forget::<Gateways>(before, now);
+        self.challenges.forget::<Challenges>(before, now);
+        self.ports.forget::<Ports>(before, now);
+        self.ingresses.forget::<Members>(before, now);
+        self.own_names.forget::<OwnNames>(before, now);
+        let stores = Table::paired(before.table::<Stores>(), now.table::<Stores>());
+        if stores.changed.is_empty() && stores.gone.is_empty() {
+            self.certificates.forget::<Certificates>(before, now);
+        } else {
+            self.certificates = Kept::default();
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+fn current(
+    repository: &Repository,
+    kek: Option<&SecretKey>,
+    ranges: &[RangeConfig],
+    made: &mut Made,
+) -> View {
     let (at, _) = repository.agreed();
-    configured(
-        View {
-            at: at.0,
-            ..view(&repository.state(), kek)
-        },
-        ranges,
-    )
+    let merged = repository.merged();
+    match made.from.take() {
+        Some(before) => made.forget_written(&before, &merged),
+        None => made.clear(),
+    }
+    let view = made_view(&merged, kek, made);
+    made.from = Some(merged);
+    configured(View { at: at.0, ..view }, ranges)
 }
 
 pub fn configured(view: View, ranges: &[RangeConfig]) -> View {
@@ -59,7 +185,13 @@ pub fn learn(
     ranges: Vec<RangeConfig>,
     stop: CancellationToken,
 ) -> Learned {
-    let (send, learned) = watch::channel(Arc::new(current(&repository, kek.as_ref(), &ranges)));
+    let mut made = Made::default();
+    let (send, learned) = watch::channel(Arc::new(current(
+        &repository,
+        kek.as_ref(),
+        &ranges,
+        &mut made,
+    )));
     let Some(mut moves) = repository.moves() else {
         return learned;
     };
@@ -71,7 +203,7 @@ pub fn learn(
                     return;
                 },
             }
-            let view = current(&repository, kek.as_ref(), &ranges);
+            let view = current(&repository, kek.as_ref(), &ranges, &mut made);
             tracing::info!(
                 at = view.at,
                 hosts = view.hosts.len(),
@@ -86,35 +218,47 @@ pub fn learn(
     learned
 }
 
-pub fn view(state: &proto::State, kek: Option<&SecretKey>) -> View {
+pub fn view(state: &virtax_cluster::state::State, kek: Option<&SecretKey>) -> View {
+    made_view(state, kek, &mut Made::default())
+}
+
+fn made_view(
+    state: &virtax_cluster::state::State,
+    kek: Option<&SecretKey>,
+    made: &mut Made,
+) -> View {
+    use virtax_cluster::state::{
+        Certificates, Challenges, Gateways, Hosts, Machines, Members, OwnNames, Ports, Ranges,
+        Stores, Zones,
+    };
+    let stores = state.table::<Stores>();
     View {
-        ranges: state.ranges.iter().filter_map(range).collect(),
-        workers: state.members.iter().filter_map(worker).collect(),
-        machines: state.machines.iter().map(machine).collect(),
-        hosts: state.hosts.iter().filter_map(host).collect(),
-        zones: state.zones.iter().filter_map(zone).collect(),
-        certificates: state
+        ranges: made.ranges.made::<Ranges>(state, range),
+        workers: made.workers.made::<Members>(state, worker),
+        machines: made
+            .machines
+            .made_of::<Machines>(state.taken_order::<Machines>(), |placed| {
+                Some(machine(placed))
+            }),
+        hosts: made.hosts.made::<Hosts>(state, host),
+        zones: made.zones.made::<Zones>(state, zone),
+        certificates: made
             .certificates
-            .iter()
-            .filter_map(|kept| certificate(kept, &state.stores, kek))
-            .collect(),
-        gateways: state
+            .made::<Certificates>(state, |kept| certificate(kept, stores, kek)),
+        gateways: made
             .gateways
-            .iter()
-            .filter_map(|kept| gateway(kept, kek))
-            .collect(),
-        challenges: state
-            .challenges
-            .iter()
-            .map(|challenge| Challenge {
+            .made::<Gateways>(state, |kept| gateway(kept, kek)),
+        challenges: made.challenges.made::<Challenges>(state, |challenge| {
+            Some(Challenge {
                 token: challenge.token.clone(),
                 answer: challenge.answer.clone(),
             })
-            .collect(),
-        ports: state.ports.iter().filter_map(port).collect(),
-        ingresses: state.members.iter().filter_map(ingress).collect(),
-        own_names: state.own_names.iter().filter_map(own_name).collect(),
+        }),
+        ports: made.ports.made::<Ports>(state, port),
+        ingresses: made.ingresses.made::<Members>(state, ingress),
+        own_names: made.own_names.made::<OwnNames>(state, own_name),
         at: 0,
+        keyed: virtax_cluster::rules::fifth(state),
     }
 }
 
@@ -369,18 +513,13 @@ fn opened(kek: Option<&SecretKey>, sealed: &[u8]) -> Result<String, String> {
 }
 
 fn secret(
-    stores: &[proto::KeptStore],
+    stores: &virtax_cluster::state::Table<virtax_cluster::state::Stores>,
     kek: Option<&SecretKey>,
     reference: Option<&virtax_machine::proto::SecretRef>,
 ) -> Result<String, String> {
     let reference = reference.ok_or_else(|| "a secret is not named".to_owned())?;
     let sealed = stores
-        .iter()
-        .find(|kept| {
-            kept.store
-                .as_ref()
-                .is_some_and(|store| store.id == reference.store)
-        })
+        .get(&reference.store)
         .and_then(|kept| kept.sealed.get(&reference.name))
         .ok_or_else(|| format!("no secret {}/{}", reference.store, reference.name))?;
     opened(kek, sealed)
@@ -388,7 +527,7 @@ fn secret(
 
 fn certificate(
     kept: &proto::KeptCertificate,
-    stores: &[proto::KeptStore],
+    stores: &virtax_cluster::state::Table<virtax_cluster::state::Stores>,
     kek: Option<&SecretKey>,
 ) -> Option<Certificate> {
     let described = kept.certificate.as_ref()?;
@@ -448,29 +587,56 @@ fn gateway(kept: &proto::KeptGateway, kek: Option<&SecretKey>) -> Option<Gateway
 mod nothing_tests;
 
 #[cfg(test)]
+mod made_tests;
+
+#[cfg(test)]
 mod tests {
     use virtax_machine::proto::{Device, NetDevice, Shape};
 
     use super::*;
 
+    /// A state of `rest` with `members` put in their order.
+    fn with_members(
+        mut state: virtax_cluster::state::State,
+        members: impl IntoIterator<Item = proto::Member>,
+    ) -> virtax_cluster::state::State {
+        for member in members {
+            let Ok(_) = state.put::<virtax_cluster::state::Members>(member);
+        }
+        state
+    }
+
     fn kek() -> SecretKey {
         toml::Value::String("kek".to_owned()).try_into().unwrap()
     }
 
-    fn state() -> proto::State {
-        let kek = kek();
-        proto::State {
-            ranges: vec![proto::Range {
-                name: "web".to_owned(),
-                r#use: proto::RangeUse::Hosts.into(),
-                blocks: vec!["198.51.100.0/28".to_owned()],
-                held: vec![proto::range::Held {
-                    address: "198.51.100.1".to_owned(),
-                    by: "ingress-0".to_owned(),
+    fn state() -> virtax_cluster::state::State {
+        let mut state = without_machines();
+        let Ok(_) = state.put::<virtax_cluster::state::Machines>(proto::Placed {
+            id: "m1".to_owned(),
+            shape: Some(Shape {
+                devices: vec![Device {
+                    kind: Some(device::Kind::Net(NetDevice {
+                        name: "eth0".to_owned(),
+                        address: Some("10.1.0.2".to_owned()),
+                        ..Default::default()
+                    })),
                 }],
-                only: Vec::new(),
-            }],
-            members: vec![proto::Member {
+                ..Default::default()
+            }),
+            on: Some("worker-0".to_owned()),
+            phase: virtax_machine::proto::Phase::Running.into(),
+            ..Default::default()
+        });
+        state
+    }
+
+    /// A state with no machines yet: its member put, the rest written out.
+    fn without_machines() -> virtax_cluster::state::State {
+        let kek = kek();
+        let mut state = with_members(
+            virtax_cluster::state::State::from(proto::State::default()),
+            [proto::Member {
                 node: Some(proto::Learner {
                     kind: Some(learner::Kind::Worker(proto::Worker {
                         name: "worker-0".to_owned(),
@@ -479,101 +645,232 @@ mod tests {
                 }),
                 ..Default::default()
             }],
-            machines: vec![proto::Placed {
-                id: "m1".to_owned(),
-                shape: Some(Shape {
-                    devices: vec![Device {
-                        kind: Some(device::Kind::Net(NetDevice {
-                            name: "eth0".to_owned(),
-                            address: Some("10.1.0.2".to_owned()),
-                            ..Default::default()
-                        })),
-                    }],
-                    ..Default::default()
+        );
+        for host in [
+            proto::Host {
+                id: "h1".to_owned(),
+                hostname: "*.app.example.test".to_owned(),
+                mode: proto::Mode::Http.into(),
+                to: Some(proto::HostTarget {
+                    machine: "m1".to_owned(),
+                    port: 8080,
                 }),
-                on: Some("worker-0".to_owned()),
-                phase: virtax_machine::proto::Phase::Running.into(),
+                certificate: Some("c1".to_owned()),
+                ..Default::default()
+            },
+            proto::Host {
+                id: "h2".to_owned(),
+                hostname: "broken.example.test".to_owned(),
+                mode: proto::Mode::Tls.into(),
+                ..Default::default()
+            },
+        ] {
+            state.put::<virtax_cluster::state::Hosts>(host).unwrap();
+        }
+        let Ok(_) = state.put::<virtax_cluster::state::Certificates>(proto::KeptCertificate {
+            certificate: Some(proto::Certificate {
+                id: "c1".to_owned(),
+                hostnames: vec!["*.app.example.test".to_owned()],
+                ..Default::default()
+            }),
+            key: kek::seal(&kek, b"KEY PEM").unwrap(),
+            chain: "CHAIN PEM".to_owned(),
+            ..Default::default()
+        });
+        let Ok(_) = state.put::<virtax_cluster::state::Zones>(proto::Zone {
+            id: "z1".to_owned(),
+            domain: "example.test".to_owned(),
+            name_servers: vec!["ns1.example.test".to_owned()],
+            records: vec![proto::DnsRecord {
+                name: "*.app.example.test".to_owned(),
+                kind: proto::RecordKind::A.into(),
+                values: vec!["198.51.100.1".to_owned()],
+                ttl: 60,
                 ..Default::default()
             }],
-            hosts: vec![
-                proto::Host {
-                    id: "h1".to_owned(),
-                    hostname: "*.app.example.test".to_owned(),
-                    mode: proto::Mode::Http.into(),
-                    to: Some(proto::HostTarget {
-                        machine: "m1".to_owned(),
-                        port: 8080,
-                    }),
-                    certificate: Some("c1".to_owned()),
-                    ..Default::default()
-                },
-                proto::Host {
-                    id: "h2".to_owned(),
-                    hostname: "broken.example.test".to_owned(),
-                    mode: proto::Mode::Tls.into(),
-                    ..Default::default()
-                },
-            ],
-            certificates: vec![proto::KeptCertificate {
-                certificate: Some(proto::Certificate {
-                    id: "c1".to_owned(),
-                    hostnames: vec!["*.app.example.test".to_owned()],
-                    ..Default::default()
-                }),
-                key: kek::seal(&kek, b"KEY PEM").unwrap(),
-                chain: "CHAIN PEM".to_owned(),
-                ..Default::default()
+            ..Default::default()
+        });
+        let Ok(_) = state.put::<virtax_cluster::state::Challenges>(proto::Http01 {
+            token: "t".to_owned(),
+            answer: "t.print".to_owned(),
+            hostname: "a.example.test".to_owned(),
+            certificate: String::new(),
+        });
+        for own in [
+            proto::OwnName {
+                program: proto::own_name::Program::Api.into(),
+                hostname: "api.example.test".to_owned(),
+                certificate: "c1".to_owned(),
+                from: vec!["192.0.2.0/24".to_owned()],
+            },
+            proto::OwnName {
+                program: proto::own_name::Program::Console.into(),
+                hostname: "not a name".to_owned(),
+                certificate: "c1".to_owned(),
+                from: Vec::new(),
+            },
+        ] {
+            let Ok(_) = state.put::<virtax_cluster::state::OwnNames>(own);
+        }
+        let Ok(_) = state.put::<virtax_cluster::state::Ranges>(proto::Range {
+            name: "web".to_owned(),
+            r#use: proto::RangeUse::Hosts.into(),
+            blocks: vec!["198.51.100.0/28".to_owned()],
+            held: vec![proto::range::Held {
+                address: "198.51.100.1".to_owned(),
+                by: "ingress-0".to_owned(),
             }],
-            gateways: vec![proto::KeptGateway {
-                gateway: Some(proto::Gateway {
-                    id: "g1".to_owned(),
-                    address: "198.51.100.4".to_owned(),
-                    port: 2200,
-                    to: Some("m1".to_owned()),
-                    keys: vec![proto::SshKey {
-                        id: "k1".to_owned(),
-                        key: "ssh-ed25519 AAAA".to_owned(),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }),
-                host_key: kek::seal(&kek, b"HOST KEY PEM").unwrap(),
-            }],
-            zones: vec![proto::Zone {
-                id: "z1".to_owned(),
-                domain: "example.test".to_owned(),
-                name_servers: vec!["ns1.example.test".to_owned()],
-                records: vec![proto::DnsRecord {
-                    name: "*.app.example.test".to_owned(),
-                    kind: proto::RecordKind::A.into(),
-                    values: vec!["198.51.100.1".to_owned()],
-                    ttl: 60,
+            only: Vec::new(),
+        });
+        let Ok(_) = state.put::<virtax_cluster::state::Gateways>(proto::KeptGateway {
+            gateway: Some(proto::Gateway {
+                id: "g1".to_owned(),
+                address: "198.51.100.4".to_owned(),
+                port: 2200,
+                to: Some("m1".to_owned()),
+                keys: vec![proto::SshKey {
+                    id: "k1".to_owned(),
+                    key: "ssh-ed25519 AAAA".to_owned(),
                     ..Default::default()
                 }],
                 ..Default::default()
-            }],
-            challenges: vec![proto::Http01 {
-                token: "t".to_owned(),
-                answer: "t.print".to_owned(),
-                hostname: "a.example.test".to_owned(),
-                certificate: String::new(),
-            }],
-            own_names: vec![
-                proto::OwnName {
-                    program: proto::own_name::Program::Api.into(),
-                    hostname: "api.example.test".to_owned(),
-                    certificate: "c1".to_owned(),
-                    from: vec!["192.0.2.0/24".to_owned()],
-                },
-                proto::OwnName {
-                    program: proto::own_name::Program::Console.into(),
-                    hostname: "not a name".to_owned(),
-                    certificate: "c1".to_owned(),
-                    from: Vec::new(),
-                },
-            ],
-            ..Default::default()
+            }),
+            host_key: kek::seal(&kek, b"HOST KEY PEM").unwrap(),
+        });
+        state
+    }
+
+    /// Machines a control node agreed with their ids out of the order they
+    /// were made in, read by the ingress's own reading of its repository.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_ingress_reads_the_machines_of_its_repository_in_the_order_they_were_made() {
+        use virtax_cluster::proto::{Change, change::Change as C};
+        let keep = tempfile::tempdir().unwrap();
+        let at = virtax_program::testing::loopback();
+        let common: virtax_cluster::Common = toml::from_str(&format!(
+            "controls = [{{ name = \"ctl-0\", at = \"{at}\" }}]\nkek = \"kek\"\nnode_key = \"node key\""
+        ))
+        .unwrap();
+        let cluster = virtax_cluster::Cluster::start(
+            virtax_cluster::Node::Control(common.controls[0].clone()),
+            common.clone(),
+            keep.path(),
+        )
+        .await
+        .unwrap();
+        let serving = CancellationToken::new();
+        for (port, service) in [
+            (virtax_cluster::ports::NODES, true),
+            (virtax_cluster::ports::REPLICA, false),
+        ] {
+            let address = std::net::SocketAddr::new(at.into(), port);
+            let mut builder = tonic::transport::Server::builder();
+            match service {
+                true => tokio::spawn(virtax_program::serve_tcp(
+                    builder.add_service(cluster.nodes()),
+                    address,
+                    serving.clone(),
+                )),
+                false => tokio::spawn(virtax_program::serve_tcp(
+                    builder.add_service(cluster.replica()),
+                    address,
+                    serving.clone(),
+                )),
+            };
         }
+        let propose = |what: C| {
+            let proposer = std::sync::Arc::clone(cluster.proposer());
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    loop {
+                        if let Ok((_, Some(virtax_cluster::apply::Outcome::Done(_)))) = proposer
+                            .propose(Change {
+                                change: Some(what.clone()),
+                            })
+                            .await
+                        {
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("the change is agreed");
+            }
+        };
+        propose(C::Join(proto::JoinNode {
+            name: "worker-0".to_owned(),
+            at: "10.0.0.7".to_owned(),
+            kind: proto::NodeKind::Worker as i32,
+            applies: None,
+        }))
+        .await;
+        for id in ["mch_z", "mch_m", "mch_a"] {
+            let disk = format!("dsk_{id}");
+            propose(C::CreateDisk(proto::CreateDisk {
+                id: disk.clone(),
+                size: 1 << 30,
+                live: format!("{disk}-live"),
+                base: format!("{disk}-base"),
+                ..Default::default()
+            }))
+            .await;
+            propose(C::Reported(proto::Reported {
+                reported: Some(proto::reported::Reported::Ready(proto::ReadyDisk {
+                    disk: disk.clone(),
+                    size: 0,
+                    says: None,
+                })),
+                ..Default::default()
+            }))
+            .await;
+            propose(C::CreateMachine(proto::CreateMachine {
+                id: id.to_owned(),
+                start: Some(virtax_machine::proto::Start {
+                    from: Some(virtax_machine::proto::start::From::Efi(
+                        virtax_machine::proto::FromEfi {
+                            disk,
+                            size: Some(virtax_machine::proto::Size {
+                                cpus: 1,
+                                memory: 1 << 28,
+                                most: None,
+                            }),
+                        },
+                    )),
+                }),
+                on: "worker-0".to_owned(),
+                ..Default::default()
+            }))
+            .await;
+        }
+        let view = current(cluster.repository(), None, &[], &mut Made::default());
+        assert_eq!(
+            view.machines
+                .iter()
+                .map(|machine| machine.id.as_str())
+                .collect::<Vec<_>>(),
+            ["mch_z", "mch_m", "mch_a"]
+        );
+        serving.cancel();
+    }
+
+    #[test]
+    fn the_view_holds_the_machines_in_the_order_they_were_made_not_by_id() {
+        let mut state = without_machines();
+        for id in ["mch_z", "mch_m", "mch_a"] {
+            let Ok(_) = state.put::<virtax_cluster::state::Machines>(proto::Placed {
+                id: id.to_owned(),
+                ..Default::default()
+            });
+        }
+        let view = view(&state, None);
+        assert_eq!(
+            view.machines
+                .iter()
+                .map(|machine| machine.id.as_str())
+                .collect::<Vec<_>>(),
+            ["mch_z", "mch_m", "mch_a"]
+        );
     }
 
     #[test]
@@ -611,8 +908,9 @@ mod tests {
         assert_eq!(view.gateways[0].keys[0].users, None);
         assert_eq!(view.zones[0].records.len(), 1);
         assert_eq!(view.challenge("t").unwrap().answer, "t.print");
-        assert_eq!(view.own_names.len(), 1);
-        let api = &view.own_names[0];
+        let View { own_names, .. } = &view;
+        assert_eq!(own_names.len(), 1);
+        let api = &own_names[0];
         assert_eq!(api.program, Program::Api);
         assert_eq!(api.certificate, CertificateId::from("c1"));
         assert_eq!(api.from.as_ref().map(Vec::len), Some(1));
@@ -621,12 +919,18 @@ mod tests {
     #[test]
     fn takes_what_a_range_is_from_the_configuration_and_only_who_holds_it_from_the_state() {
         let mut state = state();
-        state.ranges[0].r#use = proto::RangeUse::Ports.into();
-        state.ranges[0].blocks.clear();
-        state.ranges[0].held.push(proto::range::Held {
+        let mut range = state
+            .table::<virtax_cluster::state::Ranges>()
+            .get(&"web".to_owned())
+            .cloned()
+            .unwrap();
+        range.r#use = proto::RangeUse::Ports.into();
+        range.blocks.clear();
+        range.held.push(proto::range::Held {
             address: "203.0.113.9".to_owned(),
             by: "ingress-0".to_owned(),
         });
+        let Ok(_) = state.put::<virtax_cluster::state::Ranges>(range);
         let ranges = vec![RangeConfig {
             name: RangeName::from("web"),
             range_use: RangeUse::Hosts,
@@ -645,10 +949,15 @@ mod tests {
     fn reads_a_certificate_made_elsewhere_from_its_secrets() {
         let kek = kek();
         let mut state = state();
-        state.certificates[0].chain.clear();
-        state.certificates[0].key.clear();
-        state.certificates[0].certificate.as_mut().unwrap().source = Some(
-            proto::certificate::Source::Secrets(proto::certificate::FromSecrets {
+        let mut kept = state
+            .table::<virtax_cluster::state::Certificates>()
+            .get(&"c1".to_owned())
+            .cloned()
+            .unwrap();
+        kept.chain.clear();
+        kept.key.clear();
+        kept.certificate.as_mut().unwrap().source = Some(proto::certificate::Source::Secrets(
+            proto::certificate::FromSecrets {
                 certificate: Some(virtax_machine::proto::SecretRef {
                     store: "sto_1".to_owned(),
                     name: "cert".to_owned(),
@@ -657,9 +966,10 @@ mod tests {
                     store: "sto_1".to_owned(),
                     name: "key".to_owned(),
                 }),
-            }),
-        );
-        state.stores.push(proto::KeptStore {
+            },
+        ));
+        let Ok(_) = state.put::<virtax_cluster::state::Certificates>(kept);
+        let Ok(_) = state.put::<virtax_cluster::state::Stores>(proto::KeptStore {
             store: Some(virtax_machine::proto::SecretStore {
                 id: "sto_1".to_owned(),
                 ..Default::default()

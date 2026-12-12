@@ -27,6 +27,7 @@ fn granted(to: &str, places: &[u64]) -> proto::Change {
     let mut places = places.iter().map(|at| place(*at));
     change(Change::Reported(proto::Reported {
         reported: Some(Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: places.next(),
             to: Some(layer(to)),
             by: String::from("w1"),
@@ -50,17 +51,21 @@ fn state(taken: &[u64]) -> State {
         })),
     );
     assert!(matches!(joined, Outcome::Done(_)), "{joined:?}");
-    state.volumes.push(proto::Volume {
-        name: String::from("v"),
-        chain: ["other", "live"]
-            .into_iter()
-            .map(|name| proto::ChainLayer {
-                layer: String::from(name),
+    assert!(
+        state
+            .put::<crate::state::Volumes>(proto::Volume {
+                name: String::from("v"),
+                chain: ["other", "live"]
+                    .into_iter()
+                    .map(|name| proto::ChainLayer {
+                        layer: String::from(name),
+                        ..Default::default()
+                    })
+                    .collect(),
                 ..Default::default()
             })
-            .collect(),
-        ..Default::default()
-    });
+            .is_ok_and(|before| before.is_none())
+    );
     if !taken.is_empty() {
         let held = apply(&mut state, granted("other", taken));
         assert!(matches!(held, Outcome::Done(_)), "{held:?}");
@@ -119,7 +124,7 @@ fn a_single_grant_is_what_it_was() {
     let outcome = apply(&mut state, granted("live", &[3]));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     let held: Vec<u64> = state
-        .segments
+        .segments()
         .iter()
         .filter(|segment| matches!(&segment.r#use, Some(proto::segment::Use::Held(held)) if held.by == "w1"))
         .map(|segment| segment.at)

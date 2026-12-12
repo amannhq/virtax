@@ -757,8 +757,16 @@ export class Machines$ implements Machines {
     if (options.user !== undefined) exec["user"] = options.user;
     if (options.terminal !== undefined) exec["terminal"] = { ...options.terminal };
     if (options.timeout !== undefined) exec["timeout"] = options.timeout;
+    if (options.as !== undefined) exec["as"] = options.as;
+    if (options.keep !== undefined) exec["keep"] = options.keep;
     const { machine: id, ...rest } = exec;
     await call.send({ start: { machine: id, exec: rest } });
+    return processOf(call);
+  }
+
+  async join(machine: OciMachine | MachineId, as: string, options: Cancel = {}): Promise<Process> {
+    const call = this.wire.duplex("Inside", "Join", options);
+    await call.send({ start: { machine: inward("machine", ref(machine)), exec: as } });
     return processOf(call);
   }
 
@@ -820,9 +828,9 @@ function chunks(call: ReturnType<Wire["duplex"]>, field: "typed" | "chunk"): Dup
 function processOf(call: ReturnType<Wire["duplex"]>): Process {
   const output = queue<Uint8Array>();
   const errors = queue<Uint8Array>();
-  let exited: (value: { code: number } | { signal: string }) => void = () => {};
+  let exited: (value: { code: number } | { signal: string } | { taken: true }) => void = () => {};
   let broken: (error: unknown) => void = () => {};
-  const exit = new Promise<{ code: number } | { signal: string }>((resolve, reject) => {
+  const exit = new Promise<{ code: number } | { signal: string } | { taken: true }>((resolve, reject) => {
     exited = resolve;
     broken = reject;
   });
@@ -834,7 +842,7 @@ function processOf(call: ReturnType<Wire["duplex"]>): Process {
         else if (written["written"] === "exited") {
           const how = written["exited"];
           exited(how["exited"] === "signal" ? { signal: how["signal"] } : { code: how["code"] ?? 0 });
-        }
+        } else if (written["written"] === "taken") exited({ taken: true });
       }
       exited({ signal: "lost" });
     } catch (error) {

@@ -147,7 +147,82 @@ fn put_varint(mut value: u64, out: &mut Vec<u8>) {
     out.push(value as u8);
 }
 
+/// The messages that carry another message as bytes beside its name, each
+/// by the numbers of the name's field and of the bytes': the answer or the
+/// refusal of each report of a ReportedMany.
+const NAMED_BYTES: [(&str, u64, u64); 2] = [
+    ("virtax.cluster.ReportOutcomes.Answered", 1, 2),
+    ("virtax.cluster.ReportOutcomes.Refused", 3, 4),
+];
+
+/// A message that carries another as bytes beside its name, with those
+/// bytes written out the one way as the message they name: an inner answer
+/// with a map in it is encoded in no set order, and only its name says what
+/// it is.
+fn named_bytes(shape: &Shape, bytes: &[u8], name_field: u64, bytes_field: u64) -> Vec<u8> {
+    let mut name = String::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let tag = varint(bytes, &mut at);
+        match tag & 7 {
+            0 => {
+                varint(bytes, &mut at);
+            }
+            1 => at += 8,
+            5 => at += 4,
+            _ => {
+                let length = varint(bytes, &mut at) as usize;
+                if tag >> 3 == name_field {
+                    name = String::from_utf8_lossy(&bytes[at..at + length]).into_owned();
+                }
+                at += length;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let begun = at;
+        let tag = varint(bytes, &mut at);
+        match tag & 7 {
+            0 => {
+                varint(bytes, &mut at);
+                out.extend_from_slice(&bytes[begun..at]);
+            }
+            1 => {
+                at += 8;
+                out.extend_from_slice(&bytes[begun..at]);
+            }
+            5 => {
+                at += 4;
+                out.extend_from_slice(&bytes[begun..at]);
+            }
+            _ => {
+                let length = varint(bytes, &mut at) as usize;
+                let inner = &bytes[at..at + length];
+                at += length;
+                match tag >> 3 == bytes_field {
+                    true => {
+                        let done = canonical_message(shape, &name, inner);
+                        put_varint(tag, &mut out);
+                        put_varint(done.len() as u64, &mut out);
+                        out.extend_from_slice(&done);
+                    }
+                    false => out.extend_from_slice(&bytes[begun..at]),
+                }
+            }
+        }
+    }
+    out
+}
+
 fn written(shape: &Shape, message: &str, bytes: &[u8], out: &mut Vec<u8>) {
+    if let Some((_, name_field, bytes_field)) =
+        NAMED_BYTES.iter().find(|(named, _, _)| *named == message)
+    {
+        out.extend_from_slice(&named_bytes(shape, bytes, *name_field, *bytes_field));
+        return;
+    }
     let fields = &shape.0[message];
     let mut at = 0;
     let mut entries: Vec<Vec<u8>> = Vec::new();
@@ -165,7 +240,7 @@ fn written(shape: &Shape, message: &str, bytes: &[u8], out: &mut Vec<u8>) {
     while at < bytes.len() {
         let tag = varint(bytes, &mut at);
         let number = (tag >> 3) as u32;
-        let field = fields.get(&number).cloned().unwrap_or(Field::Other);
+        let field = fields.get(&number).unwrap_or(&Field::Other);
         if entries_of.is_some_and(|of| of != tag) {
             flush(&mut entries, &mut entries_of, out);
         }
@@ -197,13 +272,13 @@ fn written(shape: &Shape, message: &str, bytes: &[u8], out: &mut Vec<u8>) {
                     }
                     Field::Sorted(of) => {
                         let mut done = Vec::new();
-                        written(shape, &of, inner, &mut done);
+                        written(shape, of, inner, &mut done);
                         entries_of = Some(tag);
                         entries.push(done);
                     }
                     Field::Message(of) | Field::List(of) => {
                         let mut done = Vec::new();
-                        written(shape, &of, inner, &mut done);
+                        written(shape, of, inner, &mut done);
                         put_varint(tag, out);
                         put_varint(done.len() as u64, out);
                         out.extend_from_slice(&done);

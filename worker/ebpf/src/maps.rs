@@ -1,6 +1,6 @@
 use core::intrinsics::{AtomicOrdering, atomic_xadd};
 
-use aya_ebpf::bindings::{BPF_ANY, BPF_F_NO_PREALLOC, BPF_NOEXIST};
+use aya_ebpf::bindings::{BPF_ANY, BPF_F_NO_PREALLOC, BPF_NOEXIST, TC_ACT_SHOT};
 use aya_ebpf::helpers::bpf_ktime_get_ns;
 use aya_ebpf::macros::map;
 use aya_ebpf::maps::lpm_trie::Key;
@@ -201,8 +201,7 @@ pub fn node_kind(address: Address) -> u8 {
 /// Whether `address` is in a range the host's local table delivers here,
 /// asked only while there is one.
 pub fn in_a_wide_range_here(address: Address) -> bool {
-    WIDE_HELD.get(0).is_some_and(|held| *held != 0)
-        && WIDE.get(&Key::new(32, address)).is_some()
+    WIDE_HELD.get(0).is_some_and(|held| *held != 0) && WIDE.get(&Key::new(32, address)).is_some()
 }
 
 pub fn is_service(address: Address) -> bool {
@@ -242,16 +241,26 @@ pub fn opened(key: &FlowKey) {
     }
 }
 
+const FIN: u8 = 0x01;
+const RST: u8 = 0x04;
+const ACK: u8 = 0x10;
+/// What a record knows of its flow's end: the node sent its FIN, the
+/// machine sent its FIN.
+const NODE_CLOSED: u64 = 1;
+const MACHINE_CLOSED: u64 = 2;
+const BOTH_CLOSED: u64 = NODE_CLOSED | MACHINE_CLOSED;
+
 /// Records that this node opened `key` (its machine the destination) to a
-/// machine, or refreshes the record of it. A record made into a full map puts
-/// out the least recently used one, and is counted.
-pub fn node_opened(key: &FlowKey) {
+/// machine, as `state`, unless it is recorded already. A record made into a
+/// full map puts out the least recently used one, and is counted.
+pub fn node_opened(key: &FlowKey, state: u64) {
     if BY_NODES.get_ptr(key).is_some() {
         return;
     }
-    // SAFETY: bpf_ktime_get_ns has no preconditions.
-    let now = unsafe { bpf_ktime_get_ns() };
-    if BY_NODES.insert(key, &now, u64::from(BPF_NOEXIST)).is_err() {
+    if BY_NODES
+        .insert(key, &state, u64::from(BPF_NOEXIST))
+        .is_err()
+    {
         return;
     }
     let Some(made) = BY_NODES_MADE.get_ptr_mut(0) else {
@@ -267,10 +276,51 @@ pub fn node_opened(key: &FlowKey) {
     }
 }
 
+/// Keeps the record of `key` (its machine the destination) as this node's
+/// TCP segment with `flags` goes to the machine: a reset ends it; the node's
+/// acknowledgement after both sides closed ends it; anything else records
+/// it again if it was put out, and a FIN notes that the node closed.
+pub fn node_sent(key: &FlowKey, flags: u8) {
+    if flags & RST != 0 {
+        let _ = BY_NODES.remove(key);
+        return;
+    }
+    let closing = if flags & FIN != 0 { NODE_CLOSED } else { 0 };
+    let Some(state) = BY_NODES.get_ptr_mut(key) else {
+        node_opened(key, closing);
+        return;
+    };
+    // SAFETY: the pointer is the map's value for this key, valid for the program's run; an 8-byte value read and written whole.
+    let now = unsafe { state.read_volatile() };
+    if closing == 0 && flags & ACK != 0 && now & BOTH_CLOSED == BOTH_CLOSED {
+        let _ = BY_NODES.remove(key);
+    } else if now & closing == 0 && closing != 0 {
+        // SAFETY: as above.
+        unsafe { state.write_volatile(now | closing) };
+    }
+}
+
 /// Whether this node opened `key` (its machine the source) to the machine
-/// it is an answer from. Looking refreshes the record.
-pub fn node_opened_to(key: &FlowKey) -> bool {
-    BY_NODES.get_ptr(key).is_some()
+/// that sends `flags` on it (0 for anything but TCP). Looking refreshes the
+/// record; a reset ends it, and so does the machine's acknowledgement once
+/// both sides closed, while a FIN notes that the machine closed.
+pub fn answered(key: &FlowKey, flags: u8) -> bool {
+    let Some(state) = BY_NODES.get_ptr_mut(key) else {
+        return false;
+    };
+    // SAFETY: the pointer is the map's value for this key, valid for the program's run; an 8-byte value read and written whole.
+    let now = unsafe { state.read_volatile() };
+    if flags & RST != 0 {
+        let _ = BY_NODES.remove(key);
+    } else if flags & FIN != 0 {
+        if now & MACHINE_CLOSED == 0 {
+            // SAFETY: as above.
+            unsafe { state.write_volatile(now | MACHINE_CLOSED) };
+        }
+    } else if flags & ACK != 0 && now & BOTH_CLOSED == BOTH_CLOSED {
+        let _ = BY_NODES.remove(key);
+    }
+    true
 }
 
 pub fn left_behind(key: &FlowKey, flags: u8) -> Option<Address> {
@@ -310,18 +360,22 @@ pub fn seen(address: Address) {
     }
 }
 
-/// Counts a packet the program dropped under `slot`: its reason, or the
-/// program's own slot where the decision's reason is not at hand (counting by
-/// reason inside the decisions changes the code the verifier is given for the
-/// machine's program).
-pub fn dropped(slot: u32) {
-    if let Some(count) = DROPS.get_ptr_mut(slot) {
-        // SAFETY: the pointer is this processor's count for the slot, valid for the program's run.
+/// Counts a packet under `reason`.
+#[inline(always)]
+pub fn dropped(reason: u32) {
+    if let Some(count) = DROPS.get_ptr_mut(reason) {
+        // SAFETY: the pointer is this processor's count for the reason, valid for the program's run.
         unsafe { *count += 1 };
     }
 }
 
+/// Counts what `trace` says was dropped under its reason, and keeps the
+/// trace when tracing is on.
+#[inline(always)]
 pub fn trace(config: &Config, trace: Trace) {
+    if trace.action == TC_ACT_SHOT as u32 {
+        dropped(reason::counted(trace.reason));
+    }
     if config.flags & flags::TRACE == 0 {
         return;
     }

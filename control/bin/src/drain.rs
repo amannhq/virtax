@@ -1,9 +1,8 @@
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use virtax_cluster::proto::{
-    Member, Membership, MoveMachine, Placed, State, change::Change, learner,
-};
+use virtax_cluster::proto::{Member, Membership, MoveMachine, Placed, change::Change, learner};
+use virtax_cluster::state::{MemberByMembership, Members, State};
 use virtax_machine::proto::Phase;
 
 use crate::api::Api;
@@ -40,16 +39,26 @@ struct Draining<'a> {
 }
 
 fn draining(state: &State) -> Vec<Draining<'_>> {
+    let draining = Membership::Draining;
     state
-        .members
-        .iter()
+        .in_taken_order::<Members>(
+            state
+                .table::<Members>()
+                .by_in_order::<MemberByMembership>(draining..=draining),
+        )
+        .into_iter()
         .filter_map(draining_worker)
         .map(|worker| {
             let on = || {
                 state
-                    .machines
-                    .iter()
-                    .filter(move |machine| machine.on.as_deref() == Some(worker))
+                    .in_taken_order::<virtax_cluster::state::Machines>(
+                        state
+                            .table::<virtax_cluster::state::Machines>()
+                            .by_in_order::<virtax_cluster::state::MachineOn>(
+                            String::from(worker)..=String::from(worker),
+                        ),
+                    )
+                    .into_iter()
             };
             let moving = on().filter(|machine| under_way(machine, worker)).count();
             Draining {
@@ -64,7 +73,7 @@ fn draining(state: &State) -> Vec<Draining<'_>> {
         .collect()
 }
 
-async fn moved<F, Moving>(state: &State, mut move_one: F) -> Vec<String>
+async fn moved<F, Moving>(state: &virtax_cluster::state::State, mut move_one: F) -> Vec<String>
 where
     F: FnMut(String, String) -> Moving,
     Moving: Future<Output = bool>,
@@ -95,6 +104,7 @@ pub async fn drain(api: Api, stop: CancellationToken) {
             continue;
         }
         let state = api.state();
+        let fifth = virtax_cluster::rules::fifth(&state);
         moved(&state, |machine, from| {
             let api = api.clone();
             async move {
@@ -111,6 +121,10 @@ pub async fn drain(api: Api, stop: CancellationToken) {
                         machine: machine.clone(),
                         to: String::new(),
                         held_still_at_most: None,
+                        draining: match fifth {
+                            true => from.clone(),
+                            false => String::new(),
+                        },
                     }))
                     .instrument(span)
                     .await

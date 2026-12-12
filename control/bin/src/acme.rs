@@ -263,13 +263,8 @@ pub trait Keeper: Sync {
 impl Keeper for Api {
     fn ordered(&self, certificate: &str) -> Option<Ordered> {
         self.state()
-            .certificates
-            .iter()
-            .find(|kept| {
-                kept.certificate
-                    .as_ref()
-                    .is_some_and(|found| found.id == certificate)
-            })
+            .table::<virtax_cluster::state::Certificates>()
+            .get(&certificate.to_owned())
             .and_then(|kept| kept.ordered.clone())
     }
 

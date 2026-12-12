@@ -1,6 +1,5 @@
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto::{self, BringBack, Placed, change::Change};
-use virtax_cluster::state::State;
 use virtax_machine::proto::Phase;
 
 use super::{as_back_answers, not_arriving};
@@ -8,21 +7,24 @@ use crate::failure;
 
 #[test]
 fn a_machine_found_not_between_two_workers_by_applying_back_is_answered_as_back_finds_it() {
-    let mut state = State::from(proto::State {
-        rules: 2,
-        machines: vec![Placed {
+    let mut state = crate::machines_held::with(
+        proto::State {
+            rules: 2,
+            ..Default::default()
+        },
+        vec![Placed {
             id: "mch_m".to_owned(),
             phase: Phase::Stopped as i32,
             wanted: Phase::Stopped as i32,
             ..Default::default()
         }],
-        ..Default::default()
-    });
+    );
     let Outcome::Refused(refusal) = apply_to(
         &mut state,
         proto::Change {
             change: Some(Change::BringBack(BringBack {
                 machine: "mch_m".to_owned(),
+                ..Default::default()
             })),
         },
     ) else {

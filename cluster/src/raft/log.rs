@@ -28,6 +28,8 @@ struct Opened {
     database: Database,
     entries: Keyspace,
     meta: Keyspace,
+    /// The journal it was opened to keep, [`JOURNAL`] but in a measurement.
+    journal: u64,
 }
 
 /// How much of the log's blocks read back from disk the log keeps in memory:
@@ -46,6 +48,17 @@ const MEMTABLE: u64 = 8 << 20;
 /// an open replays all of them. Not kept on disk: an older build opens the
 /// same log.
 const JOURNAL: u64 = 64 << 20;
+
+/// How long fjall makes a journal file before it starts the next, at the
+/// first flush after: the journal is the file being written and those
+/// sealed before it.
+const JOURNAL_FILE: u64 = 64 << 20;
+
+/// How long a write waits, at most, for the flush that brings the journal
+/// back under its bound. A flush writes one memtable of each partition
+/// ([`MEMTABLE`]), so it ends long before; past this the write goes on and
+/// says so, and the next write waits again.
+const JOURNAL_WAIT: Duration = Duration::from_secs(10);
 
 impl Opened {
     fn open(at: &Path) -> io::Result<Self> {
@@ -70,6 +83,7 @@ impl Opened {
             database,
             entries,
             meta,
+            journal,
         })
     }
 }
@@ -201,7 +215,7 @@ impl Log {
                     if self.waiting.swap(false, Ordering::Relaxed) {
                         tracing::info!(at = %self.at.display(), what, "the cluster's log is written again");
                     }
-                    return Ok(());
+                    return self.held_to_its_bound(&opened).await;
                 }
                 Err(error) => error.to_string(),
             };
@@ -215,6 +229,37 @@ impl Log {
             pause = (pause * 2).min(LONGEST_PAUSE);
             if let Err(error) = self.reopen() {
                 tracing::warn!(at = %self.at.display(), %error, "the cluster's log does not open yet");
+            }
+        }
+    }
+
+    /// Holds the journal to its bound whatever the writer's speed. fjall
+    /// flushes what holds the oldest journal file once the journal passes
+    /// its bound, but on its own threads and without holding a writer back,
+    /// so a writer faster than those flushes outruns the bound. So after a
+    /// write that leaves the journal past its bound and the file being
+    /// written, the writer seals the memtables of both partitions and waits
+    /// for their flush, after which fjall lets the journal files they held
+    /// go: the journal passes that by one write at most. The wait is bounded
+    /// by [`JOURNAL_WAIT`]; below the bound a write only reads the
+    /// journal's size.
+    async fn held_to_its_bound(&self, opened: &Opened) -> io::Result<()> {
+        let most = opened.journal.saturating_add(JOURNAL_FILE);
+        if opened.database.journal_disk_space().map_err(io)? <= most {
+            return Ok(());
+        }
+        let (entries, meta) = (opened.entries.clone(), opened.meta.clone());
+        let flushed = tokio::task::spawn_blocking(move || {
+            entries.rotate_memtable_and_wait()?;
+            meta.rotate_memtable_and_wait()
+        });
+        match tokio::time::timeout(JOURNAL_WAIT, flushed).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(error))) => Err(io(error)),
+            Ok(Err(error)) => Err(io(error)),
+            Err(_) => {
+                tracing::warn!(at = %self.at.display(), seconds = JOURNAL_WAIT.as_secs(), "the cluster's log goes on writing before the flush that brings its journal under its bound has ended");
+                Ok(())
             }
         }
     }

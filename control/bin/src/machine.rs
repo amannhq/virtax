@@ -6,8 +6,8 @@ use tonic::{Code, Request, Response, Status, Streaming};
 use virtax_cluster::proto::{
     CaptureMachine, CapturedDisk, CreateMachine, HibernateMachine, MoveMachine, NewDevice, NewNet,
     PauseMachine, Placed, PlugDevice, RemoveMachine, Removed, ResizeMachine, ResumeMachine,
-    SetEgress, SetNames, StartMachine, State, StopMachine, UnplugDevice, UpdateMachine,
-    WakeMachine, Wanted, change::Change, new_device,
+    SetEgress, SetNames, StartMachine, StopMachine, UnplugDevice, UpdateMachine, WakeMachine,
+    Wanted, change::Change, new_device,
 };
 use virtax_control_api::machine::machine_server::Machine as Service;
 use virtax_control_api::machine::{
@@ -17,7 +17,9 @@ use virtax_control_api::machine::{
     ResizeRequest, ResumeRequest, StartRequest, StopRequest, UnplugRequest, UpdateRequest,
     WakeRequest, console_request,
 };
-use virtax_machine::proto::{Device, NoSuchMachine, Point, Size, Start, device, start};
+use virtax_machine::proto::{
+    Device, NoSuchMachine, NotOfTheNetwork, Point, Size, Start, device, start,
+};
 
 use crate::api::{Agrees, Api, Kind, new_id, now};
 use crate::failure;
@@ -51,10 +53,43 @@ fn addresses(block: &str) -> Result<(Ipv4Addr, u32), Status> {
     Ok((Ipv4Addr::from(first + 2), size - 3))
 }
 
+/// The refusal of `given` for a net on a network whose nets' addresses come
+/// from `range`, unless it is an address a net may have: one of the range,
+/// and not the range's own address, its gateway's (the next) or its last,
+/// which would reach every machine.
+fn given_address(given: &str, range: &str) -> Result<(), Status> {
+    let refused = || {
+        failure::failure(
+            Code::InvalidArgument,
+            "the address is not one of the network's range",
+            "virtax.machine.NotOfTheNetwork",
+            &NotOfTheNetwork {
+                address: given.to_owned(),
+                range: range.to_owned(),
+            },
+        )
+    };
+    let address: Ipv4Addr = given.parse().map_err(|_| refused())?;
+    let (start, length) = range.split_once('/').ok_or_else(refused)?;
+    let start: Ipv4Addr = start.parse().map_err(|_| refused())?;
+    let length: u32 = length.parse().map_err(|_| refused())?;
+    if !(1..=30).contains(&length) {
+        return Err(refused());
+    }
+    let size = 1u32 << (32 - length);
+    let first = u32::from(start) & !(size - 1);
+    let last = first + (size - 1);
+    let at = u32::from(address);
+    if at < first + 2 || at >= last {
+        return Err(refused());
+    }
+    Ok(())
+}
+
 impl Api {
     fn new_devices(
         &self,
-        _state: &State,
+        state: &virtax_cluster::state::State,
         devices: Vec<device::Kind>,
     ) -> Result<Vec<NewDevice>, Status> {
         let common = self.cluster.common();
@@ -73,15 +108,27 @@ impl Api {
             .map(|device| {
                 let kind = match device {
                     device::Kind::Block(block) => new_device::Kind::Block(block),
-                    device::Kind::Net(net) => new_device::Kind::Net(NewNet {
-                        name: net.name,
-                        network: net.network,
-                        address: net.address.unwrap_or_default(),
-                        egress: net.egress,
-                        names: crate::limits::names(&net.names)?,
-                        pick_from: block.clone(),
-                        kept: kept.clone(),
-                    }),
+                    device::Kind::Net(net) => {
+                        if let Some(given) =
+                            net.address.as_deref().filter(|given| !given.is_empty())
+                        {
+                            let range = state
+                                .table::<virtax_cluster::state::Networks>()
+                                .get(&net.network)
+                                .and_then(|network| network.range.as_deref())
+                                .unwrap_or(&block);
+                            given_address(given, range)?;
+                        }
+                        new_device::Kind::Net(NewNet {
+                            name: net.name,
+                            network: net.network,
+                            address: net.address.unwrap_or_default(),
+                            egress: net.egress,
+                            names: crate::limits::names(&net.names)?,
+                            pick_from: block.clone(),
+                            kept: kept.clone(),
+                        })
+                    }
                 };
                 Ok(NewDevice { kind: Some(kind) })
             })
@@ -90,9 +137,8 @@ impl Api {
 
     fn machine(&self, id: &str) -> Result<Placed, Status> {
         self.state()
-            .machines
-            .iter()
-            .find(|machine| machine.id == id)
+            .table::<virtax_cluster::state::Machines>()
+            .get(&String::from(id))
             .cloned()
             .ok_or_else(|| no_such_machine(id))
     }
@@ -211,9 +257,8 @@ fn left_of(
 /// The disks a machine has as blocks in `state`, its boot disk first.
 fn disks_of(state: &virtax_cluster::state::State, machine: &str) -> Vec<String> {
     let mut blocks: Vec<(bool, String)> = state
-        .machines
-        .iter()
-        .find(|placed| placed.id == machine)
+        .table::<virtax_cluster::state::Machines>()
+        .get(&String::from(machine))
         .into_iter()
         .flat_map(|placed| placed.shape.iter().flat_map(|shape| &shape.devices))
         .filter_map(|device| match &device.kind {
@@ -234,6 +279,7 @@ pub(crate) async fn moved(agrees: &impl Agrees, request: MoveRequest) -> Result<
             machine: request.machine,
             to: request.to.unwrap_or_default(),
             held_still_at_most,
+            draining: String::new(),
         }))
         .await
 }
@@ -280,9 +326,8 @@ pub(crate) async fn captured(
     loop {
         let state = agrees.state();
         let disks = state
-            .machines
-            .iter()
-            .find(|machine| machine.id == request.machine)
+            .table::<virtax_cluster::state::Machines>()
+            .get(&request.machine)
             .map(block_names)
             .unwrap_or_default()
             .into_iter()
@@ -407,24 +452,7 @@ impl Service for Api {
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        let machines = self
-            .state()
-            .machines
-            .iter().filter(|&machine| request.on.as_ref().is_none_or(|on| machine.on.as_ref() == Some(on))).filter(|&machine| request.phase.is_none_or(|phase| machine.phase == phase))
-            .filter(|machine| {
-                request.kind.is_none_or(|kind| machine.shape.as_ref().is_some_and(|shape| shape.kind == kind))
-            })
-            .filter(|machine| {
-                let devices = machine.shape.iter().flat_map(|shape| &shape.devices);
-                let mut devices = devices.clone();
-                request.network.as_ref().is_none_or(|network| {
-                    devices.clone().any(|device| matches!(&device.kind, Some(device::Kind::Net(net)) if &net.network == network))
-                }) && request.disk.as_ref().is_none_or(|disk| {
-                    devices.any(|device| matches!(&device.kind, Some(device::Kind::Block(block)) if &block.disk == disk))
-                })
-            })
-            .filter(|machine| matches(*machine, request.matching.as_ref()))
-            .cloned().collect();
+        let machines = listed(&self.state(), &request);
         Ok(Response::new(ListAnswer { machines }))
     }
 
@@ -540,7 +568,7 @@ impl Service for Api {
         if !virtax_cluster::rules::second(&state) {
             return Err(self.rules_not_agreed(&state, 2));
         }
-        let (Some(_), Some(on)) = (machine.arriving.as_ref(), machine.on.clone()) else {
+        let (Some(arriving), Some(on)) = (machine.arriving.clone(), machine.on.clone()) else {
             return Err(not_arriving(request.machine));
         };
         let silent = request.silent.unwrap_or(false);
@@ -594,6 +622,8 @@ impl Service for Api {
         }
         self.propose(Change::BringBack(virtax_cluster::proto::BringBack {
             machine: request.machine,
+            from: arriving.from,
+            to: on,
         }))
         .await
         .map_err(as_back_answers)
@@ -724,8 +754,42 @@ pub fn held_still(span: Option<i64>) -> Result<Option<u64>, Status> {
     }
 }
 
+/// The machines `request` asks for, in the order they were made.
+fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Placed> {
+    let machines = state.table::<virtax_cluster::state::Machines>();
+    let found: Box<dyn Iterator<Item = &Placed>> = match (&request.on, &request.disk) {
+        (Some(on), _) => Box::new(
+            machines.by_in_order::<virtax_cluster::state::MachineOn>(on.clone()..=on.clone()),
+        ),
+        (None, Some(disk)) => Box::new(
+            machines.by_in_order::<virtax_cluster::state::MachineDisk>(disk.clone()..=disk.clone()),
+        ),
+        (None, None) => Box::new(machines.in_order()),
+    };
+    state
+        .in_taken_order::<virtax_cluster::state::Machines>(found)
+        .into_iter()
+            .filter(|&machine| request.on.as_ref().is_none_or(|on| machine.on.as_ref() == Some(on))).filter(|&machine| request.phase.is_none_or(|phase| machine.phase == phase))
+            .filter(|machine| {
+                request.kind.is_none_or(|kind| machine.shape.as_ref().is_some_and(|shape| shape.kind == kind))
+            })
+            .filter(|machine| {
+                let devices = machine.shape.iter().flat_map(|shape| &shape.devices);
+                let mut devices = devices.clone();
+                request.network.as_ref().is_none_or(|network| {
+                    devices.clone().any(|device| matches!(&device.kind, Some(device::Kind::Net(net)) if &net.network == network))
+                }) && request.disk.as_ref().is_none_or(|disk| {
+                    devices.any(|device| matches!(&device.kind, Some(device::Kind::Block(block)) if &block.disk == disk))
+                })
+            })
+            .filter(|machine| matches(*machine, request.matching.as_ref()))
+            .cloned().collect()
+}
+
 #[cfg(test)]
 mod held_still_tests;
+#[cfg(test)]
+mod list_tests;
 
 /// What `back` does on what the worker the machine moved to said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

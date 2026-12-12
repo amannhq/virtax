@@ -60,12 +60,13 @@ fn reference(entries: &[EntryOf<Types>]) -> State {
     let mut kept = Kept {
         applied: None,
         membership: StoredMembershipOf::<Types>::default(),
-        state: State::default(),
+        state: Box::default(),
+        touched: Default::default(),
     };
     for one in entries {
         applied_one(&mut kept, &crate::told::Told::default(), one.clone()).expect("applied");
     }
-    kept.state
+    *kept.state
 }
 
 async fn open(directory: &std::path::Path) -> (Log, Machine) {

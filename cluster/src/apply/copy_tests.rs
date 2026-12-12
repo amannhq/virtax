@@ -132,6 +132,7 @@ fn granted(state: &mut State, at: u64, layer: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(proto::Segment {
                 on: String::from("pool-a"),
                 at,
@@ -172,7 +173,7 @@ fn a_copy_of_a_disk_a_running_machine_writes_is_ready_once_its_frozen_layer_is_w
             name: Some(proto::stored_layer_name::Name::Disk(frozen)),
         }),
     ));
-    let ready = state.disks.iter().find(|disk| disk.id == "d3").unwrap();
+    let ready = disk_at(&state, "d3").unwrap();
     assert!(
         ready.ready,
         "the copy is ready once its frozen layer is whole"

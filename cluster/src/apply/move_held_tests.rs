@@ -118,6 +118,7 @@ fn grant(state: &mut State, at: u64, layer: &str, by: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(proto::Segment {
                 on: String::from("pool-a"),
                 at,
@@ -132,7 +133,7 @@ fn grant(state: &mut State, at: u64, layer: &str, by: &str) {
 
 fn holder(state: &State, at: u64) -> Option<String> {
     state
-        .segments
+        .segments()
         .iter()
         .find(|segment| segment.at == at)
         .and_then(|segment| match &segment.r#use {
@@ -165,6 +166,7 @@ fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker
             machine: String::from("m1"),
             to: String::from("w2"),
             held_still_at_most: None,
+            draining: String::new(),
         })),
     ));
     done::<proto::Noted>(report(
@@ -196,6 +198,7 @@ fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker
     done::<proto::Noted>(report(
         &mut state,
         Reported::GivenBack(proto::reported::GivenBack {
+            runs: Vec::new(),
             layer: Some(disk_layer("d1-live")),
             segments: vec![proto::SegmentAt {
                 on: String::from("pool-a"),
@@ -207,7 +210,7 @@ fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker
     assert!(
         matches!(
             state
-                .segments
+                .segments()
                 .iter()
                 .find(|segment| segment.at == 0)
                 .and_then(|segment| segment.r#use.as_ref()),

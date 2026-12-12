@@ -13,8 +13,32 @@ use crate::apply::apply_to;
 use crate::proto;
 use crate::state::State;
 
+/// A place of the pool and a layer it could be held for: few of each, so
+/// that places are granted, given back and granted again.
+fn place(n: u64) -> (proto::Segment, proto::StoredLayerName) {
+    let at = ((n * 31) % 53) << 26;
+    let layer = proto::StoredLayerName {
+        name: Some(proto::stored_layer_name::Name::Disk(format!(
+            "d{}-live",
+            n % 7
+        ))),
+    };
+    let segment = proto::Segment {
+        on: format!("storage-{}", n % 2),
+        at,
+        r#use: None,
+    };
+    (segment, layer)
+}
+
 fn change(n: u64) -> proto::Change {
     let issuer = format!("i{}", (n * 7919) % 97);
+    let reported = |reported| {
+        proto::change::Change::Reported(proto::Reported {
+            reported: Some(reported),
+            ..Default::default()
+        })
+    };
     proto::Change {
         change: Some(match n % 5 {
             0 => proto::change::Change::Join(proto::JoinNode {
@@ -23,6 +47,32 @@ fn change(n: u64) -> proto::Change {
                 kind: proto::NodeKind::Worker as i32,
                 applies: Some(crate::APPLIES),
             }),
+            2 => {
+                let (segment, layer) = place(n);
+                reported(proto::reported::Reported::Granted(
+                    proto::reported::Granted {
+                        runs: Vec::new(),
+                        granted: Some(segment),
+                        to: Some(layer),
+                        by: String::from("w0"),
+                        also: Vec::new(),
+                    },
+                ))
+            }
+            3 => {
+                let (segment, layer) = place(n.saturating_sub(5));
+                reported(proto::reported::Reported::GivenBack(
+                    proto::reported::GivenBack {
+                        runs: Vec::new(),
+                        node: String::from("w0"),
+                        layer: Some(layer),
+                        segments: vec![proto::SegmentAt {
+                            on: segment.on,
+                            at: segment.at,
+                        }],
+                    },
+                ))
+            }
             _ => proto::change::Change::AcmeAccount(proto::AcmeAccount {
                 issuer,
                 directory: format!("https://x.example/{}", n % 3),
@@ -41,15 +91,15 @@ fn readers_against_the_writer(stop_after: u64) {
         rules: 4,
         ..Default::default()
     };
-    let mut model = vec![State::from(start.clone()).encode()];
-    let mut alone = State::from(start.clone());
+    let mut model = vec![State::from(start).encode()];
+    let mut alone = State::from(start);
     for n in 0..stop_after {
         let _ = apply_to(&mut alone, change(n));
         model.push(alone.encode());
     }
     let model = Arc::new(model);
     let last = stop_after as usize;
-    let shared = Arc::new(Shared::holding(start.clone()));
+    let shared = Arc::new(Shared::holding(start));
     shared.hand(0, start);
     let readers: Vec<_> = (0..4)
         .map(|_| {

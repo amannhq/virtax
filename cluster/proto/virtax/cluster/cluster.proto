@@ -308,6 +308,7 @@ message State {
   repeated PointTaken taken = 18;
   repeated MachineRegion regions = 19;
   repeated KeptSession sessions = 20;
+  repeated Person people = 43;
   repeated SignInAttempt attempts = 26;
   repeated WaitingPairing pairings = 27;
   repeated Making making = 21;
@@ -334,6 +335,61 @@ message State {
   uint32 rules = 39;
   // What each control node's build applies, by name, as it said.
   map<string, Applies> control_applies = 40;
+  // From rules 5, the number each member was taken in under: the order the
+  // nodes joined in, kept beside the members and never in them.
+  repeated TakenIn members_taken = 41;
+  // From rules 5, the last number given for each kind taken in under one,
+  // by the kind's field.
+  repeated Counter counted = 42;
+  // From rules 5, the number each network was taken in under, kept beside
+  // the networks and never in them.
+  repeated TakenIn networks_taken = 45;
+  // From rules 5, the number each public port was taken in under, kept
+  // beside the ports and never in them.
+  repeated TakenIn ports_taken = 46;
+  // From rules 5, the number each gateway was taken in under, kept beside
+  // the gateways and never in them.
+  repeated TakenIn gateways_taken = 47;
+  // From rules 5, the number each machine was taken in under: the order the
+  // machines were made in, kept beside the machines and never in them.
+  repeated TakenIn machines_taken = 48;
+  // From rules 5, the number each of the hosts was taken in under, kept
+  // beside them and never in them.
+  repeated TakenIn hosts_taken = 60;
+  // From rules 5, the number each of the zones was taken in under, kept
+  // beside them and never in them.
+  repeated TakenIn zones_taken = 61;
+  // From rules 5, the number each of the certificates was taken in under, kept
+  // beside them and never in them.
+  repeated TakenIn certificates_taken = 62;
+  // From rules 5, the number each of the stores was taken in under, kept
+  // beside them and never in them.
+  repeated TakenIn stores_taken = 63;
+  // From rules 5, the number each of the keys was taken in under, kept
+  // beside them and never in them.
+  repeated TakenIn keys_taken = 64;
+  // From rules 5, the number each of the credentials was taken in under, kept
+  // beside them and never in them.
+  repeated TakenIn credentials_taken = 65;
+  // From rules 5, the number each point was taken in under: the order the
+  // points were captured in, kept beside the points and never in them.
+  repeated TakenIn points_taken = 44;
+  // From rules 5, the number each of the disks was taken in under, kept
+  // beside them and never in them.
+  repeated TakenIn disks_taken = 49;
+}
+
+// A thing of an ordered kind and the number it was taken in under, counted
+// for its kind and never given twice.
+message TakenIn {
+  uint64 number = 1;
+  string thing = 2;
+}
+
+// The last number given for one ordered kind.
+message Counter {
+  string kind = 1;
+  uint64 given = 2;
 }
 
 message Listener {
@@ -395,7 +451,16 @@ message TakenHere {
 
 message Regions {
   string machine = 1;
+  // Every region of the machine, when `changed` is not set.
   repeated MemoryRegion are = 2;
+  // From rules 5, with `changed`: the regions new or altered since the
+  // regions the cluster has for the machine, each by its `at`.
+  repeated MemoryRegion put = 3;
+  // From rules 5, with `changed`: the `at` of each region that is gone.
+  repeated uint64 removed = 4;
+  // From rules 5: the report says what changed, in `put` and `removed`, and
+  // not every region in `are`. Left out, `are` is every region, as before.
+  bool changed = 5;
 }
 
 message Ended {
@@ -414,6 +479,9 @@ message Reported {
     // More places granted to the same layer by the same worker, after
     // `granted`: all of them are agreed, or none.
     repeated Segment also = 4;
+    // From the fifth rules: more places granted with them, by runs, after
+    // `also`.
+    repeated PlaceRun runs = 5;
   }
   message Frozen {
     string frozen = 1;
@@ -464,16 +532,26 @@ message Reported {
     StoredLayerName layer = 1;
     repeated SegmentAt segments = 2;
     string node = 3;
+    // From the fifth rules: more places given back, by runs.
+    repeated PlaceRun runs = 4;
   }
   // The layers the reporting worker's storage keeps, as it tells them after
   // it started.
   message Local {
+    // Every layer the storage keeps, when `changed` is not set.
     repeated StoredLayerName layers = 1;
     // The incarnation and sequence of the reporting worker's last report the
     // cluster had agreed when its storage told these layers: a place granted
     // by a later report is not judged by this Local.
     uint64 incarnation = 2;
     uint64 sequence = 3;
+    // From rules 5, with `changed`: the layers the cluster has held for the
+    // reporting worker that its storage does not keep.
+    repeated StoredLayerName not_kept = 4;
+    // From rules 5: the report names only what the storage no longer keeps,
+    // in `not_kept`, and not every layer it keeps in `layers`. Left out,
+    // `layers` is every layer it keeps, as before.
+    bool changed = 5;
   }
   message RoomWanted {
     string node = 1;

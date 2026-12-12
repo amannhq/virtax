@@ -71,27 +71,31 @@ fn state() -> State {
         );
         assert!(matches!(joined, Outcome::Done(_)), "{joined:?}");
     }
-    state.volumes.push(proto::Volume {
-        name: String::from("v"),
-        chain: vec![proto::ChainLayer {
-            layer: String::from("d-live"),
-            ..Default::default()
-        }],
-        ..Default::default()
-    });
-    state.segments = vec![
+    assert!(
+        state
+            .put::<crate::state::Volumes>(proto::Volume {
+                name: String::from("v"),
+                chain: vec![proto::ChainLayer {
+                    layer: String::from("d-live"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .is_ok_and(|before| before.is_none())
+    );
+    state.list_places_anew(vec![
         held(1, "w1", memory("m-half")),
         held(2, "w1", memory("m-half")),
         held(3, "w1", point_state("p-half")),
         held(4, "w1", disk("d-live")),
         held(5, "w2", memory("m-half")),
-    ];
+    ]);
     state
 }
 
 fn holders(state: &State) -> Vec<u64> {
     state
-        .segments
+        .segments()
         .iter()
         .filter(|segment| matches!(segment.r#use, Some(Use::Held(_))))
         .map(|segment| segment.at)
@@ -108,6 +112,7 @@ fn local(state: &mut State, kept: &[proto::StoredLayerName]) -> Outcome {
                 layers: kept.to_vec(),
                 incarnation: 1,
                 sequence: 9,
+                ..Default::default()
             }),
         ),
     )
@@ -121,6 +126,7 @@ fn a_memory_layer_s_place_is_given_back_by_the_worker_that_holds_it_and_only_by_
             by,
             at,
             Reported::GivenBack(proto::reported::GivenBack {
+                runs: Vec::new(),
                 layer: Some(memory("m-half")),
                 segments: vec![proto::SegmentAt {
                     on: String::from("pool"),
@@ -169,7 +175,7 @@ fn a_layer_its_worker_still_keeps_stays_held() {
 #[test]
 fn a_layer_a_taken_entry_a_region_or_a_point_names_is_never_let_go() {
     let mut taken = state();
-    taken.taken.push(proto::PointTaken {
+    let Ok(_) = taken.put::<Taken>(proto::PointTaken {
         point: String::from("p-other"),
         taken: Some(proto::Taken {
             memory: vec![proto::MemoryRegion {
@@ -182,13 +188,16 @@ fn a_layer_a_taken_entry_a_region_or_a_point_names_is_never_let_go() {
         machine: String::new(),
     });
     let mut region = state();
-    region.regions.push(proto::MachineRegion {
-        machine: String::from("x"),
-        layers: vec![String::from("m-half")],
-        ..Default::default()
+    let Ok(_) = region.put::<crate::state::Regions>(crate::state::Region {
+        ordinal: 0,
+        region: proto::MachineRegion {
+            machine: String::from("x"),
+            layers: vec![String::from("m-half")],
+            ..Default::default()
+        },
     });
     let mut point = state();
-    point.points.push(virtax_machine::proto::Point {
+    let Ok(_) = point.put::<Points>(virtax_machine::proto::Point {
         id: String::from("p-half"),
         ready: true,
         ..Default::default()
@@ -225,6 +234,7 @@ fn granted(reporter: &str, sequence: u64, at: u64, to: proto::StoredLayerName) -
         reporter,
         sequence,
         Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(proto::Segment {
                 on: String::from("pool"),
                 at,
@@ -245,6 +255,7 @@ fn local_at(sequence: u64, agreed: u64, kept: &[proto::StoredLayerName]) -> prot
             layers: kept.to_vec(),
             incarnation: 1,
             sequence: agreed,
+            ..Default::default()
         }),
     )
 }
@@ -255,7 +266,7 @@ fn a_grant_keeps_where_it_stands_among_its_worker_s_reports() {
     let outcome = apply(&mut state, granted("w1", 20, 6, memory("m-new")));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     let held = state
-        .segments
+        .segments()
         .iter()
         .find_map(|segment| match &segment.r#use {
             Some(Use::Held(held)) if segment.at == 6 => Some(held.clone()),

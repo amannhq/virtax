@@ -112,6 +112,8 @@ message Disk {
   repeated string tags = 9;
   google.protobuf.Timestamp made = 10;
   optional string waiting = 11;
+  // Why what the disk holds cannot be vouched for, from rules 5.
+  optional string doubtful = 12;
 }
 
 enum Kind {
@@ -293,6 +295,8 @@ message Point {
   Inside inside = 10;
   // Why the point can never become ready; absent while it can.
   optional string failed = 11;
+  // Why what the point holds cannot be vouched for, from rules 5.
+  optional string doubtful = 12;
 }
 
 message PointFailed {

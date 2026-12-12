@@ -1,0 +1,51 @@
+# What a build before any kind was held as a table (c99c70bf, the first
+# parent of #1048) and stage-1's head are known to do differently, each with
+# the pull request that made it and the test that states it. Anything else
+# the end gate finds different is a fault.
+#
+# what | pull request | test
+#
+# An "order:" line names a kind of change and a list, as the order example
+# prints them, whose outcome HEAD's order run finds decided by that list's
+# order where BASE0's and MAIN's runs found none; it says why that is no
+# new dependence.
+load: a state listing two rows of one key in a table kind (two ACME accounts of one issuer) is refused in words where the build before took both rows in | #1048 | same_state.rs two_rows_of_one_key_are_refused_at_load_where_a_build_before_tables_took_them_in
+# bca5bf4b: an empty layer's report is refused for the first of its volumes
+# by key, at every rules; the build before took the first as listed. Only
+# the Malformed words differ, never the state. The digests are chained, so
+# each fixture differs from the change where the generator first reports an
+# empty layer with two volumes on it, and every change after.
+fixture: seed-1.rules-1 3748 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-1.rules-2 3748 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-1.rules-3 3748 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-1.rules-4 3748 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-2.rules-1 3715 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-2.rules-2 3715 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-2.rules-3 3715 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-2.rules-4 3715 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-3.rules-1 3732 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-3.rules-2 3732 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-3.rules-3 3732 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-3.rules-4 3732 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-4.rules-2 3889 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-4.rules-3 3889 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-4.rules-4 3889 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-5.rules-1 3814 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-5.rules-2 3814 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-5.rules-3 3814 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-5.rules-4 3814 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-6.rules-1 3866 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-6.rules-2 3866 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-6.rules-3 3866 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-6.rules-4 3866 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-7.rules-1 3633 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-7.rules-2 3633 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-7.rules-3 3633 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-7.rules-4 3633 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-8.rules-1 3718 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-8.rules-2 3718 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-8.rules-3 3718 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-8.rules-4 3718 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-9.rules-2 967 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-9.rules-3 967 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
+fixture: seed-9.rules-4 967 | bca5bf4b | apply::where_tests::an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules
