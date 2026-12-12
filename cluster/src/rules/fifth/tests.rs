@@ -56,7 +56,11 @@ fn the_fifth_rules_are_asked_by_one_predicate() {
             rules,
             ..Default::default()
         };
-        assert_eq!(super::super::fifth(&state), fifth, "rules {rules}");
+        assert_eq!(
+            super::super::fifth(&crate::state::State::from(state)),
+            fifth,
+            "rules {rules}"
+        );
     }
 }
 
@@ -130,7 +134,7 @@ fn a_leader_proposes_no_rules_its_own_build_does_not_apply() {
 fn the_tests_raise_never_lowers_the_rules() {
     let mut state = cluster(7, FIFTH);
     raised(&mut state);
-    assert_eq!(state.rules, 7);
+    assert_eq!(state.rules(), 7);
 }
 
 const COMPARED: [&str; 16] = [
@@ -543,6 +547,6 @@ fn a_raise_past_the_fifth_rules_changes_no_order() {
     raised(&mut state);
     let raised_once = state.clone();
     super::raised_to(&mut state, RULES + 1);
-    assert_eq!(state.rules, RULES + 1);
+    assert_eq!(state.rules(), RULES + 1);
     assert_eq!(keys_of::<Makings>(&state), keys_of::<Makings>(&raised_once));
 }

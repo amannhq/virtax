@@ -341,6 +341,15 @@ message State {
   // From rules 5, the last number given for each kind taken in under one,
   // by the kind's field.
   repeated Counter counted = 42;
+  // From rules 5, the number each network was taken in under, kept beside
+  // the networks and never in them.
+  repeated TakenIn networks_taken = 45;
+  // From rules 5, the number each public port was taken in under, kept
+  // beside the ports and never in them.
+  repeated TakenIn ports_taken = 46;
+  // From rules 5, the number each gateway was taken in under, kept beside
+  // the gateways and never in them.
+  repeated TakenIn gateways_taken = 47;
   // From rules 5, the number each machine was taken in under: the order the
   // machines were made in, kept beside the machines and never in them.
   repeated TakenIn machines_taken = 48;

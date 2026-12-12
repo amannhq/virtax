@@ -99,7 +99,7 @@ fn before(old: &mut Old) {
         state.delete::<Taken>(&point);
     }
     old_images::settle(
-        state,
+        state.image_names_mut(),
         volumes,
         layers,
         &mut old.images,
@@ -187,7 +187,7 @@ mod old_images {
     }
 
     pub fn settle(
-        state: &mut proto::State,
+        image_names: &mut u64,
         volumes: &mut [proto::Volume],
         layers: &mut Vec<proto::StoredLayer>,
         images: &mut [proto::ImageLayer],
@@ -226,7 +226,7 @@ mod old_images {
                 continue;
             };
             let old = image.layer.clone();
-            let fresh = mint(&mut state.image_names, &stem);
+            let fresh = mint(image_names, &stem);
             image.layer.clone_from(&fresh);
             image.generation += 1;
             if idle_reset {
@@ -561,7 +561,7 @@ fn state(dice: &mut Dice) -> Old {
             images.push(image);
         }
     }
-    state.image_names = dice.roll(5);
+    *state.image_names_mut() = dice.roll(5);
     let (mut points, mut taken) = (Vec::new(), Vec::<proto::PointTaken>::new());
     for _ in 0..dice.roll(3) {
         taken.push(proto::PointTaken {

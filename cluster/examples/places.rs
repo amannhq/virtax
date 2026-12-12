@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!(
         "rules {}, {} places, workers' segment sizes {:?} (smallest {smallest:?})",
-        state.rules,
+        state.rules(),
         state.segments().len(),
         sizes.values().collect::<BTreeSet<_>>()
     );
