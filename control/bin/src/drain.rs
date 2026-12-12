@@ -41,8 +41,12 @@ struct Draining<'a> {
 fn draining(state: &State) -> Vec<Draining<'_>> {
     let draining = Membership::Draining;
     state
-        .table::<Members>()
-        .by_in_order::<MemberByMembership>(draining..=draining)
+        .in_taken_order::<Members>(
+            state
+                .table::<Members>()
+                .by_in_order::<MemberByMembership>(draining..=draining),
+        )
+        .into_iter()
         .filter_map(draining_worker)
         .map(|worker| {
             let on = || {

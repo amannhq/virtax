@@ -115,7 +115,7 @@ pub(super) async fn fed(
         ))
         .await
         .expect("applied, as far as it can");
-    (machine.kept.state.clone(), machine.shared().held())
+    (State::clone(&machine.kept.state), machine.shared().held())
 }
 
 #[tokio::test]

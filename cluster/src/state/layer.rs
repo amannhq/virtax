@@ -16,7 +16,7 @@ use crate::proto;
 /// Whether the agreed state `agreed`, not yet taken in, names the fifth
 /// rules or newer, as [`crate::rules::fifth`] asks of a state taken in.
 fn at_the_fifth(agreed: &proto::State) -> bool {
-    agreed.rules.max(1) >= crate::rules::fifth::RULES
+    crate::rules::fifth_number(agreed.rules)
 }
 
 /// The agreed state with what is worked out from it beside it.
@@ -208,7 +208,18 @@ impl State {
     /// The fields of the kinds held as tables whose rows, or their order,
     /// differ from `other`'s: for tools that say where two states part.
     pub fn differing_tables(&self, other: &Self) -> Vec<&'static str> {
-        self.tables.differing(&other.tables)
+        let as_runs = self.places_as_runs() && other.places_as_runs();
+        let mut differing = self.tables.differing(&other.tables);
+        differing.retain(|field| {
+            !(as_runs && *field == <PoolPlaces as super::Field>::FIELD && self.runs == other.runs)
+        });
+        differing
+    }
+
+    /// Whether the pool's places are known by their runs: from the fifth
+    /// rules.
+    pub fn places_as_runs(&self) -> bool {
+        crate::rules_of(self) >= crate::rules::fifth::RULES
     }
 
     /// How many rows the kind held under `field` has; `None` when the field
@@ -721,9 +732,13 @@ impl From<proto::State> for State {
         }
     }
 }
+/// The same agreed state: the rest and every kind's rows the same, the
+/// pool's places compared as runs from the fifth rules, where their runs are
+/// what they are and where each is listed says nothing (a node that read its
+/// places back from its store lists them otherwise than one that did not).
 impl PartialEq for State {
     fn eq(&self, other: &Self) -> bool {
-        self.agreed == other.agreed && self.tables == other.tables
+        self.agreed == other.agreed && self.differing_tables(other).is_empty()
     }
 }
 
