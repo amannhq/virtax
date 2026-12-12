@@ -492,8 +492,8 @@ fn the_raise_puts_every_table_in_key_order_but_those_whose_order_waits_for_a_car
         taken, members,
         "the members keep the order they joined in beside them"
     );
-    assert!(waits("images"));
-    assert_eq!(state.table::<crate::state::Images>().stands(), Order::Put);
+    assert!(!waits("images"));
+    assert_eq!(state.table::<crate::state::Images>().stands(), Order::Keys);
     let Ok(_) = state.put::<Makings>(making("d-0", "sha256:aa"));
     let Ok(_) = state.put::<Makings>(making("d-m", "sha256:bb"));
     assert_eq!(

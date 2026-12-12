@@ -7,7 +7,7 @@ use super::super::keys::{
     Grown, KEPT, KEPT_KEYS, KEY_LEAVES, Kept, KeyBytes, KeyUnread, Shaped, from_key_bytes,
     from_record, key_bytes, record,
 };
-use super::super::{Accounts, State, Tables};
+use super::super::{Accounts, LayerKey, State, Tables};
 use super::account;
 use super::holdings::Numbered;
 use crate::proto;
@@ -70,6 +70,18 @@ impl Drawn for String {
                 ])
             })
             .collect()
+    }
+}
+
+impl Drawn for LayerKey {
+    fn drawn(seeded: &mut Seeded) -> Self {
+        match seeded.below(5) {
+            0 => Self::Absent,
+            1 => Self::Unnamed,
+            2 => Self::Disk(String::drawn(seeded)),
+            3 => Self::Memory(String::drawn(seeded)),
+            _ => Self::State(String::drawn(seeded)),
+        }
     }
 }
 
@@ -165,6 +177,11 @@ const COVERED: &[Holds] = &[
         TypeId::of::<Shaped>,
         holds_the_format::<Shaped>,
         refuses_what_it_did_not_write::<Shaped>,
+    ),
+    (
+        TypeId::of::<LayerKey>,
+        holds_the_format::<LayerKey>,
+        refuses_what_it_did_not_write::<LayerKey>,
     ),
     (
         TypeId::of::<u64>,
@@ -277,6 +294,24 @@ fn the_keys_bytes_are_the_format() {
     assert_eq!(
         key_bytes(&Shaped::Second(String::from("\0"))),
         [0x01, 0x00, 0xFF, 0x00, 0x00]
+    );
+    assert_eq!(key_bytes(&LayerKey::Absent), [0x00]);
+    assert_eq!(key_bytes(&LayerKey::Unnamed), [0x01]);
+    assert_eq!(
+        key_bytes(&LayerKey::Disk(String::from("d"))),
+        [0x02, 0x64, 0x00, 0x00]
+    );
+    assert_eq!(
+        key_bytes(&LayerKey::Memory(String::from("m"))),
+        [0x03, 0x6D, 0x00, 0x00]
+    );
+    assert_eq!(
+        key_bytes(&LayerKey::State(String::from("s"))),
+        [0x04, 0x73, 0x00, 0x00]
+    );
+    assert_eq!(
+        from_key_bytes::<LayerKey>(&[0x05]),
+        Err(KeyUnread::Shape { tag: 5 })
     );
 }
 

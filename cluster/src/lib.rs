@@ -14,6 +14,7 @@ pub mod apply;
 pub mod configuration;
 pub mod heard;
 pub mod kek;
+pub mod lineage;
 pub mod node;
 pub mod proof;
 pub mod proposer;

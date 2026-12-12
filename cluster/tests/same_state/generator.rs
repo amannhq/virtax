@@ -428,6 +428,7 @@ impl Log {
                 machine: machine.clone(),
                 to: to.clone(),
                 held_still_at_most: None,
+                draining: String::new(),
             }));
             let live = disk_layer(&format!("{disk}-live"));
             let held: Vec<proto::Segment> = self
@@ -515,6 +516,7 @@ impl Log {
                 machine: machine.clone(),
                 to: to.clone(),
                 held_still_at_most: None,
+                draining: String::new(),
             }));
             self.report(Reported::Moved(proto::reported::Moved {
                 machine,
@@ -685,6 +687,7 @@ impl Log {
                     machine: machine.clone(),
                     to: String::from(to),
                     held_still_at_most: None,
+                    draining: String::new(),
                 }));
                 match self.dice.roll(3) {
                     0 => {
@@ -3294,6 +3297,7 @@ impl Log {
                 machine: m(),
                 to: String::from(to),
                 held_still_at_most: None,
+                draining: String::new(),
             }));
             self.report(Reported::Stayed(proto::reported::Stayed {
                 machine: m(),
