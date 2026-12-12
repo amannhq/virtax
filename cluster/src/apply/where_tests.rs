@@ -331,7 +331,8 @@ fn of_two_disks_open_on_two_workers_the_first_listed_says_where_the_machine_goes
 }
 
 /// A change that would leave a volume or a stored layer as it is writes
-/// nothing and touches nothing: each looks at the row before it writes.
+/// nothing and touches nothing: each looks at the row before it writes. The
+/// states are taken as settled, as every change leaves them.
 #[test]
 fn changes_that_would_leave_volumes_and_layers_as_they_are_touch_nothing() {
     let mut state = two_holders();
@@ -361,6 +362,7 @@ fn changes_that_would_leave_volumes_and_layers_as_they_are_touch_nothing() {
             }),
         ),
     ] {
+        state.mark_settled();
         let noted = apply_noting(
             state,
             proto::Change {

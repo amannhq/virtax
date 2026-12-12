@@ -111,10 +111,12 @@ fn a_grant_and_a_layer_s_reads_cost_by_the_places_they_touch_not_by_the_pool() {
     }
 }
 
-/// What the collection of the places reads, once the images are settled:
+/// What the collection of the places reads, once the images are settled,
+/// of a state taken as settled before (as every change leaves it):
 /// the images' own steps read the images and are held to their cost by
 /// their own tests.
 fn places_collected(state: &mut State) -> crate::state::Cost {
+    state.mark_settled();
     let cost = cost_of(|| {
         crate::apply::images::settle(state);
         crate::apply::images::forget_unmade(state);

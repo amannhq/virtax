@@ -62,8 +62,12 @@ fn unsettled_one(state: &State, image: &proto::ImageLayer) -> Option<(String, bo
 /// The images a change may have left to settle, by digest: those it wrote,
 /// and those whose layer a written volume's chain names or named, a written
 /// making's volume names, or a written place holds or held; `None` when a
-/// kind was taken in whole, and every image is one.
+/// kind was taken in whole or the state was not settled since it was taken
+/// in, and every image is one.
 fn touched_images(state: &State) -> Option<BTreeSet<String>> {
+    if !state.is_settled() {
+        return None;
+    }
     let touched = state.touched();
     let mut digests = BTreeSet::new();
     let mut layers = BTreeSet::new();
