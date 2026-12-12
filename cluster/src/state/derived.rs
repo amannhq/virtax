@@ -275,6 +275,17 @@ impl LayerRef {
             Name::State(point) => Some(Self::State(point.clone())),
         }
     }
+
+    /// The stored layer's name this stands for.
+    pub fn name(&self) -> proto::StoredLayerName {
+        use proto::stored_layer_name::Name;
+        let name = match self {
+            Self::Disk(name) => Name::Disk(name.clone()),
+            Self::Memory(name) => Name::Memory(name.clone()),
+            Self::State(point) => Name::State(point.clone()),
+        };
+        proto::StoredLayerName { name: Some(name) }
+    }
 }
 
 /// Everything worked out from the rows of several kinds: fed by every held
@@ -288,6 +299,9 @@ pub struct Derived {
     /// and images; memory layers by points taken and machines' regions;
     /// state layers by points, points taken and what is carried.
     pub(super) layers: Counted<LayerRef>,
+    /// The places listed on each pool volume, by their use, each listing
+    /// counted: fed by the list of the pool's places.
+    pub(super) places: Counted<(String, super::places::PlaceUse)>,
     /// What was taken of points that have no row of their own.
     pub(super) unpointed: Unpointed,
     /// Accounts by directory, fed by the accounts table: the hook's own
@@ -302,6 +316,7 @@ impl Derived {
     pub(super) fn gathering() -> Self {
         Self {
             layers: Counted::gathering(),
+            places: Counted::gathering(),
             unpointed: Unpointed::gathering(),
             #[cfg(test)]
             directories: Counted::gathering(),
@@ -321,10 +336,44 @@ impl Derived {
     pub(super) fn gathered(self) -> Self {
         Self {
             layers: self.layers.gathered(),
+            places: self.places.gathered(),
             unpointed: self.unpointed.gathered(),
             #[cfg(test)]
             directories: self.directories.gathered(),
         }
+    }
+}
+
+/// Every kind that refers to a disk layer feeds `layers` (volumes' chains
+/// and images), so a disk layer's count is whole and the pool's collection
+/// asks it.
+impl Derived {
+    /// Whether some volume's chain or some image names the disk layer `name`.
+    #[cfg(test)]
+    pub(crate) fn refers_to_disk(&self, name: &str) -> bool {
+        self.refers_to(&LayerRef::Disk(String::from(name)))
+    }
+}
+
+impl super::Touched {
+    /// The stored layers the rows of `K` that were written refer to, before
+    /// or after, each once; `None` when `K` was taken in whole.
+    pub(crate) fn layers_named<K: super::Registered>(
+        &self,
+    ) -> Option<std::collections::BTreeSet<LayerRef>> {
+        let mut named = Derived::default();
+        match self.of::<K>() {
+            None => {}
+            Some(super::Rows::Whole) => return None,
+            Some(super::Rows::Changed(changed)) => {
+                for wrote in changed.values() {
+                    for placed in wrote.before.iter().chain(&wrote.after) {
+                        K::feed(&mut named, None, Some(&placed.row));
+                    }
+                }
+            }
+        }
+        Some(named.layers.counts.keys().cloned().collect())
     }
 }
 
@@ -339,6 +388,17 @@ impl Derived {
 /// layer feeds `layers` (volumes' chains and images, points taken and
 /// machines' regions, points, points taken and what is carried), so a layer
 /// no row counts is referred to by none.
+impl Derived {
+    /// How many places are listed on each pool volume, by their use, each
+    /// listing counted: one entry for each volume and use that has some, in
+    /// the order of the volumes.
+    pub fn places(&self) -> impl Iterator<Item = (&str, super::places::PlaceUse, u64)> {
+        self.places
+            .values()
+            .map(|((on, used), count)| (on.as_str(), *used, count))
+    }
+}
+
 impl Derived {
     /// Whether some row refers to `layer`.
     pub(crate) fn referenced(&self, layer: &proto::StoredLayerName) -> bool {

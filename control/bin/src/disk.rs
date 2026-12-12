@@ -191,8 +191,7 @@ fn settled(state: &virtax_cluster::state::State, id: &str) -> Option<Result<Disk
 fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Disk> {
     let used = |disk: &Disk| in_use(state, &disk.id);
     state
-        .table::<Disks>()
-        .in_order()
+        .taken_order::<Disks>()
         .filter(|disk| request.frozen.is_none_or(|frozen| disk.frozen == frozen))
         .filter(|disk| request.unused.is_none_or(|unused| !unused || !used(disk)))
         .filter(|disk| matches(*disk, request.matching.as_ref()))

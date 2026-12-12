@@ -208,12 +208,12 @@ impl Kind for Listeners {
     }
 }
 
-impl Feeds for Networks {}
+crate::ordered!(Networks => "networks_taken");
 
 impl Feeds for Ranges {}
 
-impl Feeds for Ports {}
+crate::ordered!(Ports => "ports_taken");
 
-impl Feeds for Gateways {}
+crate::ordered!(Gateways => "gateways_taken");
 
 impl Feeds for Listeners {}
