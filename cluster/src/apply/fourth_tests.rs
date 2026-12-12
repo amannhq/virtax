@@ -51,7 +51,7 @@ fn by(by: &str, sequence: u64, reported: Reported) -> proto::Change {
 
 fn at(rules: u32, state: &State) -> State {
     let mut state = state.clone();
-    state.rules = rules;
+    state.set_rules(rules);
     state
 }
 
@@ -210,7 +210,7 @@ fn moving() -> State {
             draining: String::new(),
         })),
     ));
-    state.rules = 3;
+    state.set_rules(3);
     state
 }
 
