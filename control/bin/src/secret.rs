@@ -45,8 +45,7 @@ fn no_such_secret(secret: SecretRef) -> Status {
 fn used_by(state: &virtax_cluster::state::State, secret: &SecretRef) -> Vec<String> {
     use virtax_machine::proto::env_value::EnvValue;
     let machines = state
-        .table::<virtax_cluster::state::Machines>()
-        .in_order()
+        .taken_order::<virtax_cluster::state::Machines>()
         .filter(|machine| {
             machine
                 .inside

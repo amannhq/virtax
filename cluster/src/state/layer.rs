@@ -16,7 +16,7 @@ use crate::proto;
 /// Whether the agreed state `agreed`, not yet taken in, names the fifth
 /// rules or newer, as [`crate::rules::fifth`] asks of a state taken in.
 fn at_the_fifth(agreed: &proto::State) -> bool {
-    agreed.rules.max(1) >= crate::rules::fifth::RULES
+    crate::rules::fifth_number(agreed.rules)
 }
 
 /// The agreed state with what is worked out from it beside it.

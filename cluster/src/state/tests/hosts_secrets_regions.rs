@@ -1487,7 +1487,7 @@ fn a_report_of_the_regions_as_they_stand_writes_none() {
 /// is written and puts the group last.
 #[test]
 fn from_the_fifth_rules_a_report_of_the_regions_by_key_writes_none_wherever_they_stand() {
-    for (rules, written) in [(4, true), (crate::rules::fifth::RULES, false)] {
+    for (rules, written) in [(4, true), (5, false)] {
         let mut state = crate::apply::held::with(
             proto::State {
                 rules,

@@ -2806,7 +2806,7 @@ impl Log {
                 to: self.newest(),
             }),
         }));
-        if self.rules > 4 {
+        if virtax_cluster::rules::fifth_number(self.rules) {
             self.push(C::Join(proto::JoinNode {
                 name: node("w7"),
                 at: String::from("10.0.9.7"),

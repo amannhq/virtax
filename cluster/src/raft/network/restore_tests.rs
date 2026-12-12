@@ -163,7 +163,7 @@ async fn sent(d: u8, rows: bool, state: State) -> Vec<String> {
     let rules = crate::rules_of(&state);
     let mut network = Network::new(NodeProof::new(None)).following(Arc::new(AtomicU32::new(rules)));
     let mut peer = network.new_client(1, &BasicNode::new(at.to_string())).await;
-    let snapshot = match rules >= crate::state::KEY_ORDER {
+    let snapshot = match crate::rules::fifth_number(rules) {
         true => Snapshot::Version(Arc::new(state)),
         false => Snapshot::Whole(state.encode_to_vec()),
     };

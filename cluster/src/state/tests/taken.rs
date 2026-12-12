@@ -230,14 +230,19 @@ const ORDER_FREE: &[(&str, &str, &str)] = &[
         "each member's health on its own",
     ),
     (
-        "control/bin/src/drain.rs",
-        "draining",
-        "the moves a drain proposes, each judged at its change",
-    ),
-    (
         "control/bin/src/world.rs",
         "watch",
         "the leader's look-ups of hosts and zones, each due on its own",
+    ),
+    (
+        "control/bin/src/machines_held.rs",
+        "change",
+        "the tests' change of the machine at a place, which names its place",
+    ),
+    (
+        "control/bin/src/machines_held.rs",
+        "change_each",
+        "the tests' change of every machine, each on its own",
     ),
     (
         "control/bin/src/issue.rs",

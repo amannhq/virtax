@@ -63,6 +63,11 @@ enum Order {
     /// on and in run B alone. What it must say is compared instead: the
     /// kind's taken order in run B is its order in run A ([`taken`]).
     Beside,
+    /// The pool's places, as a set, without the free ones: from the fifth
+    /// rules a free place is left out of the listing the raise writes (the
+    /// store keeps the places by runs), while one given back after it stays
+    /// listed free; both say the place is free.
+    Places,
 }
 
 /// Every kind held as a table, by field, with how its rows are compared.
@@ -70,35 +75,89 @@ const ORDERS: &[(&str, Order)] = &[
     ("members", Order::Free),
     ("machines", Order::Free),
     ("networks", Order::Free),
+    ("disks", Order::Free),
+    ("points", Order::Free),
     ("ranges", Order::Free),
     ("ports", Order::Free),
     ("gateways", Order::Free),
+    ("hosts", Order::Free),
+    ("zones", Order::Free),
+    ("certificates", Order::Free),
+    ("own_names", Order::Free),
+    ("stores", Order::Free),
+    ("keys", Order::Free),
+    ("challenges", Order::Free),
     ("accounts", Order::Free),
+    ("volumes", Order::Free),
+    ("segments", Order::Places),
+    ("layers", Order::Free),
+    ("taken", Order::Free),
+    ("regions", Order::Free),
+    ("sessions", Order::Free),
+    ("people", Order::Free),
+    ("attempts", Order::Free),
+    ("pairings", Order::Free),
     ("making", Order::Free),
-    ("images", Order::Standing),
+    ("images", Order::Free),
     ("listeners", Order::Free),
+    ("control_builds", Order::Free),
     ("reported", Order::Free),
+    ("carried", Order::Free),
+    ("point_on", Order::Free),
+    ("credentials", Order::Free),
+    ("pools", Order::Free),
+    ("pool_sizes", Order::Free),
+    ("called_off", Order::Free),
+    ("asked_on", Order::Free),
+    ("control_applies", Order::Free),
     ("members_taken", Order::Beside),
     ("counted", Order::Beside),
     ("networks_taken", Order::Beside),
     ("ports_taken", Order::Beside),
     ("gateways_taken", Order::Beside),
     ("machines_taken", Order::Beside),
+    ("hosts_taken", Order::Beside),
+    ("zones_taken", Order::Beside),
+    ("certificates_taken", Order::Beside),
+    ("stores_taken", Order::Beside),
+    ("keys_taken", Order::Beside),
+    ("credentials_taken", Order::Beside),
+    ("points_taken", Order::Beside),
+    ("disks_taken", Order::Beside),
 ];
 
 /// The order every ordered kind's things are taken in, keys as written
 /// out: the same walk, `State::taken_order`, in both runs, so a list of the
 /// control API answers them in this order in both.
 fn taken(state: &virtax_cluster::state::State) -> Vec<u8> {
-    use virtax_cluster::state::{Gateways, Kind, Machines, Members, Networks, Ports};
+    use virtax_cluster::state::{
+        Certificates, Credentials, Disks, Gateways, Hosts, Keys, Kind, Machines, Members, Networks,
+        Points, Ports, Stores, Zones,
+    };
     let mut out = Vec::new();
     let keys = state
         .taken_order::<Members>()
         .map(<Members as Kind>::key)
+        .chain(state.taken_order::<Machines>().map(<Machines as Kind>::key))
         .chain(state.taken_order::<Networks>().map(<Networks as Kind>::key))
+        .chain(state.taken_order::<Disks>().map(<Disks as Kind>::key))
+        .chain(state.taken_order::<Points>().map(<Points as Kind>::key))
         .chain(state.taken_order::<Ports>().map(<Ports as Kind>::key))
         .chain(state.taken_order::<Gateways>().map(<Gateways as Kind>::key))
-        .chain(state.taken_order::<Machines>().map(<Machines as Kind>::key));
+        .chain(state.taken_order::<Hosts>().map(<Hosts as Kind>::key))
+        .chain(state.taken_order::<Zones>().map(<Zones as Kind>::key))
+        .chain(
+            state
+                .taken_order::<Certificates>()
+                .map(<Certificates as Kind>::key),
+        )
+        .chain(state.taken_order::<Stores>().map(<Stores as Kind>::key))
+        .chain(state.taken_order::<Keys>().map(<Keys as Kind>::key))
+        .chain(
+            state
+                .taken_order::<Credentials>()
+                .map(<Credentials as Kind>::key),
+        );
     for key in keys {
         out.extend_from_slice(&(key.len() as u64).to_be_bytes());
         out.extend_from_slice(key.as_bytes());
@@ -119,6 +178,70 @@ struct Differing {
 }
 
 const DIFFERING: &[Differing] = &[
+    Differing {
+        change: "BringBack",
+        what: "a bring-back names the arrival it asked about and is refused for any other",
+        by: "rules 5, moves",
+        shown_by: Some(
+            "apply::switch_tests::from_the_fifth_rules_a_bring_back_is_refused_unless_it_names_the_arrival",
+        ),
+    },
+    Differing {
+        change: "TakePairing",
+        what: "a session that has ended removed by an agreed change",
+        by: "rules 5, sessions",
+        shown_by: Some(
+            "apply::waiting::tests::from_the_fifth_rules_a_waiting_change_removes_the_sessions_that_ended",
+        ),
+    },
+    Differing {
+        change: "ApprovePairing",
+        what: "a session that has ended removed by an agreed change",
+        by: "rules 5, sessions",
+        shown_by: Some(
+            "apply::waiting::tests::from_the_fifth_rules_a_waiting_change_removes_the_sessions_that_ended",
+        ),
+    },
+    Differing {
+        change: "Pair",
+        what: "a session that has ended removed by an agreed change",
+        by: "rules 5, sessions",
+        shown_by: Some(
+            "apply::waiting::tests::from_the_fifth_rules_a_waiting_change_removes_the_sessions_that_ended",
+        ),
+    },
+    Differing {
+        change: "TakeSignIn",
+        what: "a session that has ended removed by an agreed change",
+        by: "rules 5, sessions",
+        shown_by: Some(
+            "apply::waiting::tests::from_the_fifth_rules_a_waiting_change_removes_the_sessions_that_ended",
+        ),
+    },
+    Differing {
+        change: "BeginSignIn",
+        what: "a session that has ended removed by an agreed change",
+        by: "rules 5, sessions",
+        shown_by: Some(
+            "apply::waiting::tests::from_the_fifth_rules_a_waiting_change_removes_the_sessions_that_ended",
+        ),
+    },
+    Differing {
+        change: "Reported::Dropped",
+        what: "a frozen layer that was never written recorded empty and whole when its disk is let go",
+        by: "rules 5, the pool",
+        shown_by: Some(
+            "apply::fifth_tests::a_frozen_layer_never_written_is_recorded_empty_and_whole_when_its_disk_is_let_go",
+        ),
+    },
+    Differing {
+        change: "Reported::Whole",
+        what: "a disk said doubtful when a layer it shares names a place another layer holds",
+        by: "rules 5, the pool",
+        shown_by: Some(
+            "apply::whole_tests::a_whole_naming_another_layers_place_leaves_its_disks_and_points_doubtful_from_the_fifth_rules",
+        ),
+    },
     Differing {
         change: "Join",
         what: "a node whose build applies rules no newer than the fourth is not let in once the cluster is at rules 5: it is refused as one that cannot follow, and held",
@@ -261,11 +384,17 @@ impl Compared {
                     let length = prost::encoding::decode_varint(&mut left).expect("a length");
                     let length = usize::try_from(length).expect("a length that fits");
                     let (record, after) = left.split_at(length);
-                    held[at].push(canonical::canonical_message(
-                        &self.shape,
-                        &self.held[at].1,
-                        record,
-                    ));
+                    let free = self.held[at].2 == Order::Places
+                        && matches!(
+                            <proto::Segment as Message>::decode(record).map(|place| place.r#use),
+                            Ok(Some(proto::segment::Use::Free(_)))
+                        );
+                    held[at].push(match free {
+                        true => Vec::new(),
+                        false => {
+                            canonical::canonical_message(&self.shape, &self.held[at].1, record)
+                        }
+                    });
                     left = after;
                 }
                 None => {
@@ -280,6 +409,10 @@ impl Compared {
         let mut out = canonical::canonical(&self.shape, &Raw(rest));
         for ((number, _, order), mut records) in self.held.iter().zip(held) {
             match order {
+                Order::Places => {
+                    records.retain(|record| !record.is_empty());
+                    records.sort();
+                }
                 Order::Free => records.sort(),
                 Order::Beside => continue,
                 Order::Standing => {}
@@ -337,15 +470,39 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
 /// it left, both written out for the comparison.
 type Marks = Vec<([u8; 32], [u8; 32], [u8; 32])>;
 
-/// `changes` applied from `seed`'s start at the fourth rules, the state
-/// raised to the fifth before change `raised` (after the last when it is
-/// the number of changes) when given.
+/// `state` as the comparison reads it: at the fifth rules as it is, below
+/// them as the raise would leave it (a copy raised), so that what the
+/// raise's steps write anew (the places by runs, a zone's records by key,
+/// an address held once, the people of the sessions) is compared as the
+/// raise writes it, and a run raised at any step is held to the raise of
+/// the run that was not.
+fn read_raised(compared: &Compared, state: &State) -> (Vec<u8>, Vec<u8>) {
+    let read = |state: &State| {
+        (
+            compared.state(&adapter::whole(state).encode_to_vec()),
+            taken(state),
+        )
+    };
+    match virtax_cluster::rules::fifth(state) {
+        true => read(state),
+        false => {
+            let mut view = state.clone();
+            virtax_cluster::rules::fifth::raised(&mut view);
+            read(&view)
+        }
+    }
+}
+
+/// `changes` applied from `seed`'s start at the fourth rules, raised to the
+/// fifth before change `raised` when given; the marks before the raise are
+/// `before`'s (run A's), which the same applies at the same rules give.
 fn run(
     compared: &Compared,
     seed: u64,
     changes: &[proto::Change],
     raised: Option<usize>,
     tamper: fn(&mut State),
+    before: Option<&Marks>,
 ) -> (Marks, Vec<u8>) {
     let mut state = adapter::hold_whole(&generator::start(BELOW, seed));
     let mut marks = Vec::with_capacity(changes.len());
@@ -355,12 +512,20 @@ fn run(
             tamper(&mut state);
         }
         let outcome = adapter::apply(&mut state, change.clone());
-        let whole = adapter::whole(&state).encode_to_vec();
-        marks.push((
-            digest(&compared.outcome(&outcome)),
-            digest(&compared.state(&whole)),
-            digest(&taken(&state)),
-        ));
+        let copied = before
+            .filter(|_| raised.is_some_and(|raised| at < raised))
+            .and_then(|before| before.get(at));
+        match copied {
+            Some(mark) => marks.push(*mark),
+            None => {
+                let (whole, taken) = read_raised(compared, &state);
+                marks.push((
+                    digest(&compared.outcome(&outcome)),
+                    digest(&whole),
+                    digest(&taken),
+                ));
+            }
+        }
     }
     if raised == Some(changes.len()) {
         virtax_cluster::rules::fifth::raised(&mut state);
@@ -371,8 +536,8 @@ fn run(
         raised.is_some(),
         "seed {seed}: the run ends at the rules it was given"
     );
-    let mut last = compared.state(&adapter::whole(&state).encode_to_vec());
-    last.extend(taken(&state));
+    let (mut last, taken) = read_raised(compared, &state);
+    last.extend(taken);
     (marks, last)
 }
 
@@ -412,6 +577,7 @@ fn raised_at(seed: u64, changes: usize) -> Vec<usize> {
 
 /// Where a raised run first parts from the run at the fourth rules: the
 /// change and what differs, or the last state.
+#[derive(Debug)]
 enum Parted {
     Same,
     At { at: usize, what: &'static str },
@@ -428,10 +594,10 @@ fn two_runs(
     at: &[usize],
     tamper: fn(&mut State),
 ) -> Vec<(usize, Parted)> {
-    let below = run(compared, seed, changes, None, |_| {});
+    let below = run(compared, seed, changes, None, |_| {}, None);
     at.iter()
         .map(|at| {
-            let raised = run(compared, seed, changes, Some(*at), tamper);
+            let raised = run(compared, seed, changes, Some(*at), tamper, Some(&below.0));
             (*at, parted(&below, &raised))
         })
         .collect()
@@ -573,14 +739,24 @@ fn the_two_runs_part_where_the_raised_one_differs() {
             Parted::At { at, what: "state" } if at == raised => {}
             Parted::Last if *raised == changes.len() => {}
             _ => panic!(
-                "raised before change {raised}: the comparison does not see run B's own account"
+                "raised before change {raised}: the comparison does not see run B's own account: {parted:?}"
             ),
         }
     }
     for (raised, parted) in two_runs(&compared, seed, &changes, &at, |_| {}) {
+        let listed = match &parted {
+            Parted::Same => true,
+            Parted::At { at, .. } => {
+                *at >= raised
+                    && DIFFERING
+                        .iter()
+                        .any(|line| line.change == kind(&changes[*at]))
+            }
+            Parted::Last => false,
+        };
         assert!(
-            matches!(parted, Parted::Same),
-            "raised before change {raised}: run B parts from run A with nothing done to it"
+            listed,
+            "raised before change {raised}: run B parts from run A with nothing done to it, where no line allows: {parted:?}"
         );
     }
 }
