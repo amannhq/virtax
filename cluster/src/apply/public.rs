@@ -2439,7 +2439,7 @@ mod tests {
     fn a_gateway_asked_with_one_key_twice_is_refused_from_the_fifth_rules() {
         for rules in [4, 5] {
             let mut state = cluster();
-            state.rules = rules;
+            state.set_rules(rules);
             let outcome = run(&mut state, gateway("g-1", Some("m-1")));
             match crate::rules::fifth(&state) {
                 true => assert_eq!(

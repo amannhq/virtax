@@ -595,6 +595,7 @@ impl Log {
                         layers,
                         incarnation: 1,
                         sequence: at,
+                        ..Default::default()
                     })),
                     by: String::from(by),
                     incarnation: 1,
@@ -614,6 +615,7 @@ impl Log {
                         size: 1 << 30,
                         layers,
                     }],
+                    ..Default::default()
                 }));
             }
             11 => {
@@ -2910,6 +2912,7 @@ impl Log {
             layers: Vec::new(),
             incarnation: 1,
             sequence: self.sequence,
+            ..Default::default()
         }));
         self.push(C::Health(proto::FoundHealth {
             node: node("w8"),
@@ -4048,6 +4051,7 @@ impl Log {
             self.report(Reported::Regions(proto::Regions {
                 machine: machine.clone(),
                 are,
+                ..Default::default()
             }));
         }
     }

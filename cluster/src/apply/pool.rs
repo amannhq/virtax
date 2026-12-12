@@ -199,9 +199,19 @@ pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> sup
             "the worker whose storage tells what it keeps",
         ));
     }
+    if local.changed && !crate::rules::fifth(state) {
+        return Err(super::malformed(
+            "what a worker's storage no longer keeps, said as what changed below rules 5",
+        ));
+    }
     let freed: Vec<u64> = {
         let referenced = Referenced::of(state);
         let kept: HashSet<&proto::StoredLayerName> = local.layers.iter().collect();
+        let not_kept: HashSet<&proto::StoredLayerName> = local.not_kept.iter().collect();
+        let let_go = |layer: &proto::StoredLayerName| match local.changed {
+            true => not_kept.contains(layer),
+            false => !kept.contains(layer),
+        };
         state
             .segments()
             .held_by_holder(by)
@@ -212,7 +222,7 @@ pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> sup
                     && let Some(layer) = held.layer.as_ref()
                     && matches!(layer.name, Some(Name::Memory(_) | Name::State(_)))
                     && !referenced.holds(layer)
-                    && !kept.contains(layer)
+                    && let_go(layer)
                 {
                     return true;
                 }

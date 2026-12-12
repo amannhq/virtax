@@ -84,7 +84,7 @@ fn at_the_raise_the_points_are_numbered_in_the_order_they_stand() {
         [],
     );
     crate::state::taken::numbered::<Points>(&mut state);
-    state.rules = 5;
+    state.set_rules(5);
     assert_eq!(order(&state), ["pnt_b", "pnt_a"]);
     let Ok(_) = state.put::<Points>(point("pnt_0", "dsk_3"));
     assert_eq!(
