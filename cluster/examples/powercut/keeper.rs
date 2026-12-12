@@ -242,7 +242,7 @@ pub fn check(dir: &Path, plan: &Plan, acknowledged: u64) -> Result<Found, String
     for change in changes.into_iter().take(at_change) {
         apply_noting(&mut state, change);
     }
-    let same = if plan.rules >= 5 {
+    let same = if virtax_cluster::rules::fifth_number(plan.rules) {
         kept == state
     } else {
         let unordered = canonical::Shape::of(&canonical::descriptors()).unordered();
