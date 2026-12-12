@@ -323,6 +323,44 @@ fn told(shape: &canonical::Shape, outcome: &crate::apply::Outcome) -> Vec<u8> {
     told
 }
 
+/// Every occurrence of field `number` in `bytes`, as written.
+fn field_of(bytes: &[u8], number: u32) -> Vec<u8> {
+    let mut left = bytes;
+    let mut found = Vec::new();
+    while !left.is_empty() {
+        let start = bytes.len() - left.len();
+        let (field, wire) = prost::encoding::decode_key(&mut left).expect("a key");
+        prost::encoding::skip_field(
+            wire,
+            field,
+            &mut left,
+            prost::encoding::DecodeContext::default(),
+        )
+        .expect("a field");
+        if field == number {
+            found.extend_from_slice(&bytes[start..bytes.len() - left.len()]);
+        }
+    }
+    found
+}
+
+/// Two states written whole the same: the pool's places (field 16) byte for
+/// byte, and the whole once each map's entries are put in one order (a map
+/// is written in the order of a hash map, which no two copies share).
+fn written_alike(shape: &canonical::Shape, one: &State, other: &State, said: &str) {
+    let (one, other) = (one.encode(), other.encode());
+    assert_eq!(
+        field_of(&one, 16),
+        field_of(&other, 16),
+        "{said}: the places written"
+    );
+    assert_eq!(
+        canonical::canonical(shape, &Whole(one)),
+        canonical::canonical(shape, &Whole(other)),
+        "{said}: the state written whole"
+    );
+}
+
 #[test]
 fn a_node_restarted_from_its_store_at_the_fifth_rules_answers_as_one_that_was_not() {
     let shape = canonical::Shape::of(&canonical::descriptors());
@@ -352,6 +390,14 @@ fn a_node_restarted_from_its_store_at_the_fifth_rules_answers_as_one_that_was_no
                 keeper
                     .keep(&at(index as u64), &touched, &restarted)
                     .expect("kept");
+                if index > half {
+                    written_alike(
+                        &shape,
+                        &restarted,
+                        &steady,
+                        &format!("seed {seed}, change {index}"),
+                    );
+                }
             }
             if index == half {
                 drop(keeper);
@@ -368,6 +414,12 @@ fn a_node_restarted_from_its_store_at_the_fifth_rules_answers_as_one_that_was_no
                     "seed {seed}: opened again from the store, the same state: {:?}",
                     restarted.differing_tables(&steady)
                 );
+                written_alike(
+                    &shape,
+                    &restarted,
+                    &steady,
+                    &format!("seed {seed}, opened again"),
+                );
             }
         }
         assert!(
@@ -379,6 +431,12 @@ fn a_node_restarted_from_its_store_at_the_fifth_rules_answers_as_one_that_was_no
             restarted.runs(),
             steady.runs(),
             "seed {seed}: the places' runs"
+        );
+        written_alike(
+            &shape,
+            &restarted,
+            &steady,
+            &format!("seed {seed}, at the end"),
         );
     }
     assert!(
