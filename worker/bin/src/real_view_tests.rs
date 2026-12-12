@@ -110,7 +110,8 @@ fn a_view_followed_through_machines_volumes_and_their_places_is_the_view_made_wh
     ]);
     let _ = start.take_touched();
     let mut states = vec![(start.clone(), Touched::default())];
-    let steps: Vec<Box<dyn Fn(&mut Agreed)>> = vec![
+    type Step<'a> = Box<dyn Fn(&mut Agreed) + 'a>;
+    let steps: Vec<Step<'_>> = vec![
         Box::new(|state| {
             let Ok(_) = state.put::<virtax_cluster::state::Machines>(placed("m-3", None));
         }),

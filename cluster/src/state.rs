@@ -183,7 +183,7 @@ pub use networks::{
     RangeIndexes, Ranges,
 };
 pub use places::{Places, PoolPlaces, first_places_missed};
-pub use points::{ByDisk, ByMachine, ByMemory, ByOf, Points, Taken, Unready};
+pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
 pub(crate) use streamed::{PIECE_BYTES, Summed, each_row};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;

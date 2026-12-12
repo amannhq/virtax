@@ -2152,7 +2152,6 @@ pub fn start(rules: u32, seed: u64) -> Vec<u8> {
         let state = proto::State {
             rules,
             image_names: 3,
-            ..Default::default()
         };
         let mut beside = Beside::default();
         stuck_images(&mut beside, &["b", "a", "c"]);

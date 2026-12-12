@@ -214,15 +214,13 @@ fn rolled(dice: &mut Rolls) -> State {
         let mut state = State::from(proto::State {
             ..Default::default()
         });
-        for row in vec![proto::Range {
+        let Ok(_) = state.put::<crate::state::Ranges>(proto::Range {
             name: String::from("r"),
             r#use: proto::RangeUse::Hosts as i32,
             blocks: vec![String::from("203.0.113.0/28")],
             held: vec![held("203.0.113.1")],
             ..Default::default()
-        }] {
-            let Ok(_) = state.put::<crate::state::Ranges>(row);
-        }
+        });
         for row in listeners {
             let Ok(_) = state.put::<crate::state::Listeners>(row);
         }
@@ -403,7 +401,7 @@ fn settled(zones: usize) -> State {
         let mut state = State::from(proto::State {
             ..Default::default()
         });
-        for row in vec![proto::Range {
+        let Ok(_) = state.put::<crate::state::Ranges>(proto::Range {
             name: String::from("r"),
             r#use: proto::RangeUse::Hosts as i32,
             blocks: vec![String::from("203.0.113.0/28")],
@@ -412,18 +410,12 @@ fn settled(zones: usize) -> State {
                 ..Default::default()
             }],
             ..Default::default()
-        }] {
-            let Ok(_) = state.put::<crate::state::Ranges>(row);
-        }
-        for row in vec![listener("ns1.z1.test", "198.51.100.1")] {
-            let Ok(_) = state.put::<crate::state::Listeners>(row);
-        }
-        for row in vec![proto::OwnName {
+        });
+        let Ok(_) = state.put::<crate::state::Listeners>(listener("ns1.z1.test", "198.51.100.1"));
+        let Ok(_) = state.put::<crate::state::OwnNames>(proto::OwnName {
             hostname: String::from("api.z0.test"),
             ..Default::default()
-        }] {
-            let Ok(_) = state.put::<crate::state::OwnNames>(row);
-        }
+        });
         state
     };
     for at in 0..zones {
