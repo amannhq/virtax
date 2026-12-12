@@ -4,4 +4,10 @@
 # the end gate finds different is a fault.
 #
 # what | pull request | test
+#
+# An "order:" line names a kind of change and a list, as the order example
+# prints them, whose outcome HEAD's order run finds decided by that list's
+# order where BASE0's and MAIN's runs found none; it says why that is no
+# new dependence.
 load: a state listing two rows of one key in a table kind (two ACME accounts of one issuer) is refused in words where the build before took both rows in | #1048 | same_state.rs two_rows_of_one_key_are_refused_at_load_where_a_build_before_tables_took_them_in
+order: Reported::Empty | volumes | not new: main 3bed9558's empty() already refuses on the first volume as listed; BASE0's and MAIN's order runs never reach two volumes on one layer, one open and one held elsewhere, and the head's richer generator does. It is the accidental order the spec lists ("which refusal the report of an empty layer gets when several disks stand on that layer"), decided by keys from rules 5 (found by vf-p10) | apply/where_tests.rs an_empty_layer_is_refused_for_the_first_of_its_volumes_as_the_state_lists_them
