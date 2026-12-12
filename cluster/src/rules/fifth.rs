@@ -39,6 +39,11 @@ pub const AT_THE_RAISE: &[Step] = &[
         run: crate::state::taken::numbered::<crate::state::Members>,
     },
     Step {
+        name: "the machines numbered in the order they were made in",
+        owner: "machines",
+        run: crate::state::taken::numbered::<crate::state::Machines>,
+    },
+    Step {
         name: "the networks numbered in the order they stand in",
         owner: "networks, gateways, listeners, ports, ranges",
         run: crate::state::taken::numbered::<crate::state::Networks>,
@@ -115,11 +120,6 @@ pub struct Waiting {
 /// rest (`proto::LISTS_IN_THE_REST`): a build whose `APPLIES` says 5 before
 /// both are empty does not compile.
 pub const WAITING: &[Waiting] = &[
-    Waiting {
-        kind: "machines",
-        carrier: "a kind beside it: the number of its making, counted the same way; of the machines waiting for a place the one made first is placed first, and the machines list",
-        owner: "machines",
-    },
     Waiting {
         kind: "segments",
         carrier: "the pool's places as runs: which place listed twice counts",

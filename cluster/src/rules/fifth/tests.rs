@@ -403,7 +403,7 @@ fn the_fifth_rules_are_offered_only_once_every_list_of_the_state_is_held() {
         crate::APPLIES.to < RULES || left.is_empty(),
         "a build offers the fifth rules while these stand in the rest: {left:?}"
     );
-    assert!(left.contains(&String::from("machines")), "{left:?}");
+    assert!(!left.contains(&String::from("machines")), "{left:?}");
     assert!(!left.contains(&String::from("members")), "{left:?}");
 }
 

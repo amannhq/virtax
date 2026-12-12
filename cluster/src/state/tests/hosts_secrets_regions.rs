@@ -1219,6 +1219,7 @@ fn report_regions(machine: &str, ats: &[u64]) -> Change {
                     layers: vec![format!("{machine}.{at}")],
                 })
                 .collect(),
+            ..Default::default()
         })),
         by: String::from("w1"),
         incarnation: 1,
