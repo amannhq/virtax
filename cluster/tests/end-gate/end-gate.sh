@@ -10,12 +10,12 @@
 # Makes a fresh clone under /var/tmp/end-gate, and judges HEAD_SHA against
 # BASE0 (the last commit of main before any kind was held as a table) and
 # MAIN (main when stage-1 was cut). Every part runs whatever came before;
-# logs land in /var/tmp/end-gate/logs/. Beside this script it needs:
-#   base0-adapter.patch       make's hook + the fit of BASE0 to today's test
-#   bytes-both-ways.patch     cluster/examples/bytes.rs (G3), for both trees
-#   expected-differences.txt  "seed-file step pull-request" per line: the
-#                             only differences of BASE0's fixtures accepted
-#   seeds.py                  G7: every fault list's line seeds and builds
+# logs land in /var/tmp/end-gate/logs/ (END_GATE_ROOT moves them). BASE0 is
+# fitted to the gated tree's harness by its own cluster/tests/same-state/fit
+# (through make for G1, directly for G3); a fixture of BASE0 that differs
+# from HEAD's must be listed in that tree's same-state/expected-differences
+# as "fixture: SEED-FILE STEP | pull request | test". Beside this script:
+# seeds.py (G7: every fault list's line seeds and builds).
 # Exit 0 only when every part is ok.
 set -u
 
@@ -38,6 +38,7 @@ wanted() { case " $parts " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 head_sha=${1:?usage: cluster/tests/end-gate/end-gate.sh [--parts G1,G3,...] HEAD_SHA}
 here=$(cd "$(dirname "$0")" && pwd)
 BASE0=c99c70bf0442c1cf5e682604877ccc16d881ffe9
+BASE0_RULES=4
 MAIN=41ccc803ca4bcab962c3ae1569b60b84be50fc62
 root=${END_GATE_ROOT:-/var/tmp/end-gate}
 logs=$root/logs
@@ -106,34 +107,37 @@ done
 fi
 
 # ---------------------------------------------------------------------- G1
-# make's hook and BASE0's fit: G1 makes with them, G3 takes the fit.
-if wanted G1 || wanted G3; then
-if ! git -C "$clone" apply "$here/base0-adapter.patch" >"$logs/g1-apply.log" 2>&1; then
-    wanted G1 && fail G1 "base0-adapter.patch does not apply"
-    wanted G3 && fail G3 "base0-adapter.patch does not apply"
-fi
-fi
-
 if wanted G1; then
 say "G1: make BASE0"
 (
     cd "$clone" &&
         SAME_STATE_TARGET="$root/target-base0" timeout $T cluster/tests/same-state/make "$BASE0"
 ) >"$logs/g1-make.log" 2>&1 || fail G1 "make $BASE0 failed (see g1-make.log)"
+# BASE0 applies rules 1 to 4: what it writes at higher rules says nothing of
+# it, so the tree's own fixtures there are put back, as they were written.
+for fixture in "$clone"/cluster/tests/same-state/seed-*.rules-*; do
+    name=$(basename "$fixture")
+    rules=${name##*.rules-}
+    rules=${rules%.last}
+    if [ "$rules" -gt "$BASE0_RULES" ]; then
+        git -C "$clone" checkout -q "$head_sha" -- "cluster/tests/same-state/$name" 2>/dev/null || rm -f "$fixture"
+    fi
+done
+echo "G1: fixtures past rules $BASE0_RULES are the tree's own, written by $(git -C "$clone" show "$head_sha:cluster/tests/same-state/written-by")" | tee -a "$logs/gate.log"
 git -C "$clone" status --short -- cluster/tests/same-state >"$logs/g1-status.txt"
 git -C "$clone" diff --stat -- cluster/tests/same-state >>"$logs/g1-status.txt"
 # Every fixture BASE0 wrote that differs from HEAD's, with its first
-# differing step, must be listed in expected-differences.txt; and every
-# listed one must differ there.
-python3 -I - "$clone" "$head_sha" "$here/expected-differences.txt" >"$logs/g1-differences.txt" 2>&1 <<'PY' || fail G1 "fixtures of BASE0 differ (see g1-differences.txt)"
+# differing step, must be listed in expected-differences as a fixture line;
+# and every listed one must differ there.
+python3 -I - "$clone" "$head_sha" "$clone/cluster/tests/same-state/expected-differences" >"$logs/g1-differences.txt" 2>&1 <<'PY' || fail G1 "fixtures of BASE0 differ (see g1-differences.txt)"
 import subprocess, sys, os
 clone, head, expected_file = sys.argv[1:4]
 d = os.path.join(clone, "cluster/tests/same-state")
 expected = set()
 if os.path.exists(expected_file):
     for line in open(expected_file):
-        parts = line.split()
-        if parts and not parts[0].startswith("#"):
+        if line.startswith("fixture:"):
+            parts = line[len("fixture:"):].split("|")[0].split()
             expected.add((parts[0], int(parts[1])))
 names = subprocess.run(["git", "-C", clone, "ls-tree", "--name-only", head, "cluster/tests/same-state/"],
                        capture_output=True, text=True, check=True).stdout.split()
@@ -172,17 +176,8 @@ say "G3: bytes both ways"
 b0=$root/wt-g3-base0
 g3=$root/g3
 mkdir -p "$g3"
-{
-    git -C "$clone" worktree add -q --detach "$b0" "$BASE0" &&
-        cp "$clone/cluster/tests/same_state.rs" "$b0/cluster/tests/" &&
-        for f in "$clone"/cluster/tests/same_state/*.rs; do
-            [ "$(basename "$f")" = adapter.rs ] && [ -f "$b0/cluster/tests/same_state/adapter.rs" ] && continue
-            cp "$f" "$b0/cluster/tests/same_state/"
-        done &&
-        git -C "$b0" apply "$clone/cluster/tests/same-state/before/$BASE0.patch" &&
-        git -C "$b0" apply "$here/bytes-both-ways.patch" &&
-        git -C "$clone" apply "$here/bytes-both-ways.patch"
-} >"$logs/g3-setup.log" 2>&1 || fail G3 "the example does not go in (see g3-setup.log)"
+(cd "$clone" && cluster/tests/same-state/fit "$BASE0" "$b0") >"$logs/g3-setup.log" 2>&1 ||
+    fail G3 "BASE0 is not fitted with the harness and the bytes example (see g3-setup.log)"
 (cd "$b0" && timeout $T cargo build -q -p virtax-cluster --example bytes --target-dir "$root/target-base0") \
     >"$logs/g3-build-base0.log" 2>&1 || fail G3 "bytes does not build at BASE0"
 (cd "$clone" && timeout $T cargo build -q -p virtax-cluster --example bytes --target-dir "$root/target-head") \
@@ -216,7 +211,10 @@ if [ -x "$B" ] && [ -x "$H" ]; then
             for f in "r$maps.h" "r$maps.hb" "r$maps.b" "r$maps.bh" "r$maps.run.b" "r$maps.run.h"; do
                 timeout 600 "$H" canon "$f" "$f.canon" || exit 1
             done
-            "$H" rows "rich$maps" >"rich$maps.rows"
+            # BASE0 writes the rich state, so it holds BASE0's kinds; the
+            # kinds HEAD added since are listed apart, not compared.
+            "$B" rows "rich$maps" >"rich$maps.rows"
+            "$H" rows "rich$maps" >"rich$maps.head-rows"
         done
     ) >"$logs/g3-run.log" 2>&1 || fail G3 "the example failed (see g3-run.log)"
     : >"$logs/g3.txt"
@@ -235,6 +233,7 @@ if [ -x "$B" ] && [ -x "$H" ]; then
     info "(b) rich2 BASE0->HEAD" "$g3/r2.b" "$g3/r2.bh"
     awk '$2=="0"||$2=="1"||$2=="-"{print "rich2 has fewer than two of: "$0}' "$g3/rich2.rows" >>"$logs/g3.txt"
     grep -q 'fewer than two' "$logs/g3.txt" && fail G3 "the rich state lacks a kind"
+    echo "kinds HEAD added since BASE0 (not in a state BASE0 writes): $(awk 'NR==FNR{known[$1]=1; next} !($1 in known){printf "%s ", $1}' "$g3/rich2.rows" "$g3/rich2.head-rows")" >>"$logs/g3.txt"
     cat "$logs/g3.txt" >>"$logs/gate.log"
 fi
 fi
@@ -340,18 +339,30 @@ for name in base0 main head; do
     wait "${order_pid[$name]}"
     grep -q '^exit 0$' "$logs/order-$name.err" || fail G2 "the order run at $name failed (see order-$name.err)"
 done
-# Each tree runs the order example with its own generator, and the
-# generator grew on stage-1 (#1091): the "tried" column (4th) counts the
-# changes tried and differs by construction. The raw diffs are kept for the
-# lead; the gate judges every other column.
-untried() { cut -d'|' -f1-3,5- "$1"; }
+# Each tree runs the order example with its own generator and its own form
+# of output: how many changes came out otherwise, the seeds and the first
+# such change move with the generator, and a tree may print a "tried"
+# column or not. So the gate judges, by the header's column names, which
+# kinds of change have an OUTCOME decided by the order of which list: that
+# set must be the same at HEAD as at BASE0 and at MAIN. The rows where only
+# the state came out otherwise are counted for the lead, and the raw diffs
+# are kept.
+decided() { # the order example's output: "kind | list" with an outcome decided by order
+    awk -F' [|] ' 'NR==1 { for (i = 1; i <= NF; i++) if ($i == "outcome otherwise") o = i; next }
+        o && $o + 0 > 0 { print $1 " | " $2 }' "$1" | sort -u
+}
+state_only() {
+    awk -F' [|] ' 'NR==1 { for (i = 1; i <= NF; i++) { if ($i == "outcome otherwise") o = i; if ($i == "state otherwise") t = i }; next }
+        o && t && $o + 0 == 0 && $t + 0 > 0' "$1" | wc -l
+}
 diff "$logs/order-base0.out" "$logs/order-head.out" >"$logs/g2-base0-head.raw.diff"
 diff "$logs/order-main.out" "$logs/order-head.out" >"$logs/g2-main-head.raw.diff"
-diff <(untried "$logs/order-base0.out") <(untried "$logs/order-head.out") >"$logs/g2-base0-head.diff" \
-    || fail G2 "order BASE0 vs HEAD differs beyond the tried column (g2-base0-head.diff)"
-diff <(untried "$logs/order-main.out") <(untried "$logs/order-head.out") >"$logs/g2-main-head.diff" \
-    || fail G2 "order MAIN vs HEAD differs beyond the tried column (g2-main-head.diff)"
-echo "G2: raw diff lines BASE0/HEAD $(grep -c '^[<>]' "$logs/g2-base0-head.raw.diff"), MAIN/HEAD $(grep -c '^[<>]' "$logs/g2-main-head.raw.diff") (tried column only if G2 ok)" | tee -a "$logs/gate.log"
+diff <(decided "$logs/order-base0.out") <(decided "$logs/order-head.out") >"$logs/g2-base0-head.diff" \
+    || fail G2 "the outcomes decided by a list's order are not BASE0's (g2-base0-head.diff)"
+diff <(decided "$logs/order-main.out") <(decided "$logs/order-head.out") >"$logs/g2-main-head.diff" \
+    || fail G2 "the outcomes decided by a list's order are not MAIN's (g2-main-head.diff)"
+echo "G2: outcomes decided by order: BASE0 $(decided "$logs/order-base0.out" | wc -l), MAIN $(decided "$logs/order-main.out" | wc -l), HEAD $(decided "$logs/order-head.out" | wc -l); rows where only the state came out otherwise: BASE0 $(state_only "$logs/order-base0.out"), MAIN $(state_only "$logs/order-main.out"), HEAD $(state_only "$logs/order-head.out")" | tee -a "$logs/gate.log"
+cat "$logs/g2-base0-head.diff" | tee -a "$logs/gate.log"
 fi
 
 # ------------------------------------------------------------------ the end

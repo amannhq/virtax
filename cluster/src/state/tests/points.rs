@@ -234,7 +234,7 @@ fn what_was_taken_of_points_with_no_row_is_what_a_walk_finds_after_every_write_o
             alone, walked,
             "step {step}: what is alone is what a walk finds"
         );
-        alone_seen |= !alone.is_empty() && state.table::<Points>().len() > 0;
+        alone_seen |= !alone.is_empty() && !state.table::<Points>().is_empty();
         let taken_in = State::decode(&state.encode()).expect("read");
         assert_eq!(
             taken_in.derived(),

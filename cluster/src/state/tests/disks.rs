@@ -123,3 +123,22 @@ fn the_settling_and_waiting_disks_agree_with_a_scan_after_every_change_that_writ
     );
     assert!(waiting > 20, "no disk was made ready while it waited");
 }
+
+#[test]
+fn a_disk_stands_failed_before_frozen_before_ready_before_being_made() {
+    use crate::state::DiskState;
+    let disk = |ready: bool, frozen: bool, failed: bool| model::Disk {
+        id: String::from("dsk_1"),
+        ready,
+        frozen,
+        failed: failed.then(|| String::from("gone")),
+        ..Default::default()
+    };
+    assert_eq!(DiskState::of(&disk(true, true, true)), DiskState::Failed);
+    assert_eq!(DiskState::of(&disk(false, true, true)), DiskState::Failed);
+    assert_eq!(DiskState::of(&disk(true, false, true)), DiskState::Failed);
+    assert_eq!(DiskState::of(&disk(true, true, false)), DiskState::Frozen);
+    assert_eq!(DiskState::of(&disk(false, true, false)), DiskState::Frozen);
+    assert_eq!(DiskState::of(&disk(true, false, false)), DiskState::Ready);
+    assert_eq!(DiskState::of(&disk(false, false, false)), DiskState::Making);
+}

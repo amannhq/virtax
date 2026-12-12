@@ -319,6 +319,116 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
             ],
         ),
         (
+            "points_taken",
+            vec![
+                proto::TakenIn {
+                    number: 1,
+                    thing: String::from("t1"),
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "networks_taken",
+            vec![
+                proto::TakenIn {
+                    number: 1,
+                    thing: String::from("t1"),
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "ports_taken",
+            vec![
+                proto::TakenIn {
+                    number: 1,
+                    thing: String::from("t1"),
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "gateways_taken",
+            vec![
+                proto::TakenIn {
+                    number: 1,
+                    thing: String::from("t1"),
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "disks_taken",
+            vec![
+                proto::TakenIn {
+                    number: 1,
+                    thing: String::from("t1"),
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "hosts_taken",
+            vec![
+                proto::TakenIn {
+                    number: 1,
+                    thing: String::from("t1"),
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "zones_taken",
+            vec![
+                proto::TakenIn {
+                    number: 1,
+                    thing: String::from("t1"),
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "certificates_taken",
+            vec![
+                proto::TakenIn {
+                    number: 1,
+                    thing: String::from("t1"),
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "stores_taken",
+            vec![
+                proto::TakenIn {
+                    number: 1,
+                    thing: String::from("t1"),
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "keys_taken",
+            vec![
+                proto::TakenIn {
+                    number: 1,
+                    thing: String::from("t1"),
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "credentials_taken",
+            vec![
+                proto::TakenIn {
+                    number: 1,
+                    thing: String::from("t1"),
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
             "machines_taken",
             vec![
                 proto::TakenIn {

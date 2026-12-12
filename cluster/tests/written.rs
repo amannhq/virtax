@@ -136,7 +136,6 @@ fn scaled(described: &MessageDescriptor, state: &State) -> State {
             change: Some(proto::change::Change::LeaderElected(proto::LeaderElected {
                 node: String::from("ctl-0"),
             })),
-            ..proto::Change::default()
         },
     );
     assert!(

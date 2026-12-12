@@ -4,7 +4,12 @@
 //! in one order (each row read back decoded, so a map inside a row counts by
 //! its entries, never by the order they were written in), and so is a store
 //! opened again; and a keep writes exactly the rows the changes since the
-//! last keep touched, beside the rest written whole.
+//! last keep touched, beside the rest written whole. The pool's places are
+//! compared as runs, at every rules: the store keeps them as runs, which is
+//! what they are from the fifth rules, where a node restarted from its store
+//! lists them otherwise than one that was not; below the fifth rules the
+//! store holds no node's state, so there is no list of a node's to hold it
+//! to.
 
 #[path = "../../../tests/same_state/canonical.rs"]
 #[allow(
@@ -61,8 +66,25 @@ impl prost::Message for Whole {
     }
 }
 
+/// The state written out but its pool's places, which are compared as runs.
 fn whole(state: &State) -> Whole {
-    Whole(state.encode())
+    Whole(state.encode_but(&[<super::super::PoolPlaces as super::super::Field>::FIELD]))
+}
+
+/// How many run rows a keep writes when the places' runs were `before` and
+/// are `after`: a run new or changed is put, a run gone is taken out.
+fn runs_written(before: &super::super::runs::Runs, after: &super::super::runs::Runs) -> u64 {
+    let before: std::collections::BTreeMap<_, _> = before.rows().collect();
+    let after: std::collections::BTreeMap<_, _> = after.rows().collect();
+    let put = after
+        .iter()
+        .filter(|(key, run)| before.get(*key) != Some(*run))
+        .count();
+    let removed = before
+        .keys()
+        .filter(|key| !after.contains_key(*key))
+        .count();
+    (put + removed) as u64
 }
 
 const STEPS: usize = 1_500;
@@ -153,6 +175,7 @@ fn run(unordered: &canonical::Shape, seed: u64, rules: u32) -> Ran {
         rows: 0,
         rest: 0,
     };
+    let mut runs_kept = super::super::runs::Runs::default();
     let changes = generator::generated(seed, steps(seed), rules);
     let last = changes.len();
     for (index, change) in (1..).zip(changes) {
@@ -165,7 +188,8 @@ fn run(unordered: &canonical::Shape, seed: u64, rules: u32) -> Ran {
         until = 0;
         keep_after = every.next();
         let touched = std::mem::take(&mut pending);
-        let rows = written_rows(&touched, &state);
+        let rows = written_rows(&touched, &state) + runs_written(&runs_kept, state.runs());
+        runs_kept = state.runs().clone();
         let wrote = keeper
             .keep(&at(index as u64), &touched, &state)
             .expect("kept");
@@ -190,6 +214,11 @@ fn run(unordered: &canonical::Shape, seed: u64, rules: u32) -> Ran {
             canonical::canonical_unordered(unordered, &whole(&state)),
             "seed {seed}, rules {rules}, change {index}: the store read back is the state"
         );
+        assert_eq!(
+            kept.runs(),
+            state.runs(),
+            "seed {seed}, rules {rules}, change {index}: the places read back are the state's runs"
+        );
     }
     drop(keeper);
     let keeper = Keeper::open(&place).expect("opens again");
@@ -200,6 +229,11 @@ fn run(unordered: &canonical::Shape, seed: u64, rules: u32) -> Ran {
         canonical::canonical_unordered(unordered, &whole(&kept)),
         canonical::canonical_unordered(unordered, &whole(&state)),
         "seed {seed}, rules {rules}: the store opened again is the last state"
+    );
+    assert_eq!(
+        kept.runs(),
+        state.runs(),
+        "seed {seed}, rules {rules}: the places opened again are the last state's runs"
     );
     ran
 }
@@ -264,4 +298,91 @@ fn the_rows_with_a_map_inside_are_listed() {
         };
         println!("virtax-try: {field}: maps inside its rows: {found:?}");
     }
+}
+
+/// From the fifth rules the pool's places are their runs: a node restarted
+/// from its store, which lists its places anew from the runs (no free place,
+/// each place once, in the order of their keys), answers every change as a
+/// node that was not restarted does, and ends with every table and the
+/// places' runs the same. Each seed's generated log runs at the fifth rules
+/// on two nodes; the one with a store keeps every seven changes and is
+/// opened again from its store halfway.
+/// What applying a change came to, written out the one way (the entries of
+/// each map in one order), as same_state compares it.
+fn told(shape: &canonical::Shape, outcome: &crate::apply::Outcome) -> Vec<u8> {
+    let (name, said, bytes) = match outcome {
+        crate::apply::Outcome::Done(answer) => (&answer.type_name, String::new(), &answer.bytes),
+        crate::apply::Outcome::Refused(refusal) => (
+            &refusal.detail_type,
+            refusal.reason.clone(),
+            &refusal.detail,
+        ),
+    };
+    let mut told = format!("{name} {said} ").into_bytes();
+    told.extend(canonical::canonical_message(shape, name, bytes));
+    told
+}
+
+#[test]
+fn a_node_restarted_from_its_store_at_the_fifth_rules_answers_as_one_that_was_not() {
+    let shape = canonical::Shape::of(&canonical::descriptors());
+    let mut listed_otherwise = 0;
+    for seed in SEEDS {
+        let dir = tempfile::tempdir().expect("a directory");
+        let place = dir.path().join("state");
+        let start =
+            State::decode(&generator::start(5, seed)).expect("a start the harness wrote reads");
+        let mut steady = start.clone();
+        let mut restarted = start;
+        let mut keeper = Keeper::open(&place).expect("a store");
+        let mut pending = restarted.take_touched();
+        let changes = generator::generated(seed, steps(seed), 5);
+        let half = changes.len() / 2;
+        for (index, change) in (1..).zip(changes) {
+            let answered = apply_noting(&mut steady, change.clone());
+            let noted = apply_noting(&mut restarted, change);
+            assert_eq!(
+                told(&shape, &noted.outcome),
+                told(&shape, &answered.outcome),
+                "seed {seed}, change {index}: the restarted node answers as the other"
+            );
+            pending.then(noted.touched);
+            if index % 7 == 0 || index == half {
+                let touched = std::mem::take(&mut pending);
+                keeper
+                    .keep(&at(index as u64), &touched, &restarted)
+                    .expect("kept");
+            }
+            if index == half {
+                drop(keeper);
+                keeper = Keeper::open(&place).expect("opens again");
+                let (kept_at, read) = keeper.read().expect("reads").expect("a state kept");
+                assert_eq!(kept_at, at(index as u64));
+                restarted = read;
+                pending = restarted.take_touched();
+                if restarted.segments().iter().ne(steady.segments().iter()) {
+                    listed_otherwise += 1;
+                }
+                assert!(
+                    restarted == steady,
+                    "seed {seed}: opened again from the store, the same state: {:?}",
+                    restarted.differing_tables(&steady)
+                );
+            }
+        }
+        assert!(
+            restarted == steady,
+            "seed {seed}: every table and the places' runs the same at the end: {:?}",
+            restarted.differing_tables(&steady)
+        );
+        assert_eq!(
+            restarted.runs(),
+            steady.runs(),
+            "seed {seed}: the places' runs"
+        );
+    }
+    assert!(
+        listed_otherwise > 0,
+        "no restart listed the places otherwise than the node that was not restarted: the test proves nothing"
+    );
 }

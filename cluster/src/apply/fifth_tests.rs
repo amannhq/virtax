@@ -221,3 +221,42 @@ fn a_range_taken_by_several_networks_names_the_first_by_key_from_the_fifth_rules
     assert_eq!(named(4).as_deref(), Some("net_z"));
     assert_eq!(named(5).as_deref(), Some("net_a"));
 }
+
+/// Two workers with the same room, w9 joined before w1: from the fifth
+/// rules the members stand by key, and a tie in placement still goes to
+/// the one that joined first, by the order kept beside them.
+#[test]
+fn a_tie_in_placement_goes_to_the_worker_that_joined_first_from_the_fifth_rules() {
+    let worker = |name: &str| proto::Member {
+        node: Some(proto::Learner {
+            kind: Some(proto::learner::Kind::Worker(proto::Worker {
+                name: String::from(name),
+                at: format!("10.0.0.{}", name.len()),
+            })),
+        }),
+        membership: proto::Membership::Serving as i32,
+        health: proto::Health::Alive as i32,
+        ..Default::default()
+    };
+    let need = place::Need {
+        cpus: 1,
+        memory: 1 << 30,
+    };
+    for raise in [false, true] {
+        let mut state = State::from(proto::State {
+            rules: 4,
+            ..Default::default()
+        });
+        for name in ["w9", "w1"] {
+            let Ok(_) = state.put::<crate::state::Members>(worker(name));
+        }
+        if raise {
+            crate::rules::fifth::raised(&mut state);
+        }
+        assert_eq!(
+            place::pick(&state, need, None).ok().as_deref(),
+            Some("w9"),
+            "raised: {raise}"
+        );
+    }
+}

@@ -220,6 +220,16 @@ const ORDER_FREE: &[(&str, &str, &str)] = &[
         "sums the workers' processors and memory",
     ),
     (
+        "control/bin/src/machines_held.rs",
+        "change",
+        "the tests' helper that changes the machine a test names by its place",
+    ),
+    (
+        "control/bin/src/machines_held.rs",
+        "change_each",
+        "the tests' helper that changes every machine, each on its own",
+    ),
+    (
         "control/bin/src/issue.rs",
         "ingress_alive",
         "a set of the live ingress nodes",
@@ -228,11 +238,6 @@ const ORDER_FREE: &[(&str, &str, &str)] = &[
         "control/bin/src/health.rs",
         "check",
         "each member's health on its own",
-    ),
-    (
-        "control/bin/src/drain.rs",
-        "draining",
-        "the moves a drain proposes, each judged at its change",
     ),
     (
         "control/bin/src/world.rs",

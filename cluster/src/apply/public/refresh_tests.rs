@@ -83,7 +83,7 @@ fn rolled(dice: &mut Rolls, hosts: u64) -> State {
         let mut state = State::from(proto::State {
             ..Default::default()
         });
-        for row in vec![proto::Range {
+        let Ok(_) = state.put::<crate::state::Ranges>(proto::Range {
             name: String::from("r"),
             r#use: proto::RangeUse::Hosts as i32,
             blocks: vec![
@@ -92,15 +92,11 @@ fn rolled(dice: &mut Rolls, hosts: u64) -> State {
             ],
             held: vec![held("203.0.113.1"), held("2001:db8::1")],
             ..Default::default()
-        }] {
-            let Ok(_) = state.put::<crate::state::Ranges>(row);
-        }
-        for row in vec![proto::OwnName {
+        });
+        let Ok(_) = state.put::<crate::state::OwnNames>(proto::OwnName {
             hostname: String::from("api.a.test"),
             ..Default::default()
-        }] {
-            let Ok(_) = state.put::<crate::state::OwnNames>(row);
-        }
+        });
         state
     };
     let zones = ["a", "b", "c"];
@@ -173,7 +169,7 @@ fn hosts_in_one_zone(hosts: u64) -> State {
         let mut state = State::from(proto::State {
             ..Default::default()
         });
-        for row in vec![proto::Range {
+        let Ok(_) = state.put::<crate::state::Ranges>(proto::Range {
             name: String::from("r"),
             r#use: proto::RangeUse::Hosts as i32,
             blocks: vec![String::from("203.0.113.0/28")],
@@ -182,9 +178,7 @@ fn hosts_in_one_zone(hosts: u64) -> State {
                 ..Default::default()
             }],
             ..Default::default()
-        }] {
-            let Ok(_) = state.put::<crate::state::Ranges>(row);
-        }
+        });
         state
     };
     assert!(
@@ -213,7 +207,9 @@ fn hosts_in_one_zone(hosts: u64) -> State {
 }
 
 /// A zone is written once however many hosts it holds: a refresh of a
-/// thousand hosts in one zone writes what a refresh of ten does.
+/// thousand hosts in one zone writes what a refresh of ten does. It reads
+/// the ranges that hold addresses for hosts and the zone, and walks the
+/// hosts and the own names.
 #[test]
 fn a_refresh_writes_a_zone_once_however_many_hosts_it_holds() {
     let cost = |hosts| {
@@ -222,5 +218,5 @@ fn a_refresh_writes_a_zone_once_however_many_hosts_it_holds() {
     };
     let (few, many) = (cost(10), cost(1_000));
     assert_eq!(few, many);
-    assert!(many.fits(2, 1), "{many:?}");
+    assert!(many.fits(2, 2), "{many:?}");
 }

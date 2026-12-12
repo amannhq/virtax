@@ -17,7 +17,7 @@ use tokio_stream::StreamExt;
 
 use super::{Applied, Log, Types, io};
 use crate::proto::Change;
-use crate::state::{KEY_ORDER, Keeper, KeptAt, State, Touched};
+use crate::state::{Keeper, KeptAt, State, Touched};
 use crate::{Agreed, Position, apply};
 
 mod keeping;
@@ -149,7 +149,9 @@ impl Shared {
 struct Kept {
     applied: Option<LogIdOf<Types>>,
     membership: StoredMembershipOf<Types>,
-    state: State,
+    /// Boxed, so that the machine that holds it, moved by value through
+    /// the futures that start raft, stays small.
+    state: Box<State>,
     /// What the changes applied since the state was last kept touched, laid
     /// over one another: what the next keep into the store writes.
     touched: Touched,
@@ -167,7 +169,7 @@ impl Kept {
         Self {
             applied,
             membership,
-            state,
+            state: Box::new(state),
             touched,
         }
     }
@@ -511,7 +513,7 @@ impl Machine {
                     kept = Kept {
                         applied: position.applied,
                         membership: position.membership,
-                        state,
+                        state: Box::new(state),
                         touched: Touched::default(),
                     };
                     store = Some(keeper);
@@ -613,7 +615,7 @@ impl Machine {
         let following = crate::lineage::Following::default();
         let (current, _) = watch::channel(Current {
             at: Position(kept.applied.as_ref().map_or(0, |id| id.index)),
-            state: Arc::new(kept.state.clone()),
+            state: Arc::new(State::clone(&kept.state)),
             lineage: following.lineage(),
         });
         let kept_at = log.kept();
@@ -685,7 +687,7 @@ impl Machine {
     /// the new one, never a part of either.
     fn keep(&mut self) -> io::Result<()> {
         self.ready();
-        if crate::rules_of(&self.kept.state) >= KEY_ORDER {
+        if crate::rules::fifth(&self.kept.state) {
             let at = KeptAt {
                 applied: self.kept.applied,
                 membership: self.kept.membership.clone(),
@@ -839,7 +841,7 @@ impl Machine {
             let current = self.shared.current.borrow();
             (current.at.0 == at).then(|| Arc::clone(&current.state))
         };
-        let state = published.unwrap_or_else(|| Arc::new(self.kept.state.clone()));
+        let state = published.unwrap_or_else(|| Arc::new(State::clone(&self.kept.state)));
         keeping.hand(keeping::Hand {
             at: KeptAt {
                 applied: self.kept.applied,
@@ -917,7 +919,7 @@ impl Machine {
             .store(crate::rules_of(&self.kept.state), Ordering::Release);
         let replaced = self.shared.current.send_replace(Current {
             at: Position(self.kept.applied.as_ref().map_or(0, |id| id.index)),
-            state: Arc::new(self.kept.state.clone()),
+            state: Arc::new(State::clone(&self.kept.state)),
             lineage: self.following.anew(),
         });
         self.dropper.hand(replaced.state);
@@ -942,7 +944,7 @@ impl Machine {
         let at = self.kept.applied.as_ref().map_or(0, |id| id.index);
         self.rules
             .store(crate::rules_of(&self.kept.state), Ordering::Release);
-        let state = Arc::new(std::mem::take(&mut self.kept.state));
+        let state = Arc::new(*std::mem::take(&mut self.kept.state));
         let replaced = self.shared.current.send_replace(Current {
             at: Position(at),
             state,
@@ -1042,12 +1044,12 @@ impl Machine {
                 return;
             }
         }
-        self.kept.state = state;
+        self.kept.state = Box::new(state);
     }
 
     /// Makes the state as applied a copy of what readers have.
     fn copy(&mut self, current: &State) {
-        self.kept.state = current.clone();
+        *self.kept.state = current.clone();
         self.copied += 1;
         crate::raft::metrics::copy_copied();
         tracing::debug!(
@@ -1065,8 +1067,8 @@ impl Machine {
                 snapshot: Snapshot::Whole(snapshot.clone()),
             };
         }
-        let snapshot = match crate::rules_of(&self.kept.state) >= KEY_ORDER {
-            true => Snapshot::Version(Arc::new(self.kept.state.clone())),
+        let snapshot = match crate::rules::fifth(&self.kept.state) {
+            true => Snapshot::Version(Arc::new(State::clone(&self.kept.state))),
             false => Snapshot::Whole(self.kept.state.encode_to_vec()),
         };
         SnapshotOf::<Types, Snapshot> {
