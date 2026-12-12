@@ -4,7 +4,8 @@
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use openraft::type_config::alias::{CommittedLeaderIdOf, LogIdOf};
@@ -20,19 +21,25 @@ use crate::raft::Types;
 /// Where the child keeps, when this binary runs as one.
 const CHILD: &str = "VIRTAX_KEEPER_KILLED_AT";
 
-/// How many times each test kills a child.
-const KILLS: usize = 24;
+/// How many times the keep's test kills a child: each kill lands after a
+/// number of keeps said, drawn up to [`KEEPS_BEFORE`], so few kills reach
+/// across the keeps whatever the machine's load.
+const KILLS: usize = 12;
+
+/// The most keeps a child says before it is killed.
+const KEEPS_BEFORE: u64 = 40;
 
 /// How many rows the fill writes: three of its writes.
 const FILLED: usize = 25_000;
 
-/// How many times the fill's test kills a child: each kill is followed by a
-/// fill and a read of every row, which a loaded machine makes slow.
-const FILL_KILLS: usize = 8;
+/// How many times the fill's test kills a child: each kill lands inside the
+/// fill (after the child says it starts it), and is followed by a fill and a
+/// read of every row.
+const FILL_KILLS: usize = 6;
 
-/// How long a child may run, at most: one that runs longer is killed and
-/// the test fails, so that it never stands still.
-const CHILD_RUNS: Duration = Duration::from_secs(300);
+/// How long a child may run, or be waited for, at most: past it the child is
+/// killed and the test fails, so that it never stands still.
+const CHILD_RUNS: Duration = Duration::from_secs(120);
 
 fn at(index: u64) -> KeptAt {
     KeptAt {
@@ -106,6 +113,42 @@ fn ended(running: &mut Child) {
     }
 }
 
+/// Each line the child says, sent as it is said; the channel closes when
+/// the child's output does. The child's first words follow the harness's
+/// "test ... " on its line, so they are looked for at a line's end.
+fn lines(said: ChildStdout) -> mpsc::Receiver<String> {
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(said).lines() {
+            let Ok(line) = line else { break };
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    receive
+}
+
+/// Waits until the child says a line for which `enough` holds, failing past
+/// [`CHILD_RUNS`] or when its output ends first.
+fn until(said: &mpsc::Receiver<String>, running: &mut Child, mut enough: impl FnMut(&str) -> bool) {
+    let started = Instant::now();
+    loop {
+        match said.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) if enough(&line) => return,
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the child ended before it said what was waited for")
+            }
+        }
+        if started.elapsed() > CHILD_RUNS {
+            let _ = running.kill();
+            let _ = running.wait();
+            panic!("a child said nothing awaited for {CHILD_RUNS:?} and was killed");
+        }
+    }
+}
+
 fn place() -> Option<PathBuf> {
     std::env::var_os(CHILD).map(PathBuf::from)
 }
@@ -131,34 +174,37 @@ fn keeping_until_killed() {
 
 /// Point 1's proof: a keep killed at any instant leaves the store at the
 /// last keep it said was kept, or at the one it was making, whole: never a
-/// part of one, never older.
+/// part of one, never older. Each kill waits for a drawn number of keeps to
+/// be said and lands a few milliseconds later, inside the keeps.
 #[test]
 fn a_keep_killed_at_any_instant_reopens_at_a_keep_it_said_or_the_next() {
     let mut seeded = Seeded(41);
+    let mut reached = 0;
     for kill in 0..KILLS {
         let dir = tempfile::tempdir().expect("a directory");
         let place = dir.path().join("state");
         let mut running = child("state::tests::killed::keeping_until_killed", &place);
-        let said = BufReader::new(running.stdout.take().expect("its output"));
-        let reading = std::thread::spawn(move || {
-            let mut acknowledged = 0;
-            for line in said.lines() {
-                let Ok(line) = line else { break };
-                if let Some(n) = line.strip_prefix("kept ") {
-                    acknowledged = n.parse().expect("a number");
-                }
+        let said = lines(running.stdout.take().expect("its output"));
+        let target = 1 + seeded.below(KEEPS_BEFORE);
+        let mut acknowledged = 0;
+        until(&said, &mut running, |line| {
+            if let Some(n) = line.rsplit_once("kept ").map(|(_, n)| n) {
+                acknowledged = n.parse().expect("a number");
             }
-            acknowledged
+            acknowledged >= target
         });
-        std::thread::sleep(Duration::from_millis(50 + seeded.below(400)));
+        std::thread::sleep(Duration::from_millis(seeded.below(20)));
         running.kill().expect("killed");
         ended(&mut running);
-        let acknowledged: u64 = reading.join().expect("every line it said, read");
+        for line in said.iter() {
+            if let Some(n) = line.rsplit_once("kept ").map(|(_, n)| n) {
+                acknowledged = n.parse().expect("a number");
+            }
+        }
         let keeper = Keeper::open(&place).expect("opens after the kill");
-        let Some((kept_at, kept)) = keeper.read().expect("reads") else {
-            assert_eq!(acknowledged, 0, "kill {kill}: holds nothing after a keep");
-            continue;
-        };
+        let (kept_at, kept) = keeper.read().expect("reads").unwrap_or_else(|| {
+            panic!("kill {kill}: holds nothing after keep {acknowledged} was said")
+        });
         let holds = kept_at.applied.as_ref().map_or(0, |id| id.index);
         assert!(
             holds == acknowledged || holds == acknowledged + 1,
@@ -169,7 +215,12 @@ fn a_keep_killed_at_any_instant_reopens_at_a_keep_it_said_or_the_next() {
             kept == kept_after(holds),
             "kill {kill}: the state at keep {holds}, whole"
         );
+        reached = reached.max(acknowledged);
     }
+    assert!(
+        reached >= KEEPS_BEFORE / 2,
+        "the kills reach into the keeps: the furthest was after keep {reached}"
+    );
 }
 
 #[test]
@@ -187,30 +238,39 @@ fn filling_until_killed() {
 /// Point 5's proof for the store: the raise's first fill killed at any
 /// instant leaves either no store at its place, and a fill made again over
 /// what it left reads whole, or the whole store: never a store holding a
-/// part of the state.
+/// part of the state. Each kill lands inside the fill: after the child says
+/// it starts, at a drawn instant of the time a whole fill takes.
 #[test]
 fn a_fill_killed_at_any_instant_leaves_no_store_or_the_whole_one() {
     let state = filled();
     let whole = {
         let dir = tempfile::tempdir().expect("a directory");
         let place = dir.path().join("state");
-        let started = Instant::now();
         let mut running = child("state::tests::killed::filling_until_killed", &place);
+        let said = lines(running.stdout.take().expect("its output"));
+        until(&said, &mut running, |line| line.ends_with("filling"));
+        let started = Instant::now();
+        until(&said, &mut running, |line| line.ends_with("filled"));
+        let took = started.elapsed();
         ended(&mut running);
-        started.elapsed()
+        took
     };
     let mut seeded = Seeded(43);
     let span = u64::try_from(whole.as_millis()).unwrap_or(u64::MAX).max(1);
+    let mut cut_off = 0;
     for kill in 0..FILL_KILLS {
         let dir = tempfile::tempdir().expect("a directory");
         let place = dir.path().join("state");
         let mut running = child("state::tests::killed::filling_until_killed", &place);
+        let said = lines(running.stdout.take().expect("its output"));
+        until(&said, &mut running, |line| line.ends_with("filling"));
         std::thread::sleep(Duration::from_millis(seeded.below(span)));
         running.kill().expect("killed");
         ended(&mut running);
         let keeper = if crate::raft::made::finished(&place).expect("looked") {
             Keeper::open(&place).expect("a store at its place opens")
         } else {
+            cut_off += 1;
             Keeper::fill(&place, &at(7), &state).expect("a fill again over what was left")
         };
         let (kept_at, kept) = keeper
@@ -220,4 +280,8 @@ fn a_fill_killed_at_any_instant_leaves_no_store_or_the_whole_one() {
         assert_eq!(kept_at, at(7), "kill {kill}");
         assert!(kept == state, "kill {kill}: the whole state");
     }
+    assert!(
+        cut_off > 0,
+        "the kills reach into the fill: {cut_off} of {FILL_KILLS} left it unfinished"
+    );
 }

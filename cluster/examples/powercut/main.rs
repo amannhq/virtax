@@ -448,6 +448,12 @@ fn check(args: &Args) -> Result<ExitCode, String> {
     };
     let (holes_found, inside_found, clean_found) = (holes.len(), inside.len(), clean.len());
     let lying_count = args.number("lying", 0)? as usize;
+    let wanted = args.number("creating", u64::MAX)?;
+    let creation = if wanted < creation.len() as u64 {
+        pick(creation, wanted as usize)
+    } else {
+        creation
+    };
     let creating = creation.len();
     let mut cuts = creation;
     let lying_in = args.0.get("lying-in").cloned();
