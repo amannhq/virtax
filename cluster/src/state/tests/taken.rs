@@ -225,11 +225,6 @@ const ORDER_FREE: &[(&str, &str, &str)] = &[
         "the tests' helper that changes every machine, each on its own",
     ),
     (
-        "control/bin/src/cluster.rs",
-        "totals",
-        "sums the workers' processors and memory",
-    ),
-    (
         "control/bin/src/issue.rs",
         "ingress_alive",
         "a set of the live ingress nodes",
