@@ -3189,6 +3189,8 @@ mod phase_table_tests;
 
 #[cfg(test)]
 mod memory_given_back_tests;
+#[cfg(test)]
+mod reported_changed_tests;
 
 #[cfg(test)]
 mod held_tests;
@@ -4187,6 +4189,16 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             settle_points(state);
             noted()
         }
+        Some(Reported::Regions(regions)) if regions.changed => {
+            if !crate::rules::fifth(state) {
+                return Err(malformed(
+                    "a machine's regions said as what changed, below rules 5",
+                ));
+            }
+            machine_at(state, &regions.machine)?;
+            regions_changed(state, regions);
+            noted()
+        }
         Some(Reported::Regions(regions)) => {
             machine_at(state, &regions.machine)?;
             if unchanged::regions(state, &regions).is_some() {
@@ -4219,6 +4231,53 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             Ok(Answer::of(&*machine))
         })?,
         None => Err(malformed("what was reported")),
+    }
+}
+
+/// Applies what a worker said changed of a machine's regions: each region
+/// it names gone is taken out, each it puts takes the place of the one at the
+/// same `at` or comes after the others. Only the rows whose ordinal now holds
+/// another region are written, and the rows past the machine's new last one
+/// taken out, so its ordinals still run from 0 with no gap, in its order.
+fn regions_changed(state: &mut State, regions: proto::Regions) {
+    let machine = regions.machine;
+    let had: Vec<proto::MachineRegion> = state
+        .table::<Regions>()
+        .of_machine(&machine)
+        .cloned()
+        .collect();
+    let removed: HashSet<u64> = regions.removed.into_iter().collect();
+    let mut put = regions.put;
+    let as_machine_region = |region: proto::MemoryRegion| proto::MachineRegion {
+        machine: machine.clone(),
+        at: region.at,
+        size: region.size,
+        layers: region.layers,
+    };
+    let mut now: Vec<proto::MachineRegion> = Vec::with_capacity(had.len() + put.len());
+    for known in &had {
+        if removed.contains(&known.at) {
+            continue;
+        }
+        match put.iter().position(|region| region.at == known.at) {
+            Some(at) => now.push(as_machine_region(put.remove(at))),
+            None => now.push(known.clone()),
+        }
+    }
+    now.extend(put.into_iter().map(as_machine_region));
+    let written: Vec<Region> = (0u64..)
+        .zip(now.iter())
+        .filter(|(ordinal, region)| had.get(*ordinal as usize) != Some(*region))
+        .map(|(ordinal, region)| Region {
+            ordinal,
+            region: region.clone(),
+        })
+        .collect();
+    let Ok(()) = state.put_many::<Regions>(written);
+    if now.len() < had.len() {
+        state.delete_range::<Regions>(
+            (machine.clone(), now.len() as u64)..=(machine.clone(), u64::MAX),
+        );
     }
 }
 
@@ -6656,6 +6715,7 @@ mod tests {
                     size: 1 << 30,
                     layers: vec![String::from("mem-1")],
                 }],
+                ..Default::default()
             }),
         ));
         assert_eq!(state.table::<Regions>().len(), 1);
