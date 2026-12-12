@@ -52,7 +52,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto;
-use virtax_cluster::state::{Field, Regions, State, Tables};
+use virtax_cluster::state::{Field, PoolPlaces, Regions, State, Tables};
 use virtax_machine::proto as model;
 
 const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -89,6 +89,9 @@ macro_rules! lists {
                 reordered(&mut order, how, dice);
                 if list == <Regions as Field>::FIELD {
                     order = in_groups(state, &order);
+                }
+                if list == <PoolPlaces as Field>::FIELD && virtax_cluster::rules::fifth(state) {
+                    order = firsts_first(state, &order);
                 }
                 assert_eq!(
                     state.put_again(list, &order),
@@ -170,6 +173,37 @@ fn in_groups(state: &State, order: &[usize]) -> Vec<usize> {
                 .iter()
                 .enumerate()
                 .filter(move |(_, of)| **of == machine)
+                .map(|(at, _)| at)
+        })
+        .collect()
+}
+
+/// `order` with each place's listings kept together and in their own
+/// order, the places in the order `order` first names one of their
+/// listings. From the fifth rules a place is what its first listing says
+/// (its run), and no write lists a place again, so a state that lists a
+/// place first where it was listed later is one no write makes there: what
+/// the order of the places decides is what is tried. The dice are drawn as
+/// for any list as long.
+fn firsts_first(state: &State, order: &[usize]) -> Vec<usize> {
+    let places: Vec<(&str, u64)> = state
+        .segments()
+        .iter()
+        .map(|place| (place.on.as_str(), place.at))
+        .collect();
+    let mut groups: Vec<(&str, u64)> = Vec::new();
+    for at in order {
+        if !groups.contains(&places[*at]) {
+            groups.push(places[*at]);
+        }
+    }
+    groups
+        .into_iter()
+        .flat_map(|place| {
+            places
+                .iter()
+                .enumerate()
+                .filter(move |(_, of)| **of == place)
                 .map(|(at, _)| at)
         })
         .collect()
