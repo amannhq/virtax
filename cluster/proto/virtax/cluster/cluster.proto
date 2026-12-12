@@ -350,6 +350,9 @@ message State {
   // From rules 5, the number each gateway was taken in under, kept beside
   // the gateways and never in them.
   repeated TakenIn gateways_taken = 47;
+  // From rules 5, the number each machine was taken in under: the order the
+  // machines were made in, kept beside the machines and never in them.
+  repeated TakenIn machines_taken = 48;
   // From rules 5, the number each of the hosts was taken in under, kept
   // beside them and never in them.
   repeated TakenIn hosts_taken = 60;

@@ -454,6 +454,7 @@ impl Log {
             match self.dice.roll(3) {
                 0 => self.push(C::BringBack(proto::BringBack {
                     machine: machine.clone(),
+                    ..Default::default()
                 })),
                 _ => {
                     self.transition(&machine, model::Phase::Running, &to);
@@ -719,7 +720,10 @@ impl Log {
                         }));
                     }
                     _ => match self.dice.chance() {
-                        true => self.push(C::BringBack(proto::BringBack { machine })),
+                        true => self.push(C::BringBack(proto::BringBack {
+                            machine,
+                            ..Default::default()
+                        })),
                         false => self.report(Reported::Stayed(proto::reported::Stayed {
                             machine,
                             why: String::from("the destination refused"),

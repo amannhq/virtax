@@ -8,9 +8,10 @@ use crate::proto;
 use crate::state::{
     AskOn, AskedOn, ByDisk, ByHidden, ByMachine, CallOff, CallsOff, Carried, CarriedPoint,
     Certificates, ControlApplied, ControlApplies, ControlBuild, ControlBuilds, Credentials, Disks,
-    KeyByHash, Keys, LayerKey, Layers, Listeners, Machines, Members, Networks, PointOn, Points,
-    PointsOn, Pools, RangeByHolder, Ranges, Region, Regions, State, Stores, Taken, Unready,
-    VolumeByHolder, VolumeByLayer, Volumes, is_worker, member_name,
+    KeyByHash, Keys, LayerKey, Layers, Listeners, MachineAddress, MachineDisk, MachineFrom,
+    MachineOn, Machines, Members, Networks, PointOn, Points, PointsOn, Pools, RangeByHolder,
+    Ranges, Region, Regions, State, Stores, Taken, Unready, VolumeByHolder, VolumeByLayer, Volumes,
+    is_worker, member_name,
 };
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
@@ -539,7 +540,10 @@ fn settle(state: &mut State) -> Collected {
 }
 
 fn tell_stranded(state: &mut State) {
-    for machine in machines(state).filter(|machine| stranded(machine)) {
+    for machine in state
+        .table::<Machines>()
+        .by_in_order::<crate::state::MachineStranded>(..)
+    {
         tracing::error!(
             machine = machine.id,
             phase = ?machine.phase(),
@@ -591,7 +595,9 @@ fn forget_asked_on(state: &mut State) {
         }
         return;
     }
-    let waiting: HashSet<String> = machines(state)
+    let waiting: HashSet<String> = state
+        .table::<Machines>()
+        .by::<crate::state::MachineUnsettled>(..)
         .filter(|machine| waits_on_a_worker(machine))
         .map(|machine| machine.id.clone())
         .collect();
@@ -1196,16 +1202,12 @@ fn settle_drains(state: &mut State) {
     {
         return;
     }
-    let machines = state.table::<Machines>().clone();
-    let busy: HashSet<&str> = machines
-        .in_order()
-        .filter_map(|machine| machine.on.as_deref())
-        .collect();
+    let machines = state.table::<Machines>();
     let drained: Vec<String> = state
         .table::<Members>()
         .on::<crate::state::MemberByMembership>(&draining)
         .filter_map(member_name)
-        .filter(|name| !busy.contains(name))
+        .filter(|name| machines.count::<MachineOn>(&String::from(*name)) == 0)
         .map(String::from)
         .collect();
     for node in drained {
@@ -1290,8 +1292,10 @@ fn device_name(kind: &model::device::Kind) -> &str {
 
 fn remove_network(state: &mut State, change: proto::RemoveNetwork) -> Applied {
     network_of(state, &change.network)?;
-    if machines(state)
-        .any(|machine| nets(machine.shape.as_ref()).any(|net| net.network == change.network))
+    if state
+        .table::<Machines>()
+        .count::<crate::state::MachineNetwork>(&change.network)
+        > 0
     {
         return Err(model::NetworkInUse {
             network: change.network,
@@ -1660,12 +1664,13 @@ pub fn not_whole(state: &State, disk: &str) -> Option<model::DiskNotWhole> {
 /// same call goes through.
 pub fn not_let_go(state: &State, disk: &str) -> Option<model::DiskNotLetGo> {
     let volume = volume(state, disk);
-    let of_disk =
-        |machine: &&proto::Placed| blocks(machine.shape.as_ref()).any(|block| block.disk == disk);
-    if let Some(machine) = machines(state)
-        .filter(of_disk)
-        .find(|machine| machine.arriving.is_some())
-    {
+    let of_disk = || {
+        let disk = String::from(disk);
+        state
+            .table::<Machines>()
+            .by_in_order::<MachineDisk>(disk.clone()..=disk)
+    };
+    if let Some(machine) = of_disk().find(|machine| machine.arriving.is_some()) {
         return Some(model::DiskNotLetGo {
             disk: String::from(disk),
             worker: machine
@@ -1676,7 +1681,7 @@ pub fn not_let_go(state: &State, disk: &str) -> Option<model::DiskNotLetGo> {
         });
     }
     let open = volume.and_then(|volume| volume.open.clone());
-    if let Some(machine) = machines(state).filter(of_disk).find(|machine| {
+    if let Some(machine) = of_disk().find(|machine| {
         let leaving = matches!(machine.wanted(), Phase::Stopped | Phase::Hibernated);
         let left = matches!(machine.phase(), Phase::Stopped | Phase::Hibernated);
         leaving && (!left || (machine.wanted() == Phase::Stopped && open.is_some()))
@@ -1950,6 +1955,7 @@ fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
     if !crate::rules::second(state) {
         return Err(malformed("a change the agreed rules know"));
     }
+    let fifth = crate::rules::fifth(state);
     let (to, from, answer, disks) = change_machine(state, &back.machine, |machine| {
         let to = match (machine.arriving.is_some(), machine.on.clone()) {
             (true, Some(to)) => to,
@@ -1966,6 +1972,12 @@ fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
                 .into());
             }
         };
+        if fifth && !names_the_arrival(back, machine, &to) {
+            return Err(proto::NotArriving {
+                machine: back.machine.clone(),
+            }
+            .into());
+        }
         let Some(arriving) = machine.arriving.take() else {
             return Err(control_runs_there(&back.machine, &to));
         };
@@ -1991,6 +2003,16 @@ fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
     }
     state.hand_over(&to, &from, &live);
     Ok(answer)
+}
+
+/// Whether `back` names the arrival `machine` is on: the worker it comes
+/// from and `to`, the one it arrives on.
+fn names_the_arrival(back: &proto::BringBack, machine: &proto::Placed, to: &str) -> bool {
+    machine
+        .arriving
+        .as_ref()
+        .is_some_and(|arriving| arriving.from == back.from)
+        && back.to == to
 }
 
 fn control_runs_there(machine: &str, on: &str) -> Refusal {
@@ -2179,8 +2201,11 @@ fn grow_disk(state: &mut State, change: proto::GrowDisk) -> Applied {
 }
 
 fn using(state: &State, disk: &str) -> Option<String> {
-    machines(state)
-        .find(|machine| blocks(machine.shape.as_ref()).any(|block| block.disk == disk))
+    let disk = String::from(disk);
+    state
+        .table::<Machines>()
+        .by_in_order::<MachineDisk>(disk.clone()..=disk)
+        .next()
         .map(|machine| machine.id.clone())
 }
 
@@ -2439,9 +2464,10 @@ fn usable_address(
 ) -> Result<(), Refusal> {
     given(address, "the net's address")?;
     let taken = kept.iter().any(|kept| kept == address)
-        || machines(state).any(|machine| {
-            nets(machine.shape.as_ref()).any(|net| net.address.as_deref() == Some(address))
-        });
+        || state
+            .table::<Machines>()
+            .count::<MachineAddress>(&String::from(address))
+            > 0;
     if taken || !claimed.insert(String::from(address)) {
         return Err(model::AddressTaken {
             address: String::from(address),
@@ -2936,19 +2962,21 @@ fn wanted(machine: &proto::Placed) -> Answer {
 }
 
 fn settle_unplaced(state: &mut State) {
-    let stopping: Vec<String> = machines(state)
-        .filter(|machine| {
-            machine.phase() == Phase::Hibernated
-                && machine.wanted() == Phase::Stopped
-                && machine.on.is_none()
-        })
+    let stopping: Vec<String> = state
+        .table::<Machines>()
+        .by_in_order::<crate::state::MachineHibernatedToStop>(..)
         .map(|machine| machine.id.clone())
         .collect();
     for machine in stopping {
         let _ = stop_hibernated(state, machine);
     }
     let made = state.table::<Machines>().clone();
-    for machine in made.in_order() {
+    let unsettled: Vec<String> = state
+        .in_taken_order::<Machines>(made.by_in_order::<crate::state::MachineUnsettled>(..))
+        .into_iter()
+        .map(|machine| machine.id.clone())
+        .collect();
+    for machine in unsettled.iter().filter_map(|id| made.get(id)) {
         let id = machine.id.as_str();
         let stuck = machine.on.is_none()
             || machine.phase() == Phase::Hibernated
@@ -2966,19 +2994,34 @@ fn settle_unplaced(state: &mut State) {
             .get(&String::from(id))
             .map(|asked| asked.worker.clone())
             .unwrap_or_default();
+        let says = |state: &State, why: &str| {
+            state
+                .table::<Machines>()
+                .get(&String::from(id))
+                .is_some_and(|machine| {
+                    machine.on.is_none() && machine.waiting.as_deref() == Some(why)
+                })
+        };
         let _ = match place::to_start(state, &named, need, &disks) {
+            Ok(place::Placing::Waits(why)) if says(state, &why) => Ok(()),
             Ok(placing) => {
                 if matches!(placing, place::Placing::On(_)) {
                     state.delete::<AskedOn>(&String::from(id));
                 }
                 change_machine(state, id, |machine| placed(machine, placing))
             }
-            Err(_) if named.is_empty() => change_machine(state, id, |machine| {
-                machine.waiting = Some(String::from("no worker has room for it"));
-            }),
-            Err(_) => change_machine(state, id, |machine| {
-                machine.waiting = Some(format!("{named} has no room for it"));
-            }),
+            Err(_) => {
+                let why = if named.is_empty() {
+                    String::from("no worker has room for it")
+                } else {
+                    format!("{named} has no room for it")
+                };
+                if says(state, &why) {
+                    Ok(())
+                } else {
+                    change_machine(state, id, |machine| machine.waiting = Some(why))
+                }
+            }
         };
     }
 }
@@ -3117,6 +3160,8 @@ fn record_never_written(state: &mut State, let_go: &[&str]) {
     }
 }
 
+#[cfg(test)]
+mod machine_indexes_tests;
 #[cfg(test)]
 mod machines_tests;
 #[cfg(test)]
@@ -3298,7 +3343,7 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed) -> Applied {
         let point = stayed.point.clone();
         let named = state.table::<Points>().get(&point).is_some()
             || carries(state, &point)
-            || machines(state).any(|machine| machine.from.as_deref() == Some(point.as_str()));
+            || state.table::<Machines>().count::<MachineFrom>(&point) > 0;
         if !named {
             state.delete::<Taken>(&point);
             pool::free(
@@ -3697,7 +3742,7 @@ fn remove_point(state: &mut State, change: proto::RemovePoint) -> Applied {
         .delete::<Carried>(&point.id)
         .map(|carried| carried.hidden)
         && !carries(state, &hidden)
-        && !machines(state).any(|machine| machine.from.as_deref() == Some(hidden.as_str()))
+        && state.table::<Machines>().count::<MachineFrom>(&hidden) == 0
     {
         state.delete::<Taken>(&hidden);
     }
@@ -3707,17 +3752,17 @@ fn remove_point(state: &mut State, change: proto::RemovePoint) -> Applied {
 }
 
 fn refers_to_secret(state: &State, secret: &model::SecretRef) -> bool {
-    machines(state).any(|machine| {
-        let Some(environment) = machine.inside.as_ref().and_then(|inside| inside.environment.as_ref()) else {
-            return false;
-        };
-        environment.env.values().any(|value| {
-            matches!(&value.env_value, Some(model::env_value::EnvValue::Secret(named)) if named == secret)
-        }) || environment.files.iter().any(|file| file.secret.as_ref() == Some(secret))
-    }) || registries::refers_to(state, secret)
+    state
+        .table::<Machines>()
+        .count::<crate::state::MachineSecret>(&(secret.store.clone(), secret.name.clone()))
+        > 0
+        || registries::refers_to(state, secret)
         || state
             .table::<Certificates>()
-            .count::<crate::state::CertificateBySecret>(&(secret.store.clone(), secret.name.clone()))
+            .count::<crate::state::CertificateBySecret>(&(
+                secret.store.clone(),
+                secret.name.clone(),
+            ))
             > 0
         || crate::rules::fifth(state)
             && state
@@ -3739,13 +3784,10 @@ fn refers_to_store(state: &State, store: &model::SecretStore) -> bool {
         .secrets
         .iter()
         .any(|name| refers_to_secret(state, &named(name)))
-        || machines(state).any(|machine| {
-            machine
-                .inside
-                .as_ref()
-                .and_then(|inside| inside.environment.as_ref())
-                .is_some_and(|environment| environment.env_from.contains(&store.id))
-        })
+        || state
+            .table::<Machines>()
+            .count::<crate::state::MachineEnvFrom>(&store.id)
+            > 0
 }
 
 fn store_mut(kept: &mut proto::KeptStore) -> &mut model::SecretStore {
@@ -4411,8 +4453,9 @@ fn fail_frozen(state: &mut State, id: &str, why: &str) {
 /// A machine made from a point and waiting to start rests stopped, and says
 /// why, once that point has failed or is gone: nothing can start it from it.
 fn stop_unstartable(state: &mut State) {
-    let starting: Vec<(String, String)> = machines(state)
-        .filter(|machine| machine.phase() == Phase::Stopped && machine.wanted() == Phase::Running)
+    let starting: Vec<(String, String)> = state
+        .table::<Machines>()
+        .by_in_order::<crate::state::MachineStartingFrom>(..)
         .filter_map(|machine| Some((machine.id.clone(), machine.from.clone()?)))
         .collect();
     for (id, from) in starting {
