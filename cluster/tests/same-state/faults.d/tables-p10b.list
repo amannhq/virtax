@@ -1,0 +1,11 @@
+# P10b's seeded faults (the machines' indexes): name[@tests it must fail]|file|what it does|perl substitution (no @: the same_state run)
+machine-on-index-is-moving|cluster/src/state/machines.rs|the index by worker holds the worker a machine moves to|s/\| machine\.on\.clone\(\)\n/| machine.moving.clone()\n/
+machine-moving-index-is-on|cluster/src/state/machines.rs|the index by move target holds the worker a machine is on|s/\| machine\.moving\.clone\(\)\n/| machine.on.clone()\n/
+machine-from-index-empty|cluster/src/state/machines.rs|the index by point holds no machine|s/\| machine\.from\.clone\(\)\n/| None::<String>\n/
+machine-disk-index-first-only@apply::machine_indexes_tests|cluster/src/state/machines.rs|the index by disk holds only a machine's first block|s/(        device::Kind::Net\(_\) => None,\n    \}\))/$1.take(1)/
+machine-address-index-empty@apply::machine_indexes_tests|cluster/src/state/machines.rs|the index by address holds no net's address|s/device::Kind::Net\(net\) => net\.address\.clone\(\),/device::Kind::Net(_) => None,/
+disk-users-in-key-order@apply::machine_indexes_tests|cluster/src/apply.rs|the machines using a disk are read in key order|s/by_in_order::<MachineDisk>/by::<MachineDisk>/g
+tied-point-in-key-order@virtax-worker=real::|worker/bin/src/real.rs|a hidden point is tied to the machine with the lowest id that carries on from it|s/by_in_order::<virtax_cluster::state::MachineFrom>/by::<virtax_cluster::state::MachineFrom>/
+drain-in-key-order@virtax-control=drain::|control/bin/src/drain.rs|a draining worker's machines are read in key order|s/by_in_order::<virtax_cluster::state::MachineOn>/by::<virtax_cluster::state::MachineOn>/
+list-on-in-key-order@virtax-control=machine::|control/bin/src/machine.rs|the machines of one worker are listed in key order|s/by_in_order::<virtax_cluster::state::MachineOn>/by::<virtax_cluster::state::MachineOn>/
+list-disk-in-key-order@virtax-control=machine::|control/bin/src/machine.rs|the machines of one disk are listed in key order|s/by_in_order::<virtax_cluster::state::MachineDisk>/by::<virtax_cluster::state::MachineDisk>/
