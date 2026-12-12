@@ -68,6 +68,7 @@ enum Order {
 /// Every kind held as a table, by field, with how its rows are compared.
 const ORDERS: &[(&str, Order)] = &[
     ("members", Order::Free),
+    ("machines", Order::Free),
     ("networks", Order::Free),
     ("ranges", Order::Standing),
     ("ports", Order::Free),
@@ -82,20 +83,22 @@ const ORDERS: &[(&str, Order)] = &[
     ("networks_taken", Order::Beside),
     ("ports_taken", Order::Beside),
     ("gateways_taken", Order::Beside),
+    ("machines_taken", Order::Beside),
 ];
 
 /// The order every ordered kind's things are taken in, keys as written
 /// out: the same walk, `State::taken_order`, in both runs, so a list of the
 /// control API answers them in this order in both.
 fn taken(state: &virtax_cluster::state::State) -> Vec<u8> {
-    use virtax_cluster::state::{Gateways, Kind, Members, Networks, Ports};
+    use virtax_cluster::state::{Gateways, Kind, Machines, Members, Networks, Ports};
     let mut out = Vec::new();
     let keys = state
         .taken_order::<Members>()
         .map(<Members as Kind>::key)
         .chain(state.taken_order::<Networks>().map(<Networks as Kind>::key))
         .chain(state.taken_order::<Ports>().map(<Ports as Kind>::key))
-        .chain(state.taken_order::<Gateways>().map(<Gateways as Kind>::key));
+        .chain(state.taken_order::<Gateways>().map(<Gateways as Kind>::key))
+        .chain(state.taken_order::<Machines>().map(<Machines as Kind>::key));
     for key in keys {
         out.extend_from_slice(&(key.len() as u64).to_be_bytes());
         out.extend_from_slice(key.as_bytes());

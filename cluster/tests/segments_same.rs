@@ -357,6 +357,7 @@ impl Log {
             match self.dice.roll(3) {
                 0 => self.push(C::BringBack(proto::BringBack {
                     machine: machine.clone(),
+                    ..Default::default()
                 })),
                 _ => {
                     self.transition(&machine, model::Phase::Running, &to);
@@ -462,6 +463,7 @@ impl Log {
                         layers,
                         incarnation: 1,
                         sequence: at,
+                        ..Default::default()
                     })),
                     by: String::from(by),
                     incarnation: 1,
@@ -481,6 +483,7 @@ impl Log {
                         size: 1 << 30,
                         layers,
                     }],
+                    ..Default::default()
                 }));
             }
             11 => {
@@ -585,7 +588,10 @@ impl Log {
                             sequence: 0,
                         }));
                     }
-                    _ => self.push(C::BringBack(proto::BringBack { machine })),
+                    _ => self.push(C::BringBack(proto::BringBack {
+                        machine,
+                        ..Default::default()
+                    })),
                 }
             }
             15 => {

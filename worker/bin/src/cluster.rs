@@ -335,7 +335,9 @@ pub trait Cluster: Send + Sync + 'static {
     fn bring_back(
         &self,
         machine: &MachineId,
+        to: &NodeName,
     ) -> impl Future<Output = Result<(), Unbrought>> + Send {
+        let _ = to;
         let machine = machine.clone();
         async move {
             Err(Unbrought::Refused(format!(

@@ -65,7 +65,11 @@ impl Cluster for Peered {
         (machine.0.contains("-back") || machine.0.contains("-said-not")).then_some(false)
     }
 
-    async fn bring_back(&self, machine: &MachineId) -> Result<(), crate::cluster::Unbrought> {
+    async fn bring_back(
+        &self,
+        machine: &MachineId,
+        _to: &NodeName,
+    ) -> Result<(), crate::cluster::Unbrought> {
         BROUGHT_BACK.lock().unwrap().push(machine.0.clone());
         if machine.0.contains("-runs-there") || machine.0.contains("-said-not-but-runs") {
             return Err(crate::cluster::Unbrought::RunsThere);

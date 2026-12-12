@@ -62,6 +62,25 @@ impl<T: Clone> Kept<T> {
             })
             .collect()
     }
+
+    /// What each of `rows` of `K` makes, in the order given: kept, or made
+    /// by `make` and kept.
+    fn made_of<'r, K: virtax_cluster::state::Held<Key = String>>(
+        &mut self,
+        rows: impl Iterator<Item = &'r K::Row>,
+        make: impl Fn(&K::Row) -> Option<T>,
+    ) -> Vec<T>
+    where
+        K::Row: 'r,
+    {
+        rows.filter_map(|row| {
+            self.0
+                .entry(K::key(row))
+                .or_insert_with(|| make(row))
+                .clone()
+        })
+        .collect()
+    }
 }
 
 /// What the view made of each row it shows, by kind and key, and the state
@@ -218,7 +237,9 @@ fn made_view(
         workers: made.workers.made::<Members>(state, worker),
         machines: made
             .machines
-            .made::<Machines>(state, |placed| Some(machine(placed))),
+            .made_of::<Machines>(state.taken_order::<Machines>(), |placed| {
+                Some(machine(placed))
+            }),
         hosts: made.hosts.made::<Hosts>(state, host),
         zones: made.zones.made::<Zones>(state, zone),
         certificates: made

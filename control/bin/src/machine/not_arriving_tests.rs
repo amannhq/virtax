@@ -24,6 +24,7 @@ fn a_machine_found_not_between_two_workers_by_applying_back_is_answered_as_back_
         proto::Change {
             change: Some(Change::BringBack(BringBack {
                 machine: "mch_m".to_owned(),
+                ..Default::default()
             })),
         },
     ) else {
