@@ -145,7 +145,7 @@ pub(super) fn places_of_runs(
     state: &State,
     runs: &[proto::PlaceRun],
 ) -> Result<Vec<(String, u64)>, super::Refusal> {
-    if crate::rules_of(state) < 5 {
+    if !crate::rules::fifth(state) {
         return Ok(Vec::new());
     }
     let mut places = Vec::new();

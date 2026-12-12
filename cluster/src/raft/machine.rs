@@ -17,7 +17,7 @@ use tokio_stream::StreamExt;
 
 use super::{Applied, Log, Types, io};
 use crate::proto::Change;
-use crate::state::{KEY_ORDER, Keeper, KeptAt, State, Touched};
+use crate::state::{Keeper, KeptAt, State, Touched};
 use crate::{Agreed, Position, apply};
 
 mod keeping;
@@ -687,7 +687,7 @@ impl Machine {
     /// the new one, never a part of either.
     fn keep(&mut self) -> io::Result<()> {
         self.ready();
-        if crate::rules_of(&self.kept.state) >= KEY_ORDER {
+        if crate::rules::fifth(&self.kept.state) {
             let at = KeptAt {
                 applied: self.kept.applied,
                 membership: self.kept.membership.clone(),
@@ -1067,7 +1067,7 @@ impl Machine {
                 snapshot: Snapshot::Whole(snapshot.clone()),
             };
         }
-        let snapshot = match crate::rules_of(&self.kept.state) >= KEY_ORDER {
+        let snapshot = match crate::rules::fifth(&self.kept.state) {
             true => Snapshot::Version(Arc::new(State::clone(&self.kept.state))),
             false => Snapshot::Whole(self.kept.state.encode_to_vec()),
         };

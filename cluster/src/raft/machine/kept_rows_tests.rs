@@ -137,7 +137,8 @@ async fn a_node_opened_again_starts_from_the_store_and_a_fourth_rules_build_is_h
         );
         assert!(
             *machine.kept.state == applied(&all),
-            "from where it was kept"
+            "from where it was kept: {:?}",
+            machine.kept.state.differing_tables(&applied(&all))
         );
     }
     let mut log = Log::open(&directory.path().join("log")).expect("the log opens");

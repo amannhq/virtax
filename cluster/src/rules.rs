@@ -38,7 +38,13 @@ pub fn fourth(state: &crate::state::State) -> bool {
 /// Whether `state` applies changes by the fifth rules or newer: the one
 /// question every part of the fifth rules asks ([`fifth`]).
 pub fn fifth(state: &crate::state::State) -> bool {
-    crate::rules_of(state) >= fifth::RULES
+    fifth_number(crate::rules_of(state))
+}
+
+/// [`fifth`] for a number of rules that no state taken in holds yet (a
+/// log's, a header's, a rest's not taken in), 0 read as the first rules.
+pub fn fifth_number(rules: u32) -> bool {
+    rules.max(1) >= fifth::RULES
 }
 
 fn can(applies: Option<Applies>, rules: u32) -> bool {

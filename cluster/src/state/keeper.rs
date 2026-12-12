@@ -511,7 +511,7 @@ impl Keeper {
             State::decode(unformed("rest", REST_FORM, &rest)?).map_err(StoreUnreadable::Rest)?;
         let rules = crate::rules_of(&rest);
         match taking {
-            Taking::FromKeyOrder if rules < KEY_ORDER => {
+            Taking::FromKeyOrder if !crate::rules::fifth_number(rules) => {
                 return Err(StoreUnreadable::BeforeKeyOrder { rules });
             }
             Taking::FromKeyOrder => {}
