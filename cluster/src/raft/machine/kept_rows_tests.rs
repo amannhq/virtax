@@ -125,7 +125,7 @@ async fn a_node_opened_again_starts_from_the_store_and_a_fourth_rules_build_is_h
                 .expect("opens again");
         assert!(machine.store.is_some(), "the store is used");
         assert!(
-            machine.kept.state == applied(&all),
+            *machine.kept.state == applied(&all),
             "from where it was kept"
         );
     }
