@@ -84,6 +84,11 @@ pub const AT_THE_RAISE: &[Step] = &[
         run: crate::state::taken::numbered::<crate::state::Credentials>,
     },
     Step {
+        name: "the points numbered in the order they were captured in",
+        owner: "points and taken",
+        run: crate::state::taken::numbered::<crate::state::Points>,
+    },
+    Step {
         name: "each person kept as their newest session names them",
         owner: "sessions",
         run: crate::state::people_of_sessions,
@@ -114,11 +119,6 @@ pub const WAITING: &[Waiting] = &[
         kind: "machines",
         carrier: "a kind beside it: the number of its making, counted the same way; of the machines waiting for a place the one made first is placed first, and the machines list",
         owner: "machines",
-    },
-    Waiting {
-        kind: "points",
-        carrier: "a kind beside it: the number it was taken in under, for the points list",
-        owner: "points and taken",
     },
     Waiting {
         kind: "segments",
