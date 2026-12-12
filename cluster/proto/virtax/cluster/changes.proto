@@ -886,6 +886,12 @@ message WakeForHost {
   string machine = 2;
 }
 
+// What the disk holds cannot be vouched for: a layer it shares names a
+// place in the pool that another layer holds.
+message DiskInDoubt {
+  string disk = 1;
+}
+
 // The machine is not hibernated, or it is waking already.
 message NotHibernated {
   string machine = 1;
