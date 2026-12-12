@@ -731,8 +731,8 @@ fn stuck(old: &mut Old, dice: &mut Dice) {
         .rest
         .segments()
         .iter()
-        .cloned()
         .filter(|place| super::layer_of(place) != Some(&layer))
+        .cloned()
         .collect();
     old.rest.list_places_anew(places);
 }
