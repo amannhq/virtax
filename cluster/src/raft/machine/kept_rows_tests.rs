@@ -14,6 +14,9 @@ use crate::state::{Keeper, State};
 
 const FIFTH: proto::Applies = proto::Applies { from: 1, to: 5 };
 
+/// What a build of the fourth rules applies.
+const FOURTH: proto::Applies = proto::Applies { from: 1, to: 4 };
+
 fn built(node: &str) -> proto::Change {
     proto::Change {
         change: Some(Kind::Built(proto::Built {
@@ -137,17 +140,14 @@ async fn a_node_opened_again_starts_from_the_store_and_a_fourth_rules_build_is_h
         );
         assert!(
             *machine.kept.state == applied(&all),
-            "from where it was kept"
+            "from where it was kept: {:?}",
+            machine.kept.state.differing_tables(&applied(&all))
         );
     }
     let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
-    let machine = Machine::open_applying(
-        &directory.path().join("state.sqlite"),
-        &mut log,
-        crate::APPLIES,
-    )
-    .await
-    .expect("opens");
+    let machine = Machine::open_applying(&directory.path().join("state.sqlite"), &mut log, FOURTH)
+        .await
+        .expect("opens");
     assert!(
         machine
             .shared()
