@@ -240,7 +240,7 @@ pub fn said_as_changed(
     mut reported: cluster::Reported,
 ) -> cluster::Reported {
     use cluster::reported::Reported as R;
-    if virtax_cluster::rules_of(agreed) < virtax_cluster::rules::fifth::RULES {
+    if !virtax_cluster::rules::fifth(agreed) {
         return reported;
     }
     match reported.reported.as_mut() {

@@ -110,7 +110,7 @@ fn a_view_followed_through_machines_volumes_and_their_places_is_the_view_made_wh
     ]);
     let _ = start.take_touched();
     let mut states = vec![(start.clone(), Touched::default())];
-    let steps: Vec<Box<dyn Fn(&mut Agreed)>> = vec![
+    let steps: Vec<Step<'_>> = vec![
         Box::new(|state| {
             let Ok(_) = state.put::<virtax_cluster::state::Machines>(placed("m-3", None));
         }),
@@ -163,4 +163,155 @@ fn a_view_does_not_follow_a_kind_taken_in_whole() {
         ),
         "a state taken in whole is made whole"
     );
+}
+
+#[test]
+fn from_the_fifth_rules_a_view_follows_the_volumes_of_a_layer_in_the_order_of_their_keys() {
+    let mut start = Agreed::default();
+    virtax_cluster::rules::fifth::raised(&mut start);
+    let _ = start.take_touched();
+    let mut states = vec![(start.clone(), Touched::default())];
+    let (next, touched) = written(&start, |state| {
+        let Ok(_) = state.put::<virtax_cluster::state::Volumes>(volume("d-b", &[], "x"));
+    });
+    states.push((next.clone(), touched));
+    let (last, touched) = written(&next, |state| {
+        let Ok(_) = state.put::<virtax_cluster::state::Volumes>(volume("d-a", &["x"], "y"));
+    });
+    states.push((last, touched));
+    follows_as_made_whole(states);
+}
+
+/// One write a test makes to a state.
+type Step<'a> = Box<dyn Fn(&mut Agreed) + 'a>;
+
+/// `start` and each of `steps` written on the state before it, in turn.
+fn stepped(start: Agreed, steps: Vec<Step<'_>>) -> Vec<(Agreed, Touched)> {
+    let mut states = vec![(start.clone(), Touched::default())];
+    let mut last = start;
+    for step in steps {
+        let (next, touched) = written(&last, |state| step(state));
+        states.push((next.clone(), touched));
+        last = next;
+    }
+    states
+}
+
+fn raised() -> Agreed {
+    let mut state = Agreed::default();
+    virtax_cluster::rules::fifth::raised(&mut state);
+    let _ = state.take_touched();
+    state
+}
+
+fn taken_memory(point: &str, size: u64, layer: &str) -> cluster::PointTaken {
+    cluster::PointTaken {
+        point: point.into(),
+        taken: Some(cluster::Taken {
+            memory: vec![cluster::MemoryRegion {
+                at: 0,
+                size,
+                layers: vec![layer.into()],
+            }],
+            disks: Vec::new(),
+        }),
+        ..Default::default()
+    }
+}
+
+fn machine_region(machine: &str, size: u64, layer: &str) -> virtax_cluster::state::Region {
+    virtax_cluster::state::Region {
+        ordinal: 0,
+        region: cluster::MachineRegion {
+            machine: machine.into(),
+            at: 0,
+            size,
+            layers: vec![layer.into()],
+        },
+    }
+}
+
+fn stored_memory(state: &mut Agreed, layer: &str) {
+    let Ok(_) = state.put::<virtax_cluster::state::Layers>(cluster::StoredLayer {
+        layer: Some(cluster::StoredLayerName {
+            name: Some(stored_layer_name::Name::Memory(layer.into())),
+        }),
+        ..Default::default()
+    });
+}
+
+/// Put pnt_b and then pnt_a, the taken rows give a memory layer the size of
+/// the last by key, pnt_b's.
+#[test]
+fn from_the_fifth_rules_a_view_follows_a_memory_layer_s_size_through_the_taken_rows_in_key_order() {
+    let steps: Vec<Step<'_>> = vec![
+        Box::new(|state| stored_memory(state, "mem_x")),
+        Box::new(|state| {
+            let Ok(_) = state.put::<PointsTaken>(taken_memory("pnt_b", 10 << 20, "mem_x"));
+        }),
+        Box::new(|state| {
+            let Ok(_) = state.put::<PointsTaken>(taken_memory("pnt_a", 20 << 20, "mem_x"));
+        }),
+    ];
+    follows_as_made_whole(stepped(raised(), steps));
+}
+
+/// With a taken row naming the layer, regions put for m-b and then m-a give
+/// it the size of the last region by key, m-b's: a region's size comes
+/// after every taken row's.
+#[test]
+fn from_the_fifth_rules_a_view_follows_a_memory_layer_s_size_through_the_regions_in_key_order() {
+    let mut start = raised();
+    stored_memory(&mut start, "mem_x");
+    let Ok(_) = start.put::<PointsTaken>(taken_memory("pnt_a", 20 << 20, "mem_x"));
+    let _ = start.take_touched();
+    let steps: Vec<Step<'_>> = vec![
+        Box::new(|state| {
+            let Ok(_) = state.put::<virtax_cluster::state::Regions>(machine_region(
+                "m-b",
+                30 << 20,
+                "mem_x",
+            ));
+        }),
+        Box::new(|state| {
+            let Ok(_) = state.put::<virtax_cluster::state::Regions>(machine_region(
+                "m-a",
+                40 << 20,
+                "mem_x",
+            ));
+        }),
+    ];
+    follows_as_made_whole(stepped(start, steps));
+}
+
+/// m-b, made before the raise, is numbered first at it; m-a, put after,
+/// stands at the first place of a table whose places begin again. The point
+/// both start from is tied to m-b, the first in the cluster's taken order.
+#[test]
+fn from_the_fifth_rules_a_view_ties_a_taken_point_to_its_machine_in_the_taken_order() {
+    let mut start = Agreed::default();
+    let Ok(_) = start.put::<virtax_cluster::state::Machines>(placed("m-b", Some("m-0.p")));
+    virtax_cluster::rules::fifth::raised(&mut start);
+    let _ = start.take_touched();
+    let steps: Vec<Step<'_>> = vec![
+        Box::new(|state| {
+            let Ok(_) = state.put::<PointsTaken>(cluster::PointTaken {
+                point: "m-0.p".into(),
+                machine: "m-0".into(),
+                ..Default::default()
+            });
+        }),
+        Box::new(|state| {
+            let Ok(_) = state.put::<virtax_cluster::state::Machines>(placed("m-a", Some("m-0.p")));
+        }),
+    ];
+    let states = stepped(start, steps);
+    let (last, _) = states.last().expect("a last state");
+    let whole = from_cluster(last, &fitted());
+    assert_eq!(
+        whole.points[&PointId::from("m-0.p")].of,
+        "m-b".into(),
+        "the whole view ties the point to the machine numbered first"
+    );
+    follows_as_made_whole(states);
 }
