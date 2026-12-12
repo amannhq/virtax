@@ -18,4 +18,4 @@ fifth-refuses-every-change@virtax-cluster/raise_five=a_log_raised_to_the_fifth_r
 leader-proposes-past-its-build@rules::fifth|cluster/src/rules.rs|a leader proposes rules its own build does not apply|s/        \.min\(crate::APPLIES\.to\);/;/
 scan-blind-to-arms@rules::fifth|cluster/src/rules/fifth/tests.rs|an arm of a match on rules goes unseen|s/    if names_rules && matched\.is_none\(\)/    if false \&\& matched.is_none()/
 scan-blind-to-bindings@rules::fifth|cluster/src/rules/fifth/tests.rs|a name bound from the rules goes unseen|s/            bindings\.push\(name\.to_lowercase\(\)\);/            let _ = name;/
-scan-blind-to-past-this-build@rules::fifth|cluster/src/rules/fifth/tests.rs|rules compared with the number after this build's go unseen|s/squeezed\.contains\("APPLIES\.to\+1"\) \x7c\x7c squeezed\.contains\("RULES\+1"\)/false/
+scan-blind-to-past-this-build@rules::fifth|cluster/src/rules/fifth/tests.rs|rules compared with the number after the fifth go unseen|s/let past_this_build = squeezed\.contains\("RULES\+1"\);/let past_this_build = false;/
