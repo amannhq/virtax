@@ -2524,6 +2524,8 @@ impl Log {
                 self.covered_captures(round);
                 self.covered_hibernations(round);
                 self.covered_freed_layer(round);
+                self.covered_disk_ready_again_under_a_point_ready_before();
+                self.covered_hidden_point_tied_on_its_second_report();
             }
         }
     }
@@ -2608,6 +2610,108 @@ impl Log {
                 places: places.iter().map(Log::at).collect(),
             }),
         );
+    }
+
+    /// A point made ready, its disk then told failed, and a second point of
+    /// the same machine made ready: the settle that makes the second ready
+    /// makes the first point's disk ready again, for the point ready before
+    /// (apply.rs `settle_points`).
+    fn covered_disk_ready_again_under_a_point_ready_before(&mut self) {
+        let on = WORKERS[0];
+        let disk = format!("d{}", self.disks);
+        let i = self.whole_disk(&disk, on);
+        let machine = self.running_from(&disk, on);
+        let mut frozen = format!("{disk}-live");
+        let mut first = None;
+        for (n, point) in ["readyagain-a", "readyagain-b"].into_iter().enumerate() {
+            let at = 9 + 4 * n as u64;
+            let live = disk_layer(&frozen);
+            let written = self.own_places(i, at, 1);
+            self.grant_these(live.clone(), on, written.clone());
+            self.push(C::CaptureMachine(proto::CaptureMachine {
+                machine: machine.clone(),
+                point: String::from(point),
+                disks: vec![proto::CapturedDisk {
+                    name: String::from("boot"),
+                    disk: format!("{point}-boot"),
+                    live: format!("{point}-live"),
+                }],
+                ..Default::default()
+            }));
+            let memory = format!("{point}-mem");
+            let in_memory = self.own_places(i, at + 1, 1);
+            self.grant_these(memory_layer(&memory), on, in_memory.clone());
+            self.report(Reported::Taken(proto::TakenHere {
+                point: String::from(point),
+                of: Some(proto::Taken {
+                    memory: vec![proto::MemoryRegion {
+                        at: 0,
+                        size: 1 << 30,
+                        layers: vec![memory.clone()],
+                    }],
+                    disks: Vec::new(),
+                }),
+                machine: String::new(),
+            }));
+            for (layer, places) in [(memory_layer(&memory), in_memory), (live, written)] {
+                self.stamped(
+                    on,
+                    Reported::Whole(layer),
+                    Some(proto::Places {
+                        places: places.iter().map(Log::at).collect(),
+                    }),
+                );
+            }
+            if let Some(first) = first.take() {
+                self.report(Reported::Failed(proto::reported::Failed {
+                    failed: format!("{first}-boot"),
+                    why: String::from("lost after its point was ready"),
+                }));
+            }
+            let places = self.own_places(i, at + 2, 1);
+            self.grant_these(state_layer(point), on, places.clone());
+            self.stamped(
+                on,
+                Reported::Kept(String::from(point)),
+                Some(proto::Places {
+                    places: places.iter().map(Log::at).collect(),
+                }),
+            );
+            first = Some(point);
+            frozen = format!("{point}-live");
+        }
+    }
+
+    /// What a hibernation took, told first while its machine still runs
+    /// (held tied to no machine) and told again once the machine is
+    /// hibernating: the second report ties it to the machine (apply.rs, the
+    /// taken report of a hidden point already held).
+    fn covered_hidden_point_tied_on_its_second_report(&mut self) {
+        let on = WORKERS[0];
+        self.room_on(on);
+        let disk = format!("d{}", self.disks);
+        self.whole_disk(&disk, on);
+        let machine = self.running_from(&disk, on);
+        let point = format!("{machine}.hibernate.tied");
+        let taken = |log: &mut Log| {
+            log.report(Reported::Taken(proto::TakenHere {
+                point: point.clone(),
+                of: Some(proto::Taken {
+                    memory: vec![proto::MemoryRegion {
+                        at: 0,
+                        size: 1 << 30,
+                        layers: vec![format!("{machine}.mem.tied")],
+                    }],
+                    disks: Vec::new(),
+                }),
+                machine: machine.clone(),
+            }));
+        };
+        taken(self);
+        self.push(C::HibernateMachine(proto::HibernateMachine {
+            machine: machine.clone(),
+        }));
+        taken(self);
     }
 
     /// `on` alive, a member that takes machines, with room for any.
