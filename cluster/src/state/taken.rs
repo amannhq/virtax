@@ -160,6 +160,7 @@ pub const KEPT_BESIDE: &[&str] = &[
     <Taken<super::Stores> as Field>::FIELD,
     <Taken<super::Keys> as Field>::FIELD,
     <Taken<super::Credentials> as Field>::FIELD,
+    <Taken<super::Points> as Field>::FIELD,
     <Taken<super::Disks> as Field>::FIELD,
 ];
 
@@ -176,6 +177,7 @@ pub const ORDERED: &[&str] = &[
     <super::Stores as Field>::FIELD,
     <super::Keys as Field>::FIELD,
     <super::Credentials as Field>::FIELD,
+    <super::Points as Field>::FIELD,
     <super::Disks as Field>::FIELD,
 ];
 

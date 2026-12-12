@@ -368,6 +368,9 @@ message State {
   // From rules 5, the number each of the credentials was taken in under, kept
   // beside them and never in them.
   repeated TakenIn credentials_taken = 65;
+  // From rules 5, the number each point was taken in under: the order the
+  // points were captured in, kept beside the points and never in them.
+  repeated TakenIn points_taken = 44;
   // From rules 5, the number each of the disks was taken in under, kept
   // beside them and never in them.
   repeated TakenIn disks_taken = 49;
