@@ -24,6 +24,11 @@ pub struct Step {
 /// [`State::delete`], so the raise is the same on every node.
 pub const AT_THE_RAISE: &[Step] = &[
     Step {
+        name: "the pool's places listed anew in the order of their keys, each place once as its first listing has it and a free place left out, as the store keeps them by runs",
+        owner: "the pool's places",
+        run: crate::state::State::list_places_by_key,
+    },
+    Step {
         name: "every zone's records in the order of their keys, which from then on decides the order of one name's records in an answer",
         owner: "hosts, zones, certificates, stores, keys, credentials, regions",
         run: crate::apply::public::zones_in_key_order,

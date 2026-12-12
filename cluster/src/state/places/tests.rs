@@ -1178,3 +1178,40 @@ fn the_runs_kept_beside_the_places_are_the_runs_the_places_make_after_every_writ
         }
     }
 }
+
+#[test]
+fn at_the_raise_the_places_are_listed_in_key_order_once_each_and_none_free() {
+    let sealed = || {
+        Some(Use::Sealed(proto::segment::Sealed {
+            layer: Some(proto::StoredLayerName {
+                name: Some(proto::stored_layer_name::Name::Disk(String::from("d1"))),
+            }),
+        }))
+    };
+    let mut state = State::from_ordered(
+        around(),
+        vec![
+            place("storage-2", GRID, sealed()),
+            place("storage-1", 3 * GRID, held("w1", "d0")),
+            place("storage-1", 0, free()),
+            place("storage-1", 3 * GRID, sealed()),
+            place("storage-1", GRID, sealed()),
+        ],
+    );
+    let runs = state.runs().clone();
+    state.list_places_by_key();
+    let listed: Vec<(String, u64, Option<Use>)> = state
+        .segments()
+        .iter()
+        .map(|place| (place.on.clone(), place.at, place.r#use.clone()))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            (String::from("storage-1"), GRID, sealed()),
+            (String::from("storage-1"), 3 * GRID, held("w1", "d0")),
+            (String::from("storage-2"), GRID, sealed()),
+        ]
+    );
+    assert_eq!(state.runs(), &runs, "the runs are what they were");
+}
