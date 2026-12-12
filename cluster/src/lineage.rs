@@ -3,7 +3,6 @@
 //! of one copy makes the same of a later one from the rows those changes
 //! touched, and from the whole state only when it cannot.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -62,31 +61,33 @@ impl Lineage {
     }
 }
 
-/// What a maker of copies keeps to hand each one its lineage.
+/// What a maker of copies keeps to hand each one its lineage: the lineage
+/// of the copy handed last, so that handing it again copies nothing.
 #[derive(Debug, Default)]
 pub struct Following {
-    version: Version,
-    steps: VecDeque<(Version, Since)>,
+    last: Lineage,
 }
 
 impl Following {
     /// The lineage of the copy handed last.
     pub fn lineage(&self) -> Lineage {
-        Lineage {
-            version: self.version,
-            steps: self.steps.iter().cloned().collect(),
-        }
+        self.last.clone()
     }
 
     /// The next copy, made from the last one by changes that touched
     /// `touched`, one change's each.
     pub fn step(&mut self, touched: Since) -> Lineage {
-        let from = self.version;
-        self.version = Version::next();
-        self.steps.push_back((from, touched));
-        while self.steps.len() > KEPT {
-            self.steps.pop_front();
-        }
+        let kept = &self.last.steps;
+        let dropped = (kept.len() + 1).saturating_sub(KEPT);
+        let steps: Arc<[(Version, Since)]> = kept[dropped..]
+            .iter()
+            .cloned()
+            .chain(std::iter::once((self.last.version, touched)))
+            .collect();
+        self.last = Lineage {
+            version: Version::next(),
+            steps,
+        };
         self.lineage()
     }
 
@@ -98,8 +99,7 @@ impl Following {
 
     /// The next copy, made whole: no reader follows it from one before.
     pub fn anew(&mut self) -> Lineage {
-        self.version = Version::next();
-        self.steps.clear();
+        self.last = Lineage::alone();
         self.lineage()
     }
 }
@@ -134,6 +134,11 @@ mod tests {
         for _ in 0..KEPT {
             following.stepped(Vec::new());
         }
+        assert!(
+            following.lineage().since(anew.version).is_some(),
+            "from as many steps back as it keeps"
+        );
+        following.stepped(Vec::new());
         assert!(
             following.lineage().since(anew.version).is_none(),
             "nor past what it keeps"

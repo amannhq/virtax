@@ -55,15 +55,11 @@ const FOURTH: proto::Applies = proto::Applies { from: 1, to: 4 };
 #[test]
 fn the_fifth_rules_are_asked_by_one_predicate() {
     for (rules, fifth) in [(0, false), (1, false), (4, false), (5, true), (6, true)] {
-        let state = proto::State {
+        let state = crate::state::State::from(proto::State {
             rules,
             ..Default::default()
-        };
-        assert_eq!(
-            super::super::fifth(&crate::state::State::from(state)),
-            fifth,
-            "rules {rules}"
-        );
+        });
+        assert_eq!(super::super::fifth(&state), fifth, "rules {rules}");
     }
 }
 
@@ -229,7 +225,7 @@ fn word_in(lower: &str, name: &str) -> bool {
 /// The lines of `text` that compare rules with the fifth: whitespace taken
 /// out, a line naming rules beside one of [`COMPARED`], beside a
 /// comparison with a constant ([`compared_with_a_constant`]) or beside the
-/// number after this build's (`APPLIES.to + 1`, `RULES + 1`), or naming
+/// number after the fifth (`RULES + 1`), or naming
 /// the fifth rules' own number, `fifth::RULES`. A name a `let` binds from
 /// a line naming rules names rules on the lines after it, and an arm of a
 /// `match` on rules (`5 =>`, `5..`) is read as naming rules. Comment lines
@@ -256,7 +252,7 @@ fn compared_with_the_fifth(text: &str) -> Vec<String> {
                     && !before.is_some_and(|c| c.is_ascii_digit())
             })
         });
-        let past_this_build = squeezed.contains("APPLIES.to+1") || squeezed.contains("RULES+1");
+        let past_this_build = squeezed.contains("RULES+1");
         if squeezed.contains("fifth::RULES")
             || (names_rules || matched.is_some())
                 && (by_number || past_this_build || compared_with_a_constant(line))
@@ -324,7 +320,6 @@ fn a_comparison_of_rules_with_the_fifth_is_found_however_it_is_written() {
         "if NEWEST_RULES <= rules_of(&state) {",
         "use crate::rules::fifth::RULES;",
         "if (5..).contains(&state.rules) {",
-        "if state.rules == crate::APPLIES.to + 1 {",
         "let newer = rules_of(state) >= RULES + 1;",
     ] {
         assert_eq!(compared_with_the_fifth(line).len(), 1, "not found: {line}");
@@ -359,6 +354,7 @@ fn a_comparison_of_rules_with_the_fifth_is_found_however_it_is_written() {
         "let compact = self.rules.load(Ordering::Acquire) >= super::entry::COMPACT_RULES;",
         "fn rules(state: &State) -> Vec<Rule> {",
         "let rules: Vec<u32> = RULES.to_vec();",
+        "machine.kept.state.set_rules(crate::APPLIES.to + 1);",
         "let agreed = crate::rules_of(state);\nlet keyed = agreed >= 4;",
         "match kind {\n    5 => one(),\n    _ => other(),\n}\nlet older = rules_of(state) < 4;",
         "let rule = &egress.rules[at];\nif rule.first == 0 && rule.last == u16::MAX {",

@@ -858,11 +858,11 @@ fn the_places_indexes_agree_with_a_scan_after_every_write_and_in_every_copy() {
 #[test]
 fn what_the_places_feed_is_what_their_rows_make_after_every_write() {
     use crate::state::derived::PlaceTaken;
-    use crate::state::tests::derived::fed_by_writes_is_built_again;
+    use crate::state::tests::derived::listed_fed_is_built_again;
     let layer = |n: u64| proto::StoredLayerName {
         name: Some(proto::stored_layer_name::Name::Disk(format!("d{n}"))),
     };
-    fed_by_writes_is_built_again(
+    listed_fed_is_built_again::<PoolPlaces>(
         2_000,
         |state, dice| {
             let on = format!("storage-{}", dice.roll(2));
