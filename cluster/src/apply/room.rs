@@ -86,9 +86,8 @@ pub fn wanted(state: &mut State, report: proto::reported::RoomWanted) -> Applied
         .ok_or_else(|| Refusal::from(proto::PoolFull {}))?;
     let segment = state
         .table::<Pools>()
-        .in_order()
-        .map(|pool| pool.pool().segment)
-        .max()
+        .highest::<crate::state::BySegment>()
+        .copied()
         .unwrap_or(0);
     let mut pool = state.table::<Pools>().get(&report.node).map_or_else(
         || proto::WorkerPool {

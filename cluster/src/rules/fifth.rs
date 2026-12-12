@@ -165,7 +165,7 @@ pub(crate) fn raised_to(state: &mut State, to: u32) {
         }
         state.stand_by_key();
     }
-    state.rules = to;
+    state.set_rules(to);
 }
 
 /// `state` raised to the fifth rules as the raise's change does, without

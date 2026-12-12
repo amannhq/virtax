@@ -511,3 +511,41 @@ fn every_write_of_every_map_is_noted_under_its_kind() {
     ));
     noted::<AskedOn>(AskOn::new("m".into(), "w".into()));
 }
+
+#[test]
+fn the_highest_segment_a_pool_says_is_the_largest_of_a_scan_after_every_write() {
+    use crate::state::{BySegment, Pool, Pools};
+    let mut state = State::from(proto::State::default());
+    let mut dice = 0x9e37_79b9_7f4a_7c15_u64;
+    for step in 0..2_000 {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        let node = format!("w{}", dice % 12);
+        match (dice >> 8) % 4 {
+            0 => {
+                let _ = state.delete::<Pools>(&node);
+            }
+            _ => {
+                let Ok(_) = state.put::<Pools>(Pool::new(
+                    node,
+                    proto::WorkerPool {
+                        segment: (dice >> 16) % 5 * 64,
+                        ..proto::WorkerPool::default()
+                    },
+                ));
+            }
+        }
+        let scanned = state
+            .table::<Pools>()
+            .in_order()
+            .map(|row| row.pool().segment)
+            .max()
+            .filter(|segment| *segment != 0);
+        assert_eq!(
+            state.table::<Pools>().highest::<BySegment>().copied(),
+            scanned,
+            "step {step}"
+        );
+    }
+}

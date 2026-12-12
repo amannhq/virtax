@@ -270,7 +270,7 @@ impl Field for Pools {
 
 impl Kind for Pools {
     const KEY_ORDERED: bool = true;
-    type Indexes = NoIndexes;
+    type Indexes = PoolIndexes;
 
     fn key(row: &Pool) -> String {
         row.node.clone()
@@ -430,4 +430,13 @@ crate::index!(
 crate::indexes!(
     /// The indexes of what is carried.
     pub CarriedIndexes for Carried { ByHidden }
+);
+
+crate::index!(
+    /// The workers' pools by the segment they say, for those that say one.
+    pub BySegment on Pools: u64 = |row| Some(row.pool().segment).filter(|segment| *segment != 0)
+);
+crate::indexes!(
+    /// The indexes of the workers' pools.
+    pub PoolIndexes for Pools { BySegment }
 );
