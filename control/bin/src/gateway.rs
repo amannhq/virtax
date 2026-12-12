@@ -232,7 +232,9 @@ fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Ga
         (None, Some(range)) => Box::new(gateways.by_in_order::<GatewayByRange>(range..=range)),
         (None, None) => Box::new(gateways.in_order()),
     };
-    found
+    state
+        .in_taken_order::<Gateways>(found)
+        .into_iter()
         .filter_map(|kept| kept.gateway.clone())
         .filter(|gateway| {
             request

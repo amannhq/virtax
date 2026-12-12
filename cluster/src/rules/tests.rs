@@ -91,7 +91,7 @@ fn a_control_node_that_has_not_said_holds_the_raise_back() {
 #[test]
 fn rules_already_agreed_are_not_raised_to_again() {
     let mut state = cluster((1, 2), vec![member("w1", Some((1, 2)), true)]);
-    state.rules = 2;
+    state.set_rules(2);
     assert_eq!(raisable(&state, &[String::from("ctl-0")]), None);
     assert_eq!(raise(&state, &[String::from("ctl-0")]), None);
 }

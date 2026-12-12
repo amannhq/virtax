@@ -46,3 +46,8 @@ impl Keeper {
             .map_err(|unreadable| unreadable.to_string())
     }
 }
+
+/// The fields of the kinds kept row by row, each a keyspace of the store.
+pub fn kept_kinds() -> &'static [&'static str] {
+    super::keys::KEPT
+}

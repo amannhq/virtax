@@ -22,22 +22,28 @@ pub fn answer(agrees: &impl crate::api::Agrees) -> PoolAnswer {
 pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
     let common = state
         .table::<Pools>()
-        .in_order()
-        .map(|row| row.pool().segment)
-        .max()
-        .filter(|segment| *segment != 0)
+        .highest::<virtax_cluster::state::BySegment>()
+        .copied()
         .unwrap_or(virtax_cluster::apply::SEGMENT);
+    let mut stretches: BTreeMap<&str, BTreeMap<u64, (u64, &str, u64)>> = BTreeMap::new();
+    for row in state.table::<Pools>().in_order() {
+        let (node, pool) = (row.node.as_str(), row.pool());
+        let size = virtax_cluster::apply::segment_of(state, pool);
+        for stretch in &pool.stretches {
+            stretches
+                .entry(stretch.pool.as_str())
+                .or_default()
+                .entry(stretch.from)
+                .or_insert((stretch.to, node, size));
+        }
+    }
     let holder = |on: &str, at: u64| {
-        state.table::<Pools>().in_order().find_map(|row| {
-            let (node, pool) = (&row.node, row.pool());
-            pool.stretches
-                .iter()
-                .any(|stretch| stretch.pool == on && (stretch.from..stretch.to).contains(&at))
-                .then_some((
-                    node.as_str(),
-                    virtax_cluster::apply::segment_of(state, pool),
-                ))
-        })
+        stretches
+            .get(on)?
+            .range(..=at)
+            .rev()
+            .find(|(_, (to, _, _))| at < *to)
+            .map(|(_, (_, node, size))| (*node, *size))
     };
     let names: BTreeSet<&str> = state
         .table::<PoolSizes>()
@@ -49,7 +55,7 @@ pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
                 .iter()
                 .map(|stretch| stretch.pool.as_str())
         }))
-        .chain(state.segments().volumes())
+        .chain(state.place_volumes())
         .collect();
     let mut volumes = Vec::new();
     for name in names {
@@ -74,7 +80,7 @@ pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
             }
         }
         let mut used = 0;
-        for (_, at) in state.segments().taken().filter(|(on, _)| *on == name) {
+        for at in state.segments().taken_on(name) {
             let (node, size) = match holder(name, at) {
                 Some((node, size)) => (Some(node), size),
                 None => (None, common),

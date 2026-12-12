@@ -35,7 +35,7 @@ fn the_rules_are_raised_from_the_change_on_and_never_lowered_or_raised_to_what_i
     refused(&mut state, 3);
     refused(&mut state, 2);
     assert!(matches!(apply(&mut state, raise(4)), Outcome::Done(_)));
-    assert_eq!(state.rules, 4);
+    assert_eq!(state.rules(), 4);
 }
 
 #[test]

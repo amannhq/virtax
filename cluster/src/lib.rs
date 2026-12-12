@@ -5,8 +5,8 @@ pub const APPLIES: proto::Applies = proto::Applies { from: 1, to: 4 };
 
 /// The rules `state` names; a state from before there were numbered rules
 /// names none, and is at the first.
-pub fn rules_of(state: &proto::State) -> u32 {
-    state.rules.max(1)
+pub fn rules_of(state: &state::State) -> u32 {
+    state.rules().max(1)
 }
 
 pub mod agreed;
@@ -14,6 +14,7 @@ pub mod apply;
 pub mod configuration;
 pub mod heard;
 pub mod kek;
+pub mod lineage;
 pub mod node;
 pub mod proof;
 pub mod proposer;

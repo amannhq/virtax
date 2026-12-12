@@ -5,7 +5,6 @@ use super::machines::Machines;
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
-#[cfg(any(test, feature = "from-rest"))]
 use super::State;
 use super::access::{Attempts, Challenges, OwnNames, Pairings, People, Sessions};
 use super::derived::{Derived, LayerRef};
@@ -55,7 +54,7 @@ macro_rules! held {
         }
 
         /// What each kind's rows came to since the last take, by kind.
-        #[derive(Default)]
+        #[derive(Default, Clone)]
         pub(super) struct Slots {
             $($field: Option<Rows<$kind>>,)+
             $($(#[cfg(test)] $test: Option<Rows<$test_kind>>,)+)?
@@ -271,12 +270,16 @@ held!(
     control_applies: Table<ControlApplies>,
     members_taken: Table<TakenOf<Members>>,
     counted: Table<Counters>,
+    networks_taken: Table<TakenOf<Networks>>,
+    ports_taken: Table<TakenOf<Ports>>,
+    gateways_taken: Table<TakenOf<Gateways>>,
     hosts_taken: Table<TakenOf<Hosts>>,
     zones_taken: Table<TakenOf<Zones>>,
     certificates_taken: Table<TakenOf<Certificates>>,
     stores_taken: Table<TakenOf<Stores>>,
     keys_taken: Table<TakenOf<Keys>>,
-    credentials_taken: Table<TakenOf<Credentials>>;
+    credentials_taken: Table<TakenOf<Credentials>>,
+    disks_taken: Table<TakenOf<Disks>>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,

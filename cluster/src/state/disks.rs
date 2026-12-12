@@ -1,6 +1,5 @@
 //! The disks: what a caller sees of each disk, by id.
 
-use super::kinds::Feeds;
 use super::table::{Field, Kind, Table};
 use virtax_machine::proto as model;
 
@@ -66,8 +65,7 @@ impl Kind for Disks {
     }
 }
 
-/// A disk names no layer (its volume does), so its writes feed nothing.
-impl Feeds for Disks {}
+crate::ordered!(Disks => "disks_taken");
 
 impl Table<Disks> {
     /// The disks neither ready nor failed, in blob order.

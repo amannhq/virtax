@@ -66,21 +66,35 @@ enum Order {
 /// Every kind held as a table, by field, with how its rows are compared.
 const ORDERS: &[(&str, Order)] = &[
     ("members", Order::Free),
+    ("networks", Order::Free),
+    ("ranges", Order::Standing),
+    ("ports", Order::Free),
+    ("gateways", Order::Free),
     ("accounts", Order::Free),
     ("making", Order::Free),
     ("images", Order::Standing),
+    ("listeners", Order::Free),
     ("reported", Order::Free),
     ("members_taken", Order::Beside),
     ("counted", Order::Beside),
+    ("networks_taken", Order::Beside),
+    ("ports_taken", Order::Beside),
+    ("gateways_taken", Order::Beside),
 ];
 
 /// The order every ordered kind's things are taken in, keys as written
 /// out: the same walk, `State::taken_order`, in both runs, so a list of the
 /// control API answers them in this order in both.
 fn taken(state: &virtax_cluster::state::State) -> Vec<u8> {
-    use virtax_cluster::state::{Kind, Members};
+    use virtax_cluster::state::{Gateways, Kind, Members, Networks, Ports};
     let mut out = Vec::new();
-    for key in state.taken_order::<Members>().map(<Members as Kind>::key) {
+    let keys = state
+        .taken_order::<Members>()
+        .map(<Members as Kind>::key)
+        .chain(state.taken_order::<Networks>().map(<Networks as Kind>::key))
+        .chain(state.taken_order::<Ports>().map(<Ports as Kind>::key))
+        .chain(state.taken_order::<Gateways>().map(<Gateways as Kind>::key));
+    for key in keys {
         out.extend_from_slice(&(key.len() as u64).to_be_bytes());
         out.extend_from_slice(key.as_bytes());
     }
@@ -130,6 +144,22 @@ const DIFFERING: &[Differing] = &[
         by: "raise-key-order",
         shown_by: Some(
             "apply::fifth_tests::an_empty_layer_is_refused_for_the_first_of_its_disks_by_key_from_the_fifth_rules",
+        ),
+    },
+    Differing {
+        change: "CreateNetwork",
+        what: "which network a refusal names when a range overlaps several: the first of them by key",
+        by: "raise-key-order",
+        shown_by: Some(
+            "apply::public::networks_tests::a_range_taken_by_two_networks_names_the_first_by_key_from_the_fifth_rules",
+        ),
+    },
+    Differing {
+        change: "HoldAddresses",
+        what: "the order of the records of one name in a zone's answer: the name servers' addresses by the nodes' keys",
+        by: "raise-key-order",
+        shown_by: Some(
+            "apply::public::networks_tests::name_servers_answer_in_the_order_of_the_nodes_keys_from_the_fifth_rules",
         ),
     },
 ];
