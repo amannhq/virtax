@@ -52,7 +52,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto;
-use virtax_cluster::state::{State, Tables};
+use virtax_cluster::state::{Field, Regions, State, Tables};
 use virtax_machine::proto as model;
 
 const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -87,6 +87,9 @@ macro_rules! lists {
             if let Some(rows) = state.rows_of(list) {
                 let mut order: Vec<usize> = (0..rows).collect();
                 reordered(&mut order, how, dice);
+                if list == <Regions as Field>::FIELD {
+                    order = in_groups(state, &order);
+                }
                 assert_eq!(
                     state.put_again(list, &order),
                     Some(true),
@@ -140,6 +143,37 @@ const MAPS: &[&str] = &[
 lists!(
     rest:
 );
+
+/// `order` with each machine's regions kept together and in their own
+/// order, the machines in the order `order` first names one of theirs. A
+/// machine's regions are only ever written as one group in the order of
+/// its report, so a state whose machine has them in another order is one
+/// no write makes, and taken in again it numbers them otherwise: what the
+/// order of the groups decides is what is tried. The dice are drawn as for
+/// any list as long.
+fn in_groups(state: &State, order: &[usize]) -> Vec<usize> {
+    let machines: Vec<&str> = state
+        .table::<Regions>()
+        .in_order()
+        .map(|row| row.region.machine.as_str())
+        .collect();
+    let mut groups: Vec<&str> = Vec::new();
+    for at in order {
+        if !groups.contains(&machines[*at]) {
+            groups.push(machines[*at]);
+        }
+    }
+    groups
+        .into_iter()
+        .flat_map(|machine| {
+            machines
+                .iter()
+                .enumerate()
+                .filter(move |(_, of)| **of == machine)
+                .map(|(at, _)| at)
+        })
+        .collect()
+}
 
 fn reordered<T>(items: &mut [T], how: How, dice: &mut u64) {
     match how {
