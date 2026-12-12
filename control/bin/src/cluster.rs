@@ -480,6 +480,45 @@ fn paired<'a, T: PartialEq>(
     Paired { changed, gone }
 }
 
+/// What differs of `K` from `before` to `after`: from the keys the changes
+/// between them touched when `since` says which, else from both tables
+/// walked whole. Either way the same pairs, in key order.
+fn pairs<'a, K: virtax_cluster::state::Held>(
+    before: &'a virtax_cluster::state::State,
+    after: &'a virtax_cluster::state::State,
+    since: Option<&virtax_cluster::state::Since>,
+) -> virtax_cluster::state::Pairs<'a, K> {
+    use virtax_cluster::state::{Table, TouchedKeys};
+    match since.map(virtax_cluster::state::Since::keys::<K>) {
+        Some(TouchedKeys::Some(keys)) => {
+            Table::paired_at(before.table::<K>(), after.table::<K>(), &keys)
+        }
+        Some(TouchedKeys::Whole) | None => Table::paired(before.table::<K>(), after.table::<K>()),
+    }
+}
+
+/// The rows of `K` in `after` that may differ from `before`, in blob order:
+/// those of the keys the changes between them touched when `since` says
+/// which, else every row.
+fn touched_in_order<'a, K: virtax_cluster::state::Held>(
+    after: &'a virtax_cluster::state::State,
+    since: Option<&virtax_cluster::state::Since>,
+) -> Vec<&'a K::Row> {
+    use virtax_cluster::state::TouchedKeys;
+    let table = after.table::<K>();
+    match since.map(virtax_cluster::state::Since::keys::<K>) {
+        Some(TouchedKeys::Some(keys)) => {
+            let mut rows: Vec<(u64, &K::Row)> = keys
+                .iter()
+                .filter_map(|key| Some((table.place_of(key)?, table.get(key)?)))
+                .collect();
+            rows.sort_unstable_by_key(|(place, _)| *place);
+            rows.into_iter().map(|(_, row)| row).collect()
+        }
+        Some(TouchedKeys::Whole) | None => table.in_order().collect(),
+    }
+}
+
 /// What `changes` tells of a kind held as a table, keyed by the thing's id:
 /// each row new or not the same, then each row gone, in key order.
 fn kind_changes<K: virtax_cluster::state::Held<Key = String>>(
@@ -487,9 +526,10 @@ fn kind_changes<K: virtax_cluster::state::Held<Key = String>>(
     of: virtax_control_api::cluster::changed::Of,
     before: &virtax_cluster::state::State,
     after: &virtax_cluster::state::State,
+    since: Option<&virtax_cluster::state::Since>,
 ) {
     use virtax_control_api::cluster::Changed;
-    let pairs = virtax_cluster::state::Table::paired(before.table::<K>(), after.table::<K>());
+    let pairs = pairs::<K>(before, after, since);
     for (id, _, _) in pairs.changed {
         events.push(event::What::Changed(Changed {
             of: of as i32,
@@ -511,11 +551,12 @@ fn kind_changes<K: virtax_cluster::state::Held<Key = String>>(
 fn table_changes<K: virtax_cluster::state::Held<Key = String>>(
     events: &mut Vec<event::What>,
     of: virtax_control_api::cluster::changed::Of,
-    before: &virtax_cluster::state::Table<K>,
-    after: &virtax_cluster::state::Table<K>,
+    before: &virtax_cluster::state::State,
+    after: &virtax_cluster::state::State,
+    since: Option<&virtax_cluster::state::Since>,
 ) {
     use virtax_control_api::cluster::Changed;
-    let pairs = virtax_cluster::state::Table::paired(before, after);
+    let pairs = pairs::<K>(before, after, since);
     let changed = pairs.changed.into_iter().map(|(id, _, _)| (id, false));
     let gone = pairs.gone.into_iter().map(|(id, _)| (id, true));
     events.extend(changed.chain(gone).map(|(id, gone)| {
@@ -553,9 +594,26 @@ mod pool_tests;
 #[cfg(test)]
 mod taken_order_tests;
 
+/// What changed from `before` to `after`, as events: every kind walked
+/// whole. [`differences_since`] gives the same from what the changes
+/// between them touched.
+#[cfg(test)]
 pub fn differences(
     before: &virtax_cluster::state::State,
     after: &virtax_cluster::state::State,
+) -> Vec<event::What> {
+    differences_since(before, after, None)
+}
+
+/// What changed from `before` to `after`, as events, in the same order as
+/// [`differences`]: read from the rows the changes between them touched
+/// when `since` says which (what control's events cost is then what
+/// changed), and from each kind walked whole where it does not, or where a
+/// change took the kind in whole.
+pub fn differences_since(
+    before: &virtax_cluster::state::State,
+    after: &virtax_cluster::state::State,
+    since: Option<&virtax_cluster::state::Since>,
 ) -> Vec<event::What> {
     use event::What;
     use virtax_control_api::cluster::{
@@ -567,10 +625,7 @@ pub fn differences(
     };
     let mut events = Vec::new();
 
-    let machines = virtax_cluster::state::Table::paired(
-        before.table::<virtax_cluster::state::Machines>(),
-        after.table::<virtax_cluster::state::Machines>(),
-    );
+    let machines = pairs::<virtax_cluster::state::Machines>(before, after, since);
     for &(id, was, machine) in &machines.changed {
         match was {
             None => events.push(What::MachineCreated(MachineCreated {
@@ -608,7 +663,7 @@ pub fn differences(
             machine: id.to_string(),
         }));
     }
-    for row in after.table::<CallsOff>().in_order() {
+    for row in touched_in_order::<CallsOff>(after, since) {
         let (machine, off) = (&row.machine, row.off());
         let told = before
             .table::<CallsOff>()
@@ -628,8 +683,7 @@ pub fn differences(
         }
     }
 
-    use virtax_cluster::state::{Disks, Table};
-    let disks = Table::paired(before.table::<Disks>(), after.table::<Disks>());
+    let disks = pairs::<virtax_cluster::state::Disks>(before, after, since);
     for &(id, was, disk) in &disks.changed {
         match was {
             None => events.push(What::DiskCreated(DiskCreated {
@@ -652,10 +706,7 @@ pub fn differences(
         }));
     }
 
-    let points = virtax_cluster::state::Table::paired(
-        before.table::<virtax_cluster::state::Points>(),
-        after.table::<virtax_cluster::state::Points>(),
-    );
+    let points = pairs::<virtax_cluster::state::Points>(before, after, since);
     for &(id, was, point) in &points.changed {
         match was {
             None => events.push(What::PointCaptured(PointCaptured {
@@ -688,10 +739,7 @@ pub fn differences(
         }));
     }
 
-    let networks = virtax_cluster::state::Table::paired(
-        before.table::<virtax_cluster::state::Networks>(),
-        after.table::<virtax_cluster::state::Networks>(),
-    );
+    let networks = pairs::<virtax_cluster::state::Networks>(before, after, since);
     for &(id, was, network) in &networks.changed {
         match was {
             None => events.push(What::NetworkCreated(NetworkCreated {
@@ -711,10 +759,7 @@ pub fn differences(
         }));
     }
 
-    let members = virtax_cluster::state::Table::paired(
-        before.table::<virtax_cluster::state::Members>(),
-        after.table::<virtax_cluster::state::Members>(),
-    );
+    let members = pairs::<virtax_cluster::state::Members>(before, after, since);
     for &(name, was, member) in &members.changed {
         match was {
             None => events.push(What::NodeJoined(NodeJoined {
@@ -778,7 +823,7 @@ pub fn differences(
         }));
     }
 
-    for row in after.table::<ControlBuilds>().in_order() {
+    for row in touched_in_order::<ControlBuilds>(after, since) {
         let name = &row.node;
         if before
             .table::<ControlBuilds>()
@@ -793,42 +838,54 @@ pub fn differences(
             }));
         }
     }
-    table_changes(
+    table_changes::<virtax_cluster::state::Stores>(
         &mut events,
         changed::Of::Store,
-        before.table::<virtax_cluster::state::Stores>(),
-        after.table::<virtax_cluster::state::Stores>(),
+        before,
+        after,
+        since,
     );
-    table_changes(
+    table_changes::<virtax_cluster::state::Credentials>(
         &mut events,
         changed::Of::Credential,
-        before.table::<virtax_cluster::state::Credentials>(),
-        after.table::<virtax_cluster::state::Credentials>(),
+        before,
+        after,
+        since,
     );
-    kind_changes::<virtax_cluster::state::Ports>(&mut events, changed::Of::Port, before, after);
+    kind_changes::<virtax_cluster::state::Ports>(
+        &mut events,
+        changed::Of::Port,
+        before,
+        after,
+        since,
+    );
     kind_changes::<virtax_cluster::state::Gateways>(
         &mut events,
         changed::Of::Gateway,
         before,
         after,
+        since,
     );
-    table_changes(
+    table_changes::<virtax_cluster::state::Hosts>(
         &mut events,
         changed::Of::Host,
-        before.table::<virtax_cluster::state::Hosts>(),
-        after.table::<virtax_cluster::state::Hosts>(),
+        before,
+        after,
+        since,
     );
-    table_changes(
+    table_changes::<virtax_cluster::state::Zones>(
         &mut events,
         changed::Of::Zone,
-        before.table::<virtax_cluster::state::Zones>(),
-        after.table::<virtax_cluster::state::Zones>(),
+        before,
+        after,
+        since,
     );
-    table_changes(
+    table_changes::<virtax_cluster::state::Certificates>(
         &mut events,
         changed::Of::Certificate,
-        before.table::<virtax_cluster::state::Certificates>(),
-        after.table::<virtax_cluster::state::Certificates>(),
+        before,
+        after,
+        since,
     );
     events
 }

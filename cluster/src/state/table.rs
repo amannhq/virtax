@@ -1100,6 +1100,44 @@ impl<K: Kind> Table<K> {
         self.ordered()
     }
 
+    /// What [`Table::paired`] gives, for `keys` alone: each key's row new
+    /// or not the same, then each key gone, in the order `keys` come in,
+    /// which [`Table::paired`]'s order is when they come in key order. A
+    /// key in neither, or with the same row in both, gives nothing. It costs
+    /// by the keys asked, not by the rows held: for a reader that knows
+    /// which keys the changes between the two touched.
+    pub fn paired_at<'a, 'k>(
+        before: &'a Self,
+        after: &'a Self,
+        keys: impl IntoIterator<Item = &'k K::Key>,
+    ) -> Pairs<'a, K>
+    where
+        K::Key: 'k,
+    {
+        let mut pairs = Pairs {
+            changed: Vec::new(),
+            gone: Vec::new(),
+        };
+        for key in keys {
+            before.tallied(1, 0, 0);
+            after.tallied(1, 0, 0);
+            match (
+                before.rows.get_key_value(key),
+                after.rows.get_key_value(key),
+            ) {
+                (None, None) => {}
+                (Some((key, (_, old))), None) => pairs.gone.push((key, old.as_ref())),
+                (None, Some((key, (_, new)))) => pairs.changed.push((key, None, new.as_ref())),
+                (Some((_, (_, old))), Some((key, (_, new)))) => {
+                    if !Arc::ptr_eq(old, new) && old != new {
+                        pairs.changed.push((key, Some(old.as_ref()), new.as_ref()));
+                    }
+                }
+            }
+        }
+        pairs
+    }
+
     /// What differs from `before` to `after`: both walked side by side in
     /// key order, a row that is the very row in both (a version shares every
     /// row it did not write) passed over unread, and any other row of a key
