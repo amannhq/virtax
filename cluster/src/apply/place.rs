@@ -1,5 +1,5 @@
 use super::{Answer, Applied, Refusal, given, member_name, model, proto, worker_at};
-use crate::state::{MachineGivenOn, Machines, MemberTakingMachines, Members, Pool, Pools, State};
+use crate::state::{MemberTakingMachines, Members, Pool, Pools, State};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Need {
@@ -19,9 +19,25 @@ impl Need {
 pub use crate::state::takes_machines;
 
 pub fn given_to(state: &State, worker: &str) -> u64 {
-    state
-        .table::<Machines>()
-        .on::<MachineGivenOn>(&String::from(worker))
+    state.derived().given(worker)
+}
+
+/// [`given_to`] as a walk of the machines on `worker` and moving to it: what
+/// the derived sum must equal, for the tests.
+#[cfg(test)]
+pub fn given_to_walked(state: &State, worker: &str) -> u64 {
+    use super::Phase;
+    use crate::state::{MachineMoving, MachineOn, Machines};
+    let machines = state.table::<Machines>();
+    let named = String::from(worker);
+    let on = machines.on::<MachineOn>(&named).filter(|machine| {
+        matches!(machine.wanted(), Phase::Running | Phase::Paused)
+            || machine.moving.as_deref() == Some(worker)
+    });
+    let moving = machines
+        .on::<MachineMoving>(&named)
+        .filter(|machine| machine.on.as_deref() != Some(worker));
+    on.chain(moving)
         .filter_map(|machine| machine.shape.as_ref())
         .map(|shape| shape.memory)
         .fold(0, u64::saturating_add)

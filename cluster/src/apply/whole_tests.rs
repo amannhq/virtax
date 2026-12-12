@@ -13,7 +13,7 @@ fn apply(state: &mut State, change: proto::Change) -> Outcome {
 }
 
 fn ruled(rules: u32, mut state: State) -> State {
-    state.rules = rules;
+    state.set_rules(rules);
     state
 }
 

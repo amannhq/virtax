@@ -154,12 +154,14 @@ pub const KEPT_BESIDE: &[&str] = &[
     <Taken<super::Networks> as Field>::FIELD,
     <Taken<super::Ports> as Field>::FIELD,
     <Taken<super::Gateways> as Field>::FIELD,
+    <Taken<super::Machines> as Field>::FIELD,
     <Taken<super::Hosts> as Field>::FIELD,
     <Taken<super::Zones> as Field>::FIELD,
     <Taken<super::Certificates> as Field>::FIELD,
     <Taken<super::Stores> as Field>::FIELD,
     <Taken<super::Keys> as Field>::FIELD,
     <Taken<super::Credentials> as Field>::FIELD,
+    <Taken<super::Points> as Field>::FIELD,
     <Taken<super::Disks> as Field>::FIELD,
 ];
 
@@ -170,12 +172,14 @@ pub const ORDERED: &[&str] = &[
     <super::Networks as Field>::FIELD,
     <super::Ports as Field>::FIELD,
     <super::Gateways as Field>::FIELD,
+    <super::Machines as Field>::FIELD,
     <super::Hosts as Field>::FIELD,
     <super::Zones as Field>::FIELD,
     <super::Certificates as Field>::FIELD,
     <super::Stores as Field>::FIELD,
     <super::Keys as Field>::FIELD,
     <super::Credentials as Field>::FIELD,
+    <super::Points as Field>::FIELD,
     <super::Disks as Field>::FIELD,
 ];
 
@@ -195,6 +199,13 @@ pub enum Taking {
 /// state.
 #[macro_export]
 macro_rules! ordered {
+    ($kind:ty => $field:literal; feeds itself) => {
+        impl $crate::state::Ordered for $kind {
+            const TAKEN: &'static str = $field;
+        }
+
+        impl $crate::state::KeptBeside<$kind> for $crate::state::TakenOf<$kind> {}
+    };
     ($kind:ty => $field:literal) => {
         impl $crate::state::Ordered for $kind {
             const TAKEN: &'static str = $field;

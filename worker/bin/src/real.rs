@@ -359,6 +359,18 @@ type Nodes = virtax_cluster::proto::nodes_client::NodesClient<
 >;
 
 impl Real {
+    /// `reported` as the agreed rules have it said, from the agreed state and
+    /// this worker's own reports still on their way.
+    fn said(&self, reported: cluster::Reported) -> cluster::Reported {
+        let (agreed, own) = self.cluster.repository().agreed_and_own();
+        reported::said_as_changed(
+            &agreed,
+            &own,
+            &self.node.0,
+            reported::under(virtax_cluster::rules_of(&agreed), reported),
+        )
+    }
+
     /// How far this worker lets placement promise its memory, which it says
     /// with every usage report; set once, from its own configuration.
     pub fn overcommits(&self, overcommit: virtax_cluster::Overcommit) {
@@ -1765,8 +1777,7 @@ impl Cluster for Real {
         let Reporting::Reported(reported) = reported::reporting(&change) else {
             return Err(format!("the cluster has no change for {change:?}"));
         };
-        self.report_and_wait(reported::under(self.rules(), reported))
-            .await
+        self.report_and_wait(self.said(reported)).await
     }
 
     fn held(&self) -> Option<String> {
@@ -1791,9 +1802,7 @@ impl Cluster for Real {
                 None,
             );
         };
-        let (decided, outcome) = self
-            .report_and_wait_answered(reported::under(self.rules(), reported))
-            .await;
+        let (decided, outcome) = self.report_and_wait_answered(self.said(reported)).await;
         let decided = match decided {
             Err(why) if why.starts_with(AGREED_WHILE_HELD) => Ok(()),
             decided => decided,
@@ -2144,7 +2153,7 @@ impl Cluster for Real {
             granted.unsure.retain(|_, places| !places.is_empty());
         }
         match reported::reporting(&change) {
-            Reporting::Reported(reported) => self.propose(reported::under(self.rules(), reported)),
+            Reporting::Reported(reported) => self.propose(self.said(reported)),
             Reporting::Lacking(what) => {
                 tracing::warn!(
                     what,
@@ -2349,11 +2358,17 @@ impl Cluster for Real {
         }
     }
 
-    async fn bring_back(&self, machine: &MachineId) -> Result<(), crate::cluster::Unbrought> {
+    async fn bring_back(
+        &self,
+        machine: &MachineId,
+        to: &NodeName,
+    ) -> Result<(), crate::cluster::Unbrought> {
         use crate::cluster::Unbrought;
         let change = cluster::Change {
             change: Some(cluster::change::Change::BringBack(cluster::BringBack {
                 machine: machine.0.clone(),
+                from: self.node().0.clone(),
+                to: to.0.clone(),
             })),
         };
         let proposer = Arc::clone(self.cluster.proposer());
@@ -2729,7 +2744,7 @@ fn placed_at(state: &Agreed, node: &NodeName, address: &str) -> Option<cluster::
     let wanted: std::net::IpAddr = address.parse().ok()?;
     state
         .table::<virtax_cluster::state::Machines>()
-        .in_order()
+        .by_in_order::<virtax_cluster::state::MachineOn>(node.0.clone()..=node.0.clone())
         .find(|placed| {
             placed.on.as_deref() == Some(node.0.as_str())
                 && placed
@@ -3135,9 +3150,15 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             continue;
         }
         let tied = agreed
-            .table::<virtax_cluster::state::Machines>()
-            .in_order()
-            .find(|placed| placed.from.as_deref() == Some(found.point.as_str()));
+            .in_taken_order::<virtax_cluster::state::Machines>(
+                agreed
+                    .table::<virtax_cluster::state::Machines>()
+                    .by_in_order::<virtax_cluster::state::MachineFrom>(
+                        found.point.clone()..=found.point.clone(),
+                    ),
+            )
+            .into_iter()
+            .next();
         if let Some(point) = taken_point(agreed, found, tied, fitted) {
             state.points.insert(found.point.as_str().into(), point);
         }
@@ -4863,6 +4884,7 @@ mod tests {
                 size: 1 << 30,
                 layers: vec![layer.into()],
             }],
+            ..Default::default()
         }))
     }
 

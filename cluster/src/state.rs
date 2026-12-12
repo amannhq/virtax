@@ -161,9 +161,13 @@ pub(crate) use keeper::{KEY_ORDER, Keeper, KeptAt};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::{Refused, State};
 pub use listed::{Beside, Listed, Listing};
-pub use machines::{MachineGivenOn, MachineIndexes, Machines};
+pub use machines::{
+    MachineAddress, MachineDisk, MachineEnvFrom, MachineFrom, MachineHibernatedToStop,
+    MachineIndexes, MachineMoving, MachineNetwork, MachineOn, MachineSecret, MachineStartingFrom,
+    MachineStranded, MachineUnsettled, Machines, waits_for_room,
+};
 pub use maps::{
-    AskOn, AskedOn, ByHidden, CallOff, CallsOff, Carried, CarriedPoint, ControlApplied,
+    AskOn, AskedOn, ByHidden, BySegment, CallOff, CallsOff, Carried, CarriedPoint, ControlApplied,
     ControlApplies, ControlBuild, ControlBuilds, Entry, PointOn, PointsOn, Pool, PoolSize,
     PoolSizes, Pools,
 };
