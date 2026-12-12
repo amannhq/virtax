@@ -224,8 +224,8 @@ fn word_in(lower: &str, name: &str) -> bool {
 
 /// The lines of `text` that compare rules with the fifth: whitespace taken
 /// out, a line naming rules beside one of [`COMPARED`], beside a
-/// comparison with a constant ([`compared_with_a_constant`]) or beside the
-/// number after the fifth (`RULES + 1`), or naming
+/// comparison with a constant ([`compared_with_a_constant`]) (`RULES + 1`
+/// among them), or naming
 /// the fifth rules' own number, `fifth::RULES`. A name a `let` binds from
 /// a line naming rules names rules on the lines after it, and an arm of a
 /// `match` on rules (`5 =>`, `5..`) is read as naming rules. Comment lines
@@ -252,10 +252,8 @@ fn compared_with_the_fifth(text: &str) -> Vec<String> {
                     && !before.is_some_and(|c| c.is_ascii_digit())
             })
         });
-        let past_this_build = squeezed.contains("RULES+1");
         if squeezed.contains("fifth::RULES")
-            || (names_rules || matched.is_some())
-                && (by_number || past_this_build || compared_with_a_constant(line))
+            || (names_rules || matched.is_some()) && (by_number || compared_with_a_constant(line))
         {
             found.push(line.trim().to_owned());
         }
@@ -289,11 +287,15 @@ fn no_code_but_the_predicate_compares_rules_with_the_fifth() {
         Path::new("cluster/src/rules/fifth.rs"),
         Path::new("cluster/src/rules/fifth/tests.rs"),
     ];
+    let allowed: [(&Path, &str); 1] = [(
+        Path::new("cluster/src/raft/machine/held_tests.rs"),
+        "a node started on rules one past what its build applies is held: it names those rules, not the fifth",
+    )];
     let found: Vec<String> = crate::state::tests::sources(workspace)
         .iter()
         .filter_map(|file| {
             let relative = file.strip_prefix(workspace).expect("under it");
-            if own.contains(&relative) {
+            if own.contains(&relative) || allowed.iter().any(|(path, _)| *path == relative) {
                 return None;
             }
             let text = std::fs::read_to_string(file).expect("read");

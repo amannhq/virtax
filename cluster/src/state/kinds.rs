@@ -512,6 +512,17 @@ impl Feeds for Accounts {
 
 /// The field number of `field` in the agreed state, as its descriptor
 /// declares it.
+/// The pool's places `places` as the agreed state writes them, by their
+/// field number.
+pub(super) fn written_places(places: impl Iterator<Item = proto::Segment>) -> (u32, Vec<u8>) {
+    let number = number(<super::PoolPlaces as Field>::FIELD);
+    let mut bytes = Vec::new();
+    for place in places {
+        prost::encoding::message::encode(number, &place, &mut bytes);
+    }
+    (number, bytes)
+}
+
 fn number(field: &str) -> u32 {
     proto::STATE_FIELDS
         .iter()
@@ -617,16 +628,26 @@ impl<K: Field> Iterator for Records<'_, K> {
 impl Tables {
     /// The agreed state written whole: `rest` (the agreed state without the
     /// kinds held as tables) as prost writes it, with each kind's rows put
-    /// at its place by field number, where prost would have written them.
-    pub(super) fn encoded(&self, rest: &proto::State) -> Vec<u8> {
-        self.encoded_but(rest, &[])
-    }
-
-    /// [`Tables::encoded`] without the rows of the kinds held under the
-    /// fields in `but`: as if those kinds had none.
-    pub(super) fn encoded_but(&self, rest: &proto::State, but: &[&str]) -> Vec<u8> {
+    /// at its place by field number, where prost would have written them,
+    /// but the rows of the kinds held under the fields in `but` (as if those
+    /// had none), and the field `instead` names written as its bytes in
+    /// place of its kind's rows.
+    pub(super) fn encoded_with(
+        &self,
+        rest: &proto::State,
+        but: &[&str],
+        instead: Option<(u32, Vec<u8>)>,
+    ) -> Vec<u8> {
         let rest = rest.encode_to_vec();
-        let mut fields = self.fields(but).into_iter().peekable();
+        let mut fields = self.fields(but);
+        if let Some((number, bytes)) = instead {
+            fields.retain(|(held, _)| *held != number);
+            if !bytes.is_empty() {
+                fields.push((number, bytes));
+                fields.sort_by_key(|(held, _)| *held);
+            }
+        }
+        let mut fields = fields.into_iter().peekable();
         if fields.peek().is_none() {
             return rest;
         }

@@ -1,6 +1,7 @@
 //! Long generated logs of every kind of change must leave, after every
-//! change and at every one of the rules 1 to 4, the same state and the same
-//! outcome as the build before. "The same state" is the whole state written
+//! change and at every one of the rules 1 to 5, and in a log raised from the
+//! fourth rules to the fifth halfway, the same state and the same outcome as
+//! the build before. "The same state" is the whole state written
 //! out in one fixed way (every map in the order of its keys, see
 //! `canonical`), so nothing of it escapes; what each run came to is a chain
 //! of SHA-256 digests over each change's outcome and the state it left, and
@@ -38,8 +39,55 @@ fn steps(seed: u64) -> usize {
     }
 }
 const RULES: [u32; 5] = [1, 2, 3, 4, 5];
+
+/// What a run's rules are: those of its start throughout, or the fourth
+/// raised to the fifth by a change halfway through its log
+/// ([`generator::generated_raising`]), so that each part's step at the raise
+/// is taken in a state that holds rows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ruled {
+    At(u32),
+    RaisedToFifth,
+}
+
+impl Ruled {
+    /// The rules the run starts at.
+    fn start(self) -> u32 {
+        match self {
+            Ruled::At(rules) => rules,
+            Ruled::RaisedToFifth => 4,
+        }
+    }
+
+    /// The run's rules in words, as a difference names them.
+    fn told(self) -> String {
+        match self {
+            Ruled::At(rules) => format!("rules {rules}"),
+            Ruled::RaisedToFifth => String::from("rules 4 raised to 5"),
+        }
+    }
+
+    /// The run's log, with the place of the raise in it where it raises.
+    fn log(self, seed: u64) -> (Vec<proto::Change>, Option<usize>) {
+        match self {
+            Ruled::At(rules) => (generator::generated(seed, steps(seed), rules), None),
+            Ruled::RaisedToFifth => {
+                let (changes, at) = generator::generated_raising(seed, steps(seed));
+                (changes, Some(at))
+            }
+        }
+    }
+}
+
+/// Every run's rules: each of [`RULES`], then the raise to the fifth.
+fn every_ruled() -> impl Iterator<Item = Ruled> {
+    RULES
+        .into_iter()
+        .map(Ruled::At)
+        .chain([Ruled::RaisedToFifth])
+}
 /// The runs whose last state is kept whole as well, in the canonical form.
-const WHOLE: [(u64, u32); 2] = [(1, 4), (2, 1)];
+const WHOLE: [(u64, Ruled); 2] = [(1, Ruled::At(4)), (2, Ruled::At(1))];
 const WRITE: &str = "VIRTAX_WRITE_SAME_STATE";
 
 fn fixtures() -> std::path::PathBuf {
@@ -80,6 +128,8 @@ fn kind(change: &proto::Change) -> String {
 /// one way.
 struct Run {
     marks: Vec<u8>,
+    /// Whether the change at the place asked went through, where one was.
+    raised: Option<bool>,
     done: std::collections::BTreeMap<String, (usize, usize)>,
     taken: std::collections::BTreeSet<String>,
     last: adapter::Whole,
@@ -155,17 +205,23 @@ fn run(
     seed: u64,
     rules: u32,
     changes: &[proto::Change],
+    raise_at: Option<usize>,
 ) -> Run {
     let mut state = adapter::hold_whole(&generator::start(rules, seed));
+    let mut raised = None;
     let mut chain = [0u8; 32];
     let mut marks = Vec::with_capacity(changes.len() * 4);
     let mut done = std::collections::BTreeMap::new();
     let mut taken = std::collections::BTreeSet::new();
-    for change in changes {
+    for (at, change) in changes.iter().enumerate() {
         let tally: &mut (usize, usize) = done.entry(kind(change)).or_default();
         let mut next = Sha256::new();
         next.update(chain);
-        match adapter::apply(&mut state, change.clone()) {
+        let outcome = adapter::apply(&mut state, change.clone());
+        if raise_at == Some(at) {
+            raised = Some(matches!(outcome, Outcome::Done(_)));
+        }
+        match outcome {
             Outcome::Done(answer) => {
                 tally.0 += 1;
                 let bytes = prost::Message::encode_to_vec(change);
@@ -200,14 +256,18 @@ fn run(
     }
     Run {
         marks,
+        raised,
         done,
         taken,
         last: adapter::whole(&state),
     }
 }
 
-fn name(seed: u64, rules: u32) -> String {
-    format!("seed-{seed}.rules-{rules}")
+fn name(seed: u64, ruled: Ruled) -> String {
+    match ruled {
+        Ruled::At(rules) => format!("seed-{seed}.rules-{rules}"),
+        Ruled::RaisedToFifth => format!("seed-{seed}.raise-5"),
+    }
 }
 
 #[test]
@@ -221,16 +281,17 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
     let mut taken = std::collections::BTreeSet::new();
     let mut differ = Vec::new();
     let mut tally: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
-    let runs: Vec<(u64, u32, Vec<proto::Change>, Run)> = std::thread::scope(|scope| {
+    let mut not_raised = Vec::new();
+    let runs: Vec<(u64, Ruled, Vec<proto::Change>, Run)> = std::thread::scope(|scope| {
         let (shape, described) = (&shape, &described);
         let started: Vec<_> = SEEDS
             .iter()
-            .flat_map(|seed| RULES.iter().map(move |rules| (*seed, *rules)))
-            .map(|(seed, rules)| {
+            .flat_map(|seed| every_ruled().map(move |ruled| (*seed, ruled)))
+            .map(|(seed, ruled)| {
                 scope.spawn(move || {
-                    let changes = generator::generated(seed, steps(seed), rules);
-                    let ran = run(shape, described, seed, rules, &changes);
-                    (seed, rules, changes, ran)
+                    let (changes, raise_at) = ruled.log(seed);
+                    let ran = run(shape, described, seed, ruled.start(), &changes, raise_at);
+                    (seed, ruled, changes, ran)
                 })
             })
             .collect();
@@ -241,6 +302,9 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
     });
     for (seed, rules, changes, ran) in runs {
         {
+            if ran.raised == Some(false) {
+                not_raised.push(seed);
+            }
             taken.extend(ran.taken.iter().cloned());
             for (kind, (done, refused)) in &ran.done {
                 let all = tally.entry(kind.clone()).or_default();
@@ -270,7 +334,8 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
                     .then(|| before.len().min(ran.marks.len()) / 4));
             if let Some(at) = at {
                 differ.push(format!(
-                    "seed {seed}, rules {rules}: first differs at change {at} of {} ({})",
+                    "seed {seed}, {}: first differs at change {at} of {} ({})",
+                    rules.told(),
                     changes.len(),
                     changes.get(at).map(kind).unwrap_or_default()
                 ));
@@ -280,7 +345,8 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
                     .unwrap_or_default();
                 if last != canonical::canonical(&shape, &ran.last) {
                     differ.push(format!(
-                        "seed {seed}, rules {rules}: the last state differs, in the canonical form"
+                        "seed {seed}, {}: the last state differs, in the canonical form",
+                        rules.told()
                     ));
                 }
             }
@@ -297,6 +363,10 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
     if writing.is_some() {
         return;
     }
+    assert!(
+        not_raised.is_empty(),
+        "the logs raised to the fifth rules halfway whose raise was refused, by seed: {not_raised:?}"
+    );
     let never_done: Vec<&String> = tally
         .iter()
         .filter(|(_, (done, _))| *done == 0)

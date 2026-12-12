@@ -113,11 +113,16 @@ say "G1: make BASE0"
     cd "$clone" &&
         SAME_STATE_TARGET="$root/target-base0" timeout $T cluster/tests/same-state/make "$BASE0"
 ) >"$logs/g1-make.log" 2>&1 || fail G1 "make $BASE0 failed (see g1-make.log)"
-# BASE0 applies rules 1 to 4: what it writes at higher rules says nothing of
-# it, so the tree's own fixtures there are put back, as they were written.
-for fixture in "$clone"/cluster/tests/same-state/seed-*.rules-*; do
+# BASE0 applies rules 1 to 4: what it writes at higher rules, or raised to
+# them, says nothing of it, so the tree's own fixtures there are put back, as
+# they were written.
+for fixture in "$clone"/cluster/tests/same-state/seed-*.rules-* "$clone"/cluster/tests/same-state/seed-*.raise-*; do
+    [ -e "$fixture" ] || continue
     name=$(basename "$fixture")
-    rules=${name##*.rules-}
+    case $name in
+        *.raise-*) rules=${name##*.raise-} ;;
+        *) rules=${name##*.rules-} ;;
+    esac
     rules=${rules%.last}
     if [ "$rules" -gt "$BASE0_RULES" ]; then
         git -C "$clone" checkout -q "$head_sha" -- "cluster/tests/same-state/$name" 2>/dev/null || rm -f "$fixture"

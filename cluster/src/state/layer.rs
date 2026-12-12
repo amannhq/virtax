@@ -4,7 +4,6 @@
 
 use std::ops::RangeBounds;
 
-#[cfg(any(test, feature = "from-rest"))]
 use super::kinds;
 use super::table::{length_of, tally_bytes, tally_handed, untallied};
 use super::{
@@ -119,7 +118,18 @@ impl State {
     /// kind held as a table at its place by field number, byte for byte as
     /// prost writes the agreed state with every field.
     pub fn encode(&self) -> Vec<u8> {
-        self.tables.encoded(&self.agreed)
+        self.encode_but(&[])
+    }
+
+    /// The pool's places written as their runs make them (each place once,
+    /// in the order of their keys, no free place), whatever the list in
+    /// memory holds: from the fifth rules, where the runs are what the places
+    /// are, so that every node writes the same bytes, restarted from its
+    /// store or not.
+    fn places_written(&self, but: &[&str]) -> Option<(u32, Vec<u8>)> {
+        let field = <PoolPlaces as super::Field>::FIELD;
+        (self.places_as_runs() && !but.contains(&field))
+            .then(|| kinds::written_places(self.runs.places()))
     }
 
     /// [`State::encode`], under prost's name, so that a call that would
@@ -192,7 +202,10 @@ impl State {
 
     /// How long [`State::encode`] is, without writing it.
     pub fn encoded_len(&self) -> usize {
-        prost::Message::encoded_len(&self.agreed) + self.tables.encoded_len()
+        match self.places_as_runs() {
+            true => self.encode().len(),
+            false => prost::Message::encoded_len(&self.agreed) + self.tables.encoded_len(),
+        }
     }
 
     /// A kind held as a table.
@@ -475,7 +488,8 @@ impl State {
     /// [`State::encode`] without the rows of the kinds held under the
     /// fields in `but`.
     pub(super) fn encode_but(&self, but: &[&str]) -> Vec<u8> {
-        self.tables.encoded_but(&self.agreed, but)
+        self.tables
+            .encoded_with(&self.agreed, but, self.places_written(but))
     }
 
     /// The holding of kind `K`.

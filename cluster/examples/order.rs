@@ -8,7 +8,11 @@
 //! where a thing sits in a list, not what the list holds, decides.
 //!
 //! A kind held as a table is put in another order the way its own writes
-//! would: every row taken out, then put back in the other order.
+//! would: every row taken out, then put back in the other order. Those
+//! writes are the reorder's, not the change's: what they touched is taken
+//! before the change is applied, as a copy of the state starts with nothing
+//! touched, so that a pass that looks only at what the change wrote looks at
+//! the same rows in both versions.
 //!
 //! cargo run --release -p virtax-cluster --example order [STEPS [RULES...]]
 //!
@@ -255,6 +259,7 @@ fn run(
                 How::MapsAnew => maps_anew(&mut other),
                 _ => reorder(&mut other, list, how, &mut dice),
             }
+            let _ = other.take_touched();
             let outcome = apply_to(&mut other, change.clone());
             let told_differs = told(shape, &outcome) != want.0;
             let state_differs =
