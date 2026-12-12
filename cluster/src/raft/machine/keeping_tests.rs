@@ -109,7 +109,7 @@ async fn a_keeper_that_falls_behind_never_holds_applying_up_and_the_log_waits_fo
         changes.len() as u64 + 1,
         "once kept, the whole log may be let go of"
     );
-    let state = machine.kept.state.clone();
+    let state = State::clone(&machine.kept.state);
     drop(machine);
     let store = Keeper::open(&store_place(&directory.path().join("state.sqlite")))
         .expect("the store opens");
@@ -157,7 +157,7 @@ async fn a_node_killed_between_applying_and_keeping_starts_from_the_keep_and_app
         "it applies the log after the store's position"
     );
     assert!(
-        machine.kept.state == applied(&changes),
+        *machine.kept.state == applied(&changes),
         "and ends where the node was"
     );
 }
@@ -180,7 +180,7 @@ async fn hands_laid_over_one_another_keep_what_the_last_left() {
     }
     machine.keeping.as_ref().expect("kept by rows").go_on();
     machine.keep().expect("kept");
-    let state = machine.kept.state.clone();
+    let state = State::clone(&machine.kept.state);
     drop(machine);
     let store = Keeper::open(&store_place(&directory.path().join("state.sqlite")))
         .expect("the store opens");
