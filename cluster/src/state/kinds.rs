@@ -279,6 +279,7 @@ held!(
     stores_taken: Table<TakenOf<Stores>>,
     keys_taken: Table<TakenOf<Keys>>,
     credentials_taken: Table<TakenOf<Credentials>>,
+    points_taken: Table<TakenOf<Points>>,
     disks_taken: Table<TakenOf<Disks>>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
