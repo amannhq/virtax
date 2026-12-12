@@ -39,10 +39,8 @@ pub fn answer(agrees: &impl crate::api::Agrees) -> PoolAnswer {
 pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
     let common = state
         .table::<Pools>()
-        .in_order()
-        .map(|row| row.pool().segment)
-        .max()
-        .filter(|segment| *segment != 0)
+        .highest::<virtax_cluster::state::BySegment>()
+        .copied()
         .unwrap_or(virtax_cluster::apply::SEGMENT);
     let names: BTreeSet<&str> = state
         .table::<PoolSizes>()

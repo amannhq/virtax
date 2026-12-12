@@ -4,12 +4,20 @@
 
 use std::ops::{Deref, DerefMut, RangeBounds};
 
-use super::table::untallied;
+#[cfg(any(test, feature = "from-rest"))]
+use super::kinds;
+use super::table::{length_of, tally_bytes, tally_handed, untallied};
 use super::{
     ClashOf, Derived, Feeds, Held, Holding, Placed, PoolPlaces, Registered, Table, Tables, Taking,
-    Touched, Unreadable, kinds,
+    Touched, Unreadable,
 };
 use crate::proto;
+
+/// Whether the agreed state `agreed`, not yet taken in, names the fifth
+/// rules or newer, as [`crate::rules::fifth`] asks of a state taken in.
+fn at_the_fifth(agreed: &proto::State) -> bool {
+    agreed.rules.max(1) >= crate::rules::fifth::RULES
+}
 
 /// The agreed state with what is worked out from it beside it.
 ///
@@ -80,7 +88,7 @@ impl State {
         let agreed = <proto::State as prost::Message>::decode(whole)?;
         let mut touched = Touched::default();
         let mut tables = Tables::read(whole, &mut touched)?;
-        if crate::rules::fifth(&agreed) {
+        if at_the_fifth(&agreed) {
             tables.stand_by_key(crate::rules::fifth::waits);
         }
         Ok(Self {
@@ -94,7 +102,8 @@ impl State {
     }
 
     /// The agreed state but its kinds held as tables, which its Rust type
-    /// has no field for: never the whole state ([`State::encode`] is).
+    /// has no field for: never the whole state ([`State::encode`] is). For
+    /// tests and tools alone: readers ask the state's own calls.
     pub fn into_rest(self) -> proto::State {
         self.agreed
     }
@@ -235,11 +244,13 @@ impl State {
         let derived = self.fed::<K>(K::table(&self.tables).held(&key), Some(&row));
         let (at, before) = K::table_mut(&mut self.tables).put(row.clone())?;
         self.derived = derived;
-        self.touched.wrote::<K>(
+        let length = length_of(&row);
+        let again = self.touched.wrote::<K>(
             key.clone(),
             before.clone().map(|row| Placed { at, row }),
             Some(Placed { at, row }),
         );
+        tally_bytes(length, again);
         if before.is_none() && crate::rules::fifth(self) {
             K::taken(self, &key, Taking::In);
         }
@@ -261,6 +272,7 @@ impl State {
         change: impl FnOnce(&mut K::Row) -> T,
     ) -> Option<Result<T, ClashOf<K>>> {
         let held = self.table::<K>().get(key)?;
+        tally_handed(length_of(held));
         let mut row = held.clone();
         let made = change(&mut row);
         if row == *held {
@@ -387,6 +399,7 @@ impl State {
         write: impl FnOnce(&mut K::Holding, Option<K::Row>) -> Option<(u64, Option<K::Row>)>,
     ) -> Option<K::Row> {
         let held = K::holding(&self.tables);
+        tally_handed(row.as_ref().and_then(length_of));
         let derived = self.fed::<K>(held.held(&key), row.as_ref());
         let mut holding = held.clone();
         holding.mark_for_a_write();
@@ -407,12 +420,43 @@ impl State {
         }
         *K::holding_mut(&mut self.tables) = holding;
         self.derived = derived;
-        self.touched.wrote::<K>(
+        let length = row.as_ref().and_then(length_of);
+        let again = self.touched.wrote::<K>(
             key,
             before.clone().map(|row| Placed { at, row }),
             row.map(|row| Placed { at, row }),
         );
+        tally_bytes(length, again);
         before
+    }
+
+    /// The rules the state names, as it holds them: [`crate::rules_of`]
+    /// reads them as the first where none are named.
+    pub fn rules(&self) -> u32 {
+        self.agreed.rules
+    }
+
+    /// Names `rules`: only the raise writes them.
+    pub(crate) fn set_rules(&mut self, rules: u32) {
+        self.agreed.rules = rules;
+    }
+
+    /// The state naming `rules`, for tests and tools that make a state at
+    /// some rules: only the `from-rest` feature has it.
+    #[cfg(any(test, feature = "from-rest"))]
+    pub fn with_rules(mut self, rules: u32) -> Self {
+        self.agreed.rules = rules;
+        self
+    }
+
+    /// How many names the cluster has given images' layers so far.
+    pub fn image_names(&self) -> u64 {
+        self.agreed.image_names
+    }
+
+    /// The count of the names given images' layers, to give the next from.
+    pub(crate) fn image_names_mut(&mut self) -> &mut u64 {
+        &mut self.agreed.image_names
     }
 
     /// [`State::encode`] without the rows of the kinds held under the
@@ -642,7 +686,7 @@ impl From<proto::State> for State {
     fn from(agreed: proto::State) -> Self {
         let mut touched = Touched::default();
         let mut tables = Tables::none(&mut touched);
-        if crate::rules::fifth(&agreed) {
+        if at_the_fifth(&agreed) {
             tables.stand_by_key(crate::rules::fifth::waits);
         }
         Self {
@@ -677,8 +721,6 @@ impl Deref for State {
     }
 }
 
-/// Writes every part of the agreed state but the kinds held as tables,
-/// which have no field here at all.
 impl DerefMut for State {
     fn deref_mut(&mut self) -> &mut proto::State {
         &mut self.agreed

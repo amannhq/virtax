@@ -243,3 +243,146 @@ fn a_write_whose_feeding_panics_leaves_the_state_as_it_was() {
         assert!(state.take_touched().is_empty(), "nothing touched");
     }
 }
+
+fn code(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn last_segment(path: &str) -> String {
+    path.rsplit("::").next().unwrap_or(path).trim().to_owned()
+}
+
+/// The kinds whose `Feeds` impl in `text` writes its own `feed`: an impl
+/// left empty feeds nothing.
+fn feeding(text: &str) -> Vec<String> {
+    let code = code(text);
+    let mut found = Vec::new();
+    let mut rest = code.as_str();
+    while let Some(at) = rest.find("impl Feeds for ") {
+        rest = &rest[at + "impl Feeds for ".len()..];
+        let Some(open) = rest.find('{') else { break };
+        let kind = last_segment(&rest[..open]);
+        let mut depth = 0_usize;
+        let mut end = rest.len();
+        for (at, c) in rest[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + at;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body: String = rest[open..end].split_whitespace().collect();
+        if body.contains("fnfeed(") {
+            found.push(kind);
+        }
+        rest = &rest[end..];
+    }
+    found
+}
+
+/// The kinds `text` runs `fed_is_built_again` for.
+fn proved(text: &str) -> Vec<String> {
+    let squeezed: String = code(text).split_whitespace().collect();
+    squeezed
+        .split("fed_is_built_again::<")
+        .skip(1)
+        .filter_map(|after| after.split_once('>'))
+        .map(|(kind, _)| last_segment(kind.trim_end_matches(',')))
+        .collect()
+}
+
+#[test]
+fn a_kind_that_feeds_is_found_however_its_impl_is_spelled() {
+    let samples = [
+        ("impl Feeds for Pools {}", vec![]),
+        ("impl Feeds for Pools {\n}", vec![]),
+        (
+            "impl Feeds for Carried {\n    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {\n        derived.layers.moved(None, None);\n    }\n}",
+            vec!["Carried"],
+        ),
+        (
+            "impl Feeds for Accounts {\n    #[cfg(test)]\n    fn feed(\n        derived: &mut Derived,\n        before: Option<&Self::Row>,\n        after: Option<&Self::Row>,\n    ) {\n    }\n}",
+            vec!["Accounts"],
+        ),
+        (
+            "impl Feeds for super::Images {\n    fn feed (d: &mut Derived, b: Option<&Self::Row>, a: Option<&Self::Row>) { if true { } }\n}\nimpl Feeds for Makings {}",
+            vec!["Images"],
+        ),
+        ("// impl Feeds for Gone {\n// fn feed(\n// }", vec![]),
+        (
+            "impl Feeds for Quiet {\n    fn feeds_nothing() {}\n}",
+            vec![],
+        ),
+    ];
+    for (text, wanted) in samples {
+        assert_eq!(feeding(text), wanted, "{text}");
+    }
+    let proofs = [
+        (
+            "fed_is_built_again::<Volumes>(3_000, volume, |state| {",
+            vec!["Volumes"],
+        ),
+        (
+            "fed_is_built_again::<\n    crate::state::Carried,\n>(",
+            vec!["Carried"],
+        ),
+        ("// fed_is_built_again::<Gone>(", vec![]),
+        ("pub(super) fn fed_is_built_again<K: Held>(", vec![]),
+    ];
+    for (text, wanted) in proofs {
+        assert_eq!(proved(text), wanted, "{text}");
+    }
+}
+
+#[test]
+fn every_kind_that_feeds_what_is_derived_runs_the_proof_that_it_is_built_again() {
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the workspace");
+    let mut feeds = Vec::new();
+    let mut proofs = Vec::new();
+    for file in super::sources(workspace) {
+        let relative = file.strip_prefix(workspace).expect("under it");
+        if !relative.starts_with("cluster/src") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).expect("read");
+        let a_test = relative
+            .components()
+            .any(|part| part.as_os_str() == "tests")
+            || relative
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem == "tests" || stem.ends_with("_tests"));
+        if !a_test {
+            feeds.extend(
+                feeding(&text)
+                    .into_iter()
+                    .map(|kind| (kind, relative.to_owned())),
+            );
+        }
+        proofs.extend(proved(&text));
+    }
+    assert!(
+        feeds.iter().any(|(kind, _)| kind == "Carried"),
+        "the walk finds the kinds that feed: {feeds:?}"
+    );
+    let unproved: Vec<_> = feeds
+        .iter()
+        .filter(|(kind, _)| !proofs.contains(kind))
+        .map(|(kind, file)| format!("{kind} ({})", file.display()))
+        .collect();
+    assert!(
+        unproved.is_empty(),
+        "kinds that feed what is derived with no fed_is_built_again::<Kind> of their own: {unproved:?}"
+    );
+}
