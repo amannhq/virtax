@@ -192,9 +192,9 @@ async fn sent(d: u8, rows: bool, state: State) -> Vec<String> {
 #[tokio::test]
 async fn from_rules_five_a_snapshot_goes_row_by_row_in_pieces_of_at_most_a_mebibyte() {
     assert_eq!(
-        sent(243, true, state(5, 3_000)).await,
+        sent(243, true, state(5, 2_500)).await,
         ["rows in 3 pieces"],
-        "3,000 rows of about a kibibyte go in three pieces, the rest in the last"
+        "2,500 rows of 1,056 bytes go in two full pieces of 993 rows and a third with the rest"
     );
 }
 

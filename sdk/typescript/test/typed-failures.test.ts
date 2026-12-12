@@ -15,6 +15,8 @@ afterEach(async () => {
   server = undefined;
 });
 
+const bytes = (text: string) => new TextEncoder().encode(text);
+
 type Row = [code: Failure["code"], name: string | undefined, cls: Failure["class"], reason: string, wire: Record<string, unknown>, expected: Failure];
 
 /** Every failure the SDK types, as control sends it: its detail by name with its fields as the wire carries them, or its sentence alone where control sends no detail; and the very object a caller gets. */
@@ -115,6 +117,27 @@ const rows: Row[] = [
   ["no-such-service", "virtax.init.NoSuchService", "missing", "the machine has no such guest service", {"service": "metrics"}, {"class": "missing", "code": "no-such-service", "service": "metrics", "message": "the machine has no such guest service"}],
   ["no-such-user", "virtax.init.NoSuchUser", "invalid", "the machine has no such user", {"user": "postgres"}, {"class": "invalid", "code": "no-such-user", "user": "postgres", "message": "the machine has no such user"}],
   ["disk-in-doubt", "virtax.cluster.DiskInDoubt", "conflict", "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds", {"disk": "dsk_1"}, {"class": "conflict", "code": "disk-in-doubt", "disk": "dsk_1", "message": "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds"}],
+  ["not-found", "virtax.control.fs.NotFound", "missing", "nothing is at this path", {"path": bytes("/srv/app")}, {"class": "missing", "code": "not-found", "path": "/srv/app", "message": "nothing is at this path"}],
+  ["denied", "virtax.control.fs.Denied", "forbidden", "the machine's user may not do this here", {"path": bytes("/srv/app")}, {"class": "forbidden", "code": "denied", "path": "/srv/app", "message": "the machine's user may not do this here"}],
+  ["exists", "virtax.control.fs.Exists", "conflict", "something is at this path already", {"path": bytes("/srv/app")}, {"class": "conflict", "code": "exists", "path": "/srv/app", "message": "something is at this path already"}],
+  ["is-directory", "virtax.control.fs.IsDirectory", "conflict", "this is a directory", {"path": bytes("/srv/app")}, {"class": "conflict", "code": "is-directory", "path": "/srv/app", "message": "this is a directory"}],
+  ["not-directory", "virtax.control.fs.NotDirectory", "conflict", "a part of the path is not a directory", {"path": bytes("/srv/app")}, {"class": "conflict", "code": "not-directory", "path": "/srv/app", "message": "a part of the path is not a directory"}],
+  ["not-empty", "virtax.control.fs.NotEmpty", "conflict", "the directory is not empty", {"path": bytes("/srv/app")}, {"class": "conflict", "code": "not-empty", "path": "/srv/app", "message": "the directory is not empty"}],
+  ["not-regular", "virtax.control.fs.NotRegular", "conflict", "only a regular file can be read or written this way", {"path": bytes("/srv/app")}, {"class": "conflict", "code": "not-regular", "path": "/srv/app", "message": "only a regular file can be read or written this way"}],
+  ["busy", "virtax.control.fs.Busy", "conflict", "the path is in use, as a mount point is", {"path": bytes("/srv/app")}, {"class": "conflict", "code": "busy", "path": "/srv/app", "message": "the path is in use, as a mount point is"}],
+  ["cross-device", "virtax.control.fs.CrossDevice", "conflict", "the two paths are on different file systems", {"path": bytes("/srv/app")}, {"class": "conflict", "code": "cross-device", "path": "/srv/app", "message": "the two paths are on different file systems"}],
+  ["read-only", "virtax.control.fs.ReadOnly", "conflict", "the file system cannot be written", {"path": bytes("/srv/app")}, {"class": "conflict", "code": "read-only", "path": "/srv/app", "message": "the file system cannot be written"}],
+  ["loop", "virtax.control.fs.Loop", "invalid", "symlinks on the path lead in a circle", {"path": bytes("/srv/app")}, {"class": "invalid", "code": "loop", "path": "/srv/app", "message": "symlinks on the path lead in a circle"}],
+  ["too-long", "virtax.control.fs.TooLong", "invalid", "a name on the path is too long", {"path": bytes("/srv/app")}, {"class": "invalid", "code": "too-long", "path": "/srv/app", "message": "a name on the path is too long"}],
+  ["no-space", "virtax.control.fs.NoSpace", "exhausted", "the file system is full", {"path": bytes("/srv/app")}, {"class": "exhausted", "code": "no-space", "path": "/srv/app", "message": "the file system is full"}],
+  ["io-error", "virtax.control.fs.IoError", "unavailable", "the disk under the file system failed", {"path": bytes("/srv/app")}, {"class": "unavailable", "code": "io-error", "path": "/srv/app", "message": "the disk under the file system failed"}],
+  ["bad-path", "virtax.control.fs.BadPath", "invalid", "this is not a path: it is empty or has a zero byte in it", {}, {"class": "invalid", "code": "bad-path", "message": "this is not a path: it is empty or has a zero byte in it"}],
+  ["size-mismatch", "virtax.control.fs.SizeMismatch", "invalid", "fewer or more bytes arrived than the write said it would send", {"said": 10, "arrived": 7}, {"class": "invalid", "code": "size-mismatch", "said": 10, "arrived": 7, "message": "fewer or more bytes arrived than the write said it would send"}],
+  ["no-such-exec", "virtax.init.NoSuchExec", "missing", "no command of that name is kept in the machine", {"exec": "shell"}, {"class": "missing", "code": "no-such-exec", "exec": "shell", "message": "no command of that name is kept in the machine"}],
+  ["exec-name-taken", "virtax.init.ExecNameTaken", "conflict", "a command of that name runs in the machine already", {"exec": "shell"}, {"class": "conflict", "code": "exec-name-taken", "exec": "shell", "message": "a command of that name runs in the machine already"}],
+  ["no-such-attempt", "virtax.control.access.NoSuchAttempt", "missing", "no such sign-in is under way; it may have taken too long", {}, {"class": "missing", "code": "no-such-attempt", "message": "no such sign-in is under way; it may have taken too long"}],
+  ["refused", "virtax.control.access.Refused", "invalid", "the provider's answer does not vouch for anyone", {}, {"class": "invalid", "code": "refused", "message": "the provider's answer does not vouch for anyone"}],
+  ["not-a-block", "virtax.cluster.NotABlock", "invalid", "this is not a block of addresses", {"block": "10.0.0.0/33"}, {"class": "invalid", "code": "not-a-block", "block": "10.0.0.0/33", "message": "this is not a block of addresses"}],
   ["no-leader", "virtax.cluster.NoLeader", "unavailable", "no control node is leading right now", {}, {"class": "unavailable", "code": "no-leader", "message": "no control node is leading right now"}],
   ["not-settled", "virtax.control.machine.NotSettled", "unavailable", "the worker the machine moved to answers and cannot say yet whether it runs the machine", {"machine": "mch_1", "on": "worker-3"}, {"class": "unavailable", "code": "not-settled", "machine": "mch_1", "on": "worker-3", "message": "the worker the machine moved to answers and cannot say yet whether it runs the machine"}],
   ["no-provider", "virtax.control.access.NoProvider", "unavailable", "the configuration names no provider to sign in with", {}, {"class": "unavailable", "code": "no-provider", "message": "the configuration names no provider to sign in with"}],

@@ -56,6 +56,9 @@ fn placed<K: Held>(state: &State) -> BTreeMap<u64, K::Row> {
 /// `K` applied to it, is `after`'s rows, and `K` is listed as touched
 /// exactly when its rows or places changed.
 fn follows<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
+    if after.table::<K>().stands() == crate::state::Order::Keys {
+        return follows_by_key::<K>(before, after, touched, what);
+    }
     assert_eq!(
         touched.kinds().any(|kind| kind == K::FIELD),
         placed::<K>(before) != placed::<K>(after),
@@ -79,6 +82,47 @@ fn follows<K: Held>(before: &State, after: &State, touched: &Touched, what: &str
     }
     assert!(
         kept == placed::<K>(after),
+        "{what}: {} followed by what it touched",
+        K::FIELD
+    );
+}
+
+fn rows_by_key<K: Held>(state: &State) -> BTreeMap<K::Key, K::Row> {
+    state
+        .table::<K>()
+        .in_order()
+        .map(|row| (K::key(row), row.clone()))
+        .collect()
+}
+
+/// [`follows`] for a table that stands by key, as every table does from
+/// the fifth rules: it has no places, so its rows are followed by key.
+fn follows_by_key<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
+    assert_eq!(
+        touched.kinds().any(|kind| kind == K::FIELD),
+        rows_by_key::<K>(before) != rows_by_key::<K>(after),
+        "{what}: {} is listed as touched exactly when its rows changed",
+        K::FIELD
+    );
+    let mut kept = rows_by_key::<K>(before);
+    match touched.of::<K>() {
+        None => {}
+        Some(Rows::Whole) => panic!("{what}: a change never takes {} in whole", K::FIELD),
+        Some(Rows::Changed(changed)) => {
+            for (key, wrote) in changed {
+                match &wrote.after {
+                    Some(made) => {
+                        kept.insert(key.clone(), made.row.clone());
+                    }
+                    None => {
+                        kept.remove(key);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        kept == rows_by_key::<K>(after),
         "{what}: {} followed by what it touched",
         K::FIELD
     );
@@ -1524,7 +1568,19 @@ fn from_the_fifth_rules_a_report_of_the_regions_by_key_writes_none_wherever_they
                 ]
             );
         } else {
-            assert_eq!(placed::<Regions>(&before), placed::<Regions>(&state));
+            assert_eq!(
+                rows_by_key::<Regions>(&before),
+                rows_by_key::<Regions>(&state)
+            );
+            assert_eq!(
+                regions_in_order(&state),
+                [
+                    (String::from("m1"), 7, 0),
+                    (String::from("m1"), 8, 1),
+                    (String::from("m2"), 1, 0)
+                ],
+                "in key order"
+            );
         }
     }
 }
