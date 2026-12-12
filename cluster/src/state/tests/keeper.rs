@@ -1266,3 +1266,47 @@ const GOLDEN: &[&str] = &[
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
+/// A store received whole takes the place of the one kept: the node reads
+/// the received state from the place. A stop after the kept store was moved
+/// aside and before the received one was put in is put right at the next
+/// start: the kept store is put back, and nothing beside the place is left.
+#[test]
+fn a_store_received_takes_the_place_of_the_kept_one_and_a_stop_between_is_put_right() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let place = dir.path().join("state");
+    let mut kept = start();
+    let Ok(_) = kept.put::<Accounts>(account("a", "d", 1));
+    let mut keeper = Keeper::open(&place).expect("a store");
+    keeper
+        .keep(&at(1), &kept.take_touched(), &kept)
+        .expect("kept");
+    drop(keeper);
+
+    let received = dir.path().join("state.receiving");
+    let mut sent = start();
+    let Ok(_) = sent.put::<Accounts>(account("b", "e", 2));
+    let mut receiving = Keeper::open(&received).expect("a store received");
+    receiving
+        .keep(&at(9), &sent.take_touched(), &sent)
+        .expect("written");
+    drop(receiving);
+    let installed = Keeper::installed_from(&place, &received).expect("installed");
+    let (position, state) = read(&installed);
+    assert_eq!(position, at(9));
+    assert!(differing(&state, &sent).is_empty(), "the state received");
+    assert!(
+        !received.try_exists().expect("looked"),
+        "nothing left where it came"
+    );
+    let old = dir.path().join("state.old");
+    assert!(!old.try_exists().expect("looked"), "nothing left beside");
+    drop(installed);
+
+    std::fs::rename(&place, &old).expect("the kept store moved aside, as a stop leaves it");
+    Keeper::recovered(&place).expect("put right");
+    let keeper = Keeper::open(&place).expect("opens");
+    let (position, _) = read(&keeper);
+    assert_eq!(position, at(9), "the store moved aside is put back");
+    assert!(!old.try_exists().expect("looked"));
+}
