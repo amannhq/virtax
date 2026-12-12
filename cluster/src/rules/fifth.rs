@@ -89,6 +89,11 @@ pub const AT_THE_RAISE: &[Step] = &[
         run: crate::state::taken::numbered::<crate::state::Credentials>,
     },
     Step {
+        name: "the points numbered in the order they were captured in",
+        owner: "points and taken",
+        run: crate::state::taken::numbered::<crate::state::Points>,
+    },
+    Step {
         name: "each person kept as their newest session names them",
         owner: "sessions",
         run: crate::state::people_of_sessions,
@@ -115,11 +120,6 @@ pub struct Waiting {
 /// rest (`proto::LISTS_IN_THE_REST`): a build whose `APPLIES` says 5 before
 /// both are empty does not compile.
 pub const WAITING: &[Waiting] = &[
-    Waiting {
-        kind: "points",
-        carrier: "a kind beside it: the number it was taken in under, for the points list",
-        owner: "points and taken",
-    },
     Waiting {
         kind: "segments",
         carrier: "the pool's places as runs: which place listed twice counts",

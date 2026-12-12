@@ -95,6 +95,7 @@ const HELD: &[&str] = &[
     "stores_taken",
     "keys_taken",
     "credentials_taken",
+    "points_taken",
     "disks_taken",
 ];
 
