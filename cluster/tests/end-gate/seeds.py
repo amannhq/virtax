@@ -21,7 +21,7 @@ for path in lists:
         name, file, what, sub = line.split("|", 3)
         crate = "virtax-cluster"
         if "@" in name and "=" in name.split("@", 1)[1]:
-            crate = name.split("@", 1)[1].split("=", 1)[0]
+            crate = name.split("@", 1)[1].split("=", 1)[0].split("/", 1)[0]
         faults.append(dict(list=os.path.basename(path), name=name.split("@")[0], file=file,
                            what=what, sub=sub[2:] if sub.startswith("0,") else sub, crate=crate))
 
