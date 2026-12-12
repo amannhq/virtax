@@ -507,14 +507,7 @@ fn touched_in_order<'a, K: virtax_cluster::state::Held>(
     use virtax_cluster::state::TouchedKeys;
     let table = after.table::<K>();
     match since.map(virtax_cluster::state::Since::keys::<K>) {
-        Some(TouchedKeys::Some(keys)) => {
-            let mut rows: Vec<(u64, &K::Row)> = keys
-                .iter()
-                .filter_map(|key| Some((table.place_of(key)?, table.get(key)?)))
-                .collect();
-            rows.sort_unstable_by_key(|(place, _)| *place);
-            rows.into_iter().map(|(_, row)| row).collect()
-        }
+        Some(TouchedKeys::Some(keys)) => table.in_order_of(keys.iter()).collect(),
         Some(TouchedKeys::Whole) | None => table.in_order().collect(),
     }
 }
