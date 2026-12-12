@@ -214,7 +214,6 @@ fn around() -> proto::State {
     proto::State {
         rules: 4,
         image_names: 3,
-        ..Default::default()
     }
 }
 
@@ -1056,7 +1055,8 @@ fn a_layer_s_places_written_in_one_change_copy_each_chunk_of_them_once() {
     let _ = state.take_touched();
     let handed: std::collections::HashSet<proto::StoredLayerName> =
         [layer.clone()].into_iter().collect();
-    let writes: [(&str, Box<dyn Fn(&mut State)>); 3] = [
+    type Write<'a> = (&'a str, Box<dyn Fn(&mut State) + 'a>);
+    let writes: [Write<'_>; 3] = [
         (
             "hand_over",
             Box::new(|state| state.hand_over("w1", "w2", &handed)),

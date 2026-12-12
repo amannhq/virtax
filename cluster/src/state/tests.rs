@@ -533,7 +533,7 @@ fn the_state_is_written_byte_for_byte_as_prost_writes_it_whole() {
                     .collect::<Vec<_>>(),
                 "{shape}, {count}: the accounts, in order"
             );
-            let written = State::decode(&written(rest.clone(), accounts.clone())).expect("read");
+            let written = State::decode(&written(rest, accounts.clone())).expect("read");
             assert!(
                 written == state,
                 "{shape}, {count}: put and read give one state"
