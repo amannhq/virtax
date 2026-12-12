@@ -126,11 +126,6 @@ pub const WAITING: &[Waiting] = &[
         owner: "the pool's places",
     },
     Waiting {
-        kind: "regions",
-        carrier: "the key, the machine and the region's place in its report, written as a group",
-        owner: "regions, with reports as what changed",
-    },
-    Waiting {
         kind: "ranges",
         carrier: "one holder of an address, refused at the change: which holder a gateway names",
         owner: "only one, at the change",

@@ -1110,21 +1110,7 @@ impl Machine {
             keeping.stop();
         }
         drop(self.store.take());
-        let replaced = self.store_at.with_extension("replaced");
-        if replaced.try_exists()? {
-            std::fs::remove_dir_all(&replaced)?;
-        }
-        if self.store_at.try_exists()? {
-            std::fs::rename(&self.store_at, &replaced)?;
-        }
-        std::fs::rename(received, &self.store_at)?;
-        if let Some(parent) = self.store_at.parent() {
-            std::fs::File::open(parent)?.sync_all()?;
-        }
-        if replaced.try_exists()? {
-            std::fs::remove_dir_all(&replaced)?;
-        }
-        self.store = Some(Keeper::open(&self.store_at)?);
+        self.store = Some(Keeper::installed_from(&self.store_at, received)?);
         state.take_touched();
         Ok(Some(state))
     }

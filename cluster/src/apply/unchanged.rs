@@ -116,13 +116,30 @@ fn gone(state: &crate::state::State, gone: &proto::reported::Gone) -> Option<Ans
         .then(|| Answer::of(&proto::Noted {}))
 }
 
-/// A report of `regions` that would leave the state as it is: the machine's
-/// rows are the last of all, in the report's order, and nothing else of the
-/// machine's is held.
+/// A report of `regions` that would leave the state as it is. From the
+/// fifth rules a machine's regions are the rows under its keys, in key
+/// order, wherever its group stands: the report changes nothing when they
+/// are its regions. Below them the group must also stand last of all, as a
+/// report writes it.
 pub(super) fn regions(state: &State, regions: &proto::Regions) -> Option<Answer> {
     machine_of(state, &regions.machine)?;
     let table = state.table::<crate::state::Regions>();
     let told = regions.are.len();
+    let reported = |region: &proto::MemoryRegion| proto::MachineRegion {
+        machine: regions.machine.clone(),
+        at: region.at,
+        size: region.size,
+        layers: region.layers.clone(),
+    };
+    if crate::rules::fifth(state) {
+        let mut mine = table.of_machine(&regions.machine);
+        let same = regions
+            .are
+            .iter()
+            .all(|region| mine.next().is_some_and(|known| *known == reported(region)))
+            && mine.next().is_none();
+        return same.then(|| Answer::of(&proto::Noted {}));
+    }
     let mine = table.of_machine(&regions.machine).count();
     table.len().checked_sub(told)?;
     let last = table
@@ -130,14 +147,6 @@ pub(super) fn regions(state: &State, regions: &proto::Regions) -> Option<Answer>
         .rev()
         .take(told)
         .zip(regions.are.iter().rev())
-        .all(|(known, region)| {
-            known.region
-                == proto::MachineRegion {
-                    machine: regions.machine.clone(),
-                    at: region.at,
-                    size: region.size,
-                    layers: region.layers.clone(),
-                }
-        });
+        .all(|(known, region)| known.region == reported(region));
     (mine == told && last).then(|| Answer::of(&proto::Noted {}))
 }
