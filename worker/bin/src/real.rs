@@ -371,13 +371,11 @@ type Nodes = virtax_cluster::proto::nodes_client::NodesClient<
 >;
 
 impl Real {
-    /// `reported` as the agreed rules have it said, from the agreed state and
-    /// this worker's own reports still on their way.
+    /// `reported` as the agreed rules have it said, from the agreed state.
     fn said(&self, reported: cluster::Reported) -> cluster::Reported {
-        let (agreed, own) = self.cluster.repository().agreed_and_own();
+        let (_, agreed) = self.cluster.repository().agreed();
         reported::said_as_changed(
             &agreed,
-            &own,
             &self.node.0,
             reported::under(virtax_cluster::rules_of(&agreed), reported),
         )
