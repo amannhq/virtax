@@ -218,8 +218,8 @@ fn a_disk_made_puts_its_volume_and_its_new_layers_last_whatever_their_names() {
 }
 
 /// Two volumes whose chains have the frozen layer `shared`, listed `first`
-/// then `then`: d-b held by w1 and open nowhere, d-a open on w2.
-fn sharing(first: &str, then: &str) -> State {
+/// then `then`, at `rules`: d-b held by w1 and open nowhere, d-a open on w2.
+fn sharing(rules: u32, first: &str, then: &str) -> State {
     let volume = |name: &str| proto::Volume {
         name: String::from(name),
         chain: vec![chain_layer("shared", Is::Frozen)],
@@ -229,7 +229,7 @@ fn sharing(first: &str, then: &str) -> State {
     };
     state_of(
         State::from(proto::State {
-            rules: 4,
+            rules,
             ..Default::default()
         }),
         vec![volume(first), volume(then)],
@@ -256,18 +256,20 @@ fn empty_refused(mut state: State) -> String {
         .what
 }
 
+/// Several volumes stand on the layer an empty report names: the first of
+/// them by key decides which refusal it gets, at every rules, however the
+/// state lists them. d-a, open, comes before d-b, held, by name.
 #[test]
-fn an_empty_layer_is_refused_for_the_first_of_its_volumes_as_the_state_lists_them() {
-    assert_eq!(
-        empty_refused(sharing("d-b", "d-a")),
-        "a layer that no worker still holds: its holder may push writes for it",
-        "d-b, held, is listed first though d-a comes first by name"
-    );
-    assert_eq!(
-        empty_refused(sharing("d-a", "d-b")),
-        "a layer that no open volume has",
-        "d-a, open, is listed first"
-    );
+fn an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules() {
+    for rules in 1..=5 {
+        for (first, then) in [("d-b", "d-a"), ("d-a", "d-b")] {
+            assert_eq!(
+                empty_refused(sharing(rules, first, then)),
+                "a layer that no open volume has",
+                "rules {rules}, {first} listed before {then}"
+            );
+        }
+    }
 }
 
 #[test]

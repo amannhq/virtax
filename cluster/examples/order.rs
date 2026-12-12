@@ -419,9 +419,21 @@ mod tests {
     use virtax_cluster::proto;
     use virtax_cluster::state::{Accounts, State, Tables};
 
+    /// A seed run at the fifth rules besides, for the kinds written only
+    /// from them: people. Only what it reorders is counted, so what is told
+    /// is still the fourth rules' runs alone.
+    const FROM_THE_FIFTH_RULES: [u64; 1] = [5];
+
     #[test]
     fn the_order_run_runs_and_reorders_every_held_kind() {
-        let all = super::tallied(&[5, 7, 29, 74, 141, 172, 333, 364], &[4], 300);
+        let (mut all, fifth) = std::thread::scope(|scope| {
+            let fifth = scope.spawn(|| super::tallied(&FROM_THE_FIFTH_RULES, &[5], 300));
+            let fourth = super::tallied(&[5, 7, 29, 74, 141, 172, 333, 364], &[4], 300);
+            (fourth, fifth.join().expect("the fifth rules' run"))
+        });
+        for (key, (tried, ..)) in fifth {
+            all.entry(key).or_default().0 += tried;
+        }
         let tried: usize = all.values().map(|(tried, ..)| tried).sum();
         assert!(tried > 1_000, "the order run tried {tried} reorders");
         let maps_tried = all.keys().any(|(_, list, _)| *list == "(maps)");

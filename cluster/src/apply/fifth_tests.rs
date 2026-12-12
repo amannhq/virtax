@@ -73,10 +73,10 @@ fn empty_refused(mut state: State) -> String {
 }
 
 /// Two disks stand on the layer an empty report names, d-b held by w1
-/// listed before d-a open on w2: below the fifth rules the first listed
-/// decides the refusal, from them the first by key.
+/// listed before d-a open on w2: the first by key decides the refusal,
+/// below the fifth rules as from them.
 #[test]
-fn an_empty_layer_is_refused_for_the_first_of_its_disks_by_key_from_the_fifth_rules() {
+fn an_empty_layer_is_refused_for_the_first_of_its_disks_by_key_at_the_fourth_rules_and_the_fifth() {
     let volumes = || {
         vec![
             volume("d-b", None, Some("w1")),
@@ -85,7 +85,7 @@ fn an_empty_layer_is_refused_for_the_first_of_its_disks_by_key_from_the_fifth_ru
     };
     assert_eq!(
         empty_refused(at(4, volumes())),
-        "a layer that no worker still holds: its holder may push writes for it"
+        "a layer that no open volume has"
     );
     assert_eq!(
         empty_refused(at(5, volumes())),

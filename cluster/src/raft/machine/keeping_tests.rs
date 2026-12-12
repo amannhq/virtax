@@ -32,16 +32,14 @@ fn changes() -> (Vec<proto::Change>, usize) {
     (changes, raised)
 }
 
-/// A log holding `changes`, every one committed, and a machine of the
-/// fifth rules opened over it at `directory`, which has applied none.
+/// A log holding `changes`, none committed yet, and a machine of the fifth
+/// rules opened over it at `directory`, which has applied none: a machine
+/// opened over committed entries applies them as it opens.
 async fn opened(directory: &Path, changes: &[proto::Change]) -> (Log, Machine) {
     let mut log = Log::open(&directory.join("log")).expect("the log opens");
-    let entries = entries(changes);
-    let last = entries.last().map(|entry| entry.log_id).expect("entries");
-    log.append(entries, IOFlushed::noop())
+    log.append(entries(changes), IOFlushed::noop())
         .await
         .expect("appended");
-    log.save_committed(Some(last)).await.expect("committed");
     let machine = Machine::open_applying(&directory.join("state.sqlite"), &mut log, FIFTH)
         .await
         .expect("the state opens");
@@ -148,6 +146,8 @@ async fn a_node_killed_between_applying_and_keeping_starts_from_the_keep_and_app
     drop(store);
 
     let mut log = Log::open(&directory.path().join("log")).expect("the log opens again");
+    let last = all.last().map(|entry| entry.log_id).expect("entries");
+    log.save_committed(Some(last)).await.expect("committed");
     let machine = Machine::open_applying(&directory.path().join("state.sqlite"), &mut log, FIFTH)
         .await
         .expect("the state opens again");
