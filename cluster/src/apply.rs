@@ -9,9 +9,9 @@ use crate::state::{
     AskOn, AskedOn, ByDisk, ByHidden, ByMachine, CallOff, CallsOff, Carried, CarriedPoint,
     Certificates, ControlApplied, ControlApplies, ControlBuild, ControlBuilds, Credentials, Disks,
     KeyByHash, Keys, LayerKey, Layers, Listeners, MachineAddress, MachineDisk, MachineFrom,
-    MachineOn, Machines, Members, Networks, PointOn, Points, PointsOn, Pools, RangeByHolder,
-    Ranges, Region, Regions, State, Stores, Taken, Unready, VolumeByHolder, VolumeByLayer, Volumes,
-    is_worker, member_name,
+    MachineOn, Machines, Members, Networks, PointOn, Points, PointsOn, Pools, RangeByAddress,
+    RangeByHolder, Ranges, Region, Regions, State, Stores, Taken, Unready, VolumeByHolder,
+    VolumeByLayer, Volumes, is_worker, member_name,
 };
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
@@ -2052,6 +2052,44 @@ mod second_tests;
 #[cfg(test)]
 mod built_tests;
 
+/// Whether `address` is held, in any range, by a node other than `node`:
+/// from the fifth rules an address has one holder, the node that held it
+/// first, and a hold of it by another node takes in nothing for it.
+pub(crate) fn held_by_another(state: &State, address: &str, node: &str) -> bool {
+    let address = String::from(address);
+    state
+        .table::<Ranges>()
+        .on::<RangeByAddress>(&address)
+        .flat_map(|range| range.held.iter())
+        .any(|held| held.address == address && held.by != node)
+}
+
+/// The raise's step for the ranges: an address held by more than one node
+/// keeps only its first holder, the one the walk of the ranges in the order
+/// they stand found first below the fifth rules, so that from the raise
+/// the ranges may stand in the order of their keys and no address names
+/// another holder.
+pub(crate) fn addresses_held_once(state: &mut State) {
+    let mut first: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut rows: Vec<proto::Range> = Vec::new();
+    for range in state.table::<Ranges>().in_order() {
+        let mut row = range.clone();
+        row.held.retain(|held| match first.get(&held.address) {
+            Some(by) => *by == held.by,
+            None => {
+                first.insert(held.address.clone(), held.by.clone());
+                true
+            }
+        });
+        if row != *range {
+            rows.push(row);
+        }
+    }
+    for row in rows {
+        let Ok(_) = state.put::<Ranges>(row);
+    }
+}
+
 fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
     given(&hold.node, "the node that holds the addresses")?;
     let before = listeners(state);
@@ -2072,7 +2110,11 @@ fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
             range
         })
         .collect();
+    let once = crate::rules::fifth(state);
     for held in hold.held {
+        if once && held_by_another(state, &held.address, &hold.node) {
+            continue;
+        }
         let entry = proto::range::Held {
             address: held.address,
             by: hold.node.clone(),

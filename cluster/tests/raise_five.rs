@@ -70,7 +70,7 @@ const ORDERS: &[(&str, Order)] = &[
     ("members", Order::Free),
     ("machines", Order::Free),
     ("networks", Order::Free),
-    ("ranges", Order::Standing),
+    ("ranges", Order::Free),
     ("ports", Order::Free),
     ("gateways", Order::Free),
     ("accounts", Order::Free),
@@ -162,15 +162,23 @@ const DIFFERING: &[Differing] = &[
     Differing {
         change: "CreateNetwork",
         what: "which network a refusal names when a range overlaps several: the first of them by key",
-        by: "raise-key-order",
+        by: "p3-all",
         shown_by: Some(
             "apply::public::networks_tests::a_range_taken_by_two_networks_names_the_first_by_key_from_the_fifth_rules",
         ),
     },
     Differing {
         change: "HoldAddresses",
+        what: "what there may be only one of: an address that another node holds is not taken in for a second",
+        by: "p3-all",
+        shown_by: Some(
+            "apply::ranges_tests::an_address_held_by_one_node_is_taken_in_by_no_other_from_the_fifth_rules",
+        ),
+    },
+    Differing {
+        change: "HoldAddresses",
         what: "the order of the records of one name in a zone's answer: the name servers' addresses by the nodes' keys",
-        by: "raise-key-order",
+        by: "p3-all",
         shown_by: Some(
             "apply::public::networks_tests::name_servers_answer_in_the_order_of_the_nodes_keys_from_the_fifth_rules",
         ),
