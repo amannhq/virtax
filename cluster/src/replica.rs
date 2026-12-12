@@ -122,7 +122,7 @@ impl replica_server::Replica for Replica {
                 "a state sent row by row starts with its header",
             ));
         };
-        if header.rules < crate::state::KEY_ORDER {
+        if !crate::rules::fifth_number(header.rules) {
             return Err(Status::invalid_argument(format!(
                 "a state at rules {} is sent whole, not row by row",
                 header.rules

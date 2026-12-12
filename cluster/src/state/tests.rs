@@ -1695,6 +1695,7 @@ mod keeper;
 mod kept_logs;
 pub(super) mod keys;
 mod killed;
+mod machines;
 mod maps;
 mod members;
 mod paired;

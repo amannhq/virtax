@@ -38,6 +38,7 @@ wanted() { case " $parts " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 head_sha=${1:?usage: cluster/tests/end-gate/end-gate.sh [--parts G1,G3,...] HEAD_SHA}
 here=$(cd "$(dirname "$0")" && pwd)
 BASE0=c99c70bf0442c1cf5e682604877ccc16d881ffe9
+BASE0_RULES=4
 MAIN=41ccc803ca4bcab962c3ae1569b60b84be50fc62
 root=${END_GATE_ROOT:-/var/tmp/end-gate}
 logs=$root/logs
@@ -112,6 +113,17 @@ say "G1: make BASE0"
     cd "$clone" &&
         SAME_STATE_TARGET="$root/target-base0" timeout $T cluster/tests/same-state/make "$BASE0"
 ) >"$logs/g1-make.log" 2>&1 || fail G1 "make $BASE0 failed (see g1-make.log)"
+# BASE0 applies rules 1 to 4: what it writes at higher rules says nothing of
+# it, so the tree's own fixtures there are put back, as they were written.
+for fixture in "$clone"/cluster/tests/same-state/seed-*.rules-*; do
+    name=$(basename "$fixture")
+    rules=${name##*.rules-}
+    rules=${rules%.last}
+    if [ "$rules" -gt "$BASE0_RULES" ]; then
+        git -C "$clone" checkout -q "$head_sha" -- "cluster/tests/same-state/$name" 2>/dev/null || rm -f "$fixture"
+    fi
+done
+echo "G1: fixtures past rules $BASE0_RULES are the tree's own, written by $(git -C "$clone" show "$head_sha:cluster/tests/same-state/written-by")" | tee -a "$logs/gate.log"
 git -C "$clone" status --short -- cluster/tests/same-state >"$logs/g1-status.txt"
 git -C "$clone" diff --stat -- cluster/tests/same-state >>"$logs/g1-status.txt"
 # Every fixture BASE0 wrote that differs from HEAD's, with its first
