@@ -115,6 +115,25 @@ async fn propose(cluster: &Cluster, change: Change) -> Position {
     .expect("a change is agreed in time")
 }
 
+/// `dir` removed with all it holds, once a stopped node's own threads have
+/// let go of it: a file they still write in the meantime makes a removal
+/// find the directory not empty, and it is tried again.
+async fn wiped(dir: &std::path::Path) {
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => panic!("the copy is wiped: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the copy is wiped in time");
+}
+
 async fn reached(cluster: &Cluster, at: Position) {
     tokio::time::timeout(PATIENCE, cluster.repository().reached(at))
         .await
@@ -224,7 +243,7 @@ async fn a_learner_whose_copy_was_lost_learns_everything_again() {
         worker.stop.cancel();
         drop(worker);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        std::fs::remove_dir_all(keep.path().join("worker-0")).expect("the copy is wiped");
+        wiped(&keep.path().join("worker-0")).await;
         let again = learner(&common, at, keep.path()).await;
         let second = propose(&control.cluster, network("net-2")).await;
         reached(&again.cluster, second).await;
@@ -272,7 +291,7 @@ async fn from_rules_five_a_learner_is_sent_the_state_row_by_row_into_a_store_of_
         worker.stop.cancel();
         drop(worker);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        std::fs::remove_dir_all(keep.path().join("worker-0")).expect("the copy is wiped");
+        wiped(&keep.path().join("worker-0")).await;
         compact(&common, all[18]).await;
 
         let again = learner(&common, at, keep.path()).await;
@@ -341,7 +360,7 @@ async fn a_learner_on_an_empty_copy_is_told_of_the_state_a_snapshot_gives_it_wit
         worker.stop.cancel();
         drop(worker);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        std::fs::remove_dir_all(keep.path().join("worker-0")).expect("the copy is wiped");
+        wiped(&keep.path().join("worker-0")).await;
         compact(&common, all[9]).await;
 
         let again = learner(&common, at, keep.path()).await;
@@ -909,6 +928,28 @@ fn in_order(some: &[u64], all: &[u64]) -> bool {
     some.iter().all(|item| all.any(|other| other == item))
 }
 
+/// Kinds written only from the fifth rules, at the raise and after: this
+/// test's cluster stays at the fourth, whose order of rows it holds the
+/// learner to, so each is looked for in the leader's state raised to the
+/// fifth rules instead.
+const FROM_THE_FIFTH_RULES: &[&str] = &[
+    "people",
+    "members_taken",
+    "counted",
+    "networks_taken",
+    "ports_taken",
+    "gateways_taken",
+    "machines_taken",
+    "hosts_taken",
+    "zones_taken",
+    "certificates_taken",
+    "stores_taken",
+    "keys_taken",
+    "credentials_taken",
+    "points_taken",
+    "disks_taken",
+];
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -1015,7 +1056,7 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         worker.stop.cancel();
         drop(worker);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        std::fs::remove_dir_all(keep.path().join("worker-0")).expect("the copy is wiped");
+        wiped(&keep.path().join("worker-0")).await;
         compact(&common, all[14]).await;
 
         let again = learner(&common, at, keep.path()).await;
@@ -1023,13 +1064,19 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         let (_, leader) = control.cluster.repository().agreed();
         let (_, learned) = again.cluster.repository().agreed();
         let written = leader.encode();
+        let mut raised = (*leader).clone();
+        virtax_cluster::rules::fifth::raised(&mut raised);
+        let written_raised = raised.encode();
         for held in virtax_cluster::proto::HELD_FIELDS {
             let number = virtax_cluster::proto::STATE_FIELDS
                 .iter()
                 .find(|(name, _)| name == held)
                 .map(|(_, number)| *number)
                 .expect("a field of the state");
-            let mut left = written.as_slice();
+            let mut left = match FROM_THE_FIFTH_RULES.contains(held) {
+                true => written_raised.as_slice(),
+                false => written.as_slice(),
+            };
             let mut rows = 0;
             while !left.is_empty() {
                 let (field, wire) =
@@ -1040,7 +1087,7 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             }
             assert!(
                 rows > 0,
-                "every kind held as a table has rows in the leader's state, {held} too: make one above"
+                "every kind held as a table has rows in the leader's state (raised, for a kind of the fifth rules), {held} too: make one above"
             );
         }
         let issuers = |state: &virtax_cluster::state::State| -> Vec<String> {
@@ -1153,7 +1200,7 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         };
         let made = disks(&leader);
         assert!(
-            made.ends_with(&["dsk-a", "dsk-b", "dsk_b", "dsk_a"].map(String::from)),
+            made.ends_with(&["dsk-a", "dsk-b", "dsk_b", "dsk_a", "dsk-r"].map(String::from)),
             "the disks made here come last, in the order they were made: {made:?}"
         );
         assert_eq!(
