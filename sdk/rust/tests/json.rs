@@ -225,6 +225,7 @@ async fn a_disk_a_network_and_a_point_are_the_same_json_as_the_apis() {
             tags: vec!["t".into()],
             made: at(),
             waiting: None,
+            doubtful: None,
         },
         model::Disk {
             id: "dsk_2".into(),
@@ -281,6 +282,7 @@ async fn a_disk_a_network_and_a_point_are_the_same_json_as_the_apis() {
             made: at(),
             inside: Some(inside_of_everything()),
             failed: None,
+            doubtful: None,
         },
         model::Point {
             id: "pnt_2".into(),
