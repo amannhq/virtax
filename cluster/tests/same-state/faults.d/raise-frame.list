@@ -3,7 +3,7 @@ fifth-asked-as-fourth@rules::fifth|cluster/src/rules.rs|the fifth rules are take
 raise-past-every-node@rules::fifth|cluster/src/apply.rs|a raise is taken though some node cannot apply its rules|s/    if !crate::rules::all_can\(state, raise\.to\) \{/    if false \&\& !crate::rules::all_can(state, raise.to) {/
 raise-to-fifth-not-held@raft::machine::fifth_tests|cluster/src/raft/machine.rs|a node goes on past a raise to rules its build does not apply|s/            can_follow\(applies, raise\.to\)\.err\(\)/            None/
 tests-raise-lowers@rules::fifth|cluster/src/rules/fifth.rs|the tests' raise lowers rules newer than the fifth|s/raised_to\(state, RULES\.max\(crate::rules_of\(state\)\)\);/raised_to(state, RULES);/
-scan-blind-to-constants@rules::fifth|cluster/src/rules/fifth/tests.rs|a comparison of rules with a constant goes unseen|s/\(by_number \x7c\x7c past_this_build \x7c\x7c compared_with_a_constant\(line\)\)/(by_number \x7c\x7c past_this_build)/
+scan-blind-to-constants@rules::fifth|cluster/src/rules/fifth/tests.rs|a comparison of rules with a constant goes unseen|s/\(by_number \x7c\x7c compared_with_a_constant\(line\)\)/by_number/
 scan-blind-to-at-least-five@rules::fifth|cluster/src/rules/fifth/tests.rs|a comparison of rules at least 5 goes unseen|s/">=5", ">4",/">=4", ">4",/
 raise-does-not-raise@virtax-cluster/raise_five=a_log_raised_to_the_fifth_rules|cluster/src/rules/fifth.rs|the raise leaves the rules where they were|s/    state\.set_rules\(to\);/    state.set_rules(to.min(4));/
 raise-leaves-put-order@fifth|cluster/src/rules/fifth.rs|the raise leaves every table in the order its rows were put|s/        state\.stand_by_key\(\);\n//
@@ -18,4 +18,3 @@ fifth-refuses-every-change@virtax-cluster/raise_five=a_log_raised_to_the_fifth_r
 leader-proposes-past-its-build@rules::fifth|cluster/src/rules.rs|a leader proposes rules its own build does not apply|s/        \.min\(crate::APPLIES\.to\);/;/
 scan-blind-to-arms@rules::fifth|cluster/src/rules/fifth/tests.rs|an arm of a match on rules goes unseen|s/    if names_rules && matched\.is_none\(\)/    if false \&\& matched.is_none()/
 scan-blind-to-bindings@rules::fifth|cluster/src/rules/fifth/tests.rs|a name bound from the rules goes unseen|s/            bindings\.push\(name\.to_lowercase\(\)\);/            let _ = name;/
-scan-blind-to-past-this-build@rules::fifth|cluster/src/rules/fifth/tests.rs|rules compared with the number after the fifth go unseen|s/let past_this_build = squeezed\.contains\("RULES\+1"\);/let past_this_build = false;/

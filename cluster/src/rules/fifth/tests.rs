@@ -224,8 +224,8 @@ fn word_in(lower: &str, name: &str) -> bool {
 
 /// The lines of `text` that compare rules with the fifth: whitespace taken
 /// out, a line naming rules beside one of [`COMPARED`], beside a
-/// comparison with a constant ([`compared_with_a_constant`]) or beside the
-/// number after the fifth (`RULES + 1`), or naming
+/// comparison with a constant ([`compared_with_a_constant`]) (`RULES + 1`
+/// among them), or naming
 /// the fifth rules' own number, `fifth::RULES`. A name a `let` binds from
 /// a line naming rules names rules on the lines after it, and an arm of a
 /// `match` on rules (`5 =>`, `5..`) is read as naming rules. Comment lines
@@ -252,10 +252,8 @@ fn compared_with_the_fifth(text: &str) -> Vec<String> {
                     && !before.is_some_and(|c| c.is_ascii_digit())
             })
         });
-        let past_this_build = squeezed.contains("RULES+1");
         if squeezed.contains("fifth::RULES")
-            || (names_rules || matched.is_some())
-                && (by_number || past_this_build || compared_with_a_constant(line))
+            || (names_rules || matched.is_some()) && (by_number || compared_with_a_constant(line))
         {
             found.push(line.trim().to_owned());
         }
