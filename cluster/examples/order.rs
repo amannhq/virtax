@@ -52,7 +52,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto;
-use virtax_cluster::state::{Field, Regions, State, Tables};
+use virtax_cluster::state::{Field, PoolPlaces, Regions, State, Tables};
 use virtax_machine::proto as model;
 
 const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -89,6 +89,9 @@ macro_rules! lists {
                 reordered(&mut order, how, dice);
                 if list == <Regions as Field>::FIELD {
                     order = in_groups(state, &order);
+                }
+                if list == <PoolPlaces as Field>::FIELD && virtax_cluster::rules::fifth(state) {
+                    order = firsts_first(state, &order);
                 }
                 assert_eq!(
                     state.put_again(list, &order),
@@ -170,6 +173,37 @@ fn in_groups(state: &State, order: &[usize]) -> Vec<usize> {
                 .iter()
                 .enumerate()
                 .filter(move |(_, of)| **of == machine)
+                .map(|(at, _)| at)
+        })
+        .collect()
+}
+
+/// `order` with each place's listings kept together and in their own
+/// order, the places in the order `order` first names one of their
+/// listings. From the fifth rules a place is what its first listing says
+/// (its run), and no write lists a place again, so a state that lists a
+/// place first where it was listed later is one no write makes there: what
+/// the order of the places decides is what is tried. The dice are drawn as
+/// for any list as long.
+fn firsts_first(state: &State, order: &[usize]) -> Vec<usize> {
+    let places: Vec<(&str, u64)> = state
+        .segments()
+        .iter()
+        .map(|place| (place.on.as_str(), place.at))
+        .collect();
+    let mut groups: Vec<(&str, u64)> = Vec::new();
+    for at in order {
+        if !groups.contains(&places[*at]) {
+            groups.push(places[*at]);
+        }
+    }
+    groups
+        .into_iter()
+        .flat_map(|place| {
+            places
+                .iter()
+                .enumerate()
+                .filter(move |(_, of)| **of == place)
                 .map(|(at, _)| at)
         })
         .collect()
@@ -385,9 +419,21 @@ mod tests {
     use virtax_cluster::proto;
     use virtax_cluster::state::{Accounts, State, Tables};
 
+    /// A seed run at the fifth rules besides, for the kinds written only
+    /// from them: people. Only what it reorders is counted, so what is told
+    /// is still the fourth rules' runs alone.
+    const FROM_THE_FIFTH_RULES: [u64; 1] = [5];
+
     #[test]
     fn the_order_run_runs_and_reorders_every_held_kind() {
-        let all = super::tallied(&[5, 7, 29, 74, 141, 172, 333, 364], &[4], 300);
+        let (mut all, fifth) = std::thread::scope(|scope| {
+            let fifth = scope.spawn(|| super::tallied(&FROM_THE_FIFTH_RULES, &[5], 300));
+            let fourth = super::tallied(&[5, 7, 29, 74, 141, 172, 333, 364], &[4], 300);
+            (fourth, fifth.join().expect("the fifth rules' run"))
+        });
+        for (key, (tried, ..)) in fifth {
+            all.entry(key).or_default().0 += tried;
+        }
         let tried: usize = all.values().map(|(tried, ..)| tried).sum();
         assert!(tried > 1_000, "the order run tried {tried} reorders");
         let maps_tried = all.keys().any(|(_, list, _)| *list == "(maps)");
