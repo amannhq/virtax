@@ -904,7 +904,7 @@ async fn propose_in_order(
 > {
     let count = stamped.len();
     let mut stamped = stamped;
-    if virtax_cluster::rules_of(&repository.agreed().1) >= 5 {
+    if virtax_cluster::rules::fifth(&repository.agreed().1) {
         stamped
             .iter_mut()
             .for_each(virtax_cluster::state::runs::by_runs);
