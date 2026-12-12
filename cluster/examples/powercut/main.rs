@@ -350,7 +350,7 @@ fn verify_child(args: &Args, dir: &Path, acked: u64) -> Result<String, String> {
                 why.replace('\t', " ")
             ));
         }
-        if started.elapsed() > Duration::from_secs(120) {
+        if started.elapsed() > Duration::from_secs(args.number("open-limit", 120)?) {
             let _ = child.kill();
             let _ = child.wait();
             return Ok("0\t0\tNOOPEN: still opening after 120 s".into());
@@ -504,7 +504,11 @@ fn check(args: &Args) -> Result<ExitCode, String> {
     let mut bad = 0usize;
     let mut lied = 0usize;
     let mut tried = 0usize;
+    let only = args.number("only", u64::MAX)?;
     for (number, cut) in cuts.iter().enumerate() {
+        if only != u64::MAX && number as u64 != only {
+            continue;
+        }
         while applied < cut.base() {
             log.apply(applied, &base, None)
                 .map_err(|error| error.to_string())?;
