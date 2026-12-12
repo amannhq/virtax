@@ -85,6 +85,9 @@ const HELD: &[&str] = &[
     "control_applies",
     "members_taken",
     "counted",
+    "networks_taken",
+    "ports_taken",
+    "gateways_taken",
     "hosts_taken",
     "zones_taken",
     "certificates_taken",
@@ -92,6 +95,7 @@ const HELD: &[&str] = &[
     "keys_taken",
     "credentials_taken",
     "points_taken",
+    "disks_taken",
 ];
 
 /// Writes `HELD` out for the crate to name, after checking each is a field

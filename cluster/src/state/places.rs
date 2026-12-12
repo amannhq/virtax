@@ -26,7 +26,38 @@ impl Field for PoolPlaces {
     type Row = proto::Segment;
 }
 
-impl Feeds for PoolPlaces {}
+/// What a place listed is used for, as the places of a pool volume are
+/// counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PlaceUse {
+    Free,
+    Held,
+    Sealed,
+}
+
+impl PlaceUse {
+    pub fn of(place: &proto::Segment) -> Self {
+        match place.r#use {
+            Some(Use::Held(_)) => Self::Held,
+            Some(Use::Sealed(_)) => Self::Sealed,
+            Some(Use::Free(_)) | None => Self::Free,
+        }
+    }
+}
+
+/// Every place listed counts on its pool volume by its use, each listing
+/// once: what a volume has listed, held and sealed is read off the counts.
+impl Feeds for PoolPlaces {
+    fn feed(derived: &mut super::Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        let counted = |place: Option<&proto::Segment>| {
+            place
+                .map(|place| (place.on.clone(), PlaceUse::of(place)))
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        derived.places.moved(counted(before), counted(after));
+    }
+}
 
 impl Listing for PoolPlaces {
     type Beside = Firsts;
@@ -112,6 +143,22 @@ impl Default for Chunk {
 }
 
 impl Chunk {
+    /// Every slot that holds a position, with what it holds, in slot order.
+    fn held(&self) -> Vec<(usize, u32)> {
+        match self {
+            Self::Few(taken) => taken
+                .iter()
+                .map(|(slot, stored)| (usize::from(*slot), *stored))
+                .collect(),
+            Self::Many(slots) => slots
+                .iter()
+                .enumerate()
+                .filter(|(_, stored)| **stored != 0)
+                .map(|(slot, stored)| (slot, *stored))
+                .collect(),
+        }
+    }
+
     /// What slot `within` holds; 0 when it holds none.
     fn get(&self, within: usize) -> u32 {
         match self {
@@ -185,6 +232,35 @@ fn slot(at: u64) -> Option<(u64, usize)> {
 }
 
 impl Firsts {
+    /// Where each place of pool volume `on` from `from` up to `to` is first
+    /// listed, in the order the places lie: the volume's chunks of slots in
+    /// that stretch and its places off the grid, never another volume's.
+    fn within(&self, on: &str, from: u64, to: u64) -> Vec<(u64, u64)> {
+        let mut found: Vec<(u64, u64)> = Vec::new();
+        let chunk_of = |at: u64| at / GRID / SLOTS as u64;
+        if let Some(chunks) = self.grid.get(on)
+            && from < to
+        {
+            for (chunk, slots) in chunks.range(chunk_of(from)..=chunk_of(to - 1)) {
+                for (slot, stored) in slots.held() {
+                    let at = (chunk * SLOTS as u64 + slot as u64) * GRID;
+                    if (from..to).contains(&at) {
+                        found.push((at, u64::from(stored) - 1));
+                    }
+                }
+            }
+        }
+        if let Some(places) = self.off.get(on) {
+            found.extend(
+                places
+                    .range(from..to)
+                    .map(|(at, position)| (*at, *position)),
+            );
+        }
+        found.sort_unstable();
+        found
+    }
+
     fn first(&self, on: &str, at: u64) -> Option<u64> {
         let gridded = slot(at).and_then(|(chunk, within)| {
             let stored = self.grid.get(on)?.get(&chunk)?.get(within);
@@ -432,6 +508,24 @@ impl Firsts {
 }
 
 impl Listed<PoolPlaces> {
+    /// Every place of pool volume `on` from `from` up to `to`, with its
+    /// position, in the order the places lie, read off the map of first
+    /// places: only the places of that stretch are read. `None` when some
+    /// place is listed twice, as the map holds the first listing alone: the
+    /// caller then reads every place, as before.
+    pub fn stretch(&self, on: &str, from: u64, to: u64) -> Option<Vec<(u64, &proto::Segment)>> {
+        if self.beside().again > 0 {
+            return None;
+        }
+        Some(
+            self.beside()
+                .within(on, from, to)
+                .into_iter()
+                .filter_map(|(_, position)| Some((position, self.get(position)?)))
+                .collect(),
+        )
+    }
+
     /// The first place listed at `at` of `on`, with its position. Every
     /// position the map of first places names is checked against its row:
     /// one that names another row is a fault of the map, said, and the place
