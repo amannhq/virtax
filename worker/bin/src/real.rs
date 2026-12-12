@@ -210,7 +210,6 @@ type Views = Mutex<Option<view::Follower>>;
 struct Free {
     agreed: Arc<Agreed>,
     view: Arc<State>,
-    held: Places,
     taken: Places,
     free: u64,
 }
@@ -277,12 +276,18 @@ fn held_unnamed(
                 for segment in &given.segments {
                     held.remove(&(PoolVolumeName::from(segment.on.as_str()), segment.at));
                 }
+                for (on, at) in virtax_cluster::state::runs::places_of(&given.runs) {
+                    held.remove(&(PoolVolumeName::from(on), at));
+                }
             }
             Some(R::Granted(granted))
                 if granted.by == node.0 && granted.to.as_ref() == Some(layer) =>
             {
                 for segment in granted.granted.iter().chain(&granted.also) {
                     held.insert((PoolVolumeName::from(segment.on.as_str()), segment.at));
+                }
+                for (on, at) in virtax_cluster::state::runs::places_of(&granted.runs) {
+                    held.insert((PoolVolumeName::from(on), at));
                 }
             }
             _ => {}
@@ -296,10 +301,17 @@ fn held_unnamed(
         .collect()
 }
 
-fn held_places(agreed: &Agreed) -> Places {
+/// The places of `pieces` that some listing of `agreed` holds or seals: the
+/// places listed in them read, no other of the pool.
+fn held_places(agreed: &Agreed, pieces: &[Stretch]) -> Places {
     let mut held = Places::default();
-    for (on, at) in agreed.segments().taken() {
-        held.insert(PoolVolumeName::from(on), at);
+    for piece in pieces {
+        for at in agreed
+            .segments()
+            .taken_in(&piece.on.0, piece.from, piece.to)
+        {
+            held.insert(piece.on.clone(), at);
+        }
     }
     held
 }
@@ -618,7 +630,7 @@ impl Real {
             return Arc::clone(made);
         }
         let view = self.view_of(&self.agreed_views, Arc::clone(&agreed), &lineage);
-        let held = held_places(&agreed);
+        let held = held_places(&agreed, view.pieces_of(&self.node));
         let mut taken = view.places_used();
         for (on, ats) in &held.0 {
             for at in ats {
@@ -629,7 +641,6 @@ impl Real {
         let made = Arc::new(Free {
             agreed,
             view,
-            held,
             taken,
             free: free_count,
         });
@@ -892,6 +903,12 @@ async fn propose_in_order(
     TooLarge,
 > {
     let count = stamped.len();
+    let mut stamped = stamped;
+    if virtax_cluster::rules_of(&repository.agreed().1) >= 5 {
+        stamped
+            .iter_mut()
+            .for_each(virtax_cluster::state::runs::by_runs);
+    }
     let change = match <[cluster::Reported; 1]>::try_from(stamped) {
         Ok([one]) => cluster::change::Change::Reported(one),
         Err(many) => cluster::change::Change::ReportedMany(cluster::ReportedMany { reports: many }),
@@ -990,6 +1007,11 @@ fn judged(
                     .holds(&place.on, place.at, &granted.by, granted.to.as_ref())
             };
             granted.granted.iter().chain(&granted.also).all(held)
+                && virtax_cluster::state::runs::places_of(&granted.runs).all(|(on, at)| {
+                    agreed
+                        .segments()
+                        .holds(on, at, &granted.by, granted.to.as_ref())
+                })
         }
         Some(cluster::reported::Reported::Moved(moved)) => !agreed
             .table::<virtax_cluster::state::Machines>()
@@ -1404,7 +1426,7 @@ fn checked_against(granted: &mut Granted, free: &Free) {
     {
         return;
     }
-    keep_until_agreed(&mut granted.places, &free.held);
+    keep_until_agreed(&mut granted.places, &free.agreed);
     let places = &granted.places;
     granted.to.retain(|_, layer| {
         layer.retain(|(on, at)| places.holds(on, *at));
@@ -1424,8 +1446,9 @@ fn checked_against(granted: &mut Granted, free: &Free) {
 /// Drops from `granted` every place the agreed state holds, and only those:
 /// a place this worker granted is no longer its own to watch once the cluster
 /// has agreed it, and never before.
-fn keep_until_agreed(granted: &mut Places, held: &Places) {
-    granted.retain(|on, at| !held.holds(on, at));
+fn keep_until_agreed(granted: &mut Places, agreed: &Agreed) {
+    let places = agreed.segments();
+    granted.retain(|on, at| !places.is_taken(&on.0, at));
 }
 
 /// A place in the pool this worker granted, and its storage server may have
@@ -3101,10 +3124,10 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             Some(AnyLayer::State(_)) | None => {}
         }
     }
-    let mut seen = BTreeSet::new();
     let mut states: Vec<(PointId, Placed)> = Vec::new();
-    for segment in agreed.segments().iter() {
-        if !seen.insert((segment.on.as_str(), segment.at)) {
+    let places = agreed.segments();
+    for (position, segment) in places.taken_listings() {
+        if places.at(&segment.on, segment.at).map(|(first, _)| first) != Some(position) {
             continue;
         }
         let Some((placed, layer)) = taken_place(segment) else {
@@ -3215,6 +3238,10 @@ mod judged_tests;
 mod unnamed_tests;
 
 #[cfg(test)]
+#[path = "real_held_tests.rs"]
+mod held_tests;
+
+#[cfg(test)]
 #[allow(deprecated, reason = "tests build and read agreed states whole")]
 mod tests {
 
@@ -3275,7 +3302,7 @@ mod tests {
         let mut granted = Places::default();
         granted.insert(place.0.clone(), place.1);
         let mut agreed = Agreed::default();
-        keep_until_agreed(&mut granted, &held_places(&agreed));
+        keep_until_agreed(&mut granted, &agreed);
         assert!(
             granted.holds(&place.0, place.1),
             "a report on its way, or one agreed and not yet seen, keeps it"
@@ -3290,14 +3317,14 @@ mod tests {
             })),
         };
         agreed = Agreed::from_ordered(agreed.rest(), [held.clone()]);
-        keep_until_agreed(&mut granted, &held_places(&agreed));
+        keep_until_agreed(&mut granted, &agreed);
         assert!(
             !granted.holds(&place.0, place.1),
             "the agreed state holds it from now on"
         );
         held.r#use = Some(segment::Use::Free(segment::Free {}));
         agreed = Agreed::from_ordered(agreed.rest(), [held]);
-        keep_until_agreed(&mut granted, &held_places(&agreed));
+        keep_until_agreed(&mut granted, &agreed);
         assert!(
             !granted.holds(&place.0, place.1),
             "given back and agreed: it may be granted again"
@@ -3521,6 +3548,7 @@ mod tests {
             change: Some(cluster::change::Change::Reported(cluster::Reported {
                 reported: Some(cluster::reported::Reported::Granted(
                     cluster::reported::Granted {
+                        runs: Vec::new(),
                         granted: Some(cluster::Segment {
                             on: "storage-0".into(),
                             at,

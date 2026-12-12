@@ -36,10 +36,10 @@ fn a_count_taken_from_a_value_no_row_stood_for_is_a_fault() {
 }
 
 /// Rolls the dice of a random run.
-pub(super) struct Dice(pub(super) u64);
+pub(crate) struct Dice(pub(super) u64);
 
 impl Dice {
-    pub(super) fn roll(&mut self, sides: u64) -> u64 {
+    pub(crate) fn roll(&mut self, sides: u64) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -59,17 +59,34 @@ pub(super) fn fed_is_built_again<K: Held>(
     mut row: impl FnMut(&mut Dice) -> K::Row,
     model: impl Fn(&State) -> Derived,
 ) {
+    fed_by_writes_is_built_again(
+        steps,
+        |state, dice| {
+            let made = row(dice);
+            if dice.roll(4) == 0 {
+                state.delete::<K>(&K::key(&made));
+            } else {
+                let _ = state.put::<K>(made);
+            }
+        },
+        model,
+    );
+}
+
+/// [`fed_is_built_again`] for a kind whose writes are not a table's put and
+/// delete: `write` makes one write of its own (a place granted, given back,
+/// sealed) on the state, by the dice.
+pub(crate) fn fed_by_writes_is_built_again(
+    steps: u32,
+    mut write: impl FnMut(&mut State, &mut Dice),
+    model: impl Fn(&State) -> Derived,
+) {
     let mut made_something = false;
     let mut state = State::from(proto::State::default());
     let mut dice = Dice(0x2545_f491_4f6c_dd1d);
     let mut versions = Vec::new();
     for step in 0..steps {
-        let made = row(&mut dice);
-        if dice.roll(4) == 0 {
-            state.delete::<K>(&K::key(&made));
-        } else {
-            let _ = state.put::<K>(made);
-        }
+        write(&mut state, &mut dice);
         let taken_in = State::decode(&state.encode()).expect("read");
         assert_eq!(
             taken_in.derived(),

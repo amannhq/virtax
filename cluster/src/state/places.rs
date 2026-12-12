@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rpds::RedBlackTreeMapSync;
+use rpds::{RedBlackTreeMapSync, RedBlackTreeSetSync};
 
+use super::derived::PlaceTaken;
 use super::kinds::Feeds;
 use super::listed::{Beside, Listed, Listing};
 use super::table::{Field, untallied};
@@ -56,6 +57,27 @@ impl Feeds for PoolPlaces {
                 .collect::<Vec<_>>()
         };
         derived.places.moved(counted(before), counted(after));
+        let volume = |place: &proto::Segment| place.on.clone();
+        let taken = |place: &proto::Segment| match place.r#use {
+            Some(Use::Held(_)) => Some(PlaceTaken::Held),
+            Some(Use::Sealed(_)) => Some(PlaceTaken::Sealed),
+            Some(Use::Free(_)) | None => None,
+        };
+        derived
+            .pool_volumes
+            .moved(before.map(volume), after.map(volume));
+        let used = |place: Option<&proto::Segment>| {
+            place.and_then(|place| taken(place).map(|taken| (place.on.clone(), place.at, taken)))
+        };
+        let (gone, made) = (used(before), used(after));
+        derived.pool_uses.moved(
+            gone.clone().map(|(on, _, taken)| (on, taken)),
+            made.clone().map(|(on, _, taken)| (on, taken)),
+        );
+        derived.pool_chunks.moved(
+            gone.map(|(on, at, _)| (on, at / CHUNK)),
+            made.map(|(on, at, _)| (on, at / CHUNK)),
+        );
     }
 }
 
@@ -122,6 +144,11 @@ pub type Places = Listed<PoolPlaces>;
 const GRID: u64 = 64 << 20;
 const SLOTS: usize = 1024;
 
+/// How much of a pool volume one chunk of the grid's slots covers: the
+/// places in it are counted by their use, so that how many are taken in a
+/// stretch is the sum of the chunks it covers and the places at its edges.
+pub const CHUNK: u64 = GRID * SLOTS as u64;
+
 /// How many of a chunk's slots are held as a short list before the chunk
 /// is held as a whole array: a few places far apart cost a few entries, not
 /// a 4 KiB array each.
@@ -175,6 +202,23 @@ impl Chunk {
         }
     }
 
+    /// Every slot taken, with what it holds, in slot order.
+    fn taken(&self) -> Box<dyn Iterator<Item = (u64, u32)> + '_> {
+        match self {
+            Self::Few(taken) => Box::new(
+                taken
+                    .iter()
+                    .map(|(slot, stored)| (u64::from(*slot), *stored)),
+            ),
+            Self::Many(slots) => Box::new(
+                (0..)
+                    .zip(slots.iter())
+                    .filter(|(_, stored)| **stored != 0)
+                    .map(|(slot, stored)| (slot, *stored)),
+            ),
+        }
+    }
+
     /// Slot `within` made to hold `stored`; the list becomes the whole array
     /// once it holds more than [`FEW`].
     fn set(&mut self, within: usize, stored: u32) {
@@ -219,6 +263,9 @@ pub struct Firsts {
     off: RedBlackTreeMapSync<String, RedBlackTreeMapSync<u64, u64>>,
     /// How many listings name a place listed before them.
     again: u64,
+    /// Every later listing of a place listed before it: (volume, at,
+    /// position).
+    relisted: RedBlackTreeSetSync<(String, u64, u64)>,
 }
 
 /// The chunk of a place on the grid and its slot in it.
@@ -273,6 +320,7 @@ impl Firsts {
     /// it is listed before.
     fn note(&mut self, on: &str, at: u64, position: u64) {
         if self.first(on, at).is_some() {
+            self.relisted.insert_mut((String::from(on), at, position));
             self.again += 1;
             return;
         }
@@ -308,6 +356,56 @@ impl Firsts {
     }
 }
 
+impl Firsts {
+    /// The positions of every place listed on `on` from `from` up to `to`,
+    /// each listing once, in no set order: the slots of the grid in that
+    /// range read, so a range within a chunk or two reads at most their
+    /// slots.
+    /// The positions of every listing of the place at `at` of `on`: where
+    /// it is first listed, then each later listing.
+    fn listed_at(&self, on: &str, at: u64) -> Vec<u64> {
+        self.first(on, at)
+            .into_iter()
+            .chain(
+                self.relisted
+                    .range((String::from(on), at, 0)..=(String::from(on), at, u64::MAX))
+                    .map(|(_, _, position)| *position),
+            )
+            .collect()
+    }
+
+    fn listed_in(&self, on: &str, from: u64, to: u64) -> Vec<u64> {
+        let mut positions = Vec::new();
+        if from >= to {
+            return positions;
+        }
+        if let Some(chunks) = self.grid.get(on) {
+            for (chunk, slots) in chunks.range(from / CHUNK..=(to - 1) / CHUNK) {
+                for (within, stored) in slots.taken() {
+                    let at = chunk
+                        .checked_mul(SLOTS as u64)
+                        .and_then(|first| first.checked_add(within))
+                        .and_then(|slot| slot.checked_mul(GRID));
+                    if let (Some(at), Some(position)) = (at, stored.checked_sub(1))
+                        && (from..to).contains(&at)
+                    {
+                        positions.push(u64::from(position));
+                    }
+                }
+            }
+        }
+        if let Some(places) = self.off.get(on) {
+            positions.extend(places.range(from..to).map(|(_, position)| *position));
+        }
+        positions.extend(
+            self.relisted
+                .range((String::from(on), from, 0)..(String::from(on), to, 0))
+                .map(|(_, _, position)| *position),
+        );
+        positions
+    }
+}
+
 /// Where each place is first listed, gathered in plain maps while a whole
 /// list is read and made shared once at its end: the volumes numbered as
 /// they are first seen and the last one remembered, and the chunk of slots
@@ -317,7 +415,6 @@ impl Firsts {
 pub struct Gathering {
     volumes: Vec<(String, Volume)>,
     last: usize,
-    again: u64,
 }
 
 /// A volume's chunks of slots, made shared.
@@ -332,6 +429,8 @@ struct Volume {
     grid: BTreeMap<u64, Chunk>,
     filling: Option<(u64, Chunk)>,
     off: BTreeMap<u64, u64>,
+    /// Every later listing of a place listed before: (at, position).
+    again: Vec<(u64, u64)>,
 }
 
 impl Volume {
@@ -349,38 +448,36 @@ impl Volume {
     }
 
     /// Notes `position` for the place at `at` unless it is listed before,
-    /// and answers whether it is.
-    fn note(&mut self, at: u64, position: u64) -> bool {
+    /// and as a later listing of it when it is.
+    fn note(&mut self, at: u64, position: u64) {
         let stored = position
             .checked_add(1)
             .and_then(|stored| u32::try_from(stored).ok());
         if self.off.contains_key(&at) {
-            return true;
+            self.again.push((at, position));
+            return;
         }
         match (slot(at), stored) {
             (Some((chunk, within)), Some(stored)) => {
                 let slots = self.slots(chunk);
-                if slots.get(within) == 0 {
-                    slots.set(within, stored);
-                    return false;
+                match slots.get(within) {
+                    0 => slots.set(within, stored),
+                    _ => self.again.push((at, position)),
                 }
-                true
             }
-            (Some((chunk, within)), None) => {
-                if self.slots(chunk).get(within) == 0 {
+            (Some((chunk, within)), None) => match self.slots(chunk).get(within) {
+                0 => {
                     self.off.insert(at, position);
-                    return false;
                 }
-                true
-            }
+                _ => self.again.push((at, position)),
+            },
             (None, _) => {
                 self.off.insert(at, position);
-                false
             }
         }
     }
 
-    fn shared(mut self) -> (Slots, Off) {
+    fn shared(mut self) -> (Slots, Off, Vec<(u64, u64)>) {
         if let Some((chunk, slots)) = self.filling.take() {
             self.grid.insert(chunk, slots);
         }
@@ -392,7 +489,7 @@ impl Volume {
         for (at, position) in self.off {
             off.insert_mut(at, position);
         }
-        (grid, off)
+        (grid, off, self.again)
     }
 }
 
@@ -411,20 +508,19 @@ impl Gathering {
                 }
             };
         }
-        if let Some((_, volume)) = self.volumes.get_mut(self.last)
-            && volume.note(at, position)
-        {
-            self.again += 1;
+        if let Some((_, volume)) = self.volumes.get_mut(self.last) {
+            volume.note(at, position);
         }
     }
 
     fn shared(self) -> Firsts {
-        let mut firsts = Firsts {
-            again: self.again,
-            ..Firsts::default()
-        };
+        let mut firsts = Firsts::default();
         for (on, volume) in self.volumes {
-            let (grid, off) = volume.shared();
+            let (grid, off, again) = volume.shared();
+            for (at, position) in again {
+                firsts.relisted.insert_mut((on.clone(), at, position));
+                firsts.again += 1;
+            }
             if !grid.is_empty() {
                 firsts.grid.insert_mut(on.clone(), grid);
             }
@@ -508,6 +604,33 @@ impl Firsts {
 }
 
 impl Listed<PoolPlaces> {
+    /// Every listing of the place at `at` of `on`, with its position: the
+    /// first, then each later one.
+    pub fn listed_at<'s>(
+        &'s self,
+        on: &str,
+        at: u64,
+    ) -> impl Iterator<Item = (u64, &'s proto::Segment)> + use<'s> {
+        self.beside()
+            .listed_at(on, at)
+            .into_iter()
+            .filter_map(|position| self.get(position).map(|place| (position, place)))
+    }
+
+    /// Every place listed on `on` from `from` up to `to`, each listing once,
+    /// with its position, in no set order.
+    pub fn listed_in<'s>(
+        &'s self,
+        on: &str,
+        from: u64,
+        to: u64,
+    ) -> impl Iterator<Item = (u64, &'s proto::Segment)> + use<'s> {
+        self.beside()
+            .listed_in(on, from, to)
+            .into_iter()
+            .filter_map(|position| self.get(position).map(|place| (position, place)))
+    }
+
     /// Every place of pool volume `on` from `from` up to `to`, with its
     /// position, in the order the places lie, read off the map of first
     /// places: only the places of that stretch are read. `None` when some

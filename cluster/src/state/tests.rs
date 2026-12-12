@@ -1684,7 +1684,7 @@ mod access;
 mod batch;
 mod bulk;
 mod bytes;
-mod derived;
+pub(crate) mod derived;
 mod disks;
 mod found_by;
 pub(in crate::state) mod holdings;

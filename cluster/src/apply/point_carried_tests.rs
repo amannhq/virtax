@@ -151,6 +151,7 @@ fn hibernated_again(state: &mut State, hidden: &str, at: u64) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(proto::Segment {
                 on: String::from("pool-a"),
                 at,
