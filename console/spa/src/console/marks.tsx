@@ -14,6 +14,7 @@ export function PhaseMark({ machine }: { machine: Pick<Placed, "phase" | "wanted
 
 export function DiskMark({ disk }: { disk: Disk }) {
   if (disk.failed !== undefined) return <StatusMark tone="bad" label="failed" />;
+  if (disk.doubtful !== undefined) return <StatusMark tone="warning" label="doubtful" />;
   if (!disk.ready) return <StatusMark tone="busy" label="being made" />;
   if (disk.frozen) return <StatusMark tone="resting" label="frozen" />;
   return <StatusMark tone="good" label="ready" />;
@@ -21,6 +22,7 @@ export function DiskMark({ disk }: { disk: Disk }) {
 
 export function PointMark({ point }: { point: Point }) {
   if (point.failed !== undefined) return <StatusMark tone="bad" label="failed" />;
+  if (point.doubtful !== undefined) return <StatusMark tone="warning" label="doubtful" />;
   return point.ready ? <StatusMark tone="good" label="ready" /> : <StatusMark tone="busy" label="on its worker only" />;
 }
 
