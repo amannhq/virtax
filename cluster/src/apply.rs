@@ -537,7 +537,9 @@ fn settle(state: &mut State) -> Collected {
     for (_, pass) in passes {
         pass(state);
     }
-    pool::collect(state)
+    let collected = pool::collect(state);
+    state.mark_settled();
+    collected
 }
 
 fn tell_stranded(state: &mut State) {
@@ -1184,7 +1186,7 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     if state.table::<Listeners>().get(&change.node).is_some() {
         let before = listeners(state);
         state.delete::<Listeners>(&change.node);
-        public::refresh_name_servers(state, &before);
+        public::refresh_name_servers(state, &before, None);
     }
     Ok(Answer::of(&proto::Left { left: change.node }))
 }
@@ -2098,7 +2100,7 @@ fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
             dns: Some(dns),
         });
     }
-    public::refresh_name_servers(state, &before);
+    public::refresh_name_servers(state, &before, None);
     let mut rows: Vec<proto::Range> = state
         .table::<Ranges>()
         .by_in_order::<RangeByHolder>(&hold.node..=&hold.node)
@@ -3215,6 +3217,9 @@ mod machine_indexes_tests;
 #[cfg(test)]
 mod machines_tests;
 #[cfg(test)]
+mod settled_tests;
+
+#[cfg(test)]
 mod start_tests;
 
 #[cfg(test)]
@@ -3371,24 +3376,20 @@ fn moved(state: &mut State, moved: proto::reported::Moved) -> Applied {
 fn stayed(state: &mut State, stayed: proto::reported::Stayed) -> Applied {
     let id = stayed.machine.clone();
     let doing = stayed.doing();
-    let untold = change_machine(state, &id, |machine| {
-        let told = match doing {
-            proto::Doing::Move => {
-                machine.moving = None;
-                true
-            }
-            proto::Doing::Hibernation => {
-                matches!(machine.phase(), Phase::Running | Phase::Paused)
-                    && !stayed.point.is_empty()
-                    && machine.from.as_deref() == Some(stayed.point.as_str())
-            }
-            proto::Doing::Start => false,
-        };
-        (!told).then(|| Answer::of(&*machine))
-    })?;
-    if let Some(answer) = untold {
-        return Ok(answer);
+    let machine = machine_at(state, &id)?;
+    let told = match doing {
+        proto::Doing::Move => true,
+        proto::Doing::Hibernation => {
+            matches!(machine.phase(), Phase::Running | Phase::Paused)
+                && !stayed.point.is_empty()
+                && machine.from.as_deref() == Some(stayed.point.as_str())
+        }
+        proto::Doing::Start => false,
+    };
+    if !told {
+        return Ok(Answer::of(machine));
     }
+    let hibernating = doing == proto::Doing::Hibernation && machine.wanted() == Phase::Hibernated;
     if doing == proto::Doing::Move && !stayed.point.is_empty() {
         let point = stayed.point.clone();
         let named = state.table::<Points>().get(&point).is_some()
@@ -3405,20 +3406,20 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed) -> Applied {
             );
         }
     }
-    let hibernating = change_machine(state, &id, |machine| {
-        let hibernating =
-            doing == proto::Doing::Hibernation && machine.wanted() == Phase::Hibernated;
+    let dropped = match hibernating {
+        true => drop_hibernated_taken(state, &id),
+        false => HashSet::new(),
+    };
+    let times = times_called_off(state, &stayed.machine);
+    change_machine(state, &id, |machine| {
+        if doing == proto::Doing::Move {
+            machine.moving = None;
+        }
         if hibernating {
             let phase = machine.phase();
             machine.set_wanted(phase);
+            forget_dropped_from(machine, &dropped);
         }
-        hibernating
-    })?;
-    if hibernating {
-        drop_hibernation(state, &id);
-    }
-    let times = times_called_off(state, &stayed.machine);
-    change_machine(state, &id, |machine| {
         machine.called_off = Some(proto::LastCalledOff {
             doing: doing.into(),
             why: stayed.why.clone(),
@@ -4736,7 +4737,17 @@ pub(super) fn drop_taken_tied(state: &mut State, point: &str, machine: &str) {
 
 /// Drops what a called-off hibernation of `machine` took: every
 /// point of it, kept or not, that no point or carried move names.
+#[cfg(test)]
 fn drop_hibernation(state: &mut State, machine: &str) {
+    let dropped = drop_hibernated_taken(state, machine);
+    let _ = change_machine(state, machine, |machine| {
+        forget_dropped_from(machine, &dropped);
+    });
+}
+
+/// Takes out what a machine's hibernation took that no point names and
+/// nothing carries, and answers those points.
+fn drop_hibernated_taken(state: &mut State, machine: &str) -> HashSet<String> {
     let dropped: HashSet<String> = state
         .table::<Taken>()
         .on::<ByMachine>(&String::from(machine))
@@ -4748,15 +4759,19 @@ fn drop_hibernation(state: &mut State, machine: &str) {
     for point in &dropped {
         state.delete::<Taken>(point);
     }
-    let _ = change_machine(state, machine, |machine| {
-        if machine
-            .from
-            .as_ref()
-            .is_some_and(|from| dropped.contains(from))
-        {
-            machine.from = None;
-        }
-    });
+    dropped
+}
+
+/// A machine no longer comes from a point its hibernation took and that
+/// was taken out.
+fn forget_dropped_from(machine: &mut proto::Placed, dropped: &HashSet<String>) {
+    if machine
+        .from
+        .as_ref()
+        .is_some_and(|from| dropped.contains(from))
+    {
+        machine.from = None;
+    }
 }
 
 const STOPPED_FIRST: &str = "the machine was stopped before it could be hibernated";

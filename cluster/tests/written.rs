@@ -29,6 +29,47 @@ const REWRITTEN_SLACK: u64 = 1_024;
 const HANDED_SLACK: u64 = 2;
 const SCALE: u64 = 6;
 
+/// A change whose writes grow with the state by design, when `when` says
+/// so of the state before and after it, and why.
+struct ByDesign {
+    kind: &'static str,
+    when: fn(&State, &State) -> bool,
+    why: &'static str,
+}
+
+const NAME_SERVERS: &str = "the cluster's own name servers changed (an ingress node's listeners came or went, which is rare): every zone's answer truly changes, and each zone keeps its name servers in its own row, so every zone row is written";
+
+/// The changes that may write more as the state grows, each only in its
+/// case. A change of one of these kinds outside its case is held to the
+/// same bounds as any other.
+const GROWS_BY_DESIGN: &[ByDesign] = &[
+    ByDesign {
+        kind: "hold_addresses",
+        when: names_differ,
+        why: NAME_SERVERS,
+    },
+    ByDesign {
+        kind: "leave",
+        when: names_differ,
+        why: NAME_SERVERS,
+    },
+];
+
+/// The names the listeners answer for, as the zones' name servers hold them.
+fn listener_names(state: &State) -> std::collections::BTreeSet<String> {
+    state
+        .table::<virtax_cluster::state::Listeners>()
+        .in_order()
+        .filter_map(|listener| listener.dns.as_ref())
+        .map(|dns| virtax_cluster::apply::dns_name(&dns.name))
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn names_differ(before: &State, after: &State) -> bool {
+    listener_names(before) != listener_names(after)
+}
+
 fn padded(value: &mut Value, mark: &str) {
     match value {
         Value::String(text) => text.push_str(mark),
@@ -237,9 +278,18 @@ fn no_change_writes_a_row_again_or_is_handed_more_rows_as_the_state_grows() {
                     if larger.rewritten > small.rewritten + REWRITTEN_SLACK
                         || larger.handed > small.handed + HANDED_SLACK
                     {
-                        grew.push(format!(
+                        let mut after = large.clone();
+                        let _ = apply_to(&mut after, partner.clone());
+                        let line = format!(
                             "seed {seed}, change {at} ({kind}): small {small:?}, large {larger:?}"
-                        ));
+                        );
+                        match GROWS_BY_DESIGN
+                            .iter()
+                            .find(|design| design.kind == kind && (design.when)(&large, &after))
+                        {
+                            Some(design) => eprintln!("by design, {line}: {}", design.why),
+                            None => grew.push(line),
+                        }
                     }
                 }
             }
@@ -287,4 +337,64 @@ fn no_change_writes_a_row_again_or_is_handed_more_rows_as_the_state_grows() {
         "changes that write a row again, or are handed more rows, by more as the state grows ({} of them): {grew:#?}",
         grew.len()
     );
+}
+
+/// A hold that leaves the listeners' names as they were gives no zone new
+/// name servers, however many zones the state holds: the one case of
+/// [`GROWS_BY_DESIGN`] for holds is a change of the names. Below the fifth
+/// rules the hold takes its listener's records out and puts them back last,
+/// as every build before did, so a zone over a listener's name whose
+/// records were put after them is written again; no other zone is.
+#[test]
+fn a_hold_that_leaves_the_names_as_they_were_writes_no_zone_but_its_own() {
+    use virtax_cluster::state::{Table, Zones};
+    let pool = canonical::descriptors();
+    let state_described = pool
+        .get_message_by_name("virtax.cluster.State")
+        .expect("the agreed state");
+    let seed = SEEDS[0];
+    let mut state = State::decode(&generator::start(RULES, seed)).expect("the start reads");
+    let mut checked = 0;
+    for change in generator::generated(seed, STEPS, RULES) {
+        let hold = match &change.change {
+            Some(proto::change::Change::HoldAddresses(hold)) if hold.dns.is_some() => {
+                Some(change.clone())
+            }
+            _ => None,
+        };
+        let _ = apply_to(&mut state, change);
+        let Some(hold) = hold else {
+            continue;
+        };
+        let large = scaled(&state_described, &state);
+        let mut again = large.clone();
+        assert!(
+            matches!(apply_to(&mut again, hold), Outcome::Done(_)),
+            "the same hold again is taken"
+        );
+        assert!(!names_differ(&large, &again), "the names are as they were");
+        let names = listener_names(&again);
+        let zones = Table::paired(large.table::<Zones>(), again.table::<Zones>());
+        assert!(zones.gone.is_empty(), "no zone goes");
+        for (key, before, after) in &zones.changed {
+            let before = before.expect("no zone is made");
+            assert_eq!(
+                before.name_servers, after.name_servers,
+                "zone {key}: the name servers are as they were"
+            );
+            assert!(
+                names
+                    .iter()
+                    .any(|name| virtax_cluster::apply::under(name, &after.domain)),
+                "zone {key}: only a zone over a listener's name is written"
+            );
+        }
+        assert!(
+            zones.changed.len() <= names.len(),
+            "at most a zone a name of {} zones",
+            large.table::<Zones>().len()
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "the log holds a hold that names its listener");
 }

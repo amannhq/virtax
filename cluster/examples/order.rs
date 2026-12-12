@@ -90,7 +90,8 @@ macro_rules! lists {
                 if list == <Regions as Field>::FIELD {
                     order = in_groups(state, &order);
                 }
-                if list == <PoolPlaces as Field>::FIELD && virtax_cluster::rules::fifth(state) {
+                let places = list == <PoolPlaces as Field>::FIELD;
+                if places && virtax_cluster::rules::fifth(state) {
                     order = firsts_first(state, &order);
                 }
                 assert_eq!(

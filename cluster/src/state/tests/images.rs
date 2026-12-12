@@ -53,6 +53,10 @@ fn placed<K: Held>(state: &State) -> BTreeMap<u64, K::Row> {
 }
 
 pub(super) fn follows<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
+    if crate::rules::fifth(after) {
+        by_key::<K>(before, after, touched, what);
+        return;
+    }
     assert_eq!(
         touched.kinds().any(|kind| kind == K::FIELD),
         placed::<K>(before) != placed::<K>(after),
@@ -77,6 +81,43 @@ pub(super) fn follows<K: Held>(before: &State, after: &State, touched: &Touched,
     assert_eq!(
         kept,
         placed::<K>(after),
+        "{what}: {} followed by what it touched",
+        K::FIELD
+    );
+}
+
+/// [`follows`] from the fifth rules, where the tables stand by key and keep
+/// no place in blob order: the rows by key, followed by what was touched.
+fn by_key<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
+    let rows = |state: &State| -> BTreeMap<K::Key, K::Row> {
+        state
+            .table::<K>()
+            .in_order()
+            .map(|row| (K::key(row), row.clone()))
+            .collect()
+    };
+    assert_eq!(
+        touched.kinds().any(|kind| kind == K::FIELD),
+        rows(before) != rows(after),
+        "{what}: {} is listed as touched exactly when its rows changed",
+        K::FIELD
+    );
+    let mut kept = rows(before);
+    match touched.of::<K>() {
+        None => {}
+        Some(Rows::Whole) => panic!("{what}: a change never takes {} in whole", K::FIELD),
+        Some(Rows::Changed(changed)) => {
+            for (key, wrote) in changed {
+                match &wrote.after {
+                    Some(made) => kept.insert(key.clone(), made.row.clone()),
+                    None => kept.remove(key),
+                };
+            }
+        }
+    }
+    assert_eq!(
+        kept,
+        rows(after),
         "{what}: {} followed by what it touched",
         K::FIELD
     );
@@ -524,11 +565,15 @@ fn looking_for_images_nothing_makes_reads_the_images_not_made_alone_however_many
 #[test]
 fn settling_after_a_change_reads_the_images_it_touched_alone_however_many_there_are() {
     let cost = |settled: u64| {
-        let mut state = State::default();
+        let mut state = State::from(proto::State {
+            rules: 5,
+            ..Default::default()
+        });
         for at in 0..settled {
             let Ok(_) = state.put::<Images>(image(&format!("sha256:{at:064x}"), &format!("l{at}")));
         }
         let _ = state.take_touched();
+        state.mark_settled();
         let Ok(_) = state.put::<Images>(proto::ImageLayer {
             made: true,
             ..image(&digest(15), "idle")
@@ -569,4 +614,89 @@ fn from_the_fifth_rules_settling_mints_names_in_the_order_of_the_digests() {
     };
     assert_eq!(layer(1), Some(format!("image-{}-n1", "1".repeat(24))));
     assert_eq!(layer(2), Some(format!("image-{}-n2", "2".repeat(24))));
+}
+
+/// vf-p8's start: an image of an old name that was never made, whose one
+/// volume waits to be made from it and holds no place: stuck, to be given
+/// a fresh name with its volume moved to it at the next settle.
+fn stuck_start(rules: u32) -> State {
+    let mut state = State::from(proto::State {
+        rules,
+        ..Default::default()
+    });
+    let Ok(_) = state.put::<Images>(image(&digest(7), "alpine-3"));
+    let Ok(_) = state.put::<Volumes>(proto::Volume {
+        name: String::from("d1"),
+        chain: vec![proto::ChainLayer {
+            layer: String::from("alpine-3"),
+            is: proto::chain_layer::Is::Frozen as i32,
+        }],
+        ..Default::default()
+    });
+    waits_for(&mut state, "d1", &digest(7));
+    state
+}
+
+fn renamed(state: &State) -> bool {
+    let layer = state
+        .table::<Images>()
+        .get(&digest(7))
+        .map(|image| image.layer.clone())
+        .unwrap_or_default();
+    layer != "alpine-3"
+        && state
+            .table::<Volumes>()
+            .get(&String::from("d1"))
+            .is_some_and(|volume| volume.chain.iter().any(|known| known.layer == layer))
+}
+
+fn join() -> proto::Change {
+    proto::Change {
+        change: Some(Change::Join(proto::JoinNode {
+            name: String::from("w1"),
+            at: String::from("10.0.0.1"),
+            kind: proto::NodeKind::Worker as i32,
+            applies: Some(crate::APPLIES),
+        })),
+    }
+}
+
+/// Below the fifth rules a settle walks every image at every change, as the
+/// build before did: a stuck image is settled by a change that writes no
+/// image and no volume, on a node that has settled before.
+#[test]
+fn below_the_fifth_rules_a_change_that_writes_no_image_settles_a_stuck_one() {
+    let mut state = stuck_start(4);
+    state.mark_settled();
+    let _ = state.take_touched();
+    let _ = crate::apply::apply_noting(&mut state, join());
+    assert!(renamed(&state), "the stuck image is given a fresh name");
+}
+
+/// A node that takes in a state never settled (as it starts, its
+/// writes taken as it starts to apply) settles it whole at its first
+/// change, from the fifth rules too, whatever that change writes.
+#[test]
+fn a_state_taken_in_is_settled_whole_at_its_first_change_from_the_fifth_rules() {
+    let start = stuck_start(5);
+    let mut state = State::decode(&start.encode()).expect("it reads back");
+    let _ = state.take_touched();
+    let _ = crate::apply::apply_noting(&mut state, join());
+    assert!(renamed(&state), "the stuck image is given a fresh name");
+    assert!(state.is_settled());
+}
+
+/// A node's own view, applied to a copy of a state taken in and never
+/// settled, settles it whole as the agreed state does.
+#[test]
+fn a_node_s_own_view_of_a_state_never_settled_settles_it_whole() {
+    let start = stuck_start(5);
+    let mut agreed = State::decode(&start.encode()).expect("it reads back");
+    let _ = agreed.take_touched();
+    let mut own = agreed.clone();
+    let _ = crate::apply::apply_own(&mut own, join(), "w1");
+    assert!(
+        renamed(&own),
+        "the stuck image is given a fresh name in the view"
+    );
 }
