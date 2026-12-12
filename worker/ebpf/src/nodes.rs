@@ -52,6 +52,7 @@ pub fn answered_only_by_a_record(packet: &Packet, config: &Config) -> bool {
 /// Whether `packet`, from a machine, answers a flow this node opened to it;
 /// a TCP answer that resets the flow, or acknowledges the end of one both
 /// sides closed, ends its record once it passes.
+#[inline(always)]
 pub fn answers_what_this_node_opened(packet: &Packet) -> bool {
     matches!(claim(packet), Claim::MayAnswer)
         && packet
