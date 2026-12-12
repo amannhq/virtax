@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use prost::Message;
 
 use super::{Firsts, GRID, Places};
@@ -1214,4 +1216,115 @@ fn at_the_raise_the_places_are_listed_in_key_order_once_each_and_none_free() {
         ]
     );
     assert_eq!(state.runs(), &runs, "the runs are what they were");
+}
+
+/// What a walk of every place listed in `state` answers: for each pool
+/// volume a place is listed on, its places held and sealed, and every
+/// listing that holds or seals a place, by volume and where it lies.
+fn walked(state: &State) -> (BTreeMap<String, crate::apply::Counts>, Vec<(String, u64)>) {
+    let mut counts: BTreeMap<String, crate::apply::Counts> = BTreeMap::new();
+    let mut taken = Vec::new();
+    for place in state.segments().iter() {
+        let counted = counts.entry(place.on.clone()).or_default();
+        match place.r#use {
+            Some(Use::Held(_)) => counted.held += 1,
+            Some(Use::Sealed(_)) => counted.sealed += 1,
+            Some(Use::Free(_)) | None => continue,
+        }
+        taken.push((place.on.clone(), place.at));
+    }
+    taken.sort_unstable();
+    (counts, taken)
+}
+
+/// Every read of what is counted of `state`'s places, held to a walk of
+/// them: the counts of each volume, the volumes, the places used on each
+/// and in a stretch of it drawn by `dice`, and the places taken there.
+fn counted_as_walked(state: &State, dice: &mut Dice, said: &str) {
+    let places = state.segments();
+    let (counts, taken) = walked(state);
+    let read: BTreeMap<String, crate::apply::Counts> = places
+        .counts()
+        .into_iter()
+        .map(|(on, counted)| (String::from(on), counted))
+        .collect();
+    assert_eq!(read, counts, "{said}: the counts of each volume");
+    let volumes: Vec<&str> = places.volumes().into_iter().collect();
+    let walked_volumes: Vec<&str> = counts.keys().map(String::as_str).collect();
+    assert_eq!(volumes, walked_volumes, "{said}: the volumes");
+    for (on, counted) in &counts {
+        assert_eq!(
+            places.used_on(on),
+            counted.held + counted.sealed,
+            "{said}: the places used on {on}"
+        );
+    }
+    for _ in 0..8 {
+        let (on, from) = drawn(dice);
+        let (_, end) = drawn(dice);
+        let (from, to) = (
+            from.min(end),
+            from.max(end).saturating_add(dice.roll(3) * GRID),
+        );
+        let walked_in: Vec<u64> = taken
+            .iter()
+            .filter(|(volume, at)| *volume == on && (from..to).contains(at))
+            .map(|(_, at)| *at)
+            .collect();
+        assert_eq!(
+            places.used_in(&on, from, to),
+            walked_in.len(),
+            "{said}: the places used on {on} from {from} to {to}"
+        );
+        let mut read_in: Vec<u64> = places.taken_in(&on, from, to).collect();
+        read_in.sort_unstable();
+        assert_eq!(
+            read_in, walked_in,
+            "{said}: the places taken on {on} from {from} to {to}"
+        );
+    }
+}
+
+#[test]
+fn what_is_counted_of_the_places_answers_what_a_walk_of_them_answers_after_every_write() {
+    let layer = |n: u64| proto::StoredLayerName {
+        name: Some(proto::stored_layer_name::Name::Disk(format!("d{n}"))),
+    };
+    for seed in 1..=16_u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let listed: Vec<proto::Segment> = (0..dice.roll(120))
+            .map(|_| {
+                let (on, at) = drawn(&mut dice);
+                let r#use = drawn_use(&mut dice);
+                place(&on, at, r#use)
+            })
+            .collect();
+        let mut state = State::from_ordered(around(), listed);
+        counted_as_walked(&state, &mut dice, &format!("seed {seed}, taken in"));
+        for step in 0..200 {
+            let (on, at) = drawn(&mut dice);
+            let by = format!("w{}", dice.roll(3));
+            let named = layer(dice.roll(4));
+            match dice.roll(7) {
+                0 | 1 => state.hold(
+                    &on,
+                    at,
+                    &held(&by, &format!("d{}", dice.roll(4))).expect("held"),
+                ),
+                2 => state.give_back(&by, Some(&named), &[proto::SegmentAt { on, at }]),
+                3 => state.seal_layer(&named),
+                4 => state.free_layer(&named, dice.roll(2) == 0),
+                5 => state.seal_at(&on, at, &named),
+                _ if state.segments().len() > 0 => {
+                    let position = dice.roll(state.segments().len());
+                    let r#use = drawn_use(&mut dice);
+                    state.use_place(position, r#use);
+                }
+                _ => {}
+            }
+            counted_as_walked(&state, &mut dice, &format!("seed {seed}, step {step}"));
+        }
+        let again = State::decode(&state.encode()).expect("read");
+        counted_as_walked(&again, &mut dice, &format!("seed {seed}, read back"));
+    }
 }
