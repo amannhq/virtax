@@ -114,13 +114,14 @@ impl Writing<'_> {
     /// it taken out, and the state's runs there put. All of them when the
     /// places were taken in whole.
     pub(super) fn places(&mut self, keyspace: &Keyspace) -> Result<(), StoreUnreadable> {
-        let mut gone: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut gone: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         let mut put: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         match self.touched.of::<PoolPlaces>() {
             None => return Ok(()),
             Some(Rows::Whole) => {
                 for kept in keyspace.iter() {
-                    gone.insert(kept.key()?.to_vec());
+                    let (key, value) = kept.into_inner()?;
+                    gone.insert(key.to_vec(), value.to_vec());
                 }
                 for (key, run) in self.state.runs().rows() {
                     put.insert(key_bytes(key), value(key, run));
@@ -152,21 +153,34 @@ impl Writing<'_> {
                         if end <= low {
                             break;
                         }
-                        gone.insert(key.to_vec());
+                        gone.insert(key.to_vec(), value.to_vec());
                     }
-                    for (key, run) in self.state.runs().within(&on, low, high.saturating_add(1)) {
+                    for (key, run) in self
+                        .state
+                        .runs()
+                        .within(&on, low, high.saturating_add(1))
+                        .filter(|((_, start), run)| {
+                            run.length
+                                .checked_mul(PLACE)
+                                .and_then(|length| start.checked_add(length))
+                                .is_none_or(|end| end > low)
+                        })
+                    {
                         put.insert(key_bytes(key), value(key, run));
                     }
                 }
             }
         }
-        for key in gone {
-            if !put.contains_key(&key) {
-                self.batch.remove(keyspace, key);
+        for key in gone.keys() {
+            if !put.contains_key(key) {
+                self.batch.remove(keyspace, key.clone());
                 self.wrote.removed += 1;
             }
         }
         for (key, value) in put {
+            if gone.get(&key) == Some(&value) {
+                continue;
+            }
             self.batch.insert(keyspace, key, value);
             self.wrote.put += 1;
         }

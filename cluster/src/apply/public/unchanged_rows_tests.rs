@@ -463,7 +463,8 @@ fn settled(zones: usize) -> State {
 
 /// A pass with nothing to change reads and writes no row more for a
 /// hundred zones and hosts than for two: it walks, reads by key only the
-/// zone of each name it puts records in, and writes nothing.
+/// zone of each name it puts records in, with that name's listeners or the
+/// ranges that hold addresses for hosts, and writes nothing.
 #[test]
 fn a_pass_with_nothing_to_change_costs_the_same_for_any_number_of_rows() {
     let gone = [listener("ns9.z0.test", "198.51.100.9")];
@@ -478,12 +479,12 @@ fn a_pass_with_nothing_to_change_costs_the_same_for_any_number_of_rows() {
         (
             "refresh_name_servers",
             |state, gone, _, _| refresh_name_servers(state, gone),
-            1,
+            2,
         ),
         (
             "refresh_own_names",
             |state, _, old, _| refresh_own_names(state, old),
-            1,
+            2,
         ),
         (
             "unprove",
@@ -504,7 +505,7 @@ fn a_pass_with_nothing_to_change_costs_the_same_for_any_number_of_rows() {
         assert_eq!(many.written, 0, "{name}");
         assert_eq!(
             many.read, looked_up,
-            "{name}: only the zones looked up by name"
+            "{name}: only the zones and listeners looked up by name"
         );
     }
 }

@@ -294,10 +294,10 @@ fn from_the_fifth_rules_points_are_listed_in_the_order_they_were_captured_in() {
     for id in ["pnt_c", "pnt_a", "pnt_b"] {
         put(&mut state, id);
     }
-    state.delete::<Points>(&String::from("pnt_c"));
-    put(&mut state, "pnt_c");
+    state.delete::<Points>(&String::from("pnt_a"));
+    put(&mut state, "pnt_a");
     let all = listed(&state, &ListRequest::default());
-    assert_eq!(ids(&all.points), ["pnt_a", "pnt_b", "pnt_c"]);
+    assert_eq!(ids(&all.points), ["pnt_c", "pnt_b", "pnt_a"]);
     let of = listed(
         &state,
         &ListRequest {
@@ -305,5 +305,5 @@ fn from_the_fifth_rules_points_are_listed_in_the_order_they_were_captured_in() {
             ..Default::default()
         },
     );
-    assert_eq!(ids(&of.points), ["pnt_a", "pnt_b", "pnt_c"]);
+    assert_eq!(ids(&of.points), ["pnt_c", "pnt_b", "pnt_a"]);
 }
