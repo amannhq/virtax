@@ -62,8 +62,13 @@ fn unsettled_one(state: &State, image: &proto::ImageLayer) -> Option<(String, bo
 /// The images a change may have left to settle, by digest: those it wrote,
 /// and those whose layer a written volume's chain names or named, a written
 /// making's volume names, or a written place holds or held; `None` when a
-/// kind was taken in whole, and every image is one.
+/// kind was taken in whole, the state was not settled since it was taken
+/// in, or below the fifth rules, where every image is one at every change
+/// as the builds before them did.
 fn touched_images(state: &State) -> Option<BTreeSet<String>> {
+    if !crate::rules::fifth(state) || !state.is_settled() {
+        return None;
+    }
     let touched = state.touched();
     let mut digests = BTreeSet::new();
     let mut layers = BTreeSet::new();

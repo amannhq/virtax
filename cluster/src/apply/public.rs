@@ -882,7 +882,7 @@ pub(super) fn create_zone(state: &mut State, change: proto::CreateZone) -> Appli
             host.dns = Some(Dns::Cluster(proto::host::ByCluster { zone: id.clone() }));
         });
     }
-    refresh_name_servers(state, &[]);
+    refresh_name_servers(state, &[], Some(&id));
     refresh_hosts(state);
     Ok(Answer::of(zone_at(state, &id)?))
 }
@@ -908,8 +908,26 @@ fn listener_record(record: &proto::DnsRecord, name: &str) -> bool {
         )
 }
 
-pub(super) fn refresh_name_servers(state: &mut State, before: &[proto::Listener]) {
+/// Puts each listener's name records in its zone, takes out those of the
+/// listeners in `before` that went, and gives zones the listeners' names as
+/// their name servers: the zone `made` alone when a zone was just made, and
+/// otherwise every zone, only when the names are not those of `before`. A
+/// zone holds the listeners' names after every change that alters them or
+/// makes a zone, so no other zone has anything to change.
+pub(super) fn refresh_name_servers(
+    state: &mut State,
+    before: &[proto::Listener],
+    made: Option<&str>,
+) {
     let names = listener_names(state);
+    let mut before_names: Vec<String> = before
+        .iter()
+        .filter_map(|listener| listener.dns.as_ref())
+        .map(|dns| dns_name(&dns.name))
+        .filter(|name| !name.is_empty())
+        .collect();
+    before_names.sort();
+    before_names.dedup();
     for old in before.iter().filter_map(|listener| listener.dns.as_ref()) {
         let name = dns_name(&old.name);
         take_records(state, |record| {
@@ -939,12 +957,22 @@ pub(super) fn refresh_name_servers(state: &mut State, before: &[proto::Listener]
             zone.records.extend(records);
         });
     }
-    let ids: Vec<String> = state
-        .table::<Zones>()
-        .in_order()
-        .filter(|zone| zone.name_servers != names)
-        .map(|zone| zone.id.clone())
-        .collect();
+    let ids: Vec<String> = match made {
+        Some(made) => state
+            .table::<Zones>()
+            .get(&made.to_owned())
+            .filter(|zone| zone.name_servers != names)
+            .map(|zone| zone.id.clone())
+            .into_iter()
+            .collect(),
+        None if names == before_names => Vec::new(),
+        None => state
+            .table::<Zones>()
+            .in_order()
+            .filter(|zone| zone.name_servers != names)
+            .map(|zone| zone.id.clone())
+            .collect(),
+    };
     for id in ids {
         change_zone(state, &id, |zone| zone.name_servers.clone_from(&names));
     }
@@ -1705,12 +1733,20 @@ pub(super) fn refresh_hosts(state: &mut State) {
             change_zone(state, &zone, |zone| zone.records = records);
         }
     }
+    let owner = Some(Dns::Owner(proto::host::ByOwner {
+        addresses: addresses.iter().map(ToString::to_string).collect(),
+    }));
+    let owned: Vec<String> = owned
+        .into_iter()
+        .filter(|id| {
+            state
+                .table::<Hosts>()
+                .get(id)
+                .is_some_and(|host| host.dns != owner)
+        })
+        .collect();
     for id in owned {
-        change_host(state, &id, |host| {
-            host.dns = Some(Dns::Owner(proto::host::ByOwner {
-                addresses: addresses.iter().map(ToString::to_string).collect(),
-            }));
-        });
+        change_host(state, &id, |host| host.dns.clone_from(&owner));
     }
 }
 
