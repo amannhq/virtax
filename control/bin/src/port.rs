@@ -128,7 +128,9 @@ fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Pu
         (None, Some(range)) => Box::new(ports.by_in_order::<PortByRange>(range..=range)),
         (None, None) => Box::new(ports.in_order()),
     };
-    found
+    state
+        .in_taken_order::<Ports>(found)
+        .into_iter()
         .filter(|&port| {
             request
                 .range

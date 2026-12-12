@@ -192,7 +192,7 @@ pub fn collect(state: &mut State) -> Collected {
     let sizes = (
         state.table::<Taken>().len(),
         state.table::<PointsOn>().len(),
-        state.image_names,
+        state.image_names(),
         state.table::<Images>().len(),
         state.table::<Layers>().len(),
     );
@@ -246,7 +246,7 @@ fn collect_agreed(state: &mut State, sizes: (usize, usize, u64, usize, usize)) -
     let now = (
         state.table::<Taken>().len(),
         state.table::<PointsOn>().len(),
-        state.image_names,
+        state.image_names(),
         state.table::<Images>().len(),
         state.table::<Layers>().len(),
     );
@@ -417,6 +417,26 @@ pub enum Collected {
 
 /// Forgets which worker holds a point once the point is ready or gone.
 pub(super) fn forget_point_on(state: &mut State) {
+    if let (Some(points), Some(on)) = (
+        super::written::<Points>(state),
+        super::written::<PointsOn>(state),
+    ) {
+        let gone: Vec<String> = points
+            .union(&on)
+            .filter(|point| state.table::<PointsOn>().get(*point).is_some())
+            .filter(|point| {
+                !state
+                    .table::<Points>()
+                    .get(*point)
+                    .is_some_and(|point| !point.ready)
+            })
+            .cloned()
+            .collect();
+        for point in gone {
+            state.delete::<PointsOn>(&point);
+        }
+        return;
+    }
     let points = state.table::<Points>();
     let gone: Vec<String> = state
         .table::<PointsOn>()

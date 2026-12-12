@@ -270,12 +270,16 @@ held!(
     control_applies: Table<ControlApplies>,
     members_taken: Table<TakenOf<Members>>,
     counted: Table<Counters>,
+    networks_taken: Table<TakenOf<Networks>>,
+    ports_taken: Table<TakenOf<Ports>>,
+    gateways_taken: Table<TakenOf<Gateways>>,
     hosts_taken: Table<TakenOf<Hosts>>,
     zones_taken: Table<TakenOf<Zones>>,
     certificates_taken: Table<TakenOf<Certificates>>,
     stores_taken: Table<TakenOf<Stores>>,
     keys_taken: Table<TakenOf<Keys>>,
     credentials_taken: Table<TakenOf<Credentials>>,
+    points_taken: Table<TakenOf<Points>>,
     disks_taken: Table<TakenOf<Disks>>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,

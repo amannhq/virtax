@@ -549,11 +549,50 @@ fn tell_stranded(state: &mut State) {
     }
 }
 
+/// The keys of `K` the change being applied wrote; `None` when the kind
+/// was taken in whole since the last take, so that a pass looks at every
+/// row. From the fifth rules on only: below them a pass looks at every row
+/// as it always did.
+pub(super) fn written<K: crate::state::Registered>(state: &State) -> Option<BTreeSet<K::Key>> {
+    if !crate::rules::fifth(state) {
+        return None;
+    }
+    match state.touched().of::<K>() {
+        None => Some(BTreeSet::new()),
+        Some(crate::state::Rows::Whole) => None,
+        Some(crate::state::Rows::Changed(changed)) => Some(changed.keys().cloned().collect()),
+    }
+}
+
+/// A machine that waits to be started or woken where a worker was asked.
+fn waits_on_a_worker(machine: &proto::Placed) -> bool {
+    machine.on.is_none() && matches!(machine.wanted(), Phase::Running | Phase::Paused)
+}
+
+/// Forgets the worker a start or a wake asked of every machine that no
+/// longer waits. Such a row goes stale only where the change wrote its
+/// machine or the row itself, so from the fifth rules those are all it
+/// looks at; every row otherwise.
 fn forget_asked_on(state: &mut State) {
+    if let (Some(machines), Some(asked)) = (written::<Machines>(state), written::<AskedOn>(state)) {
+        let gone: Vec<String> = machines
+            .union(&asked)
+            .filter(|machine| state.table::<AskedOn>().get(*machine).is_some())
+            .filter(|machine| {
+                !state
+                    .table::<Machines>()
+                    .get(*machine)
+                    .is_some_and(waits_on_a_worker)
+            })
+            .cloned()
+            .collect();
+        for machine in gone {
+            state.delete::<AskedOn>(&machine);
+        }
+        return;
+    }
     let waiting: HashSet<String> = machines(state)
-        .filter(|machine| {
-            machine.on.is_none() && matches!(machine.wanted(), Phase::Running | Phase::Paused)
-        })
+        .filter(|machine| waits_on_a_worker(machine))
         .map(|machine| machine.id.clone())
         .collect();
     let gone: Vec<String> = state
@@ -567,7 +606,24 @@ fn forget_asked_on(state: &mut State) {
     }
 }
 
+/// Forgets what was called off of every machine that is gone. Such a row
+/// goes stale only where the change took its machine out or wrote the row
+/// itself, so from the fifth rules those are all it looks at; every row
+/// otherwise.
 fn forget_called_off(state: &mut State) {
+    if let (Some(machines), Some(calls)) = (written::<Machines>(state), written::<CallsOff>(state))
+    {
+        let gone: Vec<String> = machines
+            .union(&calls)
+            .filter(|machine| state.table::<CallsOff>().get(*machine).is_some())
+            .filter(|machine| state.table::<Machines>().get(*machine).is_none())
+            .cloned()
+            .collect();
+        for machine in gone {
+            state.delete::<CallsOff>(&machine);
+        }
+        return;
+    }
     let gone: Vec<String> = state
         .table::<CallsOff>()
         .in_order()
@@ -2138,9 +2194,12 @@ fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
         .into());
     }
     if let Some(point) = state
-        .table::<Points>()
-        .by_in_order::<ByDisk>(change.disk.clone()..=change.disk.clone())
-        .next()
+        .in_taken_order::<Points>(
+            state
+                .table::<Points>()
+                .by_in_order::<ByDisk>(change.disk.clone()..=change.disk.clone()),
+        )
+        .first()
     {
         return Err(model::DiskHeld {
             disk: change.disk,
@@ -2849,13 +2908,8 @@ fn remove_machine(state: &mut State, change: proto::RemoveMachine) -> Applied {
         }
     }
     forget_regions(state, &change.machine);
-    let carried: HashSet<String> = state
-        .table::<Carried>()
-        .in_order()
-        .map(|carried| carried.hidden.clone())
-        .collect();
-    drop_taken_of(state, &change.machine, |known| {
-        carried.contains(&known.point)
+    drop_taken_of(state, &change.machine, |state, known| {
+        carries(state, &known.point)
     });
     public::forget_machine(state, &change.machine);
     settle_drains(state);
@@ -4084,13 +4138,8 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 change_machine(state, &tied, |machine| {
                     machine.from = Some(taken.point.clone());
                 })?;
-                let carried: HashSet<String> = state
-                    .table::<Carried>()
-                    .in_order()
-                    .map(|carried| carried.hidden.clone())
-                    .collect();
-                drop_taken_of(state, &tied, |known| {
-                    known.point == taken.point || carried.contains(&known.point)
+                drop_taken_of(state, &tied, |state, known| {
+                    known.point == taken.point || carries(state, &known.point)
                 });
             }
             settle_points(state);
@@ -4206,6 +4255,9 @@ mod points_held_tests;
 #[cfg(test)]
 mod points_cost_tests;
 
+#[cfg(test)]
+mod points_fifth_tests;
+
 /// Fails every point that is not ready yet and that nothing can finish any
 /// more, and gives back what was already kept of it.
 fn fail_points(state: &mut State) {
@@ -4250,7 +4302,11 @@ fn fail_points(state: &mut State) {
             failed.push((point.id.clone(), String::from(why)));
         }
     }
+    let fifth = crate::rules::fifth(state);
     for (id, why) in failed {
+        if fifth {
+            fail_frozen(state, &id, &why);
+        }
         state.update::<Points, _>(&id, |point| point.failed = Some(why));
         state.delete::<Carried>(&id);
         state.delete::<Taken>(&id);
@@ -4267,6 +4323,31 @@ fn fail_points(state: &mut State) {
 
 #[cfg(test)]
 mod same_order_tests;
+
+/// From the fifth rules: each disk the point `id` froze that is not made
+/// yet is failed with it, so whoever waits for that disk hears that it
+/// could not be made, as of a disk whose image could not be made. A disk
+/// made already stays as it is.
+fn fail_frozen(state: &mut State, id: &str, why: &str) {
+    let Some(point) = state.table::<Points>().get(&String::from(id)) else {
+        return;
+    };
+    let frozen: Vec<String> = point
+        .disks
+        .iter()
+        .map(|disk| disk.disk.clone())
+        .filter(|disk| {
+            state
+                .table::<Disks>()
+                .get(disk)
+                .is_some_and(|disk| !disk.ready)
+        })
+        .collect();
+    let told = format!("its point {id} failed: {why}");
+    for disk in frozen {
+        update_disk(state, &disk, |disk| disk.failed = Some(told.clone()));
+    }
+}
 
 /// A machine made from a point and waiting to start rests stopped, and says
 /// why, once that point has failed or is gone: nothing can start it from it.
@@ -4399,11 +4480,16 @@ mod hibernation_called_off_tests;
 
 /// Takes out what was taken of the points tied to `machine`, but for the
 /// rows `kept` keeps.
-fn drop_taken_of(state: &mut State, machine: &str, kept: impl Fn(&proto::PointTaken) -> bool) {
-    let gone: Vec<String> = state
+fn drop_taken_of(
+    state: &mut State,
+    machine: &str,
+    kept: impl Fn(&State, &proto::PointTaken) -> bool,
+) {
+    let read: &State = state;
+    let gone: Vec<String> = read
         .table::<Taken>()
         .on::<ByMachine>(&String::from(machine))
-        .filter(|known| !kept(known))
+        .filter(|known| !kept(read, known))
         .map(|known| known.point.clone())
         .collect();
     for point in gone {
@@ -4560,13 +4646,8 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
         forget_regions(state, &transition.machine);
     }
     if to == Phase::Stopped {
-        let carried: HashSet<String> = state
-            .table::<Carried>()
-            .in_order()
-            .map(|carried| carried.hidden.clone())
-            .collect();
-        drop_taken_of(state, &transition.machine, |known| {
-            carried.contains(&known.point)
+        drop_taken_of(state, &transition.machine, |state, known| {
+            carries(state, &known.point)
         });
     }
     if arrived && let Some(point) = &carried {
@@ -4626,10 +4707,8 @@ pub fn segment_of(state: &State, pool: &proto::WorkerPool) -> u64 {
     }
     state
         .table::<Pools>()
-        .in_order()
-        .map(|pool| pool.pool().segment)
-        .max()
-        .filter(|segment| *segment != 0)
+        .highest::<crate::state::BySegment>()
+        .copied()
         .unwrap_or(SEGMENT)
 }
 

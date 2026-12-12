@@ -151,12 +151,16 @@ impl Feeds for Counters {}
 pub const KEPT_BESIDE: &[&str] = &[
     <Taken<super::Members> as Field>::FIELD,
     Counters::FIELD,
+    <Taken<super::Networks> as Field>::FIELD,
+    <Taken<super::Ports> as Field>::FIELD,
+    <Taken<super::Gateways> as Field>::FIELD,
     <Taken<super::Hosts> as Field>::FIELD,
     <Taken<super::Zones> as Field>::FIELD,
     <Taken<super::Certificates> as Field>::FIELD,
     <Taken<super::Stores> as Field>::FIELD,
     <Taken<super::Keys> as Field>::FIELD,
     <Taken<super::Credentials> as Field>::FIELD,
+    <Taken<super::Points> as Field>::FIELD,
     <Taken<super::Disks> as Field>::FIELD,
 ];
 
@@ -164,12 +168,16 @@ pub const KEPT_BESIDE: &[&str] = &[
 /// choice among equals from [`State::taken_order`] alone.
 pub const ORDERED: &[&str] = &[
     <super::Members as Field>::FIELD,
+    <super::Networks as Field>::FIELD,
+    <super::Ports as Field>::FIELD,
+    <super::Gateways as Field>::FIELD,
     <super::Hosts as Field>::FIELD,
     <super::Zones as Field>::FIELD,
     <super::Certificates as Field>::FIELD,
     <super::Stores as Field>::FIELD,
     <super::Keys as Field>::FIELD,
     <super::Credentials as Field>::FIELD,
+    <super::Points as Field>::FIELD,
     <super::Disks as Field>::FIELD,
 ];
 
