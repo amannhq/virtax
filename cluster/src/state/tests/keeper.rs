@@ -597,7 +597,6 @@ fn the_stores_names_and_forms_are_the_format() {
             "challenges",
             "accounts",
             "volumes",
-            "segments",
             "layers",
             "taken",
             "regions",
@@ -941,10 +940,9 @@ fn a_store_below_rules_five_is_refused_to_a_node() {
 }
 
 /// From rules 5 a state read back from the store is the state itself, order
-/// included, when its kinds stand in the order of their keys (as rules 5
-/// have them in memory): the state's own equality, which compares each
-/// kind's rows in order, says so; and it tells a state whose rows stand in
-/// another order apart.
+/// included: the state's own equality, which compares each kind's rows in
+/// order, says so, also for rows put out of the order of their keys, which
+/// stand in key order from rules 5.
 #[test]
 fn from_rules_five_a_store_reads_back_as_the_state_order_included() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -979,10 +977,10 @@ fn from_rules_five_a_store_reads_back_as_the_state_order_included() {
         panic!("the store holds nothing");
     };
     assert!(
-        by_node != other,
-        "rows out of key order differ from those read back"
+        by_node == other,
+        "rows put out of key order stand in key order from rules 5, as read back: {:?}",
+        by_node.differing_tables(&other)
     );
-    assert_eq!(by_node.differing_tables(&other), ["accounts"]);
     assert!(differing(&by_node, &other).is_empty(), "the same rows");
 }
 

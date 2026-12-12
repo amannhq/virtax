@@ -113,20 +113,20 @@ fn a_keep_killed_at_any_instant_reopens_at_a_keep_it_said_or_the_next() {
         let place = dir.path().join("state");
         let mut running = child("state::tests::killed::keeping_until_killed", &place);
         let said = BufReader::new(running.stdout.take().expect("its output"));
-        let wait = Duration::from_millis(50 + seeded.below(400));
-        let started = Instant::now();
-        let mut acknowledged = 0;
-        for line in said.lines() {
-            let line = line.expect("a line");
-            if let Some(n) = line.strip_prefix("kept ") {
-                acknowledged = n.parse().expect("a number");
+        let reading = std::thread::spawn(move || {
+            let mut acknowledged = 0;
+            for line in said.lines() {
+                let Ok(line) = line else { break };
+                if let Some(n) = line.strip_prefix("kept ") {
+                    acknowledged = n.parse().expect("a number");
+                }
             }
-            if started.elapsed() >= wait {
-                break;
-            }
-        }
+            acknowledged
+        });
+        std::thread::sleep(Duration::from_millis(50 + seeded.below(400)));
         running.kill().expect("killed");
         running.wait().expect("ended");
+        let acknowledged: u64 = reading.join().expect("every line it said, read");
         let keeper = Keeper::open(&place).expect("opens after the kill");
         let Some((kept_at, kept)) = keeper.read().expect("reads") else {
             assert_eq!(acknowledged, 0, "kill {kill}: holds nothing after a keep");
