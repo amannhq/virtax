@@ -129,8 +129,7 @@ mod range_tests;
 /// The networks a list answers, in the order they were made.
 fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Network> {
     state
-        .table::<virtax_cluster::state::Networks>()
-        .in_order()
+        .taken_order::<virtax_cluster::state::Networks>()
         .filter(|network| matches(*network, request.matching.as_ref()))
         .cloned()
         .collect()
