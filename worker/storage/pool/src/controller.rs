@@ -18,6 +18,15 @@ const FATAL: u64 = 1 << 1;
 const AUTHENTICATION: u64 = 0x3 << 16;
 /// The most one command reads of the asymmetric access log.
 const ANA_LARGEST: usize = 64 << 10;
+/// How many descriptors a read of the log's header asks for, past the header
+/// itself. Some targets (LightOS among them) say how many descriptors the
+/// answer holds rather than how many the log has: a header alone, fitting no
+/// descriptor, would then say none, and the log would never be read.
+const ANA_HEADER_READ: usize = ANA_HEADER + 128 * ANA_DESCRIPTOR;
+/// The most of the asymmetric access log read in all: a target that counts
+/// the descriptors of its answer is read again, asking for more, only while
+/// every descriptor asked for is there and the log is no longer than this.
+const ANA_LOG_LARGEST: usize = 1 << 20;
 
 pub(crate) struct Controller {
     wire: Wire,
@@ -161,10 +170,25 @@ impl Controller {
 
     /// The asymmetric access log's change count and how many groups it
     /// describes, from its header alone.
+    ///
+    /// The header is read with room for [`ANA_HEADER_READ`]'s descriptors
+    /// (never more than one command takes): from a target that counts the
+    /// descriptors of its answer, the count is then at most that many.
     pub fn ana_change(&mut self) -> Result<(u64, usize), Fault> {
-        let mut b = vec![0u8; ANA_HEADER];
+        let mut b = vec![0u8; ANA_HEADER_READ.min(self.ana_largest())];
         self.read_ana(&mut b, 0)?;
         Ok((AnaLog::change_of(&b), AnaLog::described(&b)))
+    }
+
+    /// The most one command reads of the asymmetric access log: what the
+    /// controller takes, at most [`ANA_LARGEST`], never less than the
+    /// header, in whole dwords.
+    fn ana_largest(&self) -> usize {
+        self.largest_transfer()
+            .map_or(ANA_LARGEST, |t| (t as usize).min(ANA_LARGEST))
+            .max(ANA_HEADER)
+            / 4
+            * 4
     }
 
     fn read_ana(&mut self, into: &mut [u8], offset: u64) -> Result<(), Fault> {
@@ -182,33 +206,67 @@ impl Controller {
     /// namespaces: as many commands as the log needs, none larger than the
     /// controller takes, read again whole when its header changed meanwhile
     /// (at most three times; the last read is taken).
+    ///
+    /// Each read asks for one descriptor more than the log is known to have.
+    /// A target may count the descriptors of its answer, and of only the
+    /// first command's answer when the log takes several, rather than those
+    /// of the log. A count below what the first answer holds, or above it
+    /// (only a count of the whole log can be), says where the log ends, and
+    /// is taken. A count equal to it may be capped by the answer: the
+    /// descriptors there are counted instead, up to the first that names no
+    /// group (a read past the log's end gives zeroes, and no group is
+    /// numbered 0), and when every descriptor asked for is there the log may
+    /// hold more: it is read again asking for twice as many, up to
+    /// [`ANA_LOG_LARGEST`].
+    ///
+    /// No command starts at or past the log's end, which a controller
+    /// refuses: none past the end a count says, and, the end unknown, none
+    /// after a command whose answer showed a descriptor naming no group.
+    /// Commands end at multiples of 32 bytes and descriptors begin 16 bytes
+    /// past one, so the descriptor a command's end cuts shows its group in
+    /// that answer: one that names a group ends past the next command's
+    /// start.
     pub fn ana_groups(&mut self, described: usize) -> Result<AnaLog, Fault> {
-        let largest = self
-            .largest_transfer()
-            .map_or(ANA_LARGEST, |t| (t as usize).min(ANA_LARGEST))
-            .max(ANA_HEADER)
-            / 4
-            * 4;
-        let mut described = described;
-        let mut read = Vec::new();
-        for _ in 0..3 {
-            let total = ANA_HEADER + described * ANA_DESCRIPTOR;
-            read = vec![0u8; total];
+        let largest = self.ana_largest();
+        let most = (ANA_LOG_LARGEST - ANA_HEADER) / ANA_DESCRIPTOR;
+        let mut described = described.min(most - 1);
+        let mut changes = 0;
+        let (read, held) = loop {
+            let slots = described + 1;
+            let total = ANA_HEADER + slots * ANA_DESCRIPTOR;
+            let first_holds = (total.min(largest) - ANA_HEADER) / ANA_DESCRIPTOR;
+            let mut read = vec![0u8; total];
+            let mut end = total;
             let mut at = 0;
-            while at < total {
-                let len = (total - at).min(largest);
+            while at < end {
+                let len = (end - at).min(largest);
                 self.read_ana(&mut read[at..at + len], at as u64)?;
                 at += len;
+                let now = AnaLog::described(&read);
+                if now != first_holds {
+                    end = end.min(ANA_HEADER + now * ANA_DESCRIPTOR);
+                } else if AnaLog::unnamed_within(&read, at) {
+                    break;
+                }
             }
             let now = AnaLog::described(&read);
             let first = AnaLog::change_of(&read);
-            let whole = now <= described && (total <= largest || self.ana_change()?.0 == first);
-            if whole {
-                break;
+            let held = match now == first_holds {
+                true => AnaLog::named(&read),
+                false => now.min(slots),
+            };
+            if held == slots && slots < most {
+                described = (described * 2).max(now).max(1).min(most - 1);
+                continue;
             }
-            described = now.max(described);
-        }
-        Ok(AnaLog::parse_groups(&read))
+            let whole = now <= slots && (total <= largest || self.ana_change()?.0 == first);
+            changes += 1;
+            if whole || changes == 3 {
+                break (read, held);
+            }
+            described = now.max(described).min(most - 1);
+        };
+        Ok(AnaLog::parse_groups(&read, held))
     }
 
     pub fn keep_alive(&mut self) -> Result<(), Fault> {

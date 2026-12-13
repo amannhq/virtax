@@ -547,6 +547,11 @@ fn a_log_longer_than_one_command_is_read_whole() {
     assert!(f.taken(0, 1) > 0);
     assert_eq!((f.taken(1, 1), f.refused(1, 1)), (0, 0));
     assert!(reads >= 4, "the log was read in several commands");
+    assert_eq!(
+        f.state.log_past_end.load(Ordering::SeqCst),
+        0,
+        "no read of the log started past its end"
+    );
 }
 
 #[test]
@@ -892,4 +897,105 @@ fn a_standby_path_watched_again_while_the_target_refuses_its_log_takes_over_as_k
         "the standby, kept as non-optimized, serves once the optimized path is lost"
     );
     f.state.refuse_log.store(false, Ordering::SeqCst);
+}
+
+/// A target that says in the log's header how many descriptors its answer
+/// holds rather than how many the log has (LightOS) has its log read: a read
+/// of the header alone would say none.
+#[test]
+fn a_target_counting_the_descriptors_of_its_answer_has_its_log_read() {
+    let f = fake(
+        Options {
+            ana: Some(5),
+            counts_answer: true,
+            ..Options::default()
+        },
+        2,
+    );
+    f.move_group(1, 1000);
+    f.set_access(1, 1, Inaccessible);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    write_pieces(&v, 41, 0, 8);
+    assert!(f.taken(0, 1) > 0, "the path its group serves on takes work");
+    assert_eq!(
+        (f.taken(1, 1), f.refused(1, 1)),
+        (0, 0),
+        "the path its group is inaccessible on takes none"
+    );
+    reads_back(&v, 41, 8);
+}
+
+/// The same with a log longer than one command and than the header's read
+/// holds: its header counts only the first command's descriptors, and every
+/// group is still read, the volume's last.
+#[test]
+fn a_long_log_from_a_target_counting_the_descriptors_of_its_answer_is_read_whole() {
+    let f = fake(
+        Options {
+            ana: Some(5),
+            mdts: 1,
+            extra_groups: 600,
+            counts_answer: true,
+            ..Options::default()
+        },
+        2,
+    );
+    f.move_group(1, 1000);
+    f.set_access(1, 1, Inaccessible);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    write_pieces(&v, 42, 0, 8);
+    assert!(f.taken(0, 1) > 0, "the path its group serves on takes work");
+    assert_eq!((f.taken(1, 1), f.refused(1, 1)), (0, 0));
+}
+
+/// A log a target counting its answer gives of a thousand groups, read in
+/// commands of 8 KiB, is read whole, and no command starts past its end:
+/// a controller refuses that, and the log would not be read at all.
+#[test]
+fn a_log_read_asking_for_more_than_it_holds_sends_no_command_past_its_end() {
+    let f = fake(
+        Options {
+            ana: Some(5),
+            mdts: 1,
+            extra_groups: 1000,
+            counts_answer: true,
+            ..Options::default()
+        },
+        2,
+    );
+    f.move_group(1, 2000);
+    f.set_access(1, 1, Inaccessible);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    write_pieces(&v, 43, 0, 8);
+    assert!(f.taken(0, 1) > 0, "the path its group serves on takes work");
+    assert_eq!((f.taken(1, 1), f.refused(1, 1)), (0, 0));
+    assert_eq!(
+        f.state.log_past_end.load(Ordering::SeqCst),
+        0,
+        "no read of the log started past its end"
+    );
+}
+
+/// A log that grows between its header and its groups, from a target that
+/// counts the descriptors of its answer, is read whole: the volume's group,
+/// last, is found.
+#[test]
+fn a_log_that_grows_while_read_from_a_target_counting_its_answer_is_read_whole() {
+    let f = fake(
+        Options {
+            ana: Some(5),
+            extra_groups: 2,
+            counts_answer: true,
+            ..Options::default()
+        },
+        2,
+    );
+    f.move_group(1, 1000);
+    f.set_access(1, 1, Inaccessible);
+    f.state.grow.store(3, Ordering::SeqCst);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    write_pieces(&v, 44, 0, 8);
+    assert_eq!(f.state.grow.load(Ordering::SeqCst), 0, "the log grew");
+    assert!(f.taken(0, 1) > 0, "the path its group serves on takes work");
+    assert_eq!((f.taken(1, 1), f.refused(1, 1)), (0, 0));
 }
