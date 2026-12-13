@@ -1,4 +1,7 @@
 use super::*;
+use crate::apply::{Outcome, apply_to};
+use crate::proto;
+use crate::state::State;
 
 fn says() -> model::ImageSays {
     model::ImageSays {
@@ -15,16 +18,13 @@ fn says() -> model::ImageSays {
 fn with(change: impl FnOnce(&mut model::ImageSays)) -> Option<String> {
     let mut says = says();
     change(&mut says);
-    image_says_what_cannot_run(&says)
+    what_cannot_run(&says)
 }
 
 #[test]
 fn an_image_that_says_what_a_machine_can_run_by_is_taken_whole() {
-    assert_eq!(image_says_what_cannot_run(&says()), None);
-    assert_eq!(
-        image_says_what_cannot_run(&model::ImageSays::default()),
-        None
-    );
+    assert_eq!(what_cannot_run(&says()), None);
+    assert_eq!(what_cannot_run(&model::ImageSays::default()), None);
     assert_eq!(
         with(|says| {
             says.env
@@ -146,35 +146,47 @@ fn a_machine_of_the_disk(state: &mut State) -> Outcome {
     )
 }
 
+/// Apply makes the machine as main 535667b5 did, at the fourth rules and
+/// at the fifth: a node of this build and one of the build before apply the
+/// same change to the same state, byte for byte.
 #[test]
-fn from_the_fifth_rules_a_machine_of_a_disk_whose_image_names_no_signal_is_refused() {
-    let mut state = a_disk_whose_image_stops_by("NOTAREAL");
-    crate::rules::fifth::raised(&mut state);
-    match a_machine_of_the_disk(&mut state) {
-        Outcome::Refused(refusal) => {
-            let not = refusal.decode::<model::NotASignal>().expect("a NotASignal");
-            assert_eq!(not.signal, "NOTAREAL");
+fn apply_makes_a_machine_of_a_disk_whose_image_names_no_signal_as_it_did() {
+    for raised in [false, true] {
+        let mut state = a_disk_whose_image_stops_by("NOTAREAL");
+        if raised {
+            crate::rules::fifth::raised(&mut state);
         }
-        Outcome::Done(answer) => panic!("done: {answer:?}"),
+        assert_eq!(crate::rules::fifth(&state), raised);
+        assert!(
+            matches!(a_machine_of_the_disk(&mut state), Outcome::Done(_)),
+            "made, at the fifth rules: {raised}"
+        );
     }
 }
 
 #[test]
-fn from_the_fifth_rules_a_machine_of_a_disk_whose_image_names_a_signal_is_made() {
-    let mut state = a_disk_whose_image_stops_by("RTMIN+3");
-    crate::rules::fifth::raised(&mut state);
-    assert!(matches!(
-        a_machine_of_the_disk(&mut state),
-        Outcome::Done(_)
-    ));
-}
-
-#[test]
-fn before_the_fifth_rules_a_machine_of_such_a_disk_is_made_as_it_was() {
-    let mut state = a_disk_whose_image_stops_by("NOTAREAL");
-    assert!(!crate::rules::fifth(&state));
-    assert!(matches!(
-        a_machine_of_the_disk(&mut state),
-        Outcome::Done(_)
-    ));
+fn a_stop_signal_in_force_from_an_image_that_is_not_a_signal_is_told() {
+    let says = |signal: &str| model::ImageSays {
+        stop_signal: Some(String::from(signal)),
+        ..Default::default()
+    };
+    let run = |signal: Option<&str>| model::Run {
+        stop_signal: signal.map(String::from),
+        ..Default::default()
+    };
+    assert_eq!(
+        stop_signal_not_a_signal(None, Some(&says("NOTAREAL"))).as_deref(),
+        Some("NOTAREAL")
+    );
+    assert_eq!(
+        stop_signal_not_a_signal(Some(&run(None)), Some(&says("NOTAREAL"))).as_deref(),
+        Some("NOTAREAL")
+    );
+    assert_eq!(
+        stop_signal_not_a_signal(Some(&run(Some("TERM"))), Some(&says("NOTAREAL"))),
+        None,
+        "the caller's own signal is in force"
+    );
+    assert_eq!(stop_signal_not_a_signal(None, Some(&says("RTMIN+3"))), None);
+    assert_eq!(stop_signal_not_a_signal(None, None), None);
 }

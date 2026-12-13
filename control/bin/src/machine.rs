@@ -430,6 +430,7 @@ impl Service for Api {
         {
             self.known_services(oci.inside.iter().flat_map(|inside| &inside.services))?;
         }
+        stops_by_a_signal(&state, request.start.as_ref())?;
         let devices = self.new_devices(&state, kinds)?;
         self.propose(Change::CreateMachine(CreateMachine {
             id: new_id(Kind::Machine)?,
@@ -824,3 +825,30 @@ mod left_tests;
 
 #[cfg(test)]
 mod capture_tests;
+
+/// A machine to start from a disk whose image says a stop signal that is no
+/// signal, with none of the caller's own, refused as the request comes in:
+/// apply makes such a machine as every build before did, so the refusal is
+/// this node's own, before anything is proposed.
+fn stops_by_a_signal(
+    state: &virtax_cluster::state::State,
+    start: Option<&virtax_machine::proto::Start>,
+) -> Result<(), Status> {
+    let Some(start::From::Oci(oci)) = start.and_then(|start| start.from.as_ref()) else {
+        return Ok(());
+    };
+    let says = state
+        .table::<virtax_cluster::state::Disks>()
+        .get(&oci.disk)
+        .and_then(|disk| disk.says.as_ref());
+    let run = oci.inside.as_ref().and_then(|inside| inside.run.as_ref());
+    match virtax_cluster::image_says::stop_signal_not_a_signal(run, says) {
+        Some(signal) => Err(crate::failure::refused(
+            &virtax_machine::proto::NotASignal { signal },
+        )),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod stop_signal_tests;

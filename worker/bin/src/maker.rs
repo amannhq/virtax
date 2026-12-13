@@ -162,7 +162,7 @@ fn says(says: virtax_images::ImageSays) -> virtax_machine::proto::ImageSays {
 /// that never begins its command.
 fn checked(made: virtax_images::ImageSays) -> anyhow::Result<virtax_machine::proto::ImageSays> {
     let said = says(made);
-    match virtax_cluster::apply::image_says_what_cannot_run(&said) {
+    match virtax_cluster::image_says::what_cannot_run(&said) {
         None => Ok(said),
         Some(why) => Err(anyhow::anyhow!(
             "the image {}'s config says what no machine can run by: {why}",
