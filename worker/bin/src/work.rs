@@ -790,9 +790,14 @@ struct Shared<C, P> {
     /// Set once this worker's storage server could not let a disk go as it
     /// is: from then on a move switches the old way, through a point.
     cannot_release: AtomicBool,
-    /// Where the worker each disk of a machine moving here comes from let it
-    /// go at the switch, until the disk is opened here from there.
-    disks_left: Mutex<BTreeMap<VolumeName, disks::Left>>,
+    /// The disks followed here for a machine moving here, each with where
+    /// the worker it comes from let it go at the switch once it said, until
+    /// the disk is opened here or no longer followed. Every order that
+    /// follows, stops following, takes over or warms such a disk is given
+    /// holding it, as its entry goes in or out: a disk told pushed after its
+    /// machine stopped coming is never followed again, and the pass that
+    /// ends stray follows never stops one ahead of its take-over or warm.
+    coming_disks: Mutex<BTreeMap<VolumeName, disks::Coming>>,
     /// What each worker said, expecting a machine, it takes of a move.
     takes: Mutex<BTreeMap<NodeName, straight::Takes>>,
     /// The client each machine's rounds reach the worker it moves to with,
@@ -1797,7 +1802,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 recent_rates: Mutex::new(BTreeMap::new()),
                 move_connections: virtax_cluster::configuration::MoveConnections::default(),
                 cannot_release: AtomicBool::new(false),
-                disks_left: Mutex::new(BTreeMap::new()),
+                coming_disks: Mutex::new(BTreeMap::new()),
                 takes: Mutex::new(BTreeMap::new()),
                 move_peers: Mutex::new(BTreeMap::new()),
                 last_parts: Mutex::new(BTreeMap::new()),
@@ -2014,6 +2019,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         loop {
             changes.mark_unchanged();
             self.forget_called_off();
+            self.shared.unfollow_not_coming();
             self.pass(ticked).await;
             ticked = false;
             let mut stopped = false;
@@ -4274,12 +4280,23 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// here: what this opens takes no write until it is resumed.
     async fn warm_as(&self, id: &MachineId, disks: &[Disk], held: bool) -> anyhow::Result<()> {
         let volumes: Vec<VolumeName> = disks.iter().map(|disk| disk.volume.clone()).collect();
-        let warm = self.parts.link.heard.read(|heard| heard.warm.clone());
-        for volume in volumes.iter().filter(|volume| !warm.contains(*volume)) {
-            self.parts.link.order(match held {
-                true => Order::WarmHeld(volume.clone()),
-                false => Order::Warm(volume.clone()),
-            });
+        {
+            // A disk followed for a coming machine stops being so as its warm
+            // is ordered, never before: the pass that ends stray follows
+            // would order its Unfollow first, giving up its frozen layers
+            // only for the warm to fetch them again.
+            let mut coming = lock(&self.coming_disks);
+            let warm = self.parts.link.heard.read(|heard| heard.warm.clone());
+            for volume in &volumes {
+                coming.remove(volume);
+                if warm.contains(volume) {
+                    continue;
+                }
+                self.parts.link.order(match held {
+                    true => Order::WarmHeld(volume.clone()),
+                    false => Order::Warm(volume.clone()),
+                });
+            }
         }
         let warming = self.until_heard(
             WARMING,
@@ -5760,7 +5777,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map(|disk| disk.volume.clone())
             .collect();
         match sent_again {
-            false => self.follow_disks(&volumes),
+            false => self.follow_disks(id, &volumes),
             true => self.unfollow_disks(&volumes),
         }
         let mut nets = Vec::new();
@@ -5920,22 +5937,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if let Err(error) = self.expect_attempt(id, None).await {
             tracing::warn!(%id, %from, "a coming machine's move is forgotten while its attempt is not: {error:#}");
         }
-        let volumes: Vec<VolumeName> = self
+        let on_here = self
             .parts
             .cluster
             .state()
             .machines
             .get(id)
-            .filter(|machine| machine.on.as_ref() != Some(&self.node()))
-            .map(|machine| {
-                machine
-                    .disks
-                    .iter()
-                    .map(|disk| disk.volume.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.unfollow_disks(&volumes);
+            .is_some_and(|machine| machine.on.as_ref() == Some(&self.node()));
+        if !on_here {
+            self.unfollow_coming(id);
+        }
         // The layers brought for it are named in the file before it stops
         // being expected, so that no pass forgets them while it is let go of
         // (the vmm ended, the receive lock waited for); then given up or kept

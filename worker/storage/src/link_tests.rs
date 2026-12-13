@@ -21,6 +21,9 @@ fn heard_on_open(link: &Link) -> Vec<(&'static str, String, String)> {
                 said.push(("dropped", dropped.volume, String::new()))
             }
             crate::told::Told::Frozen(frozen) => said.push(("frozen", frozen.volume, frozen.live)),
+            crate::told::Told::Followed(followed) => {
+                said.push(("followed", followed.volume, String::new()))
+            }
             _ => {}
         }
     }
@@ -385,5 +388,45 @@ fn a_kept_state_is_told_on_every_link_until_the_point_is_forgotten() {
         order_on_open(&link),
         Vec::<&str>::new(),
         "a point and a layer forgotten are told of no more"
+    );
+}
+
+fn followed(name: &str) -> Told {
+    Told::Followed {
+        volume: volume(name),
+        followed: crate::engine::Followed {
+            at: 4096,
+            seq: 1,
+            ready: true,
+        },
+    }
+}
+
+#[test]
+fn a_worker_opening_the_link_again_hears_every_volume_still_followed_here_and_no_other() {
+    let link = Link::new();
+    let (out, _heard) = unbounded_channel();
+    link.open(out);
+    link.tell(followed("followed"));
+    link.tell(followed("unfollowed"));
+    link.tell(followed("taken over"));
+    link.unfollowed(&volume("unfollowed"));
+    link.tell(warm("taken over"));
+    let followed_only = |heard: Vec<(&'static str, String, String)>| -> Vec<String> {
+        heard
+            .into_iter()
+            .filter(|(kind, _, _)| *kind == "followed")
+            .map(|(_, volume, _)| volume)
+            .collect()
+    };
+    assert_eq!(
+        followed_only(heard_on_open(&link)),
+        vec![String::from("followed")],
+        "a worker restarted while its storage server ran knows what it still follows, so that it stops following what no machine coming to it has"
+    );
+    assert_eq!(
+        followed_only(heard_on_open(&link)),
+        vec![String::from("followed")],
+        "on every link, until it is no longer followed"
     );
 }

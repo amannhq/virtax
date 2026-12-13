@@ -485,7 +485,10 @@ impl Orders {
                     held: disk.held(),
                 });
             }
-            Job::Unfollow(volume) => self.engine.unfollow(volume),
+            Job::Unfollow(volume) => {
+                self.engine.unfollow(volume);
+                self.link.unfollowed(volume);
+            }
             Job::Save(layer) => {
                 let source = self.module.outgoing(layer).map_err(Failed::Module)?;
                 self.engine.save_memory(layer, source.as_ref())?;

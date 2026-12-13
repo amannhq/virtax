@@ -16,6 +16,12 @@ struct Destination {
 
 impl Destination {
     async fn new() -> Self {
+        Self::with_storage_following(&[]).await
+    }
+
+    /// As [`Destination::new`], its storage server telling it follows
+    /// `followed` whenever the worker opens the link.
+    async fn with_storage_following(followed: &[&str]) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let local = Arc::new(
             Local::open(
@@ -81,6 +87,8 @@ impl Destination {
             .unwrap();
         let stop = CancellationToken::new();
         let here: Arc<Mutex<Here>> = Arc::default();
+        here.lock().unwrap().followed_on_connect =
+            followed.iter().map(|volume| (*volume).to_owned()).collect();
         let link_at = directory.path().join("link.sock");
         let storage = FakeStorage {
             cluster: local.clone(),
@@ -553,5 +561,134 @@ async fn a_sender_whose_pages_are_slow_to_lay_holds_up_no_other_sender_of_the_ro
     slow.await
         .unwrap()
         .expect("the slow sender's pages are held too");
+    destination.end().await;
+}
+
+impl Destination {
+    /// The disk orders given so far, in order.
+    fn disks(&self) -> Vec<(&'static str, String)> {
+        self.here.lock().unwrap().disks.clone()
+    }
+
+    /// Waits, at most 10 s, until an order to stop following `volume` was
+    /// given; the orders given until then.
+    async fn until_unfollowed(&self, volume: &str) -> Vec<(&'static str, String)> {
+        let since = Instant::now();
+        loop {
+            let disks = self.disks();
+            if disks
+                .iter()
+                .any(|(what, of)| *what == "unfollow" && of == volume)
+            {
+                return disks;
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(10),
+                "disk {volume} is no longer followed within 10 s: {disks:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn forget(&self) {
+        self.client
+            .clone()
+            .forget(crate::proto::ForgetRequest {
+                attempt: String::new(),
+                machine: "m".into(),
+                from: "worker-0".into(),
+            })
+            .await
+            .expect("the move is forgotten");
+    }
+}
+
+/// A disk the worker a machine moved from tells pushed after the move was
+/// called off here is never followed again: a follow ordered after its own
+/// unfollow would outlive the move, keep the disk's layers in use here and
+/// keep the worker from draining clean.
+#[tokio::test]
+async fn a_disk_told_pushed_after_its_machine_stopped_coming_here_is_not_followed_again() {
+    let destination = Destination::new().await;
+    tokio::time::timeout(Duration::from_secs(20), destination.expect())
+        .await
+        .expect("the machine is expected within the bound")
+        .expect("the machine is expected");
+    destination.forget().await;
+    let pushed = destination
+        .client
+        .clone()
+        .pushed(crate::proto::PushedRequest {
+            machine: "m".into(),
+            volume: "m.root".into(),
+            through: 8192,
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        pushed.is_err(),
+        "the push of a disk whose machine no longer comes here is refused"
+    );
+    let disks = destination.until_unfollowed("m.root").await;
+    let unfollowed = disks
+        .iter()
+        .position(|(what, of)| *what == "unfollow" && of == "m.root")
+        .expect("the disk is no longer followed");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after: Vec<_> = destination
+        .disks()
+        .into_iter()
+        .skip(unfollowed + 1)
+        .filter(|(what, _)| what.starts_with("follow"))
+        .collect();
+    assert_eq!(
+        after,
+        Vec::new(),
+        "nothing follows the disk after it was no longer followed"
+    );
+    destination.end().await;
+}
+
+/// A machine on its way here that the cluster removes, with its disk, has
+/// its disk no longer followed, though the cluster no longer names it.
+#[tokio::test]
+async fn a_machine_coming_here_that_the_cluster_removes_has_its_disk_no_longer_followed() {
+    let destination = Destination::new().await;
+    tokio::time::timeout(Duration::from_secs(20), destination.expect())
+        .await
+        .expect("the machine is expected within the bound")
+        .expect("the machine is expected");
+    destination
+        .local
+        .change(|state| {
+            state.machines.remove(&MachineId::from("m"));
+            state.volumes.remove(&VolumeName::from("m.root"));
+        })
+        .unwrap();
+    destination.until_unfollowed("m.root").await;
+    destination.end().await;
+}
+
+/// A volume the storage server follows for no machine coming here, as one
+/// left from before this worker's restart, or whose disk the cluster
+/// removed, is no longer followed; a disk followed for a machine coming here
+/// stays followed.
+#[tokio::test]
+async fn a_volume_followed_for_no_machine_coming_here_is_no_longer_followed_and_a_coming_one_is() {
+    let destination = Destination::with_storage_following(&["gone.root"]).await;
+    destination.until_unfollowed("gone.root").await;
+    tokio::time::timeout(Duration::from_secs(20), destination.expect())
+        .await
+        .expect("the machine is expected within the bound")
+        .expect("the machine is expected");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !destination
+            .disks()
+            .iter()
+            .any(|(what, of)| *what == "unfollow" && of == "m.root"),
+        "the disk of the machine coming here stays followed: {:?}",
+        destination.disks()
+    );
     destination.end().await;
 }
