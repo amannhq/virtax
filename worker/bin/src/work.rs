@@ -8063,19 +8063,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // Never left shown running while its vmm holds it paused: said
         // paused, and why, after the call-off (which sets the wish back to the
         // phase the cluster has, running), so that it is resumed when it can
-        // be, as a move called off is.
-        if let Err(error) = resumed {
+        // be, as a move called off is. That it does not run is what the
+        // call-off comes to, so its reason stays the machine's after it.
+        let stays = resumed.err().map(|error| {
             let why = format!(
                 "its hibernation was called off and it does not run on here yet: {error:#}; it stays paused and is tried again"
             );
             tracing::error!(%id, "{why}");
-            waiting::says(id, waiting::Source::Worker, why);
+            waiting::says(id, waiting::Source::Worker, why.clone());
             self.report(id, Phase::Paused);
-        }
+            why
+        });
         lock(&self.called_off).insert(id.clone(), point.clone());
         crate::metered::called_off(crate::metered::CalledOff::Hibernate);
         tracing::warn!(%id, "the hibernation is called off: {why:#}");
-        bail!("its hibernation was called off: {said}")
+        match stays {
+            Some(stays) => bail!(stays),
+            None => bail!("its hibernation was called off: {said}"),
+        }
     }
 
     async fn move_out(
