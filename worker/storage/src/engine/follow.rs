@@ -217,9 +217,9 @@ impl Engine {
             .clone()
             .ok_or_else(|| EngineError::NoLiveLayer(volume.clone()))?;
         let known = self.followers().get(volume).cloned();
-        let (follower, fresh) = match known {
+        let (follower, fresh, replaced) = match known {
             Some(follower) if follower.live == live && follower.frozen == record.chain.frozen => {
-                (follower, false)
+                (follower, false, None)
             }
             _ => {
                 let (replay, log, checkpoint, known) = self.read_from_newest(&live, &segments)?;
@@ -237,9 +237,10 @@ impl Engine {
                     }),
                 });
                 tracing::info!(%volume, %live, frozen = record.chain.frozen.len(), "a volume open on another worker is followed here");
-                self.followers()
+                let replaced = self
+                    .followers()
                     .insert(volume.clone(), Arc::clone(&follower));
-                (follower, true)
+                (follower, true, replaced)
             }
         };
         let read = || -> Result<Followed, EngineError> {
@@ -270,12 +271,21 @@ impl Engine {
             Ok(following.followed())
         };
         let read = read();
+        // Giving up layers takes the forgetting lock: the opening one goes
+        // first.
+        drop(opening);
         if read.is_err() && fresh {
             // Never told followed, the worker would never stop it: a follower
-            // this follow made goes with its failure. The opening lock goes
-            // first, as giving up layers takes the forgetting one.
-            drop(opening);
+            // this follow made goes with its failure.
             self.drop_follower(volume, &follower);
+        }
+        if let Some(replaced) = replaced {
+            // The follower of the volume's earlier chain: what it opened and
+            // the new one does not use is given up, as an unfollow would, or
+            // nothing would ever give it up.
+            if let Err(error) = self.give_up_unused(&replaced.frozen_layers()) {
+                tracing::warn!(%volume, %error, "the frozen layers of a follower replaced were not given up");
+            }
         }
         let followed = read?;
         tracing::debug!(%volume, %live, at = followed.at, seq = followed.seq, ready = followed.ready, ?through, took = ?started.elapsed(), "a followed volume read on");

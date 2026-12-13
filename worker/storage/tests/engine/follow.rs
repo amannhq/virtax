@@ -2113,3 +2113,133 @@ fn a_follow_that_fails_leaves_nothing_followed() {
         "the volume that writes the layer is untouched"
     );
 }
+
+fn layer_dir_here(place: &Place, node: &str, layer: &str) -> bool {
+    place
+        .dir
+        .path()
+        .join(node)
+        .join("layers")
+        .join(layer)
+        .exists()
+}
+
+/// worker-0 writes "v" and freezes its first layer, and worker-1 follows it
+/// with that frozen layer open; the follower, as worker-1 has it.
+fn followed_with_a_frozen_layer(place: &Place) -> Arc<Engine> {
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 11, 100);
+    source
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze");
+    settle(&source);
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    let destination = place.worker("worker-1");
+    let followed = destination.follow(&volume, None).expect("a follow");
+    assert!(followed.ready, "its frozen layer is open: {followed:?}");
+    assert!(
+        layer_dir_here(place, "worker-1", "v-0"),
+        "the frozen layer is opened here"
+    );
+    destination
+}
+
+/// A follow of a volume whose chain changed replaces its follower, and what
+/// the replaced follower opened that the new one does not use is given up,
+/// as an unfollow gives it up: nothing else would ever give it up.
+#[test]
+fn a_follower_replaced_for_a_changed_chain_gives_up_what_only_it_used() {
+    let place = Place::small();
+    let destination = followed_with_a_frozen_layer(&place);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-9"), Some("worker-0"));
+    destination
+        .follow(&VolumeName::from("v"), None)
+        .expect("the follow of the new chain");
+    assert_eq!(
+        destination
+            .followed_volumes()
+            .expect("the followed volumes"),
+        vec![VolumeName::from("v")],
+        "the volume is followed, by its new follower"
+    );
+    assert!(
+        !layer_dir_here(&place, "worker-1", "v-0"),
+        "the frozen layer only the replaced follower used is given up"
+    );
+}
+
+/// The same when the follow of the changed chain fails: the volume is no
+/// longer followed, and nothing either follower opened is left here.
+#[test]
+fn a_follower_replaced_by_a_follow_that_fails_leaves_nothing_here() {
+    let place = Place::small();
+    let destination = followed_with_a_frozen_layer(&place);
+    let own = VolumeName::from("w");
+    place
+        .record
+        .put("w", SIZE, &[], Some("x-0"), Some("worker-1"));
+    destination.warm(&own).expect("warm");
+    place
+        .record
+        .put("v", SIZE, &["x-0"], Some("v-9"), Some("worker-0"));
+    let (done, answered) = std::sync::mpsc::channel();
+    let following = Arc::clone(&destination);
+    let follow = std::thread::spawn(move || {
+        let _ = done.send(following.follow(&VolumeName::from("v"), None).is_err());
+    });
+    assert_eq!(
+        answered.recv_timeout(Duration::from_secs(30)),
+        Ok(true),
+        "the follow fails, a frozen layer of the new chain still taking writes here, and returns"
+    );
+    follow.join().expect("the follow");
+    assert_eq!(
+        destination
+            .followed_volumes()
+            .expect("the followed volumes"),
+        Vec::<VolumeName>::new(),
+        "nothing is left followed"
+    );
+    assert!(
+        !layer_dir_here(&place, "worker-1", "v-0"),
+        "the frozen layer the replaced follower opened is given up"
+    );
+    assert!(
+        layer_dir_here(&place, "worker-1", "x-0"),
+        "the live layer of the volume open here is untouched"
+    );
+}
+
+/// A follower replaced as its volume is frozen again gives up nothing the
+/// new follower still uses: the earlier frozen layer stays open here.
+#[test]
+fn a_follower_replaced_after_another_freeze_keeps_what_the_new_one_uses() {
+    let place = Place::small();
+    let destination = followed_with_a_frozen_layer(&place);
+    place
+        .record
+        .put("v", SIZE, &["v-0", "v-1"], Some("v-2"), Some("worker-0"));
+    destination
+        .follow(&VolumeName::from("v"), None)
+        .expect("the follow of the longer chain");
+    assert_eq!(
+        destination
+            .followed_volumes()
+            .expect("the followed volumes"),
+        vec![VolumeName::from("v")]
+    );
+    assert!(
+        layer_dir_here(&place, "worker-1", "v-0"),
+        "the frozen layer both followers use stays here"
+    );
+}
