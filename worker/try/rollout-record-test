@@ -30,7 +30,7 @@ systemctl() {
 pids_named() { :; }
 # The host is this machine, without sudo; control's record says the worker is drained.
 ssh() { shift; eval "$(cat)"; }
-control_record() { echo '{"applied": 7, "member": true, "membership": "drained", "on": [], "moving": [], "volumes": [], "segments": 0, "segment_layers": {}}'; }
+control_record() { echo '{"asked": "virtax-control", "member": true, "membership": "drained", "on": [], "moving": [], "volumes": [], "segments": 0, "handed": 0, "own_names": []}'; }
 control_host=ctl-test node_dir=/node
 a=mch_78e9609a869e1c280eba.18ee83ceaff9b595
 b=mch_92546b9aa4cfa43d928b.18eecfcd540e0545

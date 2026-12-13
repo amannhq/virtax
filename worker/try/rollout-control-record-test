@@ -1,0 +1,86 @@
+#!/bin/bash
+# What rollout's control_record says of a worker, tested with stand-ins for the running control node (its layers
+# and its configuration, ROLLOUT_CONTROL), for vx (node list, machine list, cluster pool) and for ssh (this
+# machine), so that nothing here reaches a host: the worker's membership, the machines on it and moving to it, the
+# volumes it opened or holds, the pool's room handed to it and the cluster's own names are asked of the running
+# cluster, never read from control's state.sqlite, whose whole copy is not written again from rules 5. Beside the
+# stand-ins lies such a stale copy, which says the worker drained, holding nothing: a drain proof that read it
+# would pass on rows of the raise.
+#
+# usage: rollout-control-record-test [ROLLOUT]     prints one line per case, then PASS or FAIL
+#
+# shellcheck disable=SC2016 # each case's check is a string run by eval
+# shellcheck disable=SC2034,SC2317 # the functions taken from rollout read these names and call these stand-ins
+set -uo pipefail
+tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
+here=$(mktemp -d)
+trap 'rm -rf "$here"' EXIT
+eval "$(sed -n '/^say() {/p;/^fail() {/p;/^control_asked=\$(/,/^)$/p;/^control_record() {/,/^}/p' "$tool")"
+control_host=ctl-test
+control_vx=staged
+# The copy kept at the raise: worker-0 drained, nothing on it (State members 1: node 1 / worker 2 / name 1,
+# membership 2 = drained), as state.sqlite holds it from rules 5 on.
+state_db=$here/state.sqlite
+python3 - "$state_db" <<'PY'
+import sqlite3, sys
+def field(number, payload):
+    return bytes([number << 3 | 2, len(payload)]) + payload
+member = field(1, field(2, field(1, b"worker-0"))) + bytes([2 << 3, 2])
+connection = sqlite3.connect(sys.argv[1])
+connection.execute("CREATE TABLE kept (applied TEXT, state BLOB)")
+connection.execute("INSERT INTO kept VALUES (?, ?)", ('{"index": 7}', field(1, member)))
+connection.commit()
+PY
+cat >"$here/ctl-0.toml" <<'CONFIG'
+[common]
+api = { hostname = "api.test.example" }
+console = { hostname = "console.test.example" }
+
+[own]
+name = "ctl-0"
+CONFIG
+cat >"$here/control" <<'STAND_IN'
+#!/bin/bash
+[ "$1" = --config ] && [ "$3" = layers ] && [ $# = 3 ] || { echo "asked $*" >&2; exit 2; }
+printf 'DISK\tdsk_held_by_it\nOPEN\t-\nHELD\tworker-0\nLAYER\tIS\tWHOLE\tSEGMENTS\nimg\tfrozen\tyes\t3\nlv-a\tlive\t-\t1\n\n'
+printf 'DISK\tdsk_open_there\nOPEN\tworker-1\nHELD\tworker-1\nLAYER\tIS\tWHOLE\tSEGMENTS\nlv-b\tlive\t-\t2\n\n'
+printf 'DISK\tdsk_let_go\nOPEN\t-\nHELD\t-\nLAYER\tIS\tWHOLE\tSEGMENTS\nlv-c\tlive\t-\t0\n'
+STAND_IN
+chmod +x "$here/control"
+export ROLLOUT_CONTROL="$here/control --config $here/ctl-0.toml"
+ssh() {
+    shift
+    bash -c "$1"
+}
+vx_on_control() {
+    printf '%s\n' "${*:2}" >>"$here/vx-asked"
+    case "${*:2}" in
+    "--json node list") echo '{"controls": [], "members": [{"name": "worker-0", "kind": "worker", "membership": "draining"}, {"name": "worker-1", "kind": "worker"}]}' ;;
+    "--json machine list") echo '{"machines": [{"id": "mch_a", "name": "a", "on": "worker-0"}, {"id": "mch_b", "on": "worker-1", "moving": "worker-0"}, {"id": "mch_c", "name": "c", "on": "worker-1"}]}' ;;
+    "--json cluster pool") echo '{"volumes": [{"volume": "p1", "by": [{"node": "worker-0", "handed": 67108864, "used": 4096}, {"node": "worker-1", "handed": 134217728, "used": 0}]}], "reserve": 0}' ;;
+    *) echo "vx asked ${*:2}" >&2; return 2 ;;
+    esac
+}
+failed=0
+result() {
+    if eval "$2"; then echo "ok: $1"; else
+        echo "FAILED: $1"
+        printf '  said: %s\n' "$record"
+        failed=1
+    fi
+}
+field() { python3 -c 'import json, sys; print(json.dumps(json.loads(sys.argv[1]).get(sys.argv[2])))' "$record" "$1" 2>/dev/null; }
+record=$(control_record worker-0 2>"$here/err") || record="(failed: $(tail -n 1 "$here/err"))"
+result "the membership is the running cluster's: draining, not the drained of the copy kept at the raise" '[ "$(field membership)" = "\"draining\"" ] && [ "$(field member)" = true ]'
+result "the machines on it and moving to it are the running cluster's" '[ "$(field on)" = "[\"a\"]" ] && [ "$(field moving)" = "[\"mch_b\"]" ]'
+result "the volumes it opened or still holds are what the running control node shows" '[ "$(field volumes)" = "[\"dsk_held_by_it\"]" ]'
+result "the room in the pool handed to it is counted in segments of 64 MiB" '[ "$(field segments)" = 1 ] && [ "$(field handed)" = 67108864 ]'
+result "the cluster's own names are those of the running node's configuration" '[ "$(field own_names)" = "[\"api.test.example\", \"console.test.example\"]" ]'
+result "it says which control program it asked" '[ "$(field asked)" = "\"$here/control\"" ]'
+result "vx is asked for the nodes, the machines and the pool, and nothing else" '[ "$(tr "\n" "|" <"$here/vx-asked" 2>/dev/null)" = "--json node list|--json machine list|--json cluster pool|" ]'
+record=$(control_record worker-9 2>"$here/err") || record="(failed: $(tail -n 1 "$here/err"))"
+result "a worker the running cluster does not have is no member, with nothing" '[ "$(field member)" = false ] && [ "$(field on)" = "[]" ] && [ "$(field volumes)" = "[]" ] && [ "$(field segments)" = 0 ]'
+mv "$here/control" "$here/control.gone"
+record=$(control_record worker-0 2>"$here/err") && record="(answered: $record)" || record=failed
+result "with no control node to ask, it fails rather than read the kept copy" '[ "$record" = failed ]'
+if [ "$failed" = 0 ]; then echo PASS; else echo FAIL; exit 1; fi
