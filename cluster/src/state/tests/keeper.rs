@@ -8,7 +8,9 @@ use openraft::type_config::alias::{
 };
 use openraft::vote::RaftLeaderId;
 
-use super::super::keeper::{Keeper, KeptAt, META, POSITION_FORM, REST_FORM, StoreUnreadable};
+use super::super::keeper::{
+    JOURNAL, Keeper, KeptAt, META, POSITION_FORM, REST_FORM, StoreUnreadable,
+};
 use super::super::keys::Kept;
 use super::super::keys::{EachKept, KEPT, KeptRows, NotHeld, each_kept, key_bytes, record};
 use super::super::{Accounts, Placed, Rows, State, Touched, Wrote as Noted};
@@ -448,6 +450,72 @@ fn every_keep_reads_back_as_the_state_and_writes_what_was_touched() {
             }
         }
     }
+}
+
+/// The bytes of every journal file of the store at `place`.
+fn journal_bytes(place: &Path) -> u64 {
+    std::fs::read_dir(place)
+        .expect("the store's files")
+        .map(|entry| entry.expect("a file").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "jnl"))
+        .map(|path| std::fs::metadata(path).expect("its size").len())
+        .sum()
+}
+
+/// Keeps whose rows are spread over kinds so that no kind's memtable ever
+/// reaches what makes fjall flush it leave the journal bounded all the
+/// same: past [`JOURNAL`] every kind is flushed and the journal let go of.
+#[test]
+fn a_journal_spread_over_every_kind_is_let_go_of() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let place = dir.path().join("state");
+    let mut keeper = Keeper::open(&place).expect("a store");
+    let mut state = start();
+    append(&mut state, "first");
+    let mut pending = state.take_touched();
+    let mut seeded = Seeded(7);
+    let mut padding = || -> String {
+        (0..128 << 10)
+            .map(|_| char::from(b'a' + u8::try_from(seeded.below(26)).expect("a letter")))
+            .collect()
+    };
+    let keeps = 400;
+    for index in 1..=keeps {
+        let issuer = format!("i{}", index % 4);
+        let directory = format!("{index}-{}", padding());
+        let Ok(_) = state.put::<Accounts>(account(&issuer, &directory, 1));
+        let _ = state.put::<Clashing>(account(&issuer, &directory, 2));
+        set(&mut state, 0, &directory);
+        pending.then(state.take_touched());
+        let touched = std::mem::take(&mut pending);
+        keeper.keep(&at(index), &touched, &state).expect("kept");
+    }
+    let written = keeps * 3 * (128 << 10);
+    assert!(
+        written > 2 * JOURNAL,
+        "the keeps write past twice the bound"
+    );
+    let mut bytes = journal_bytes(&place);
+    for _ in 0..300 {
+        if bytes <= 2 * JOURNAL {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        bytes = journal_bytes(&place);
+    }
+    assert!(
+        bytes <= 2 * JOURNAL,
+        "{bytes} bytes of journal after {written} bytes of keeps"
+    );
+    drop(keeper);
+    let keeper = Keeper::open(&place).expect("opens again");
+    let (kept_at, kept) = read(&keeper);
+    assert_eq!(kept_at, at(keeps));
+    assert!(
+        differing(&kept, &state).is_empty(),
+        "{:?}",
+        differing(&kept, &state)
+    );
 }
 
 /// A keep that fails before its write leaves the store where the keep

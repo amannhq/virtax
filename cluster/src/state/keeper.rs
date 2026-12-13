@@ -79,9 +79,13 @@ fn beside(place: &Path, suffix: &str) -> std::path::PathBuf {
 /// How many rows one write of the raise's first fill holds, at most.
 const FILL_ROWS: u64 = 10_000;
 
-/// How much journal the store keeps before fjall flushes what holds the
-/// oldest journal file, as the log does.
-const JOURNAL: u64 = 64 << 20;
+/// How much journal the store keeps before what holds it is flushed to the
+/// store's tables and the journal let go of. fjall weighs its own bound only
+/// when a flush runs, and a flush runs only when one kind's memtable passes
+/// 64 MiB: with the rows spread over every kind kept, none may ever pass it,
+/// and the journal and the memtables grow without end. So a keep that finds
+/// the journal past this flushes every kind itself ([`Keeper::bound_journal`]).
+pub(crate) const JOURNAL: u64 = 64 << 20;
 
 /// The position a keep stands for: the last entry applied, and the
 /// membership as of it.
@@ -434,7 +438,26 @@ impl Keeper {
             ));
         }
         batch.commit().map_err(io)?;
+        self.bound_journal()?;
         Ok(wrote)
+    }
+
+    /// Flushes every kind's memtable when the journal is past [`JOURNAL`],
+    /// so that fjall seals the journal and lets it go once the flushes end.
+    /// Only one journal file at a time: its length is at least what fjall
+    /// lays out for one, so past [`JOURNAL`] it holds more than fjall seals
+    /// at. While a sealed journal or a flush waits nothing more is asked.
+    fn bound_journal(&self) -> io::Result<()> {
+        if self.database.journal_count() > 1
+            || self.database.outstanding_flushes() > 0
+            || self.database.journal_disk_space().map_err(io)? <= JOURNAL
+        {
+            return Ok(());
+        }
+        for keyspace in self.kinds.values().chain([&self.meta]) {
+            keyspace.rotate_memtable().map_err(io)?;
+        }
+        Ok(())
     }
 
     /// Makes the next keeps fail before their write is made, for the tests
