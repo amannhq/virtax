@@ -52,6 +52,28 @@ fn own(headers: &HeaderMap, origin: &HeaderValue) -> bool {
     origin.eq_ignore_ascii_case(&format!("{}://{host}", Scheme::of(headers).name()))
 }
 
+const SHIELDS: [(HeaderName, &str); 5] = [
+    (header::X_FRAME_OPTIONS, "DENY"),
+    (
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    ),
+    (
+        header::STRICT_TRANSPORT_SECURITY,
+        "max-age=63072000; includeSubDomains",
+    ),
+    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    (header::REFERRER_POLICY, "strict-origin-when-cross-origin"),
+];
+
+pub async fn shielded(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    for (name, value) in SHIELDS {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
 pub async fn same_origin(request: Request, next: Next) -> Response {
     let headers = request.headers();
     let acts = !matches!(*request.method(), Method::GET | Method::HEAD)
