@@ -38,7 +38,11 @@ pub struct Registry;
 
 impl Fetch for Registry {
     fn resolve(&self, image: &str) -> anyhow::Result<String> {
-        let digest = virtax_images::resolve(&virtax_images::ImageName::new(image), None)?;
+        let digest = virtax_images::resolve(
+            &virtax_images::ImageName::new(image),
+            None,
+            &virtax_images::Reach::Operator,
+        )?;
         Ok(digest.as_str().to_owned())
     }
 
@@ -47,6 +51,7 @@ impl Fetch for Registry {
             &virtax_images::ImageName::new(image),
             &virtax_images::ImageDigest::new(digest),
             None,
+            &virtax_images::Reach::Operator,
             into,
         )?;
         Ok(Says {

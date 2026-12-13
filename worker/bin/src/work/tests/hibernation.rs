@@ -798,6 +798,7 @@ impl Staged {
                         node: "worker-0".into(),
                         pools: virtax_images::open_pools(&pools)?,
                         scratch: directory.join("scratch"),
+                        reach: Arc::new(virtax_images::Public::default),
                     })),
                     network: None,
                     nets: nets(),

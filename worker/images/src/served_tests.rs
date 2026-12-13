@@ -33,20 +33,20 @@ fn a_tar_of(content: &[u8]) -> Vec<u8> {
     tar.into_inner().expect("a tar")
 }
 
-fn a_tar() -> Vec<u8> {
+pub(crate) fn a_tar() -> Vec<u8> {
     a_tar_of(b"hi")
 }
 
 /// One layer as the manifest names it: its bytes, their media type, and the
 /// diff id the config gives it.
-struct Layer {
+pub(crate) struct Layer {
     bytes: Vec<u8>,
     media_type: &'static str,
     diff_id: String,
 }
 
 impl Layer {
-    fn tar(bytes: Vec<u8>) -> Self {
+    pub(crate) fn tar(bytes: Vec<u8>) -> Self {
         let diff_id = sha256(&bytes);
         Self {
             bytes,
@@ -59,7 +59,7 @@ impl Layer {
 /// A registry on 127.0.0.1 that serves one image, `test/image`, of
 /// `layers` and the config `config` (which its `rootfs` is added to): the
 /// image's name and its manifest's digest.
-fn served(config: serde_json::Value, layers: Vec<Layer>) -> (ImageName, ImageDigest) {
+pub(crate) fn served(config: serde_json::Value, layers: Vec<Layer>) -> (ImageName, ImageDigest) {
     let mut config = config;
     config["architecture"] = architecture().into();
     config["os"] = "linux".into();
@@ -139,13 +139,20 @@ fn served(config: serde_json::Value, layers: Vec<Layer>) -> (ImageName, ImageDig
     )
 }
 
+/// The registry of `image`, served here, as one the cluster keeps a
+/// credential for.
+pub(crate) fn known(image: &ImageName) -> Reach {
+    let (registry, _) = image.as_str().split_once('/').expect("a registry");
+    Reach::Public(Public::new([registry.to_owned()], []))
+}
+
 fn a_config() -> serde_json::Value {
     serde_json::json!({ "config": { "Cmd": ["/hello"] } })
 }
 
 fn converted(image: &ImageName, digest: &ImageDigest) -> Result<Converted, ImageError> {
     let mut disk = super::tests::Memory(Vec::new());
-    convert(image, digest, None, &mut disk)
+    convert(image, digest, None, &known(image), &mut disk)
 }
 
 #[test]
@@ -207,7 +214,13 @@ fn a_layer_that_claims_gzip_and_is_not_gzip_is_not_unpacked_either() {
     };
     let (image, digest) = served(a_config(), vec![layer]);
     let directory = tempfile::tempdir().expect("a temporary directory");
-    let failed = unpack(&image, &digest, None, &directory.path().join("files"));
+    let failed = unpack(
+        &image,
+        &digest,
+        None,
+        &known(&image),
+        &directory.path().join("files"),
+    );
     assert!(failed.is_err(), "{failed:?}");
 }
 

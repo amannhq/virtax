@@ -3,7 +3,7 @@ mod e2fsprogs;
 mod files;
 mod go;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -188,13 +188,86 @@ pub enum EmptyError {
     Sink(#[source] io::Error),
 }
 
+/// Where a fetch may connect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+    /// The images of the host and guest services the configuration names:
+    /// the operator's own, fetched wherever they are.
+    Operator,
+    /// What someone asked the cluster for.
+    Public(Public),
+}
+
+/// Public addresses only, and the registries the cluster keeps a credential
+/// for wherever they are; never an address of the host's own nor one of
+/// `cluster`, judged on each address dialed after its name is resolved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Public {
+    registries: BTreeSet<String>,
+    cluster: BTreeSet<String>,
+    #[cfg(any(test, feature = "testing"))]
+    treated_as_public: BTreeSet<std::net::IpAddr>,
+}
+
+impl Public {
+    /// `registries` as credentials name them (`host` or `host:port`);
+    /// `cluster` the addresses, blocks and node addresses of the cluster.
+    pub fn new(
+        registries: impl IntoIterator<Item = String>,
+        cluster: impl IntoIterator<Item = String>,
+    ) -> Self {
+        Self {
+            registries: registries.into_iter().collect(),
+            cluster: cluster.into_iter().collect(),
+            #[cfg(any(test, feature = "testing"))]
+            treated_as_public: BTreeSet::new(),
+        }
+    }
+
+    /// `address` taken for a public one: for tests that serve on loopback,
+    /// in no build but a test's.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn treating_as_public(mut self, address: std::net::IpAddr) -> Self {
+        self.treated_as_public.insert(address);
+        self
+    }
+
+    fn told(&self) -> String {
+        #[cfg(any(test, feature = "testing"))]
+        let public: Vec<String> = self
+            .treated_as_public
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        #[cfg(not(any(test, feature = "testing")))]
+        let public: Vec<String> = Vec::new();
+        serde_json::json!({
+            "anywhere": false,
+            "registries": self.registries,
+            "denied": self.cluster,
+            "public": public,
+        })
+        .to_string()
+    }
+}
+
+impl Reach {
+    fn told(&self) -> String {
+        match self {
+            Self::Operator => serde_json::json!({ "anywhere": true }).to_string(),
+            Self::Public(public) => public.told(),
+        }
+    }
+}
+
 /// The digest of the manifest `image` stands for on this host's architecture,
 /// asked of the registry without fetching any of the image's layers.
 pub fn resolve(
     image: &ImageName,
     credentials: Option<&Credentials>,
+    reach: &Reach,
 ) -> Result<ImageDigest, ImageError> {
-    match go::resolve(image.as_str(), credentials) {
+    match go::resolve(image.as_str(), credentials, &reach.told()) {
         go::Resolved::Digest(digest) => Ok(ImageDigest(digest)),
         go::Resolved::Unusable(reason) => Err(ImageError::NoSuchImage {
             image: image.clone(),
@@ -210,13 +283,20 @@ pub fn convert(
     image: &ImageName,
     digest: &ImageDigest,
     credentials: Option<&Credentials>,
+    reach: &Reach,
     sink: &mut dyn Sink,
 ) -> Result<Converted, ImageError> {
     let no_such = |reason: String| ImageError::NoSuchImage {
         image: image.clone(),
         reason,
     };
-    match go::from_image(image.as_str(), digest.as_str(), credentials, sink) {
+    match go::from_image(
+        image.as_str(),
+        digest.as_str(),
+        credentials,
+        &reach.told(),
+        sink,
+    ) {
         go::Outcome::Done { bytes, text } => {
             let said: Said =
                 serde_json::from_str(&text).map_err(|error| no_such(error.to_string()))?;
@@ -240,9 +320,9 @@ pub fn empty(sink: &mut dyn Sink) -> Result<Written, EmptyError> {
 }
 
 /// Writes, byte for byte, what `url` serves with status 200, and returns how
-/// many bytes there were.
-pub fn from_url(url: &str, sink: &mut dyn Sink) -> Result<u64, UrlError> {
-    match go::from_url(url, sink) {
+/// many bytes there were: a URL is fetched from a public address only.
+pub fn from_url(url: &str, public: &Public, sink: &mut dyn Sink) -> Result<u64, UrlError> {
+    match go::from_url(url, &public.told(), sink) {
         go::Outcome::Done { bytes, .. } => Ok(bytes),
         go::Outcome::Unusable(reason) => Err(UrlError::Unreadable {
             url: url.to_owned(),
@@ -261,3 +341,6 @@ mod tests;
 
 #[cfg(test)]
 mod served_tests;
+
+#[cfg(test)]
+mod reach_tests;
