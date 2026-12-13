@@ -2074,3 +2074,42 @@ fn a_layer_whose_whole_was_lost_is_told_whole_again_before_the_volume_is_dropped
     );
     model.check(&place.worker("worker-2").warm(&volume).expect("warm whole"));
 }
+
+/// A follow that fails keeps no follower it made, and returns: the worker is
+/// never told the volume is followed, so it would never stop following it,
+/// and its layers would stay in use here for good.
+#[test]
+fn a_follow_that_fails_leaves_nothing_followed() {
+    let place = Place::small();
+    let own = VolumeName::from("w");
+    place
+        .record
+        .put("w", SIZE, &[], Some("x-0"), Some("worker-1"));
+    let destination = place.worker("worker-1");
+    destination.warm(&own).expect("warm");
+    place
+        .record
+        .put("v", SIZE, &["x-0"], Some("v-0"), Some("worker-0"));
+    let (done, answered) = std::sync::mpsc::channel();
+    let following = Arc::clone(&destination);
+    let follow = std::thread::spawn(move || {
+        let _ = done.send(following.follow(&VolumeName::from("v"), None).is_err());
+    });
+    assert_eq!(
+        answered.recv_timeout(Duration::from_secs(30)),
+        Ok(true),
+        "the follow fails, a frozen layer of the volume still taking writes here, and returns"
+    );
+    follow.join().expect("the follow");
+    assert_eq!(
+        destination
+            .followed_volumes()
+            .expect("the followed volumes"),
+        Vec::<VolumeName>::new(),
+        "nothing is left followed"
+    );
+    assert!(
+        destination.warm(&own).is_ok(),
+        "the volume that writes the layer is untouched"
+    );
+}
