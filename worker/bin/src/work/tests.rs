@@ -381,6 +381,7 @@ mod stood_in;
 mod stopping;
 mod straight;
 mod switch;
+mod taken_up;
 mod waits;
 mod way;
 
@@ -435,6 +436,9 @@ struct Module {
     during_read: Vec<(u64, u64)>,
     /// What each region's own layer holds, as runs.
     own_holds: Vec<(u64, u64)>,
+    /// What these layers hold, as runs, in place of `own_holds` for any of
+    /// them that is a region's own and of nothing for any other.
+    layer_holds: BTreeMap<MemoryLayerName, Vec<(u64, u64)>>,
     /// What the module was asked and what was read, in order.
     seen: Vec<Seen>,
     /// The ask for what was written, counted from 0, that fails as one whose
@@ -681,12 +685,27 @@ impl Memory for FakeMemory {
     fn holds(&self, layer: &MemoryLayerName) -> anyhow::Result<Vec<(u64, u64)>> {
         let module = self.0.lock().unwrap();
         let mut module = module;
-        let holds = match module.regions.values().any(|(_, own)| own == layer) {
-            true => module.own_holds.clone(),
-            false => Vec::new(),
+        let holds = match (
+            module.layer_holds.get(layer),
+            module.regions.values().any(|(_, own)| own == layer),
+        ) {
+            (Some(holds), _) => holds.clone(),
+            (None, true) => module.own_holds.clone(),
+            (None, false) => Vec::new(),
         };
         module.seen.push(Seen::Holds(holds.clone()));
         Ok(holds)
+    }
+
+    fn regions(&self) -> anyhow::Result<Option<Vec<(RegionName, MemoryLayerName)>>> {
+        let module = self.0.lock().unwrap();
+        Ok(Some(
+            module
+                .regions
+                .iter()
+                .map(|(region, (_, own))| (region.clone(), own.clone()))
+                .collect(),
+        ))
     }
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {

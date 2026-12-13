@@ -68,6 +68,12 @@ pub trait Memory: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// Every region the host module has, each with its own layer: None from
+    /// a module that cannot list them.
+    fn regions(&self) -> anyhow::Result<Option<Vec<(RegionName, MemoryLayerName)>>> {
+        Ok(None)
+    }
+
     /// The whole memory of a machine, to read pages out of while it runs.
     fn reader(&self, memory: &str) -> anyhow::Result<std::sync::Arc<dyn PagesOut>> {
         let _ = memory;
@@ -955,6 +961,20 @@ impl Memory for Module {
             "the host module told the pages written since last asked"
         );
         Ok(runs.iter().map(|run| (run.from.0, run.size.0)).collect())
+    }
+
+    fn regions(&self) -> anyhow::Result<Option<Vec<(RegionName, MemoryLayerName)>>> {
+        Ok(control()?.regions()?.map(|listed| {
+            listed
+                .into_iter()
+                .map(|region| {
+                    (
+                        RegionName::from(region.region.as_str()),
+                        MemoryLayerName::from(region.own.as_str()),
+                    )
+                })
+                .collect()
+        }))
     }
 
     fn holds(&self, name: &MemoryLayerName) -> anyhow::Result<Vec<(u64, u64)>> {
