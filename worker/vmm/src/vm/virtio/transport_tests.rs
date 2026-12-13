@@ -182,12 +182,18 @@ fn queues_that_cannot_be_taken_up_leave_the_device_needing_a_reset() {
     let activated = Arc::new(AtomicUsize::new(0));
     let mut device = transport(&activated);
     started(&mut device, 0x1000);
+    assert_eq!(device.needing_reset(), None, "a sound device is not named");
     device.quiesce().expect("paused");
     device.settings[0].desc = MEMORY + 0x1000;
     device.thaw();
     assert!(!device.lost(), "not lost: the machine can run on");
     assert_ne!(device.status & NEEDS_RESET, 0, "it needs a reset");
     assert!(!device.running());
+    assert_eq!(
+        device.needing_reset().as_deref(),
+        Some("block root"),
+        "it is named by its kind and name"
+    );
 
     let mut saved = device.save().expect("saved");
     let transport_state = saved.transport.as_mut().expect("a transport");
@@ -209,8 +215,10 @@ fn queues_that_cannot_be_taken_up_leave_the_device_needing_a_reset() {
         0,
         "the driver does not clear it but by a reset"
     );
+    assert_eq!(restored.needing_reset().as_deref(), Some("block root"));
     restored.write_common(0x14, 0);
     assert_eq!(restored.status, 0, "reset");
+    assert_eq!(restored.needing_reset(), None, "reset, it is named no more");
     started(&mut restored, 0x1000);
     assert!(restored.running(), "set anew, it runs");
 }
@@ -246,4 +254,19 @@ fn a_restored_device_whose_ring_crosses_two_regions_comes_back_needing_a_reset()
         across,
         "its saved settings are kept"
     );
+}
+
+#[test]
+fn a_device_is_shown_by_its_kind_and_name_and_the_only_one_of_its_kind_by_its_name() {
+    let shown = |kind, name: &str| {
+        Label {
+            kind,
+            name: name.to_owned(),
+        }
+        .shown()
+    };
+    assert_eq!(shown(saved::Kind::Net, "eth0"), "net eth0");
+    assert_eq!(shown(saved::Kind::Block, "root"), "block root");
+    assert_eq!(shown(saved::Kind::Vsock, "vsock"), "vsock");
+    assert_eq!(shown(saved::Kind::Balloon, "balloon"), "balloon");
 }

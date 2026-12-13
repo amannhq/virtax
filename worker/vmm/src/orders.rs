@@ -71,7 +71,7 @@ fn answer(holding: &Holding) -> proto::HoldingAnswer {
     proto::HoldingAnswer {
         holding: Some(match holding {
             Holding::Spare => proto::holding_answer::Holding::Spare(proto::Spare {}),
-            Holding::Busy(held) => proto::holding_answer::Holding::Busy(busy(held)),
+            Holding::Busy(held) => proto::holding_answer::Holding::Busy(Box::new(busy(held))),
         }),
     }
 }
@@ -95,6 +95,7 @@ fn busy(held: &Held) -> proto::Busy {
         built,
         prepared: held.prepared.is_some(),
         lost: held.vm.as_ref().map_or_else(Vec::new, Vm::lost),
+        reset: held.vm.as_ref().map_or_else(Vec::new, Vm::reset),
     }
 }
 

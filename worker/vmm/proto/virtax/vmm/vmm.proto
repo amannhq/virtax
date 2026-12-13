@@ -58,6 +58,10 @@ message Busy {
   // The blocks whose link to the storage server went down while the machine
   // ran and that the vmm could not get back; none in a sound machine.
   repeated string lost = 6;
+  // The devices the machine itself set up so that they cannot run, each by
+  // its kind and name such as net eth0, which wait for the machine to reset
+  // them; none in a sound machine. The machine runs on with them.
+  repeated string reset = 7;
 }
 
 // What a vmm builds a machine as; a saved state only fits a machine built

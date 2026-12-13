@@ -69,7 +69,7 @@ impl Vmm for ServicesVmm {
         _: Request<vmm::HoldingRequest>,
     ) -> Result<Response<vmm::HoldingAnswer>, Status> {
         let holding = match self.busy() {
-            Ok(busy) => vmm::holding_answer::Holding::Busy(busy.into_inner()),
+            Ok(busy) => vmm::holding_answer::Holding::Busy(Box::new(busy.into_inner())),
             Err(_) => vmm::holding_answer::Holding::Spare(vmm::Spare {}),
         };
         Ok(Response::new(vmm::HoldingAnswer {

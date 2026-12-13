@@ -752,6 +752,8 @@ struct Held {
     restored: Option<Vec<u8>>,
     /// The blocks the vmm says it cannot get back.
     lost: Vec<String>,
+    /// The devices the vmm says its machine left needing a reset.
+    reset: Vec<String>,
     /// How the vmm says its machine is built, when it says.
     built: Option<vmm::AsBuilt>,
     /// How many times its machine's state was saved.
@@ -957,6 +959,7 @@ impl FakeVmm {
             phase,
             boots: held.boots,
             lost: held.lost.clone(),
+            reset: held.reset.clone(),
             built: held
                 .built
                 .clone()
@@ -1045,7 +1048,7 @@ impl Vmm for FakeVmm {
             return Err(Status::unavailable("transport error"));
         }
         let holding = match self.busy() {
-            Ok(busy) => vmm::holding_answer::Holding::Busy(busy.into_inner()),
+            Ok(busy) => vmm::holding_answer::Holding::Busy(Box::new(busy.into_inner())),
             Err(_) => vmm::holding_answer::Holding::Spare(vmm::Spare {}),
         };
         Ok(Response::new(vmm::HoldingAnswer {
@@ -6506,6 +6509,57 @@ async fn a_block_its_vmm_cannot_get_back_is_the_machines_trouble_until_it_has_it
     })
     .await
     .expect("the trouble is over once the vmm has the block again");
+    bench.stop.cancel();
+    bench.working.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_device_its_machine_left_needing_a_reset_is_the_machines_trouble_until_it_is_reset() {
+    let bench = Bench::new().await;
+    bench.create("reset-device", "10.64.0.6").await;
+    want(&bench.local, phase_of("reset-device", Phase::Running)).await;
+    let id = MachineId::from("reset-device");
+    let leave = |reset: Vec<String>| {
+        for (_, vmm) in bench.processes.running.lock().unwrap().values() {
+            let mut held = vmm.0.lock().unwrap();
+            if held
+                .holding
+                .as_ref()
+                .is_some_and(|(machine, _)| machine.id == "reset-device")
+            {
+                held.reset.clone_from(&reset);
+            }
+        }
+    };
+    leave(vec!["net eth0".into()]);
+    let said = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(said) = crate::waiting::reason(&id, crate::waiting::Source::Reset) {
+                break said;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a device needing a reset is shown as the machine's trouble");
+    assert_eq!(
+        said,
+        "the machine set up its net eth0 so that it cannot run: it needs a restart from inside"
+    );
+    assert!(
+        !crate::waiting::holds(&id, crate::waiting::Source::Lost),
+        "it is not shown as a lost block"
+    );
+    want(&bench.local, phase_of("reset-device", Phase::Running)).await;
+
+    leave(Vec::new());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while crate::waiting::holds(&id, crate::waiting::Source::Reset) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the trouble is over once the machine reset the device");
     bench.stop.cancel();
     bench.working.await.unwrap().unwrap();
 }

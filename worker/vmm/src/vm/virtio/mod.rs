@@ -165,6 +165,26 @@ pub struct Label {
     pub name: String,
 }
 
+impl Label {
+    /// The device by its kind and name, such as net eth0; a device the only
+    /// one of its kind, named after it, by its name alone, such as vsock.
+    pub fn shown(&self) -> String {
+        let kind = match self.kind {
+            saved::Kind::Block => "block",
+            saved::Kind::Net => "net",
+            saved::Kind::Vsock => "vsock",
+            saved::Kind::Assets => "assets",
+            saved::Kind::Memory => "memory",
+            saved::Kind::Balloon => "balloon",
+        };
+        if self.name == kind {
+            self.name.clone()
+        } else {
+            format!("{kind} {}", self.name)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Setting {
     size: u16,
@@ -737,6 +757,13 @@ impl Transport {
         self.lost
     }
 
+    /// The device by its kind and name, such as net eth0, when the machine
+    /// started it and left it needing a reset.
+    pub fn needing_reset(&self) -> Option<String> {
+        (self.status & (DRIVER_OK | NEEDS_RESET) == DRIVER_OK | NEEDS_RESET)
+            .then(|| self.label.shown())
+    }
+
     /// Raises each running queue's interrupt once, so the driver looks at
     /// what its queues hold: what was answered and not yet told is told.
     pub fn announce(&self) {
@@ -940,6 +967,10 @@ impl Function for Transport {
 
     fn lost(&self) -> bool {
         Transport::lost(self)
+    }
+
+    fn reset(&self) -> Option<String> {
+        Transport::needing_reset(self)
     }
 
     fn repair(&mut self) {

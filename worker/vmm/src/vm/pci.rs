@@ -43,6 +43,11 @@ pub trait Function: Send {
     fn lost(&self) -> bool {
         false
     }
+    /// What the function is, by its kind and name, when the machine left it
+    /// needing a reset: it cannot run until the machine resets it.
+    fn reset(&self) -> Option<String> {
+        None
+    }
     /// Sets the function going again after the link to what serves it broke.
     fn repair(&mut self) {}
     /// Tells the driver once of what the function's queues hold.
@@ -269,6 +274,16 @@ impl Root {
             .flatten()
             .filter(|function| function.lost())
             .map(|function| function.label().name.clone())
+            .collect()
+    }
+
+    /// The functions the machine left needing a reset, each by its kind and
+    /// name.
+    pub fn reset(&self) -> Vec<String> {
+        self.functions
+            .iter()
+            .flatten()
+            .filter_map(|function| function.reset())
             .collect()
     }
 
