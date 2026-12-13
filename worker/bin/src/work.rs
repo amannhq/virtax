@@ -443,6 +443,56 @@ impl Held {
             .collect()
     }
 
+    /// Takes up the regions held as the host module has them: a hold cut
+    /// after its freezes and before what it froze was kept (the worker
+    /// stopped meanwhile) leaves each region frozen with a fresh own layer the
+    /// record does not name, the own it names now frozen right under it.
+    /// Each such region takes the module's own layer, and the one recorded
+    /// goes on top of the layers under it, where the freeze put it, so that
+    /// what is read of the machine, given up or kept stands on the layers it
+    /// has. A region one freeze apart is the most a cut hold leaves: every
+    /// freeze that is kept records the module's own answer. Says whether the
+    /// record changed.
+    fn take_up(&mut self, memory: &dyn Memory) -> bool {
+        if self.0.values().all(|held| held.regions.is_empty()) {
+            return false;
+        }
+        let listed = match memory.regions() {
+            Ok(Some(listed)) => listed.into_iter().collect::<BTreeMap<_, _>>(),
+            Ok(None) => {
+                tracing::warn!(
+                    "the host module cannot list its regions: the regions held are taken up as recorded"
+                );
+                return false;
+            }
+            Err(error) => {
+                tracing::error!(
+                    "the host module does not list its regions: the regions held are taken up as recorded: {error:#}"
+                );
+                return false;
+            }
+        };
+        let mut changed = false;
+        for (id, machine) in &mut self.0 {
+            for region in &mut machine.regions {
+                let Some(own) = listed.get(&region.name) else {
+                    continue;
+                };
+                if *own == region.own {
+                    continue;
+                }
+                let recorded = std::mem::replace(&mut region.own, own.clone());
+                let frozen = !region.under.contains(&recorded) && memory.held(&recorded).is_ok();
+                if frozen {
+                    region.under.push(recorded.clone());
+                }
+                tracing::warn!(%id, region = %region.name, %recorded, own = %region.own, frozen, "a region held here has an own layer its record did not name, as a hold cut after its freeze leaves it: it is taken up as the host module has it");
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn load(path: &Path) -> anyhow::Result<Self> {
         match path.exists() {
             true => std::fs::read(path)
@@ -1794,13 +1844,14 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
 impl<C: Cluster, P: Processes> Worker<C, P> {
     pub fn new(parts: Parts<C, P>) -> anyhow::Result<Self> {
         let held_path = parts.paths.held.clone();
-        let held = Held::load(&parts.paths.held)?;
+        let mut held = Held::load(&parts.paths.held)?;
+        let took_up = held.take_up(parts.memory.as_ref());
         parts.link.heard.keep_left(held.left());
         let rests = kept_rests(&rests_path(&parts.paths.held), STILL_AT_MOST_KEPT);
         let left = left_over::load(&left_over::path(&parts.paths.held));
         let arriving = kept_arriving(&arriving_path(&parts.paths.held));
         let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
-        Ok(Self {
+        let worker = Self {
             shared: Arc::new(Shared {
                 parts,
                 held: Mutex::new(held),
@@ -1881,7 +1932,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             held: None,
             #[cfg(test)]
             passes: Arc::default(),
-        })
+        };
+        if took_up {
+            worker.shared.keep_held(durable::Keeping::Synced);
+        }
+        Ok(worker)
     }
 
     fn shared_mut(&mut self) -> &mut Shared<C, P> {
