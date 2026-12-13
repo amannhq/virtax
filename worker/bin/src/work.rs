@@ -8067,7 +8067,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // call-off comes to, so its reason stays the machine's after it.
         let stays = resumed.err().map(|error| {
             let why = format!(
-                "its hibernation was called off and it does not run on here yet: {error:#}; it stays paused and is tried again"
+                "its hibernation was called off ({said}) and it does not run on here yet: {error:#}; it stays paused and is tried again"
             );
             tracing::error!(%id, "{why}");
             waiting::says(id, waiting::Source::Worker, why.clone());

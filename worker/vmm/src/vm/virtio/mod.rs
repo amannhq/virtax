@@ -227,14 +227,6 @@ enum Unstarted {
     Backend(anyhow::Error),
 }
 
-impl Unstarted {
-    fn into_error(self) -> anyhow::Error {
-        match self {
-            Self::Queues(error) | Self::Backend(error) => error,
-        }
-    }
-}
-
 pub struct Windows(pub Vec<(u64, u64)>);
 
 impl Windows {
@@ -254,6 +246,9 @@ pub struct Transport {
     /// Whether the device's backend was lost and could not be had back: the
     /// machine must not run on with it as if it answered.
     lost: bool,
+    /// Whether the device needs a reset because the queues the machine set
+    /// cannot be used, not because the host could not start it.
+    unusable: bool,
     config: Config,
     msix_at: usize,
     msix: Arc<Msix>,
@@ -374,6 +369,7 @@ impl Transport {
             stale: false,
             held: None,
             lost: false,
+            unusable: false,
             config,
             msix_at,
             msix,
@@ -554,19 +550,21 @@ impl Transport {
         }
         let starting = status & DRIVER_OK != 0 && self.status & DRIVER_OK == 0;
         self.status = status;
-        if starting && let Err(error) = self.activate(Activated::ByDriver, &[]) {
-            tracing::warn!(error = format!("{error:#}"), "a device cannot start");
-            self.status |= NEEDS_RESET;
+        if !starting {
+            return;
         }
-    }
-
-    fn activate(
-        &mut self,
-        activated: Activated,
-        positions: &[Option<Position>],
-    ) -> anyhow::Result<()> {
-        self.start(activated, positions)
-            .map_err(Unstarted::into_error)
+        match self.start(Activated::ByDriver, &[]) {
+            Ok(()) => {}
+            Err(Unstarted::Queues(error)) => {
+                tracing::warn!(error = format!("{error:#}"), device = %self.label.name, "a device cannot start on the queues its driver set");
+                self.unusable = true;
+                self.status |= NEEDS_RESET;
+            }
+            Err(Unstarted::Backend(error)) => {
+                tracing::error!(error = format!("{error:#}"), device = %self.label.name, "the host cannot start a device");
+                self.status |= NEEDS_RESET;
+            }
+        }
     }
 
     /// Starts the device's queues as the driver set them, from `positions`
@@ -656,6 +654,7 @@ impl Transport {
         tracing::warn!(error = format!("{error:#}"), device = %self.label.name, "a device's queues cannot be taken up again; it needs a reset by its driver");
         self.held = None;
         self.lost = false;
+        self.unusable = true;
         self.status |= NEEDS_RESET;
         self.config_changed();
     }
@@ -663,6 +662,7 @@ impl Transport {
     fn reset(&mut self) {
         self.backend.reset();
         self.held = None;
+        self.unusable = false;
         self.status = 0;
         self.driver_features = 0;
         self.device_feature_select = 0;
@@ -758,9 +758,11 @@ impl Transport {
     }
 
     /// The device by its kind and name, such as net eth0, when the machine
-    /// started it and left it needing a reset.
+    /// started it on queues that cannot be used and so left it needing a
+    /// reset. A device the host could not start is not named: that is not
+    /// the machine's doing.
     pub fn needing_reset(&self) -> Option<String> {
-        (self.status & (DRIVER_OK | NEEDS_RESET) == DRIVER_OK | NEEDS_RESET)
+        (self.unusable && self.status & (DRIVER_OK | NEEDS_RESET) == DRIVER_OK | NEEDS_RESET)
             .then(|| self.label.shown())
     }
 
@@ -917,6 +919,8 @@ impl Transport {
             tracing::info!(device = %name, "a block left needing a reset when its link went down goes on where its requests stood");
             self.status &= !NEEDS_RESET;
         }
+        self.unusable = self.status & (DRIVER_OK | NEEDS_RESET) == DRIVER_OK | NEEDS_RESET
+            && self.queues_from(Activated::FromState, &positions).is_err();
         if self.running() {
             match self.start(Activated::FromState, &positions) {
                 Ok(()) => {}
@@ -926,6 +930,7 @@ impl Transport {
                 // otherwise the state could never be had back.
                 Err(Unstarted::Queues(error)) => {
                     tracing::warn!(error = format!("{error:#}"), device = %name, "a device's saved queues cannot be taken up; it comes back needing a reset by its driver");
+                    self.unusable = true;
                     self.status |= NEEDS_RESET;
                     self.generation = self.generation.wrapping_add(1);
                 }
