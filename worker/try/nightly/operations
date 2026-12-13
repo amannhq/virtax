@@ -24,14 +24,16 @@ What it times, in this order (a part is left out when the budget has no room for
   disk_create_seconds, plug_seconds, unplug_seconds   a 10 GiB disk; plugged until the guest sees the device
   disk_copy_seconds          a 10 GiB disk with 2 GiB written, checked by the copy's last 64 MiB
   hibernate_seconds_8g, wake_seconds_8g      an 8 GiB machine with 6 GiB of its memory written, checked after wake
-  cold_boot_efi_seconds      Debian 12 (nocloud, from ctl-0's EFI image server) booted by the firmware
+  cold_boot_efi_seconds      Debian 12 (nocloud, Debian's own image from cloud.debian.org) booted by the firmware
   remove_seconds             a stopped machine removed, until it is gone
 The guest's wall clock against the control host's (each guest reading between two of the host's, error bar
 beside): guest_clock_behind_ms_after_moves (across the five moves), guest_clock_behind_ms_after_wake (across 30 s
 hibernated and a wake), guest_clock_behind_ms_after_point (a machine from a point taken 30 s before, against the
 point's machine). Figures only: the spec decides what is right.
 Beside them: disk_from_image_seconds (a disk of an image already prepared), create_until_running_seconds,
-point_disk_copy_seconds, disk_from_url_seconds (the EFI image), stop_force_seconds.
+point_disk_copy_seconds, disk_from_url_seconds (the EFI image, 3 GiB fetched from the internet: a disk is fetched
+from a public address only, so it measures the internet path, cloud.debian.org and the public mirror it redirects
+to), stop_force_seconds.
 
     operations --out DIR --budget SECONDS --run RUN
     operations --cleanup --run RUN
@@ -54,7 +56,8 @@ IMAGE = "docker.io/library/alpine:3.21"
 REGISTRY = "10.20.63.10:5000"
 REPOSITORY = "virtax-nightly/prepare"
 CRANE = "/var/tmp/virtax-registry/crane"
-EFI_IMAGE = "http://10.20.63.10:8090/debian-12-nocloud-amd64.raw"
+EFI_IMAGE = "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-amd64.raw"
+EFI_DOWNLOAD = 1800
 RANDOM_LAYER = 128 << 20
 PATIENCE = 240
 SEED = 64 << 20
@@ -622,7 +625,7 @@ class Operations:
         answer, b, _ = self.must("disk", "from-url", EFI_IMAGE, "--name", self.name("disk"), "--label", self.label)
         disk = answer["id"]
         self.stage.keep("disk", disk)
-        _, _, e = self.must("disk", "wait", disk, timeout=900)
+        _, _, e = self.must("disk", "wait", disk, timeout=min(EFI_DOWNLOAD, max(120, int(self.stage.left()) - 120)))
         put(self.stage, "disk_from_url_seconds", [e - b], "s")
         boots = []
         since = time.time()
@@ -639,8 +642,12 @@ class Operations:
         put(self.stage, "cold_boot_efi_seconds", boots, "s")
         self.stage.check("an efi machine boots to a login", len(boots) == 3, f"{len(boots)} of 3")
         self.stage.remove("machine", machine)
-        self.stage.notes.append("cold_boot_efi: Debian 12 nocloud (3 GiB raw from ctl-0's EFI image server), "
-                                "1 cpu, 2 GiB, until its serial console offers a login; then stopped and started twice.")
+        self.stage.notes.append("cold_boot_efi: Debian 12 nocloud (3 GiB raw from cloud.debian.org), 1 cpu, 2 GiB, "
+                                "until its serial console offers a login; then stopped and started twice.")
+        self.stage.notes.append(f"disk_from_url_seconds: {EFI_IMAGE}, fetched by a worker through the internet "
+                                "(cloud.debian.org and the public mirror it redirects to), since a disk is fetched "
+                                "from a public address only; nights before this measured ctl-0's own image server "
+                                "on the LAN and do not compare with it.")
 
     def remove(self):
         times, forced = [], []
@@ -706,7 +713,7 @@ PARTS = [
     ("plug_unplug", 30, Operations.plug_unplug),
     ("disk_copy", 40, Operations.disk_copy),
     ("hibernate_8g", 150, Operations.hibernate_8g),
-    ("cold_boot_efi", 100, Operations.cold_boot_efi),
+    ("cold_boot_efi", 420, Operations.cold_boot_efi),
     ("remove", 20, Operations.remove),
 ]
 NEEDS = {"pause_resume": "oci", "stop_start": "oci", "plug_unplug": "oci", "disk_copy": "oci", "remove": "oci",
