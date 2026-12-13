@@ -7392,6 +7392,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
+    /// After a hold of machine `id` whose vmm could not resume it: its vmm
+    /// holds it paused, so this worker takes it as paused, and the cluster
+    /// is told so, and why, never left showing it running. It is resumed when
+    /// it can be, as a machine paused while wanted running is.
+    fn stays_paused(&mut self, id: &MachineId, held_for: &HeldFor, error: &anyhow::Error) {
+        if let Some(running) = self.running.as_mut() {
+            running.phase = Phase::Paused;
+        }
+        let what = match held_for {
+            HeldFor::Move(..) => "held still for its move",
+            HeldFor::Point => "held still for a point",
+        };
+        let why = format!(
+            "it was {what} and does not run on here yet: {error:#}; it stays paused and is tried again"
+        );
+        tracing::error!(%id, "{why}");
+        waiting::says(id, waiting::Source::Worker, why);
+        self.report(id, Phase::Paused);
+    }
+
     async fn held_still(
         &mut self,
         id: &MachineId,
@@ -7538,11 +7558,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Ok(still) => still,
             Err(error) => {
                 if was == Phase::Running {
-                    running
+                    let resumed = running
                         .orders
                         .resume(vmm::ResumeRequest {})
                         .await
-                        .map_err(refused("resume"))?;
+                        .map_err(refused("resume"));
+                    if let Err(resume) = resumed {
+                        self.stays_paused(id, &held_for, &resume);
+                        return Err(resume.context(format!("{error:#}")));
+                    }
                 }
                 return Err(error);
             }
@@ -7594,11 +7618,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .as_mut()
                 .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
             if was == Phase::Running {
-                running
+                let resumed = running
                     .orders
                     .resume(vmm::ResumeRequest {})
                     .await
-                    .map_err(refused("resume"))?;
+                    .map_err(refused("resume"));
+                if let Err(resume) = resumed {
+                    self.stays_paused(id, &held_for, &resume);
+                    return Err(resume);
+                }
             }
         }
         if let Some(entry) = lock(&self.held).0.get_mut(id) {
