@@ -13,7 +13,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use kvm_ioctls::{IoEventAddress, NoDatamatch};
 use virtio_queue::{Queue, QueueT};
-use vm_memory::GuestMemoryMmap;
+use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use super::bus::{read_le, write_le};
@@ -212,6 +212,50 @@ pub struct Transport {
     queue_select: u16,
     settings: Vec<Setting>,
 }
+
+/// Whether a driver's `queue` can be handed to its device: inside the
+/// machine's memory, and each of its parts (the descriptor table, the
+/// available ring and the used ring) wholly inside one region of it. The
+/// host's vhost and a vhost-user backend are given each part by where it
+/// starts and read on from there in that one mapping, so a part that ran on
+/// into the next region would be read and written past its mapping's end.
+fn usable(queue: &Queue, memory: &GuestMemoryMmap) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        queue.is_valid(memory),
+        "a queue lies outside the machine's memory"
+    );
+    anyhow::ensure!(
+        parts_each_in_one_region(queue, memory),
+        "a queue's ring runs from one region of the machine's memory into the next"
+    );
+    Ok(())
+}
+
+/// Whether the descriptor table, the available ring and the used ring of
+/// `queue` each lie wholly inside one region of `memory`, at the lengths a
+/// split ring of its size has, event indexes included.
+pub(crate) fn parts_each_in_one_region(queue: &Queue, memory: &GuestMemoryMmap) -> bool {
+    let entries = u64::from(queue.size());
+    [
+        (queue.desc_table(), 16 * entries),
+        (queue.avail_ring(), 6 + 2 * entries),
+        (queue.used_ring(), 6 + 8 * entries),
+    ]
+    .into_iter()
+    .all(|(start, length)| {
+        memory
+            .find_region(GuestAddress(start))
+            .is_some_and(|region| {
+                start
+                    .checked_add(length)
+                    .is_some_and(|end| end <= region.start_addr().0 + region.len())
+            })
+    })
+}
+
+#[cfg(test)]
+#[path = "one_region_tests.rs"]
+mod one_region_tests;
 
 impl Transport {
     pub fn new(
@@ -489,10 +533,7 @@ impl Transport {
                 _ => {}
             }
             queue.set_ready(true);
-            anyhow::ensure!(
-                queue.is_valid(&self.memory),
-                "a queue lies outside the machine's memory"
-            );
+            usable(&queue, &self.memory)?;
             queues.push(Some(Active {
                 queue,
                 kick: kick.try_clone()?,

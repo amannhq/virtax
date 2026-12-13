@@ -21,7 +21,9 @@ use vhost::vhost_user::message::{
 };
 use vhost::vhost_user::{BackendReqHandler, Error, GpuBackend, VhostUserBackendReqHandlerMut};
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{GuestAddress, GuestMemoryMmap, GuestRegionMmap};
+use vm_memory::{
+    GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion, GuestRegionMmap,
+};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::engine::{Disk, DiskError};
@@ -268,7 +270,9 @@ impl<B: Block> Device<B> {
         queue.set_next_used(slot.base);
         queue.set_event_idx(event_idx);
         queue.set_ready(true);
-        if !queue.is_valid(serving.memory.as_ref()) {
+        if !queue.is_valid(serving.memory.as_ref())
+            || !parts_each_in_one_region(&queue, serving.memory.as_ref())
+        {
             return Err(Error::InvalidParam);
         }
         let kick = kick.try_clone().map_err(Error::ReqHandlerError)?;
@@ -638,4 +642,27 @@ pub fn serve<B: Block>(
         true => Ok(()),
         false => Err(std::io::Error::other(outcome.to_string())),
     }
+}
+
+/// Whether the descriptor table, the available ring and the used ring of
+/// `queue` each lie wholly inside one region of `memory`, at the lengths a
+/// split ring of its size has: a part is read through the one mapping its
+/// start falls in.
+fn parts_each_in_one_region(queue: &Queue, memory: &GuestMemoryMmap) -> bool {
+    let entries = u64::from(queue.size());
+    [
+        (queue.desc_table(), 16 * entries),
+        (queue.avail_ring(), 6 + 2 * entries),
+        (queue.used_ring(), 6 + 8 * entries),
+    ]
+    .into_iter()
+    .all(|(start, length)| {
+        memory
+            .find_region(GuestAddress(start))
+            .is_some_and(|region| {
+                start
+                    .checked_add(length)
+                    .is_some_and(|end| end <= region.start_addr().0 + region.len())
+            })
+    })
 }
