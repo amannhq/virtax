@@ -19,16 +19,6 @@
 
 <br>
 
-## Install
-
-Install `vx`, the command line, on Linux or macOS:
-
-```sh
-curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh
-```
-
-To run Virtax on your own servers, `virtax-install` sets up the whole cluster over SSH from one file that describes it. [Installing](docs/installing.md) walks through it, from what the servers need to the first `vx node list`.
-
 ## Why
 
 Virtualization workloads are changing. It is no longer about running a few dozen virtual machines with no idea what runs inside them. It is about running the same kind of machine at huge scale: hundreds of thousands of CI jobs, AI sandboxes or game servers. You control what runs inside, and you want to own the compute layer too, usually for a multi-tenant product.
@@ -59,6 +49,11 @@ Workloads now range from a few long-lived servers to thousands of short-lived ma
 
 Everything on Virtax is made from four components, we like to call the virtax primitives. Understand them and you understand the whole system.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/primitives-dark.svg">
+  <img alt="The four primitives of Virtax: machine, disk, network and point" src=".github/assets/primitives-light.svg" width="100%">
+</picture>
+
 | Primitive | What it is | What you do with it |
 |---|---|---|
 | **Machine** | A KVM virtual machine on our own VMM in Rust. It starts from an OCI image like a container, or boots its own operating system through UEFI. Its disks live in shared storage, so it is not tied to the server it runs on. | create, start, stop, pause, resume, hibernate, wake, move, resize, plug and unplug devices, capture |
@@ -68,7 +63,22 @@ Everything on Virtax is made from four components, we like to call the virtax pr
 
 Together: capture a machine to snapshot it, start machines from the point to fork it, keep the point as a template, and start from an older point to roll back.
 
+## Install
+
+Install `vx`, the command line, on Linux or macOS:
+
+```sh
+curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh
+```
+
+To run Virtax on your own servers, `virtax-install` sets up the whole cluster over SSH from one file that describes it. [Installing](docs/installing.md) walks through it, from what the servers need to the first `vx node list`.
+
 ## The parts
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/parts-dark.svg">
+  <img alt="How the parts of Virtax fit together: control nodes, workers with their machines, ingress, and the shared storage pool" src=".github/assets/parts-light.svg" width="100%">
+</picture>
 
 **Control nodes** hold the cluster's state and serve the API. They agree on every change before anything acts on it. With three of them the cluster keeps working while one is down, and with five while two are.
 
