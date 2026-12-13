@@ -17,14 +17,29 @@ static NEXT: AtomicU8 = AtomicU8::new(1);
 
 const WHY: &str = "worker-1 did not take the machine within 0.05 s; it runs on here, and the move can be tried again";
 
+/// What the machine is after the first read.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum After {
+    /// Still on worker-0, the move called off.
+    #[default]
+    CalledOff,
+    /// Back on worker-0, paused, with no move under way and no call-off
+    /// said, as a source that resumed it in place and could not resume it
+    /// leaves it.
+    PausedOnSource,
+    /// Moved to worker-1 (the event says so), and taken on to worker-2 by a
+    /// drain before it is read again.
+    DrainedOn,
+    /// Moved to worker-1 (the event says so), and on its way to worker-2 in
+    /// a second move, which is called off, when it is read again.
+    MovingOn,
+}
+
 #[derive(Clone, Default)]
 struct Fake {
     me: String,
     reads: Arc<AtomicUsize>,
-    /// After the first read, the machine is back on worker-0, paused, with
-    /// no move under way and no call-off said, as a source that resumed it
-    /// in place and could not resume it leaves it.
-    paused_on_source: bool,
+    after: After,
 }
 
 fn placed(moving: bool) -> cluster::Placed {
@@ -65,7 +80,7 @@ impl clusters::cluster_server::Cluster for Fake {
         _: Request<clusters::EventsRequest>,
     ) -> Result<Response<BoxStream<clusters::Event>>, Status> {
         let reads = self.reads.clone();
-        let changed = async_stream_once(reads);
+        let changed = async_stream_once(reads, self.after);
         Ok(Response::new(Box::pin(
             changed.chain(tokio_stream::pending()),
         )))
@@ -74,6 +89,7 @@ impl clusters::cluster_server::Cluster for Fake {
 
 fn async_stream_once(
     reads: Arc<AtomicUsize>,
+    after: After,
 ) -> impl tokio_stream::Stream<Item = Result<clusters::Event, Status>> {
     tokio_stream::once(()).then(move |()| {
         let reads = reads.clone();
@@ -81,14 +97,26 @@ fn async_stream_once(
             while reads.load(Ordering::SeqCst) == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
+            let what = match after {
+                After::DrainedOn | After::MovingOn => {
+                    clusters::event::What::MachineMoved(clusters::MachineMoved {
+                        machine: "mch_1".into(),
+                        from: "worker-0".into(),
+                        to: "worker-1".into(),
+                    })
+                }
+                After::CalledOff | After::PausedOnSource => {
+                    clusters::event::What::Changed(clusters::Changed {
+                        of: clusters::changed::Of::Machine.into(),
+                        id: "mch_1".into(),
+                        gone: false,
+                    })
+                }
+            };
             Ok(clusters::Event {
                 at: 7,
                 time: None,
-                what: Some(clusters::event::What::Changed(clusters::Changed {
-                    of: clusters::changed::Of::Machine.into(),
-                    id: "mch_1".into(),
-                    gone: false,
-                })),
+                what: Some(what),
             })
         }
     })
@@ -108,23 +136,37 @@ impl machine::machine_server::Machine for Fake {
         _: Request<machine::GetRequest>,
     ) -> Result<Response<cluster::Placed>, Status> {
         let read = self.reads.fetch_add(1, Ordering::SeqCst);
-        if self.paused_on_source && read > 0 {
-            return Ok(Response::new(cluster::Placed {
+        if read == 0 {
+            return Ok(Response::new(placed(true)));
+        }
+        Ok(Response::new(match self.after {
+            After::CalledOff => placed(false),
+            After::PausedOnSource => cluster::Placed {
                 phase: model::Phase::Paused.into(),
                 moving: None,
                 called_off: None,
                 ..placed(true)
-            }));
-        }
-        Ok(Response::new(placed(read == 0)))
+            },
+            After::DrainedOn => cluster::Placed {
+                on: Some("worker-2".into()),
+                moving: None,
+                called_off: None,
+                ..placed(true)
+            },
+            After::MovingOn => cluster::Placed {
+                on: Some("worker-1".into()),
+                moving: Some("worker-2".into()),
+                ..placed(false)
+            },
+        }))
     }
 }
 
 async fn serve() -> Fake {
-    serve_as(false).await
+    serve_as(After::CalledOff).await
 }
 
-async fn serve_as(paused_on_source: bool) -> Fake {
+async fn serve_as(after: After) -> Fake {
     let at = IpAddr::V4(Ipv4Addr::new(
         127,
         75,
@@ -136,7 +178,7 @@ async fn serve_as(paused_on_source: bool) -> Fake {
         .expect("the fake API binds");
     let fake = Fake {
         me: at.to_string(),
-        paused_on_source,
+        after,
         ..Fake::default()
     };
     tokio::spawn(
@@ -197,7 +239,7 @@ async fn a_waited_move_called_off_at_its_bound_fails_with_the_workers_words() {
 /// said, is never answered as one that succeeded.
 #[tokio::test]
 async fn a_waited_move_that_leaves_the_machine_on_its_source_fails() {
-    let fake = serve_as(true).await;
+    let fake = serve_as(After::PausedOnSource).await;
     let output = vx(
         &fake,
         &["machine", "move", "mch_1", "--to", "worker-1", "--wait"],
@@ -218,4 +260,23 @@ async fn a_waited_move_that_leaves_the_machine_on_its_source_fails() {
         said.contains("worker-0") && said.contains("paused"),
         "{said}"
     );
+}
+
+/// A move that landed is answered as one, whatever takes the machine on
+/// before it is read again: a drain that settles it elsewhere, or a second
+/// move under way and called off.
+#[tokio::test]
+async fn a_waited_move_that_landed_succeeds_though_the_machine_is_taken_on_before_it_is_read() {
+    for after in [After::DrainedOn, After::MovingOn] {
+        let fake = serve_as(after).await;
+        let output = vx(
+            &fake,
+            &["machine", "move", "mch_1", "--to", "worker-1", "--wait"],
+        )
+        .await;
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "out: {printed}\nerr: {said}");
+        assert!(printed.contains("is on worker-1"), "{printed}");
+    }
 }

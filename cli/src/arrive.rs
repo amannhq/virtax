@@ -201,11 +201,23 @@ impl Following {
     /// Waits until the machine is there, saying what is being done and, whenever it changes, what the machine waits
     /// for. The machine is read once at the start and again whenever an event about it arrives; a lost stream is
     /// followed again from the last event seen.
+    ///
+    /// A move is over once the machine was seen on the worker it was going to with no move under way, by a read or by
+    /// the event that it moved there: a drain or another move that takes it on before the next read does not undo a
+    /// move that landed, and its own call-off is not this move's.
     pub async fn until(mut self, out: Out, doing: &str, until: Until) -> Result<Arrived, Failure> {
         out.status(Status::Doing, doing);
         let mut said: Option<String> = None;
+        let mut landed = false;
         loop {
-            let machine = self.client.machines().get(self.machine.as_str()).await?;
+            let mut machine = self.client.machines().get(self.machine.as_str()).await?;
+            if let Until::Moved(Some(to)) = &until {
+                landed |= machine.moving.is_none() && machine.on.as_ref() == Some(to);
+                if landed {
+                    machine.on = Some(to.clone());
+                    return Ok(Arrived(machine));
+                }
+            }
             if let Some(off) = &machine.called_off
                 && until.called_off_by() == Some(off.doing)
             {
@@ -223,21 +235,25 @@ impl Following {
                     out.status(Status::Doing, &format!("Waiting for: {waiting}"));
                 }
             }
-            self.next().await?;
+            let moved = self.next().await?;
+            if let Until::Moved(Some(to)) = &until {
+                landed |= moved.as_ref() == Some(to);
+            }
         }
     }
 
-    /// The next event about the machine; a call-off ends the wait.
-    async fn next(&mut self) -> Result<(), Failure> {
+    /// The next event about the machine, and the worker it moved to when that is what it says; a call-off ends the
+    /// wait.
+    async fn next(&mut self) -> Result<Option<NodeName>, Failure> {
         if let Events::Opening(opening) = &mut self.events {
             let opened = opening
                 .await
                 .map_err(|_| Failure::unavailable("the cluster's events could not be followed"))?;
             self.events = Events::Open(Box::new(opened?));
-            return Ok(());
+            return Ok(None);
         }
         let Events::Open(events) = &mut self.events else {
-            return Ok(());
+            return Ok(None);
         };
         loop {
             let event = match events.message().await {
@@ -246,7 +262,7 @@ impl Following {
                     self.events = Events::Open(Box::new(
                         open(&mut self.cluster, Some(&self.machine), self.last).await?,
                     ));
-                    return Ok(());
+                    return Ok(None);
                 }
             };
             self.last = Some(event.at);
@@ -254,7 +270,10 @@ impl Following {
                 Some(What::MachineCalledOff(off)) if off.machine == self.machine => {
                     return Err(called_off(&self.machine, off));
                 }
-                Some(what) if about(what, &self.machine) => return Ok(()),
+                Some(What::MachineMoved(moved)) if moved.machine == self.machine => {
+                    return Ok(Some(NodeName::from(moved.to.as_str())));
+                }
+                Some(what) if about(what, &self.machine) => return Ok(None),
                 _ => {}
             }
         }
