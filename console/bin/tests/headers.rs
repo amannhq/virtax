@@ -6,8 +6,8 @@ use virtax_console::{Api, Proving, Token};
 
 const SHIELDS: [&str; 5] = [
     "x-frame-options: deny",
-    "content-security-policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-    "strict-transport-security: max-age=63072000; includesubdomains",
+    "content-security-policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    "strict-transport-security: max-age=63072000\r\n",
     "x-content-type-options: nosniff",
     "referrer-policy: strict-origin-when-cross-origin",
 ];
@@ -33,12 +33,16 @@ async fn send(at: SocketAddr, request: &str) -> String {
         .write_all(request.as_bytes())
         .await
         .expect("the console takes the request");
-    let mut answer = String::new();
-    stream
-        .read_to_string(&mut answer)
-        .await
-        .expect("the console answers");
-    answer
+    let mut answer = Vec::new();
+    let mut chunk = [0; 4096];
+    while !answer.windows(4).any(|end| end == b"\r\n\r\n") {
+        let read = stream.read(&mut chunk).await.expect("the console answers");
+        if read == 0 {
+            break;
+        }
+        answer.extend_from_slice(&chunk[..read]);
+    }
+    String::from_utf8_lossy(&answer).into_owned()
 }
 
 fn head(answer: &str) -> String {
@@ -46,6 +50,7 @@ fn head(answer: &str) -> String {
         .split_once("\r\n\r\n")
         .map_or(answer, |(head, _)| head)
         .to_ascii_lowercase()
+        + "\r\n"
 }
 
 #[tokio::test]
@@ -71,9 +76,20 @@ async fn every_answer_forbids_framing_sniffing_and_plain_http() {
         "POST /console/ask HTTP/1.1\r\nHost: console\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
     )
     .await;
+    let asset = send(
+        at,
+        "GET /assets/index.js HTTP/1.1\r\nHost: console\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let follow = send(
+        at,
+        "GET /live/follow?area=machine&operation=watch HTTP/1.1\r\nHost: console\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )
+    .await;
+    assert!(follow.starts_with("HTTP/1.1 101"), "{follow}");
     assert!(proving.starts_with("HTTP/1.1 200"), "{proving}");
     assert!(cross_site.starts_with("HTTP/1.1 403"), "{cross_site}");
-    for answer in [&page, &elsewhere, &proving, &cross_site] {
+    for answer in [&page, &elsewhere, &asset, &follow, &proving, &cross_site] {
         let head = head(answer);
         for shield in SHIELDS {
             assert!(head.contains(shield), "{shield} missing from {head}");
