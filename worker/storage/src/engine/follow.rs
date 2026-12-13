@@ -217,9 +217,9 @@ impl Engine {
             .clone()
             .ok_or_else(|| EngineError::NoLiveLayer(volume.clone()))?;
         let known = self.followers().get(volume).cloned();
-        let (follower, fresh) = match known {
+        let follower = match known {
             Some(follower) if follower.live == live && follower.frozen == record.chain.frozen => {
-                (follower, false)
+                follower
             }
             _ => {
                 let (replay, log, checkpoint, known) = self.read_from_newest(&live, &segments)?;
@@ -239,43 +239,34 @@ impl Engine {
                 tracing::info!(%volume, %live, frozen = record.chain.frozen.len(), "a volume open on another worker is followed here");
                 self.followers()
                     .insert(volume.clone(), Arc::clone(&follower));
-                (follower, true)
+                follower
             }
         };
-        let read = || -> Result<Followed, EngineError> {
-            let mut guard = follower.state();
-            let following: &mut Following = &mut guard;
-            following.size = record.size;
-            for (at, name) in follower.frozen.iter().enumerate() {
-                if following.frozen[at].is_some() {
-                    continue;
-                }
-                match self.frozen_layer(name, &segments) {
-                    Ok(layer) => following.frozen[at] = Some(layer),
-                    Err(EngineError::NotWhole(layer)) => {
-                        tracing::info!(%volume, %layer, "a frozen layer of a followed volume is not whole in the pool yet");
-                    }
-                    Err(error) => return Err(error),
-                }
+        let mut guard = follower.state();
+        let following: &mut Following = &mut guard;
+        following.size = record.size;
+        for (at, name) in follower.frozen.iter().enumerate() {
+            if following.frozen[at].is_some() {
+                continue;
             }
-            following.carry(carried, &segments);
-            let segments = match &record.open {
-                Some(writer) if writer != &self.shared.pools.node => {
-                    following.with_carried(&live, writer, &segments)
+            match self.frozen_layer(name, &segments) {
+                Ok(layer) => following.frozen[at] = Some(layer),
+                Err(EngineError::NotWhole(layer)) => {
+                    tracing::info!(%volume, %layer, "a frozen layer of a followed volume is not whole in the pool yet");
                 }
-                _ => segments,
-            };
-            self.learn(&live, following, &segments)?;
-            self.catch_up(&live, following, through, &segments)?;
-            Ok(following.followed())
-        };
-        let read = read();
-        if read.is_err() && fresh {
-            // Never told followed, the worker would never know to stop it:
-            // a follower this follow made goes with its failure.
-            self.unfollow(volume);
+                Err(error) => return Err(error),
+            }
         }
-        let followed = read?;
+        following.carry(carried, &segments);
+        let segments = match &record.open {
+            Some(writer) if writer != &self.shared.pools.node => {
+                following.with_carried(&live, writer, &segments)
+            }
+            _ => segments,
+        };
+        self.learn(&live, following, &segments)?;
+        self.catch_up(&live, following, through, &segments)?;
+        let followed = following.followed();
         tracing::debug!(%volume, %live, at = followed.at, seq = followed.seq, ready = followed.ready, ?through, took = ?started.elapsed(), "a followed volume read on");
         Ok(followed)
     }
