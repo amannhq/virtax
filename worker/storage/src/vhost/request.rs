@@ -122,6 +122,9 @@ impl Runs {
     }
 }
 
+#[cfg(test)]
+mod once_tests;
+
 pub struct Answer {
     pub written: u32,
 }
@@ -133,9 +136,28 @@ pub enum Order {
     Changes { flush: bool },
 }
 
-/// Reads what a request asks for: one that changes the disk, a flush among
-/// them, may wait for room; a read never does.
-pub fn order(memory: &GuestMemoryMmap, descriptors: &[Descriptor]) -> Order {
+/// A request's header, read from guest memory once, when the request is
+/// taken: what decides whether it waits for room is what it is served as,
+/// whatever the guest writes into the header after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Asked(Result<(Kind, u64), Status>);
+
+impl Asked {
+    /// Whether the request may wait for room: one that changes the disk, a
+    /// flush among them, may; a read never does.
+    pub fn order(self) -> Order {
+        match self.0 {
+            Ok((Kind::Out | Kind::WriteZeroes | Kind::Discard, _)) => {
+                Order::Changes { flush: false }
+            }
+            Ok((Kind::Flush, _)) => Order::Changes { flush: true },
+            _ => Order::Goes,
+        }
+    }
+}
+
+/// Reads what a request asks for, from its header.
+pub fn asked(memory: &GuestMemoryMmap, descriptors: &[Descriptor]) -> Asked {
     let readable = Runs(
         descriptors
             .iter()
@@ -147,18 +169,17 @@ pub fn order(memory: &GuestMemoryMmap, descriptors: &[Descriptor]) -> Order {
             .collect(),
     );
     let (header, _) = readable.split_at(HEADER);
-    match read_header(memory, &header) {
-        Ok((Kind::Out | Kind::WriteZeroes | Kind::Discard, _)) => Order::Changes { flush: false },
-        Ok((Kind::Flush, _)) => Order::Changes { flush: true },
-        _ => Order::Goes,
-    }
+    Asked(read_header(memory, &header))
 }
 
+/// Serves a request as `asked` says, the header read when it was taken: the
+/// header is not read again.
 pub fn handle<B: Block>(
     memory: &GuestMemoryMmap,
     disk: &B,
     id: &[u8; ID_BYTES],
     descriptors: &[Descriptor],
+    asked: Asked,
 ) -> Answer {
     let mut readable = Runs::default();
     let mut writable = Runs::default();
@@ -176,8 +197,8 @@ pub fn handle<B: Block>(
         return Answer { written: 0 };
     };
     let (data_in, status) = writable.split_at(status_at);
-    let (header, data_out) = readable.split_at(HEADER);
-    let (outcome, written) = match read_header(memory, &header) {
+    let (_, data_out) = readable.split_at(HEADER);
+    let (outcome, written) = match asked.0 {
         Ok((kind, sector)) => serve(memory, disk, id, kind, sector, &data_out, &data_in),
         Err(status) => (Err(status), 0),
     };

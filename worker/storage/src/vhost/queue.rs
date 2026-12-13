@@ -9,7 +9,7 @@ use vm_memory::GuestMemoryMmap;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use super::Block;
-use super::request::{self, ID_BYTES, Order};
+use super::request::{self, Asked, ID_BYTES, Order};
 use super::room::{Gate, Waiting};
 use super::workers::Workers;
 
@@ -104,6 +104,7 @@ impl<B: Block> Shared<B> {
         self: &Arc<Self>,
         head: u16,
         descriptors: Vec<Descriptor>,
+        asked: Asked,
         done: Option<Box<dyn FnOnce() + Send>>,
     ) {
         let shared = self.clone();
@@ -114,6 +115,7 @@ impl<B: Block> Shared<B> {
                 serving.disk.as_ref(),
                 &serving.id,
                 &descriptors,
+                asked,
             );
             shared.answer(head, answer.written);
             if let Some(done) = done {
@@ -136,13 +138,15 @@ impl<B: Block> Shared<B> {
         };
         *locked(&self.in_flight) += taken.len();
         for (head, descriptors) in taken {
-            match request::order(memory, &descriptors) {
-                Order::Goes => self.carry_out(head, descriptors, None),
+            let asked = request::asked(memory, &descriptors);
+            match asked.order() {
+                Order::Goes => self.carry_out(head, descriptors, asked, None),
                 Order::Changes { flush } => {
                     let waiting = Box::new(Held {
                         shared: self.clone(),
                         head,
                         descriptors,
+                        asked,
                         flush,
                     });
                     if let Some(now) = self.serving.gate.admit(waiting) {
@@ -169,6 +173,7 @@ struct Held<B> {
     shared: Arc<Shared<B>>,
     head: u16,
     descriptors: Vec<Descriptor>,
+    asked: Asked,
     flush: bool,
 }
 
@@ -182,9 +187,10 @@ impl<B: Block> Waiting for Held<B> {
             shared,
             head,
             descriptors,
+            asked,
             ..
         } = *self;
-        shared.carry_out(head, descriptors, Some(done));
+        shared.carry_out(head, descriptors, asked, Some(done));
     }
 
     fn drop_unanswered(self: Box<Self>) {
