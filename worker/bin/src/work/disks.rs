@@ -25,6 +25,11 @@ pub const DISK_TAIL: u64 = 4 << 20;
 /// How often the worker a machine leaves looks for how far its disks are in
 /// the pool while the rounds run.
 const TELLING_EVERY: Duration = Duration::from_millis(50);
+/// How often, at most, the storage server is told how far the worker a disk
+/// moves to has read its log, so that it keeps the log from there: an
+/// earlier position only keeps more, and what is kept lapses ten seconds
+/// after it was last told.
+const KEEPING_EVERY: Duration = Duration::from_secs(1);
 
 /// The longest one telling of how far a disk is may take.
 const TELLING: Duration = Duration::from_secs(5);
@@ -149,6 +154,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 return;
             };
             let mut sent: BTreeMap<VolumeName, u64> = BTreeMap::new();
+            let mut kept: BTreeMap<VolumeName, tokio::time::Instant> = BTreeMap::new();
             loop {
                 let volumes: Vec<VolumeName> = lock(&telling).keys().cloned().collect();
                 for volume in volumes {
@@ -195,6 +201,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                             let answer = answer.into_inner();
                             disk.followed = Some((answer.followed, answer.ready));
                             disk.failed = None;
+                            if kept
+                                .get(&volume)
+                                .is_none_or(|told| told.elapsed() >= KEEPING_EVERY)
+                            {
+                                kept.insert(volume.clone(), tokio::time::Instant::now());
+                                shared.parts.link.order(Order::KeepLog {
+                                    volume: volume.clone(),
+                                    live: live.clone(),
+                                    from: answer.followed,
+                                });
+                            }
                             sent.insert(volume, through);
                         }
                         Err(why) => {

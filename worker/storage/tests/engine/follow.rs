@@ -2325,3 +2325,191 @@ fn a_follow_answered_short_of_its_bound_says_why_and_how_many_times() {
         lines[0]
     );
 }
+
+/// The lines a follow logs on this thread, by their message.
+#[derive(Clone, Default)]
+struct Said(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Said {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = std::collections::BTreeMap::new();
+        event.record(&mut FieldsOf(&mut fields));
+        if fields.contains_key("message") {
+            self.0
+                .lock()
+                .expect("the lines")
+                .push(format!("{fields:?}"));
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+impl Said {
+    fn count(&self, part: &str) -> usize {
+        self.0
+            .lock()
+            .expect("the lines")
+            .iter()
+            .filter(|line| line.contains(part))
+            .count()
+    }
+}
+
+/// What following a volume under steady writes came to, as a move's rounds
+/// follow it and then read it up to where it was let go.
+#[derive(Debug)]
+struct UnderWrites {
+    /// Segments of the log the writer gave back.
+    given_back: usize,
+    /// Round follows that read the log again from the newest checkpoint.
+    again_in_rounds: usize,
+    /// Whether the hand-over's follow did.
+    again_at_hand_over: usize,
+    /// How long the hand-over's follow took.
+    hand_over: Duration,
+}
+
+/// worker-0 writes the volume steadily, its log given back behind its
+/// checkpoints, while worker-1 follows it every few writes, as a move's
+/// rounds do; `keeping`, worker-0 is told after each round how far worker-1
+/// read, as the worker moving it tells its storage server. Then worker-0
+/// writes on, lets the volume go, and worker-1 reads it up to there and
+/// takes it over: the disk's bytes are checked exact.
+fn follow_under_writes(keeping: bool) -> UnderWrites {
+    let said = Said::default();
+    let _logged = tracing::subscriber::set_default(said.clone());
+    tracing::callsite::rebuild_interest_cache();
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let live = LayerName::from("v-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 1, 100);
+    disk.flush().expect("a flush");
+    let destination = place.worker("worker-1");
+    let first = destination
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow");
+    if keeping {
+        assert!(source.keep_log(&volume, &live, first.at));
+    }
+    for round in 0..40 {
+        overwrite(&mut model, &disk, 2, 2 * MIB);
+        disk.flush().expect("a flush");
+        if round % 4 == 3 {
+            settle(&source);
+            let followed = destination
+                .follow(&volume, Some(pushed(&place, "v-0")))
+                .expect("a round follow");
+            if keeping {
+                assert!(source.keep_log(&volume, &live, followed.at));
+            }
+        }
+    }
+    let again_in_rounds = said.count("read again from its newest checkpoint");
+    overwrite(&mut model, &disk, 2, 2 * MIB);
+    disk.flush().expect("a flush");
+    settle(&source);
+    let given_back = stats(&source, "v-0").given_back.len();
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    let since = Instant::now();
+    let handed = destination
+        .follow(&volume, Some(released.tail.end))
+        .expect("the hand-over follow");
+    let hand_over = since.elapsed();
+    assert_eq!(
+        handed.at, released.tail.end,
+        "read up to where it was let go"
+    );
+    let again_at_hand_over = said.count("read again from its newest checkpoint") - again_in_rounds;
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let taken = destination
+        .take_over(&volume, &released.tail, false)
+        .expect("a take over");
+    model.check(&taken);
+    UnderWrites {
+        given_back,
+        again_in_rounds,
+        again_at_hand_over,
+        hand_over,
+    }
+}
+
+/// A move's rounds following a volume under steady overwrites, its writer
+/// giving back the log behind its checkpoints: the follower finds segments
+/// it had not read given back, and reads the log again from the newest
+/// checkpoint, at every round and at the hand-over, inside the switch.
+#[test]
+fn a_follower_under_steady_writes_reads_again_from_the_checkpoint_when_nothing_keeps_its_log() {
+    let plain = follow_under_writes(false);
+    eprintln!("hand-over read, nothing kept: {:?}", plain.hand_over);
+    assert!(plain.given_back > 0, "{plain:?}");
+    assert!(plain.again_in_rounds > 0, "{plain:?}");
+}
+
+/// The same with the writer told after each round how far the follower read
+/// (as the worker moving the volume tells its storage server): it keeps the
+/// log from there, and no follow reads again from the checkpoint, the
+/// hand-over's neither; the disk's bytes are exact after the take-over.
+/// This needs the follower to read again which segment a place is when one
+/// it lacks may be a place it knows: kept or not, a place given back is
+/// granted to the layer again for a later segment between two follows.
+#[test]
+fn a_follower_whose_log_its_writer_keeps_never_reads_again_from_the_checkpoint() {
+    let kept = follow_under_writes(true);
+    eprintln!("hand-over read, the log kept: {:?}", kept.hand_over);
+    assert!(
+        kept.given_back > 0,
+        "the log before the follower is still given back: {kept:?}"
+    );
+    assert_eq!(kept.again_in_rounds, 0, "{kept:?}");
+    assert_eq!(kept.again_at_hand_over, 0, "{kept:?}");
+}
+
+/// A follower further behind than the writer keeps the log for reads again
+/// from the newest checkpoint, as one nothing keeps it for: what is kept is
+/// bounded.
+#[test]
+fn the_log_kept_for_a_follower_is_bounded() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 3, 100);
+    disk.flush().expect("a flush");
+    assert!(source.keep_log(&volume, &LayerName::from("v-0"), 0));
+    assert!(
+        !source.keep_log(&volume, &LayerName::from("v-9"), 0),
+        "a layer that is not the volume's live one is kept for nothing"
+    );
+    for _ in 0..40 {
+        overwrite(&mut model, &disk, 2, 2 * MIB);
+        disk.flush().expect("a flush");
+    }
+    settle(&source);
+    let stats = stats(&source, "v-0");
+    assert!(
+        !stats.given_back.is_empty(),
+        "a follower more than KEPT_FOR_FOLLOWER_MOST segments behind keeps nothing: {:?}",
+        stats.given_back
+    );
+}

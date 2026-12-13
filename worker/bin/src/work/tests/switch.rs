@@ -571,6 +571,14 @@ async fn a_moving_machines_disk_is_followed_from_round_0_and_handed_over_where_i
         state.machines[&MachineId::from(name)].on,
         Some("worker-1".into())
     );
+    let kept = here.lock().unwrap().kept_logs.clone();
+    assert!(
+        kept.iter()
+            .any(|(volume, kept_live, from)| *volume == volume_of(name)
+                && *kept_live == live.0
+                && during.iter().any(|told| told.through == *from)),
+        "while the rounds run, the storage server keeps the disk's log from where the other worker said it read: {kept:?}"
+    );
 }
 
 /// A switch whose disk the other worker does not read up to where it was let
