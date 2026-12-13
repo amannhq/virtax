@@ -79,9 +79,21 @@ fn beside(place: &Path, suffix: &str) -> std::path::PathBuf {
 /// How many rows one write of the raise's first fill holds, at most.
 const FILL_ROWS: u64 = 10_000;
 
-/// How much journal the store keeps before fjall flushes what holds the
-/// oldest journal file, as the log does.
-const JOURNAL: u64 = 64 << 20;
+/// How much journal the store keeps before what holds it is flushed to the
+/// store's tables and the journal let go of. fjall weighs its own bound only
+/// when a flush runs, and a flush runs only when one kind's memtable passes
+/// 64 MiB: with the rows spread over every kind kept, none may ever pass it,
+/// and the journal and the memtables grow without end. So a keep that finds
+/// the journal past this flushes every kind itself ([`Keeper::bound_journal`]).
+pub(crate) const JOURNAL: u64 = 64 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// The bound fjall weighs itself for the stores this thread opens: the
+    /// tests of a kind flushed late set it past reach, so that only a keep's
+    /// bound lets a journal go.
+    pub(crate) static FJALL_JOURNAL: std::cell::Cell<u64> = const { std::cell::Cell::new(JOURNAL) };
+}
 
 /// The position a keep stands for: the last entry applied, and the
 /// membership as of it.
@@ -169,6 +181,13 @@ pub(crate) struct Keeper {
     kinds: BTreeMap<&'static str, Keyspace>,
     #[cfg(test)]
     fail_before_commit: bool,
+    /// The kind the next flushes of every kind leave out, as one whose
+    /// memtable was empty then and is written before the journal is sealed.
+    #[cfg(test)]
+    late: Option<&'static str>,
+    /// Whether the next flushes of every kind fail.
+    #[cfg(test)]
+    fail_bound: bool,
     /// How a keep's write is made durable before it is said kept: synced,
     /// but for the power-cut rig's seeded fault.
     durability: PersistMode,
@@ -213,8 +232,12 @@ impl Keeper {
     }
 
     fn found(at: &Path) -> io::Result<Self> {
+        #[cfg(test)]
+        let journaling = FJALL_JOURNAL.get();
+        #[cfg(not(test))]
+        let journaling = JOURNAL;
         let database = Database::builder(at)
-            .max_journaling_size(JOURNAL)
+            .max_journaling_size(journaling)
             .open()
             .map_err(io)?;
         let meta = database
@@ -245,6 +268,10 @@ impl Keeper {
             durability: PersistMode::SyncAll,
             #[cfg(test)]
             fail_before_commit: false,
+            #[cfg(test)]
+            late: None,
+            #[cfg(test)]
+            fail_bound: false,
         })
     }
 
@@ -434,7 +461,57 @@ impl Keeper {
             ));
         }
         batch.commit().map_err(io)?;
+        if let Err(error) = self.bound_journal() {
+            tracing::warn!(%error, "the store's journal is past its bound and its kinds could not be flushed: the keep is kept, and the next keep flushes them");
+        }
         Ok(wrote)
+    }
+
+    /// Flushes every kind's memtable when the journal, sealed files and the
+    /// one written included, is past [`JOURNAL`], so that fjall seals the
+    /// journal and lets it go once the flushes end. A file's length is at
+    /// least what fjall lays out for one, so past [`JOURNAL`] the journal
+    /// written holds more than fjall seals at. A sealed journal still held
+    /// is asked again: a kind written after the last flushes and before the
+    /// seal holds it until flushed, and a kind with nothing in memory is
+    /// left as it is. Nothing is asked while a flush waits to be run.
+    fn bound_journal(&mut self) -> io::Result<()> {
+        if self.database.outstanding_flushes() > 0
+            || self.database.journal_disk_space().map_err(io)? <= JOURNAL
+        {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_bound) {
+            return Err(io::Error::other("the flushes fail, for a test"));
+        }
+        #[cfg(test)]
+        let late = self.late.take();
+        let kinds = self
+            .kinds
+            .iter()
+            .map(|(name, keyspace)| (*name, keyspace))
+            .chain([(META, &self.meta)]);
+        #[cfg(test)]
+        let kinds = kinds.filter(|(name, _)| late != Some(*name));
+        for (_, keyspace) in kinds {
+            keyspace.rotate_memtable().map_err(io)?;
+        }
+        Ok(())
+    }
+
+    /// Makes the next flushes of every kind leave `field` out, for the
+    /// tests of a kind flushed late.
+    #[cfg(test)]
+    pub(crate) fn flushing_late(&mut self, field: &'static str) {
+        self.late = Some(field);
+    }
+
+    /// Makes the next flushes of every kind fail, for the tests of a keep
+    /// after them.
+    #[cfg(test)]
+    pub(crate) fn failing_flushes(&mut self) {
+        self.fail_bound = true;
     }
 
     /// Makes the next keeps fail before their write is made, for the tests

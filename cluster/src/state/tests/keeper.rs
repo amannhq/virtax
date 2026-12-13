@@ -8,7 +8,9 @@ use openraft::type_config::alias::{
 };
 use openraft::vote::RaftLeaderId;
 
-use super::super::keeper::{Keeper, KeptAt, META, POSITION_FORM, REST_FORM, StoreUnreadable};
+use super::super::keeper::{
+    JOURNAL, Keeper, KeptAt, META, POSITION_FORM, REST_FORM, StoreUnreadable,
+};
 use super::super::keys::Kept;
 use super::super::keys::{EachKept, KEPT, KeptRows, NotHeld, each_kept, key_bytes, record};
 use super::super::{Accounts, Placed, Rows, State, Touched, Wrote as Noted};
@@ -448,6 +450,174 @@ fn every_keep_reads_back_as_the_state_and_writes_what_was_touched() {
             }
         }
     }
+}
+
+/// A store holding nothing, and a state with one row of the test list to
+/// set, not yet kept.
+fn spread_start(place: &Path) -> (Keeper, State) {
+    let keeper = Keeper::open(place).expect("a store");
+    let mut state = start();
+    append(&mut state, "first");
+    (keeper, state)
+}
+
+/// Keeps from position `from` on, `keeps` of them, each of 384 KiB of rows
+/// that do not compress spread over three kinds, about a third each: no
+/// kind's memtable reaches what makes fjall flush it before the journal
+/// passes [`JOURNAL`]. The last position kept.
+fn spread(
+    keeper: &mut Keeper,
+    state: &mut State,
+    seeded: &mut Seeded,
+    from: u64,
+    keeps: u64,
+) -> u64 {
+    let mut pending = state.take_touched();
+    for index in from..from + keeps {
+        let padding: String = (0..128 << 10)
+            .map(|_| char::from(b'a' + u8::try_from(seeded.below(26)).expect("a letter")))
+            .collect();
+        let issuer = format!("i{}", index % 4);
+        let directory = format!("{index}-{padding}");
+        let Ok(_) = state.put::<Accounts>(account(&issuer, &directory, 1));
+        let _ = state.put::<Clashing>(account(&issuer, &directory, 2));
+        set(state, 0, &directory);
+        pending.then(state.take_touched());
+        let touched = std::mem::take(&mut pending);
+        keeper.keep(&at(index), &touched, state).expect("kept");
+    }
+    from + keeps - 1
+}
+
+/// The journal files of the store at `place`: how many and their bytes.
+fn journals(place: &Path) -> (usize, u64) {
+    std::fs::read_dir(place)
+        .expect("the store's files")
+        .map(|entry| entry.expect("a file").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "jnl"))
+        .fold((0, 0), |(count, bytes), path| {
+            (
+                count + 1,
+                bytes + std::fs::metadata(path).expect("its size").len(),
+            )
+        })
+}
+
+/// Keeps small writes from position `from` on, a tenth of a second apart,
+/// until the store at `place` holds one journal file of at most
+/// [`JOURNAL`], or 30 seconds pass. The last position kept and the journal
+/// files then.
+fn keep_until_one_journal(
+    keeper: &mut Keeper,
+    state: &mut State,
+    place: &Path,
+    from: u64,
+) -> (u64, (usize, u64)) {
+    let mut index = from;
+    for _ in 0..300 {
+        let held = journals(place);
+        if held.0 == 1 && held.1 <= JOURNAL {
+            return (index - 1, held);
+        }
+        let Ok(_) = state.put::<Accounts>(account("small", &format!("{index}"), 3));
+        let touched = state.take_touched();
+        keeper.keep(&at(index), &touched, state).expect("kept");
+        index += 1;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    (index - 1, journals(place))
+}
+
+/// The store at `place`, opened again, reads back as `state` at `last`.
+fn reads_back(keeper: Keeper, place: &Path, state: &State, last: u64) {
+    drop(keeper);
+    let keeper = Keeper::open(place).expect("opens again");
+    let (kept_at, kept) = read(&keeper);
+    assert_eq!(kept_at, at(last));
+    assert!(
+        differing(&kept, state).is_empty(),
+        "{:?}",
+        differing(&kept, state)
+    );
+}
+
+/// Keeps whose rows are spread over kinds so that no kind's memtable ever
+/// reaches what makes fjall flush it leave the journal bounded all the
+/// same: past [`JOURNAL`] every kind is flushed and the journal let go of.
+#[test]
+fn a_journal_spread_over_every_kind_is_let_go_of() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let place = dir.path().join("state");
+    let (mut keeper, mut state) = spread_start(&place);
+    let keeps = 400;
+    let last = spread(&mut keeper, &mut state, &mut Seeded(7), 1, keeps);
+    let written = keeps * 3 * (128 << 10);
+    assert!(
+        written > 2 * JOURNAL,
+        "the keeps write past twice the bound"
+    );
+    let mut held = journals(&place);
+    for _ in 0..300 {
+        if held.1 <= 2 * JOURNAL {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        held = journals(&place);
+    }
+    assert!(
+        held.1 <= 2 * JOURNAL,
+        "{} bytes of journal after {written} bytes of keeps",
+        held.1
+    );
+    reads_back(keeper, &place, &state, last);
+}
+
+/// A kind left out of the flushes, as one empty then and written before
+/// fjall seals the journal, holds the sealed journal until it is flushed:
+/// a later keep flushes it and the journal is let go of. fjall's own bound
+/// is set past reach, so that only the keep's bound can let it go.
+#[test]
+fn a_journal_sealed_with_a_kind_flushed_late_is_let_go_of_by_a_later_keep() {
+    super::super::keeper::FJALL_JOURNAL.set(1 << 40);
+    let dir = tempfile::tempdir().expect("a directory");
+    let place = dir.path().join("state");
+    let (mut keeper, mut state) = spread_start(&place);
+    keeper.flushing_late(<Accounts as crate::state::Field>::FIELD);
+    let spread_to = spread(&mut keeper, &mut state, &mut Seeded(11), 1, 200);
+    const {
+        assert!(
+            200 * 3 * (128 << 10) > JOURNAL,
+            "the keeps write past the bound"
+        )
+    };
+    let (last, held) = keep_until_one_journal(&mut keeper, &mut state, &place, spread_to + 1);
+    super::super::keeper::FJALL_JOURNAL.set(JOURNAL);
+    assert!(
+        held.0 == 1 && held.1 <= JOURNAL,
+        "{} journal files of {} bytes after the kind flushed late",
+        held.0,
+        held.1
+    );
+    reads_back(keeper, &place, &state, last);
+}
+
+/// A keep whose flushes fail is kept all the same, and a later keep flushes
+/// every kind and lets the journal go.
+#[test]
+fn a_keep_after_flushes_that_failed_lets_the_journal_go() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let place = dir.path().join("state");
+    let (mut keeper, mut state) = spread_start(&place);
+    keeper.failing_flushes();
+    let spread_to = spread(&mut keeper, &mut state, &mut Seeded(13), 1, 200);
+    let (last, held) = keep_until_one_journal(&mut keeper, &mut state, &place, spread_to + 1);
+    assert!(
+        held.0 == 1 && held.1 <= JOURNAL,
+        "{} journal files of {} bytes after flushes that failed",
+        held.0,
+        held.1
+    );
+    reads_back(keeper, &place, &state, last);
 }
 
 /// A keep that fails before its write leaves the store where the keep
