@@ -2379,6 +2379,11 @@ struct UnderWrites {
     /// Places a follow found granted again to the layer for a later
     /// segment, reading the places of the segments it had read again.
     granted_again: usize,
+    /// The batches the follower read, from its first follow to the
+    /// hand-over's.
+    batches: u64,
+    /// The reads the follower made of the pool meanwhile.
+    reads: u64,
 }
 
 /// worker-0 writes the volume steadily, its log given back behind its
@@ -2386,8 +2391,10 @@ struct UnderWrites {
 /// rounds do; `keeping`, worker-0 is told after each round how far worker-1
 /// read, as the worker moving it tells its storage server. Then worker-0
 /// writes on, lets the volume go, and worker-1 reads it up to there and
-/// takes it over: the disk's bytes are checked exact.
-fn follow_under_writes(keeping: bool) -> UnderWrites {
+/// takes it over: the disk's bytes are checked exact. `small`, each round
+/// also writes many one-page commits, each its own batch, as a database
+/// does: the follower reads them ahead, in large reads of the pool.
+fn follow_under_writes(keeping: bool, small: bool) -> UnderWrites {
     let said = Said::default();
     let _logged = tracing::subscriber::set_default(said.clone());
     tracing::callsite::rebuild_interest_cache();
@@ -2402,17 +2409,34 @@ fn follow_under_writes(keeping: bool) -> UnderWrites {
     let disk = source.warm(&volume).expect("warm");
     scribble(&mut model, &disk, 1, 100);
     disk.flush().expect("a flush");
-    let destination = place.worker("worker-1");
+    let counted = Arc::new(ReadsCounted {
+        pool: Arc::clone(&place.pool),
+        reads: AtomicU64::new(0),
+    });
+    let destination = place.worker_on("worker-1", Arc::clone(&counted) as Arc<dyn PoolIo>);
     let first = destination
         .follow(&volume, Some(pushed(&place, "v-0")))
         .expect("a follow");
+    let reads_before = counted.reads.load(Ordering::SeqCst);
     if keeping {
         assert!(source.keep_log(&volume, &live, first.at));
     }
-    for round in 0..40 {
+    for round in 0..40u64 {
         overwrite(&mut model, &disk, 2, 2 * MIB);
         disk.flush().expect("a flush");
-        if round % 4 == 3 {
+        if small {
+            for commit in 0..64u64 {
+                model.write(
+                    &disk,
+                    ((round * 64 + commit) * 37 % (SIZE / 4096)) * 4096,
+                    &pattern(round * 64 + commit + 1, 4096),
+                );
+                disk.flush().expect("a flush");
+            }
+        }
+        // Small commits grow the log about twice as fast: followed every
+        // two rounds, the follower stays within what is kept for it.
+        if round % (if small { 2 } else { 4 }) == (if small { 1 } else { 3 }) {
             settle(&source);
             let followed = destination
                 .follow(&volume, Some(pushed(&place, "v-0")))
@@ -2435,6 +2459,8 @@ fn follow_under_writes(keeping: bool) -> UnderWrites {
         .follow(&volume, Some(released.tail.end))
         .expect("the hand-over follow");
     let hand_over = since.elapsed();
+    let reads = counted.reads.load(Ordering::SeqCst) - reads_before;
+    let batches = handed.seq - first.seq;
     assert_eq!(
         handed.at, released.tail.end,
         "read up to where it was let go"
@@ -2462,6 +2488,8 @@ fn follow_under_writes(keeping: bool) -> UnderWrites {
         again_at_hand_over,
         hand_over,
         granted_again,
+        batches,
+        reads,
     }
 }
 
@@ -2471,7 +2499,7 @@ fn follow_under_writes(keeping: bool) -> UnderWrites {
 /// checkpoint, at every round and at the hand-over, inside the switch.
 #[test]
 fn a_follower_under_steady_writes_reads_again_from_the_checkpoint_when_nothing_keeps_its_log() {
-    let plain = follow_under_writes(false);
+    let plain = follow_under_writes(false, false);
     eprintln!("hand-over read, nothing kept: {:?}", plain.hand_over);
     assert!(plain.given_back > 0, "{plain:?}");
     assert!(plain.again_in_rounds > 0, "{plain:?}");
@@ -2486,7 +2514,7 @@ fn a_follower_under_steady_writes_reads_again_from_the_checkpoint_when_nothing_k
 /// granted to the layer again for a later segment between two follows.
 #[test]
 fn a_follower_whose_log_its_writer_keeps_never_reads_again_from_the_checkpoint() {
-    let kept = follow_under_writes(true);
+    let kept = follow_under_writes(true, false);
     eprintln!("hand-over read, the log kept: {:?}", kept.hand_over);
     assert!(
         kept.given_back > 0,
@@ -2498,6 +2526,91 @@ fn a_follower_whose_log_its_writer_keeps_never_reads_again_from_the_checkpoint()
         kept.granted_again > 0,
         "the follower found places granted again to the layer, and read them for their segment: {kept:?}"
     );
+}
+
+/// A follower reading ahead a log of small batches, its log given back
+/// under it, reads again from the newest checkpoint and on from there as one
+/// reading each batch alone does: nothing it read ahead of the places it
+/// knew before is read after; the disk's bytes are exact after the
+/// take-over.
+#[test]
+fn a_follower_reading_ahead_reads_again_from_the_checkpoint_when_its_log_is_given_back() {
+    let plain = follow_under_writes(false, true);
+    eprintln!("read ahead, nothing kept: {plain:?}");
+    assert!(plain.given_back > 0, "{plain:?}");
+    assert!(plain.again_in_rounds > 0, "{plain:?}");
+    assert!(
+        plain.reads * 4 <= plain.batches,
+        "the batches were read ahead: {plain:?}"
+    );
+}
+
+/// A follower reading ahead a log of small batches whose writer keeps it
+/// finds places granted again to the layer for a later segment, and reads
+/// them for their segment: nothing it read ahead under the earlier segment
+/// is read as the later one; it never reads again from the checkpoint, and
+/// the disk's bytes are exact after the take-over.
+#[test]
+fn a_follower_reading_ahead_reads_places_granted_again_for_their_segment() {
+    let kept = follow_under_writes(true, true);
+    eprintln!("read ahead, the log kept: {kept:?}");
+    assert!(
+        kept.granted_again > 0,
+        "the follower found places granted again: {kept:?}"
+    );
+    assert_eq!(kept.again_in_rounds, 0, "{kept:?}");
+    assert_eq!(kept.again_at_hand_over, 0, "{kept:?}");
+    assert!(
+        kept.reads * 4 <= kept.batches,
+        "the batches were read ahead: {kept:?}"
+    );
+}
+
+/// A follow bounded in the middle of a batch does not take it, though the
+/// read ahead stops at the bound inside it: the batch is unpushed as far as
+/// the follower knows. The next follow, bounded past it, takes it whole, and
+/// the disk's bytes are exact after the take-over.
+#[test]
+fn a_batch_cut_by_a_follows_bound_is_taken_whole_at_the_next() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 7, 50);
+    disk.flush().expect("a flush");
+    settle(&source);
+    let destination = place.worker("worker-1");
+    let before = pushed(&place, "v-0");
+    let first = destination.follow(&volume, Some(before)).expect("a follow");
+    assert_eq!(first.at, before);
+    model.write(&disk, 0, &pattern(99, MIB as usize));
+    disk.flush().expect("a flush");
+    settle(&source);
+    let after = pushed(&place, "v-0");
+    let cut = (before + (after - before) / 2) / 4096 * 4096;
+    assert!(before + 4096 < cut && cut < after, "{before} {cut} {after}");
+    let short = destination.follow(&volume, Some(cut)).expect("a follow");
+    assert!(
+        short.at < cut,
+        "the batch the bound cuts is not taken: at {} of {cut}",
+        short.at
+    );
+    assert!(short.at >= before, "{short:?}");
+    let whole = destination.follow(&volume, Some(after)).expect("a follow");
+    assert_eq!(whole.at, after, "taken whole at the next follow");
+    assert!(whole.seq > short.seq, "{short:?} {whole:?}");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let taken = destination
+        .take_over(&volume, &released.tail, false)
+        .expect("a take over");
+    model.check(&taken);
 }
 
 /// A follower further behind than the writer keeps the log for reads again

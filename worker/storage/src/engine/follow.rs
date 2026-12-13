@@ -194,10 +194,14 @@ impl LogBytes for Pooled<'_> {
         if ahead <= len {
             return Ok(place.pool.read(place.at + at % self.segment, into)?);
         }
-        let mut bytes = vec![0; usize::try_from(ahead).unwrap_or(usize::MAX)];
+        // The buffer of the last read ahead is read into again: the read
+        // fills all of it or fails, so nothing of what it held is kept.
+        let mut kept = self.ahead.borrow_mut();
+        let mut bytes = kept.take().map(|(_, bytes)| bytes).unwrap_or_default();
+        bytes.resize(usize::try_from(ahead).unwrap_or(usize::MAX), 0);
         place.pool.read(place.at + at % self.segment, &mut bytes)?;
         into.copy_from_slice(&bytes[..into.len()]);
-        *self.ahead.borrow_mut() = Some((at, bytes));
+        *kept = Some((at, bytes));
         Ok(())
     }
 }
