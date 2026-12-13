@@ -136,11 +136,33 @@ impl Following {
     }
 }
 
+/// The most of a live layer's log a follower reads from the pool at once:
+/// its batches are read from that, not each with reads of its own, which a
+/// pool far away answers each only after a while.
+const READ_AHEAD: u64 = 4 << 20;
+
 /// The places of the pool a live layer's log is in, read straight from the
-/// pool and never kept: another worker is still writing them.
+/// pool and kept only for one read on: another worker is still writing them.
 struct Pooled<'a> {
     places: &'a BTreeMap<u32, PoolPlace>,
     segment: u64,
+    /// Where the pool has the log up to: what lies before it is written and
+    /// never changes while it is read on, so it is read ahead up to there.
+    /// None: only what is asked is read.
+    through: Option<u64>,
+    /// The bytes read ahead, and where they begin.
+    ahead: std::cell::RefCell<Option<(u64, Vec<u8>)>>,
+}
+
+impl<'a> Pooled<'a> {
+    fn new(places: &'a BTreeMap<u32, PoolPlace>, segment: u64, through: Option<u64>) -> Self {
+        Self {
+            places,
+            segment,
+            through,
+            ahead: std::cell::RefCell::new(None),
+        }
+    }
 }
 
 impl LogBytes for Pooled<'_> {
@@ -149,9 +171,34 @@ impl LogBytes for Pooled<'_> {
     }
 
     fn read(&self, at: u64, into: &mut [u8]) -> Result<(), StoreError> {
+        let len = into.len() as u64;
+        if let Some((from, bytes)) = self.ahead.borrow().as_ref()
+            && at >= *from
+            && at + len <= *from + bytes.len() as u64
+        {
+            let start = usize::try_from(at - from).unwrap_or(usize::MAX);
+            into.copy_from_slice(&bytes[start..start + into.len()]);
+            return Ok(());
+        }
         let ordinal = u32::try_from(at / self.segment).unwrap_or(u32::MAX);
         let place = self.places.get(&ordinal).ok_or(StoreError::NoSegment(at))?;
-        Ok(place.pool.read(place.at + at % self.segment, into)?)
+        let segment_end = (u64::from(ordinal) + 1) * self.segment;
+        let ahead = self.through.map_or(0, |through| {
+            through
+                .min(segment_end)
+                .min(at + READ_AHEAD)
+                .saturating_sub(at)
+                / BLOCK_U64
+                * BLOCK_U64
+        });
+        if ahead <= len {
+            return Ok(place.pool.read(place.at + at % self.segment, into)?);
+        }
+        let mut bytes = vec![0; usize::try_from(ahead).unwrap_or(usize::MAX)];
+        place.pool.read(place.at + at % self.segment, &mut bytes)?;
+        into.copy_from_slice(&bytes[..into.len()]);
+        *self.ahead.borrow_mut() = Some((at, bytes));
+        Ok(())
     }
 }
 
@@ -668,10 +715,7 @@ impl Engine {
         };
         loop {
             let stopped = {
-                let pooled = Pooled {
-                    places: &following.log,
-                    segment: self.shared.segment,
-                };
+                let pooled = Pooled::new(&following.log, self.shared.segment, through);
                 match through {
                     Some(through) => following.replay.up_to(&pooled, through)?,
                     None => {

@@ -2735,3 +2735,111 @@ fn a_short_pool_gives_the_log_kept_for_a_follower_back_before_writes_wait() {
     );
     model.check(&disk);
 }
+
+/// A pool that counts the reads made of it.
+struct ReadsCounted {
+    pool: Arc<FilePool>,
+    reads: AtomicU64,
+}
+
+impl PoolIo for ReadsCounted {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        self.pool.refresh()
+    }
+
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.pool.read(at, into)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        self.pool.write(at, data)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        self.pool.flush()
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.pool.read_then(at, len, done);
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        self.pool.write_then(at, data, done);
+    }
+}
+
+/// A follower reads a log of many small batches, as a database that flushes
+/// each commit writes, in a few large reads of the pool, not each batch with
+/// reads of its own: a pool that answers each read only after a while would
+/// leave it behind a writer at a fraction of the pool's speed. It reads the
+/// disk exactly all the same.
+#[test]
+fn a_follower_reads_a_log_of_small_batches_in_a_few_large_reads() {
+    const BATCHES: u64 = 600;
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let counted = Arc::new(ReadsCounted {
+        pool: Arc::clone(&place.pool),
+        reads: AtomicU64::new(0),
+    });
+    let destination = place.worker_on("worker-1", Arc::clone(&counted) as Arc<dyn PoolIo>);
+    destination.follow(&volume, None).expect("a follow");
+    let seq_before = destination
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow on")
+        .seq;
+    for commit in 0..BATCHES {
+        model.write(
+            &disk,
+            (commit * 37 % (SIZE / 4096)) * 4096,
+            &pattern(commit + 1, 4096),
+        );
+        disk.flush().expect("a flush");
+    }
+    settle(&source);
+    let through = pushed(&place, "v-0");
+    let reads_before = counted.reads.load(Ordering::SeqCst);
+    let followed = destination
+        .follow(&volume, Some(through))
+        .expect("a follow on");
+    let reads = counted.reads.load(Ordering::SeqCst) - reads_before;
+    let batches = followed.seq - seq_before;
+    println!("virtax-try: a follower read {batches} batches in {reads} reads of the pool");
+    assert_eq!(followed.at, through, "read up to where the pool has it");
+    assert!(
+        batches >= BATCHES / 2,
+        "the writes went into many batches: {batches}"
+    );
+    assert!(
+        reads * 20 <= batches,
+        "{batches} batches read in {reads} reads of the pool"
+    );
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let taken = destination
+        .take_over(&volume, &released.tail, false)
+        .expect("a take over");
+    model.check(&taken);
+}
