@@ -1715,8 +1715,17 @@ fn refused(what: &'static str) -> impl FnOnce(tonic::Status) -> anyhow::Error {
 enum Holding {
     Nothing,
     /// The machine, its phase, what it has, its boots, the blocks it lost,
-    /// and whether the vmm holds it built ahead, waiting for its state.
-    Machine(MachineId, Phase, alter::Has, u64, Vec<String>, bool),
+    /// the devices it left needing a reset, and whether the vmm holds it
+    /// built ahead, waiting for its state.
+    Machine(
+        MachineId,
+        Phase,
+        alter::Has,
+        u64,
+        Vec<String>,
+        Vec<String>,
+        bool,
+    ),
 }
 
 /// Shows the blocks of machine `id` its vmm cannot get back from the storage
@@ -1739,6 +1748,26 @@ fn say_lost(id: &MachineId, lost: &[String]) {
     waiting::says(id, waiting::Source::Lost, why);
 }
 
+/// Shows the devices machine `id` set up so that they cannot run, which its
+/// vmm says wait for the machine to reset them, as the machine's trouble: a
+/// warning when they change, and its waiting reason for as long as they wait.
+/// The machine runs on without them.
+fn say_reset(id: &MachineId, reset: &[String]) {
+    if reset.is_empty() {
+        waiting::over(id, waiting::Source::Reset);
+        return;
+    }
+    let why = format!(
+        "the machine set up its {} so that {} cannot run: it needs a restart from inside",
+        reset.join(", "),
+        if reset.len() == 1 { "it" } else { "they" },
+    );
+    if waiting::reason(id, waiting::Source::Reset).as_deref() != Some(why.as_str()) {
+        tracing::warn!(%id, ?reset, "{why}");
+    }
+    waiting::says(id, waiting::Source::Reset, why);
+}
+
 async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
     let answer = tokio::time::timeout(ASKING, orders.holding(vmm::HoldingRequest {}))
         .await
@@ -1754,6 +1783,7 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
                 alter::Has::from(&held),
                 busy.boots,
                 busy.lost,
+                busy.reset,
                 busy.prepared,
             )
         }
@@ -2590,7 +2620,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 self.shared.attach_vmm_telemetry(&socket, orders);
                 lock(&self.shared.spares).push(socket);
             }
-            Ok(Holding::Machine(id, Phase::Stopped, has, _, _, true)) => {
+            Ok(Holding::Machine(id, Phase::Stopped, has, _, _, _, true)) => {
                 tracing::warn!(%id, socket = %socket.display(), "found a vmm holding a machine built ahead for its move here and never run: what came of it went with this worker's restart, so the vmm is ended with its taps; the machine is neither reported stopped nor are its disks let go here");
                 if let Err(error) = self
                     .shared
@@ -5660,13 +5690,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return Ok(());
         };
         match holding(&mut running.orders).await {
-            Ok(Holding::Machine(held, phase, has, boots, lost, _)) if held == *id => {
+            Ok(Holding::Machine(held, phase, has, boots, lost, reset, _)) if held == *id => {
                 running.phase = phase;
                 running.has = has;
                 if phase == Phase::Paused {
                     runs::paused_said(&self.shared.runs, id);
                 }
                 say_lost(id, &lost);
+                say_reset(id, &reset);
                 if boots != running.boots {
                     tracing::info!(%id, boots, "the machine restarted itself; init is told everything again");
                     running.boots = boots;

@@ -14,6 +14,9 @@ pub enum Source {
     Capture,
     /// A block of the machine cannot be had back from the storage server.
     Lost,
+    /// A device the machine set up so that it cannot run waits for the
+    /// machine to reset it; the machine runs on without it.
+    Reset,
     /// A guest service of the machine cannot be started.
     GuestServices,
     /// A net or a disk cannot be given to the running machine or taken from it.

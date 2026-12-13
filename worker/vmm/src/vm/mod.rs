@@ -1172,6 +1172,12 @@ impl Vm {
         lock(&self.root).lost()
     }
 
+    /// The devices the machine left needing a reset, each by its kind and
+    /// name: it runs on without them until it resets them.
+    pub fn reset(&self) -> Vec<String> {
+        lock(&self.root).reset()
+    }
+
     fn tell_resumed(&self) -> anyhow::Result<()> {
         if comeback::resumed(&self.maker.guest)? {
             arch::tell_module(&self.vm).context("cannot tell the machine it was resumed")?;

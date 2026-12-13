@@ -9,6 +9,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .generate_default_stubs(true)
         .boxed(".virtax.vmm.Busy.built")
+        .boxed(".virtax.vmm.HoldingAnswer.holding.busy")
+        .boxed(".virtax.vmm.ChangesAnswer.holding.busy")
         .extern_path(".virtax.machine", "::virtax_machine::proto")
         .compile_fds(files)?;
     Ok(())

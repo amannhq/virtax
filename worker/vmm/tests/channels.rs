@@ -204,7 +204,7 @@ async fn answers_orders_by_what_it_holds_and_stops() {
     assert_eq!(busy.phase(), machine::Phase::Stopped);
     assert_eq!(busy.holding, Some(a_machine()));
     match changes.message().await.unwrap().unwrap().holding {
-        Some(changes_answer::Holding::Busy(changed)) => assert_eq!(changed, busy),
+        Some(changes_answer::Holding::Busy(changed)) => assert_eq!(*changed, busy),
         other => panic!("expected the machine, got {other:?}"),
     }
     let status = failed(
