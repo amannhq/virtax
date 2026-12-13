@@ -66,7 +66,7 @@ A machine is `running`, `paused`, `hibernated` or `stopped`. That is the machine
 
 A pause lasts until you resume. Nothing pauses or hibernates a machine by itself. A hibernated machine wakes by itself only when a connection arrives for one of its hosts made with `--wakes` (see [Hibernating and waking](points.md#hibernating-and-waking)).
 
-Each of these commands answers once the cluster has agreed, and the worker does the work a moment later. With `--wait`, `create`, `start`, `stop`, `pause`, `resume`, `hibernate`, `wake` and `move` answer only once the machine is there, and say what it waits for meanwhile:
+Each of these commands answers once the cluster has agreed, and the worker does the work a moment later. With `--wait`, `create`, `start`, `stop`, `pause`, `resume`, `hibernate`, `wake` and `move` answer only once the machine is there, and say what it waits for meanwhile; `move --wait` fails when the move ended without the machine on the worker it went to:
 
 ```text
 $ vx machine start mch_4e2d81f6a09c4b37d512 --wait
@@ -113,6 +113,8 @@ $ vx machine tunnel mch_4e2d81f6a09c4b37d512 5432 --listen 15432
 `fs` reads and writes the machine's files as its command sees them: `read` (to standard output, or `--output` a file here), `write` (from a file here or standard input), `stat`, `list`, `mkdir`, `remove`, `rename` and `realpath`.
 
 `tunnel` connects to a port inside the machine through init, so it works for a machine that has no net at all. Without `--listen` it joins the connection to `vx`'s standard input and output, for use as an SSH `ProxyCommand` and the like. These go through the cluster: you need the API, not an address of the machine.
+
+Through the API and the SDKs, a command started with `keep` and a name runs on when its call breaks, because the machine moved or for any other reason, and `inside.join` (`join` in the SDKs) takes it up again wherever the machine runs: first what it wrote meanwhile, then what it writes. A second kept command under a name that still runs is refused, and so is a join of a name nothing was kept under.
 
 ## Guest services
 

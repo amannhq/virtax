@@ -52,6 +52,8 @@ For a single image, `--username` with `--password` or `--password-stdin` on `vx 
 
 A disk that cannot be made, because its image or its address cannot be read, shows `State: failed` and why, and never becomes ready. Remove it and make another.
 
+A disk is fetched only from a public address, and an image also from a registry the cluster keeps registry credentials for: never from an address of the cluster's own or a private one. So an image in a registry at a private address needs credentials saved for that registry, and a URL at a private address fails its disk. An image whose config gives nothing a machine can run, or one of whose layers is not the archive its digest names, fails its disk too.
+
 ## What a flush keeps
 
 A machine's flush, such as a database's `fsync`, is answered as soon as the storage server on its worker has the write, in memory: it waits neither for the worker's own disk nor for the pool. The worker writes it out and pushes it to the pool in the background. A worker that is told to stop pushes everything it has first, so stopping, draining or upgrading a worker loses nothing. Only a worker that dies without warning loses what it had not pushed yet, and for each disk that is never more than what the disk's live layer may have unpushed: 2 GiB in this release. A disk whose live layer has that much not yet pushed has its writes wait, and they go on as it is pushed. Workers are built not to die that way: each has two power feeds, and every stop is announced. There is no setting that makes a disk answer a flush later, once the write is in the pool.
@@ -68,6 +70,8 @@ A copy is made only of what is in the pool for certain. In two cases it is refus
 
 - `another worker has not let the disk go yet`: the machine that has the disk is on its way between two workers, or has just stopped or hibernated and its worker has not let the disk go yet. The answer names that worker. Ask again a moment later, and the same call goes through.
 - `the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool`: a move of the disk's machine was agreed, and the machine never came to run on the worker it moved to. Nothing of the disk is lost. Start the machine and stop it once, and the same call then goes through. When the answer names a worker, the machine has to run on that worker to make the disk whole; started on another, it may not start, and then says that its disk is not whole in the pool.
+
+From rules 5 (see [Builds and rules](cluster.md#builds-and-rules)) a disk or a point is shown `Doubtful` when a layer it shares names a place in the pool that another layer holds. What it holds cannot be vouched for, so copying it, and starting a machine from it, are refused (`what the disk holds cannot be vouched for`, exit 4).
 
 ## Growing
 

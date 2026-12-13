@@ -192,6 +192,25 @@ timed out after 600s waiting for worker 'worker-1' to drain: the cluster calls i
 
 `vx node undrain` lets the worker take machines again, and `up` run again tries once more.
 
+#### From 0.1.6 to 0.1.7
+
+Set `[release] version = "0.1.7"` and run `up` with 0.1.7's `virtax-install`: it updates the control nodes first, then each worker once its machines have moved off it and it holds nothing of them, then the ingress nodes. Release 0.1.7 adds no key to `cluster.toml`. It carries the host module for 0.1.6's kernels, and 0.1.6's guest kernel; its host module and the guest's init library are new.
+
+Release 0.1.7 applies changes by rules 1 to 5, and 0.1.6 by rules 1 to 4, so the cluster stays on rules 4 while any node runs 0.1.6. Once the last node runs 0.1.7, the leader raises the rules to 5 when `raise_after` has passed, an hour unless given, and `vx cluster version` says when. Until the raise any node can be given 0.1.6 again; from the raise on none can, and a node of 0.1.6 or older is not let in (`the node's build cannot apply the rules the cluster has agreed to`). Rules 5 change how each node keeps the cluster's state: thing by thing, in a new store `state.rows` in its keep directory, so that a keep writes only what changed. The whole copy beside it is written one last time at the raise, and from then on a node that starts reads the new store. Lists keep their order; where that order decided something only by chance, such as which of several disks waiting for one image makes it, ids decide from rules 5.
+
+Each worker's new host module is swapped as [above](#changing-and-upgrading-a-cluster): once the worker holds no machine and the module holds nothing that unloading it would lose, which `up` waits for and says it waits for. Machines keep moving straight between a worker on 0.1.6 and one on 0.1.7, which fetches the guest files it lacks, and through a point only when those cannot be fetched in time. A machine that runs takes 0.1.7's init library when it next starts, wakes or arrives on a worker of 0.1.7, as the upgrade's drains make it do, and nothing in it is ended.
+
+The installer of 0.1.7 refuses, before it changes any host, a state directory that lacks a key or holds one it cannot read (`the installer's state lacks something it made for this cluster`: put it back from your own copy), and a host that runs with another cluster's keys (`the state is not the one this cluster was made with`). A second `up` waits for the first and says so.
+
+What callers see change:
+
+- A disk is fetched only from a public address, and an image also from a registry the cluster keeps credentials for: an image in a private registry needs `vx registry-credential create`, and a URL at a private address fails its disk, as does an image that no machine can run ([Disks](disks.md#four-ways-to-make-one)).
+- A machine opens nothing to a node's address once its worker runs 0.1.7, and a net whose egress is nothing hears of no outside name ([Networks](networks.md#going-out)).
+- A net's address that is its network's own, its gateway's or its last is refused as not of the network, and a `--from` block that is not an address or an address and prefix as not a block.
+- A command started through the API with `keep` and a name is taken up again with `inside.join` wherever the machine runs ([Machines](machines.md#reaching-inside)).
+- From rules 5 a disk or point can be doubtful, and is then neither copied nor started from (`DiskInDoubt`, [Disks](disks.md#when-a-copy-is-refused)).
+- `vx machine wait` and `until` in the SDKs wait for a phase ([Machines](machines.md#phases)), and `vx machine move --wait` fails when the machine did not get there. `vx` shows control characters from a machine as visible escapes, init answers only the host, and a call of the API that leaves out a net's egress is refused (`vx` always gives it).
+
 #### From 0.1.5 to 0.1.6
 
 Set `[release] version = "0.1.6"` and run `up` with 0.1.6's `virtax-install`: it updates the control nodes first, then each worker once its machines have moved off it and it holds nothing of them, then the ingress nodes. Release 0.1.6 adds no key to `cluster.toml`, and its host module, the kernels it carries the module for, and the guest's kernel and init library are 0.1.5's, so machines keep moving straight between workers as before.
