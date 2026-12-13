@@ -1,0 +1,7 @@
+The licence for Virtax is to be decided.
+
+Until a licence is published in this file, no licence is granted to use,
+copy, modify or distribute this code.
+
+The kernel modules in guest/kernel and worker/kernel are licensed under
+the GPL, as each declares with MODULE_LICENSE("GPL").
