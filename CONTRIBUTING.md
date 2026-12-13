@@ -34,7 +34,7 @@ To build everything from this repository on Ubuntu 24.04, run `./setup` once to 
 
 ### Tests
 
-*To be written.* `./check` must pass before a pull request is merged.
+*To be written.* `./check` builds every program and runs all the tests.
 
 ### Commit messages
 
