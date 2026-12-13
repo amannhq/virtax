@@ -82,6 +82,7 @@ pub fn console(api: Api, proving: Proving) -> Router {
         ))
         .layer(axum::middleware::from_fn(outside::same_origin))
         .layer(axum::middleware::from_fn(measure_http))
+        .layer(axum::middleware::map_response(outside::shielded))
         .with_state(console)
 }
 
