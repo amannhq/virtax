@@ -893,3 +893,52 @@ fn a_standby_path_watched_again_while_the_target_refuses_its_log_takes_over_as_k
     );
     f.state.refuse_log.store(false, Ordering::SeqCst);
 }
+
+/// A target that says in the log's header how many descriptors its answer
+/// holds rather than how many the log has (LightOS) has its log read: a read
+/// of the header alone would say none.
+#[test]
+fn a_target_counting_the_descriptors_of_its_answer_has_its_log_read() {
+    let f = fake(
+        Options {
+            ana: Some(5),
+            counts_answer: true,
+            ..Options::default()
+        },
+        2,
+    );
+    f.move_group(1, 1000);
+    f.set_access(1, 1, Inaccessible);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    write_pieces(&v, 41, 0, 8);
+    assert!(f.taken(0, 1) > 0, "the path its group serves on takes work");
+    assert_eq!(
+        (f.taken(1, 1), f.refused(1, 1)),
+        (0, 0),
+        "the path its group is inaccessible on takes none"
+    );
+    reads_back(&v, 41, 8);
+}
+
+/// The same with a log longer than one command and than the header's read
+/// holds: its header counts only the first command's descriptors, and every
+/// group is still read, the volume's last.
+#[test]
+fn a_long_log_from_a_target_counting_the_descriptors_of_its_answer_is_read_whole() {
+    let f = fake(
+        Options {
+            ana: Some(5),
+            mdts: 1,
+            extra_groups: 600,
+            counts_answer: true,
+            ..Options::default()
+        },
+        2,
+    );
+    f.move_group(1, 1000);
+    f.set_access(1, 1, Inaccessible);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    write_pieces(&v, 42, 0, 8);
+    assert!(f.taken(0, 1) > 0, "the path its group serves on takes work");
+    assert_eq!((f.taken(1, 1), f.refused(1, 1)), (0, 0));
+}

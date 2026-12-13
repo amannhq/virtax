@@ -45,6 +45,9 @@ pub(crate) struct Options {
     pub no_group_counts: bool,
     /// Writes the whole log's change count into every group.
     pub shared_counts: bool,
+    /// Says in the log's header how many descriptors the answer holds, not
+    /// how many the log has, as LightOS does.
+    pub counts_answer: bool,
 }
 
 impl Default for Options {
@@ -61,6 +64,7 @@ impl Default for Options {
             extra_groups: 0,
             no_group_counts: false,
             shared_counts: false,
+            counts_answer: false,
         }
     }
 }
@@ -81,8 +85,9 @@ pub(crate) struct State {
     pub log_reads: AtomicU64,
     /// Refuses every Get Log Page.
     pub refuse_log: AtomicBool,
-    /// Other hosts' groups added to the log right after the next read of its
-    /// header alone, as a log that grows between two reads.
+    /// Other hosts' groups added to the log right after the next read of it
+    /// from its start (its header's, which comes first), as a log that grows
+    /// between two reads.
     pub grow: AtomicU32,
     extra: AtomicU32,
     /// I/O commands taken, in the order they came: path, NSID, first block.
@@ -371,6 +376,11 @@ impl State {
                 }
             }
         }
+        if self.options.counts_answer && offset == 0 {
+            let held = (len.saturating_sub(pdu::ANA_HEADER) / pdu::ANA_DESCRIPTOR) as u16;
+            let described = u16::from_le_bytes([b[8], b[9]]).min(held);
+            b[8..10].copy_from_slice(&described.to_le_bytes());
+        }
         let mut out: Vec<u8> = b.into_iter().skip(offset).take(len).collect();
         out.resize(len, 0);
         out
@@ -602,7 +612,7 @@ fn serve(state: &Arc<State>, path: usize, mut s: TcpStream) -> io::Result<()> {
                                     as usize;
                                 let log =
                                     state.ana_log(path, cdw10 & (1 << 8) != 0, offset, dwords * 4);
-                                if dwords * 4 == pdu::ANA_HEADER {
+                                if offset == 0 {
                                     let more = state.grow.swap(0, Ordering::SeqCst);
                                     state.extra.fetch_add(more, Ordering::SeqCst);
                                 }

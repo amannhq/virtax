@@ -752,10 +752,20 @@ impl AnaLog {
         usize::from(le16(b, 8))
     }
 
-    /// Reads a log asked for with its groups alone: as many groups as the
-    /// header names and `b` holds.
-    pub fn parse_groups(b: &[u8]) -> Self {
-        let groups = (0..Self::described(b))
+    /// How many descriptors follow the header in `b`, up to the first that
+    /// names no group: a log asked for with its groups alone, read past its
+    /// end, gives zeroes there, and no group is numbered 0.
+    pub fn named(b: &[u8]) -> usize {
+        (0..)
+            .map(|i| ANA_HEADER + i * ANA_DESCRIPTOR)
+            .take_while(|at| at + ANA_DESCRIPTOR <= b.len() && le32(b, *at) != 0)
+            .count()
+    }
+
+    /// Reads a log asked for with its groups alone: its first `held`
+    /// groups, as many as `b` holds.
+    pub fn parse_groups(b: &[u8], held: usize) -> Self {
+        let groups = (0..held)
             .map(|i| ANA_HEADER + i * ANA_DESCRIPTOR)
             .take_while(|at| at + ANA_DESCRIPTOR <= b.len())
             .map(|at| AnaGroup {
@@ -1065,7 +1075,7 @@ mod tests {
         b[32] = 0x01;
         b[48] = 9;
         b[64] = 0x0f;
-        let log = AnaLog::parse_groups(&b);
+        let log = AnaLog::parse_groups(&b, AnaLog::described(&b));
         assert_eq!(log.change, 5);
         assert_eq!(
             log.groups,
@@ -1083,7 +1093,15 @@ mod tests {
             ]
         );
         assert_eq!(log.group(9).map(|g| g.state), Some(AnaState::Change));
-        assert_eq!(AnaLog::parse_groups(&b[..16 + 32]).groups.len(), 1);
+        assert_eq!(AnaLog::parse_groups(&b[..16 + 32], 2).groups.len(), 1);
+        assert_eq!(AnaLog::named(&b), 2, "both descriptors name a group");
+        let mut longer = b.clone();
+        longer.resize(16 + 3 * 32, 0);
+        assert_eq!(
+            AnaLog::named(&longer),
+            2,
+            "the zeroes read past the log's end name no group"
+        );
         assert!(Status(0x0b | (1 << 14)).is_invalid_namespace());
         assert_eq!(Status(0x0302).ana(), Some(AnaState::Inaccessible));
         assert_eq!(Status(0x0300).ana(), None);
