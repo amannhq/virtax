@@ -120,8 +120,12 @@ fn gone(state: &crate::state::State, gone: &proto::reported::Gone) -> Option<Ans
 /// fifth rules a machine's regions are the rows under its keys, in key
 /// order, wherever its group stands: the report changes nothing when they
 /// are its regions. Below them the group must also stand last of all, as a
-/// report writes it.
+/// report writes it. A report that says what changed is never judged so: its
+/// `are` is empty, and would read as a machine with no regions.
 pub(super) fn regions(state: &State, regions: &proto::Regions) -> Option<Answer> {
+    if regions.changed {
+        return None;
+    }
     machine_of(state, &regions.machine)?;
     let table = state.table::<crate::state::Regions>();
     let told = regions.are.len();

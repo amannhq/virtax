@@ -335,3 +335,28 @@ fn what_the_storage_no_longer_keeps_said_below_the_fifth_rules_is_refused() {
     assert!(matches!(outcome, Outcome::Refused(_)));
     assert_eq!(use_at(&state, 0), "held");
 }
+
+/// A machine's first regions, said as what changed while the cluster has
+/// none for it (a start, or a wake after its hibernation took them out), are
+/// never judged a report that changes nothing: it is proposed, and the
+/// cluster then knows them.
+#[test]
+fn regions_said_as_what_changed_of_a_machine_with_none_are_not_taken_for_unchanged() {
+    let mut state = running(true);
+    let are = vec![region(0, 1 << 20, "m1.a"), region(1 << 24, 1 << 21, "m1.b")];
+    let reported = proto::Reported {
+        reported: Some(changed_regions(&[], &are)),
+        ..Default::default()
+    };
+    assert!(
+        unchanged::by(&state, &reported).is_none(),
+        "a delta that adds regions is proposed"
+    );
+    done::<proto::Noted>(report(&mut state, changed_regions(&[], &are)));
+    assert_eq!(
+        regions_of(&state),
+        are.iter()
+            .map(|region| (region.at, region.size, region.layers.clone()))
+            .collect::<Vec<_>>()
+    );
+}
