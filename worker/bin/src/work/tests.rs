@@ -1729,6 +1729,9 @@ struct Here {
     /// worker that talks to it, as a storage server tells a worker started
     /// again what it holds.
     released_on_connect: Vec<String>,
+    /// Volumes told followed to every worker that opens the link, as a
+    /// storage server that ran on through the worker's restart tells them.
+    followed_on_connect: Vec<String>,
     /// Volumes warmed or taken over held, not resumed nor let go since: told
     /// held again to a worker that talks to it anew.
     held: BTreeSet<String>,
@@ -2187,6 +2190,18 @@ impl StorageLink for FakeStorage {
                     volume,
                     live,
                     ..Default::default()
+                })))
+                .await
+                .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        }
+        let followed = storage.here.lock().unwrap().followed_on_connect.clone();
+        for volume in followed {
+            saying
+                .send(told(wire::told::Told::Followed(wire::TellFollowed {
+                    volume,
+                    at: 0,
+                    sequence: 0,
+                    ready: true,
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;

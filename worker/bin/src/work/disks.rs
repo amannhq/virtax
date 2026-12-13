@@ -4,7 +4,7 @@
 //! disks are let go as they are, still live, the other worker reads the
 //! little written since and opens each one from exactly where it was left.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,6 +45,14 @@ pub struct Left {
     pub end: u64,
     pub sequence: u64,
     pub newest: Option<(u32, u64)>,
+}
+
+/// A disk followed here for a machine moving here, and where the worker it
+/// comes from let it go, once it said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Coming {
+    pub machine: MachineId,
+    pub left: Option<Left>,
 }
 
 /// How far one disk of a machine moving away stands, as this worker last
@@ -373,10 +381,18 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         .await
     }
 
-    /// Begins following `volumes`, open on the worker a machine moves from,
-    /// as far as the pool has them, without waiting.
-    pub(super) fn follow_disks(&self, volumes: &[VolumeName]) {
+    /// Begins following `volumes` for machine `id`, open on the worker it
+    /// moves from, as far as the pool has them, without waiting.
+    pub(super) fn follow_disks(&self, id: &MachineId, volumes: &[VolumeName]) {
+        let mut coming = lock(&self.coming_disks);
         for volume in volumes {
+            coming.insert(
+                volume.clone(),
+                Coming {
+                    machine: id.clone(),
+                    left: None,
+                },
+            );
             self.parts.link.order(Order::Follow {
                 volume: volume.clone(),
                 through: None,
@@ -387,10 +403,60 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Stops following `volumes`, as the machine does not come.
     pub(super) fn unfollow_disks(&self, volumes: &[VolumeName]) {
-        let mut left = lock(&self.disks_left);
+        let mut coming = lock(&self.coming_disks);
         for volume in volumes {
-            left.remove(volume);
+            coming.remove(volume);
             self.parts.link.order(Order::Unfollow(volume.clone()));
+        }
+    }
+
+    /// Stops following every disk of machine `id`, as it does not come:
+    /// those this worker's view gives it, and those followed for it, which
+    /// the view no longer names once the cluster has removed the machine or
+    /// the disk.
+    pub(super) fn unfollow_coming(&self, id: &MachineId) {
+        let mut coming = lock(&self.coming_disks);
+        let mut volumes: BTreeSet<VolumeName> = coming
+            .iter()
+            .filter(|(_, disk)| disk.machine == *id)
+            .map(|(volume, _)| volume.clone())
+            .collect();
+        if let Some(machine) = self.parts.cluster.state().machines.get(id) {
+            volumes.extend(machine.disks.iter().map(|disk| disk.volume.clone()));
+        }
+        for volume in volumes {
+            coming.remove(&volume);
+            self.parts.link.order(Order::Unfollow(volume));
+        }
+    }
+
+    /// Lets `volumes` be no longer followed for a coming machine, as it is
+    /// opened here otherwise than from where it was followed.
+    pub(super) fn no_longer_coming(&self, volumes: &[VolumeName]) {
+        let mut coming = lock(&self.coming_disks);
+        for volume in volumes {
+            coming.remove(volume);
+        }
+    }
+
+    /// Stops following every volume the storage server follows that no
+    /// machine coming here has: one whose machine stopped coming while an
+    /// order to follow it was on its way, or whose disk the cluster removed.
+    /// Nothing else ends such a follow, and a volume followed keeps its
+    /// layers in use here for good.
+    pub(super) fn unfollow_not_coming(&self) {
+        let coming = lock(&self.coming_disks);
+        let stray: Vec<VolumeName> = self.parts.link.heard.read(|heard| {
+            heard
+                .followed
+                .keys()
+                .filter(|volume| !coming.contains_key(*volume))
+                .cloned()
+                .collect()
+        });
+        for volume in stray {
+            tracing::info!(%volume, "a volume followed here for no machine coming here is no longer followed");
+            self.parts.link.order(Order::Unfollow(volume));
         }
     }
 
@@ -415,20 +481,32 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         let view_waited = since.elapsed();
+        let machine = MachineId::from(request.machine.as_str());
         let mut tries = 0;
         let followed = loop {
             tries += 1;
-            self.parts.link.order(Order::Follow {
-                volume: volume.clone(),
-                through: (request.through > 0).then_some(request.through),
-                held: request
-                    .left
-                    .as_ref()
-                    .map_or(&request.held, |left| &left.held)
-                    .iter()
-                    .map(|place| (PoolVolumeName::from(place.pool.as_str()), place.at))
-                    .collect(),
-            });
+            {
+                let coming = lock(&self.coming_disks);
+                if coming
+                    .get(&volume)
+                    .is_none_or(|disk| disk.machine != machine)
+                {
+                    bail!(
+                        "disk {volume} is not followed here: machine {machine} is not coming here"
+                    );
+                }
+                self.parts.link.order(Order::Follow {
+                    volume: volume.clone(),
+                    through: (request.through > 0).then_some(request.through),
+                    held: request
+                        .left
+                        .as_ref()
+                        .map_or(&request.held, |left| &left.held)
+                        .iter()
+                        .map(|place| (PoolVolumeName::from(place.pool.as_str()), place.at))
+                        .collect(),
+                });
+            }
             self.until_heard(
                 DISKS,
                 "the disk to be followed",
@@ -470,15 +548,21 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             );
         }
         if let Some(left) = &request.left {
-            lock(&self.disks_left).insert(
-                volume.clone(),
-                Left {
-                    live: LayerName::from(left.live.as_str()),
-                    end: request.through,
-                    sequence: left.sequence,
-                    newest: left.newest_slot.zip(left.newest_at),
-                },
-            );
+            let mut coming = lock(&self.coming_disks);
+            let Some(disk) = coming
+                .get_mut(&volume)
+                .filter(|disk| disk.machine == machine)
+            else {
+                bail!(
+                    "disk {volume} is no longer followed here: machine {machine} is not coming here"
+                );
+            };
+            disk.left = Some(Left {
+                live: LayerName::from(left.live.as_str()),
+                end: request.through,
+                sequence: left.sequence,
+                newest: left.newest_slot.zip(left.newest_at),
+            });
         }
         Ok(wire::PushedAnswer {
             volume: volume.0,
@@ -555,20 +639,24 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Whether the worker a machine moved from said where it let each of
     /// `volumes` go, so that each is taken over from there.
     pub(super) fn disks_left_here(&self, volumes: &[VolumeName]) -> bool {
-        let known = lock(&self.disks_left);
-        !volumes.is_empty() && volumes.iter().all(|volume| known.contains_key(volume))
+        let coming = lock(&self.coming_disks);
+        !volumes.is_empty()
+            && volumes
+                .iter()
+                .all(|volume| coming.get(volume).is_some_and(|disk| disk.left.is_some()))
     }
 
     /// Opens each disk of a machine whose move here is agreed from where the
     /// worker it moved from let it go, its live layer still live.
     pub(super) async fn take_over_disks(&self, volumes: &[VolumeName]) -> anyhow::Result<()> {
         let left: Vec<(VolumeName, Left)> = {
-            let mut known = lock(&self.disks_left);
+            let mut coming = lock(&self.coming_disks);
             volumes
                 .iter()
                 .map(|volume| {
-                    known
+                    coming
                         .remove(volume)
+                        .and_then(|disk| disk.left)
                         .map(|left| (volume.clone(), left))
                         .ok_or_else(|| {
                             anyhow!(

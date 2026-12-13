@@ -675,7 +675,11 @@ impl Link {
             | Order::GiveUp(volume)
             | Order::TakeOver { volume, .. } => {
                 let giving_up = matches!(order, Order::GiveUp(_));
+                let taking_over = matches!(order, Order::TakeOver { .. });
                 self.heard.change(|heard| {
+                    if taking_over {
+                        heard.followed.remove(volume);
+                    }
                     heard.warm.remove(volume);
                     heard.dropped.remove(volume);
                     heard.released.remove(volume);

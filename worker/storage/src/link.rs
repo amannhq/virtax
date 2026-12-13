@@ -41,6 +41,10 @@ struct Said {
     saving: HashMap<MemoryLayerName, (u64, u64)>,
     given_back: HashMap<AnyLayer, BTreeSet<(PoolName, u64)>>,
     released: BTreeMap<VolumeName, crate::engine::Released>,
+    /// The volumes followed here, each as it was last read: a worker opening
+    /// the link again knows what this server follows, and stops following
+    /// what no machine coming to it has.
+    followed: BTreeMap<VolumeName, crate::engine::Followed>,
     held: BTreeSet<VolumeName>,
     failed: Vec<crate::TellFailed>,
     sizes: Option<crate::TellSizes>,
@@ -68,6 +72,7 @@ impl Said {
     fn remember(&mut self, told: &Told, heard: bool) {
         match told {
             Told::Warm { volume, live, held } => {
+                self.followed.remove(volume);
                 self.warm.insert(volume.clone(), live.clone());
                 self.unheard_drops.remove(volume);
                 self.released.remove(volume);
@@ -77,6 +82,7 @@ impl Said {
                 };
             }
             Told::Dropped(volume) => {
+                self.followed.remove(volume);
                 self.warm.remove(volume);
                 self.frozen.remove(volume);
                 self.released.remove(volume);
@@ -90,7 +96,9 @@ impl Said {
                 self.released.remove(volume);
                 self.held.remove(volume);
             }
-            Told::Followed { .. } => {}
+            Told::Followed { volume, followed } => {
+                self.followed.insert(volume.clone(), *followed);
+            }
             Told::Kept { point, of } => {
                 self.kept.insert(point.clone(), of.clone());
             }
@@ -170,6 +178,13 @@ impl Said {
                 held: self.held.contains(volume),
             })
             .chain(self.unheard_drops.iter().cloned().map(Told::Dropped));
+        let followed = self
+            .followed
+            .iter()
+            .map(|(volume, followed)| Told::Followed {
+                volume: volume.clone(),
+                followed: *followed,
+            });
         let kept = self.kept.iter().map(|(point, of)| Told::Kept {
             point: point.clone(),
             of: of.clone(),
@@ -196,6 +211,7 @@ impl Said {
             told: Some(crate::told::Told::Sizes(sizes)),
         });
         served
+            .chain(followed)
             .chain(frozen)
             .chain(pushed)
             .chain(given_back)
@@ -414,6 +430,12 @@ impl Link {
             state.said.whole.remove(layer);
             state.said.given_back.remove(layer);
         }
+    }
+
+    /// Forgets that `volume` is followed here, so that a worker opening the
+    /// link again is not told it is.
+    pub fn unfollowed(&self, volume: &VolumeName) {
+        self.state().said.followed.remove(volume);
     }
 
     pub fn tell(&self, told: Told) {
