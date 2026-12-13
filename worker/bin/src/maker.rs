@@ -157,6 +157,20 @@ fn says(says: virtax_images::ImageSays) -> virtax_machine::proto::ImageSays {
     }
 }
 
+/// What the image says to run, unless it says what no machine could run
+/// by: then the disk fails, with why, rather than be ready for a machine
+/// that never begins its command.
+fn checked(made: virtax_images::ImageSays) -> anyhow::Result<virtax_machine::proto::ImageSays> {
+    let said = says(made);
+    match virtax_cluster::image_says::what_cannot_run(&said) {
+        None => Ok(said),
+        Some(why) => Err(anyhow::anyhow!(
+            "the image {}'s config says what no machine can run by: {why}",
+            said.image
+        )),
+    }
+}
+
 fn credentials(image: &Image) -> Option<virtax_images::Credentials> {
     image
         .credentials
@@ -225,7 +239,7 @@ impl Maker for Images {
             };
         Ok(Made {
             size: made.size,
-            says: made.says.map(says),
+            says: made.says.map(checked).transpose()?,
         })
     }
 
@@ -246,5 +260,46 @@ impl Maker for Images {
             &any,
             &segments,
         )?)
+    }
+}
+
+#[cfg(test)]
+mod checked_tests {
+    use super::*;
+
+    fn image_says(stop_signal: Option<&str>) -> virtax_images::ImageSays {
+        virtax_images::ImageSays {
+            image: virtax_images::ImageName::new("registry.example/app:1"),
+            command: vec![String::from("/app")],
+            args: Vec::new(),
+            env: Default::default(),
+            workdir: None,
+            user: None,
+            stop_signal: stop_signal.map(String::from),
+        }
+    }
+
+    #[test]
+    fn a_disk_from_an_image_whose_stop_signal_is_not_a_signal_fails_with_why() {
+        let failed = checked(image_says(Some("NOTAREAL"))).expect_err("the disk fails");
+        let why = format!("{failed:#}");
+        assert!(
+            why.contains("registry.example/app:1") && why.contains("NOTAREAL"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_disk_from_an_image_with_an_empty_env_key_fails_with_why() {
+        let mut said = image_says(None);
+        said.env.insert(String::new(), String::from("x"));
+        assert!(checked(said).is_err());
+    }
+
+    #[test]
+    fn a_disk_from_an_image_that_says_what_can_run_is_ready_with_it() {
+        let said = checked(image_says(Some("TERM"))).expect("the disk is ready");
+        assert_eq!(said.stop_signal.as_deref(), Some("TERM"));
+        assert_eq!(said.command, ["/app"]);
     }
 }

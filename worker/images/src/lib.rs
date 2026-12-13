@@ -113,11 +113,27 @@ struct Said {
     stop_signal: String,
 }
 
+/// Linux's signals by number, 1 to 31, as the API names them.
+const BY_NUMBER: [&str; 31] = [
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
+    "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",
+    "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
+];
+
 /// A signal as an image's config may write it (`SIGRTMIN+3`, `sigterm`, `15`)
-/// in the API's form: upper case, without `SIG`.
+/// in the API's form: upper case, without `SIG`, and a number as Linux names
+/// it (`15` is `TERM`, `37` is `RTMIN+3`). Anything else is kept as written,
+/// for the API to refuse.
 fn signal(written: &str) -> String {
     let upper = written.trim().to_ascii_uppercase();
-    upper.strip_prefix("SIG").unwrap_or(&upper).to_owned()
+    let name = upper.strip_prefix("SIG").unwrap_or(&upper);
+    match name.parse::<usize>() {
+        Ok(number @ 1..=31) => BY_NUMBER[number - 1].to_owned(),
+        Ok(34) => String::from("RTMIN"),
+        Ok(number @ 35..=63) => format!("RTMIN+{}", number - 34),
+        Ok(64) => String::from("RTMAX"),
+        _ => name.to_owned(),
+    }
 }
 
 impl Said {
@@ -242,3 +258,6 @@ pub fn go_version() -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod served_tests;

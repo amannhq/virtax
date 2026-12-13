@@ -2637,7 +2637,7 @@ const SIGNALS: [&str; 31] = [
     "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR",
 ];
 
-fn a_signal(name: &str) -> bool {
+pub fn a_signal(name: &str) -> bool {
     let real_time = |rest: &str, sign: char| {
         rest.is_empty()
             || rest.strip_prefix(sign).is_some_and(|n| {
