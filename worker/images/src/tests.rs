@@ -221,7 +221,7 @@ fn a_sink_that_panics_panics_the_caller() {
     let _ = empty(&mut Panicking);
 }
 
-struct Memory(Vec<u8>);
+pub(crate) struct Memory(pub(crate) Vec<u8>);
 
 impl Sink for Memory {
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
@@ -583,7 +583,12 @@ fn an_image_s_stop_signal_is_said_in_the_api_s_form_when_its_config_names_one() 
     };
     assert_eq!(with("SIGRTMIN+3").as_deref(), Some("RTMIN+3"));
     assert_eq!(with("sigterm").as_deref(), Some("TERM"));
-    assert_eq!(with("15").as_deref(), Some("15"));
+    assert_eq!(with("15").as_deref(), Some("TERM"));
+    assert_eq!(with("9").as_deref(), Some("KILL"));
+    assert_eq!(with("37").as_deref(), Some("RTMIN+3"));
+    assert_eq!(with("64").as_deref(), Some("RTMAX"));
+    assert_eq!(with("SIGNOTAREAL").as_deref(), Some("NOTAREAL"));
+    assert_eq!(with("99").as_deref(), Some("99"));
     assert_eq!(with(""), None);
     let before = said(r#"{"command":[],"args":[],"env":{},"workdir":"","user":""}"#);
     assert_eq!(before.stop_signal, None);

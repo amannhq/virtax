@@ -31,7 +31,6 @@ import (
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
 
@@ -254,13 +253,19 @@ func virtax_images_from_image(image, digest, username, password *C.char, stallMi
 	if err != nil {
 		return into.failed(stalling.why(err), reason)
 	}
-	files := mutate.Extract(img)
+	files, found, err := extracted(img)
+	if err != nil {
+		return into.failed(stalling.why(err), reason)
+	}
 	defer files.Close()
 	from := &watched{from: files, stalling: stalling}
 	if err := fileSystem(from, into); err != nil {
 		if from.err != nil && !into.refused {
 			err = from.err
 		}
+		return into.failed(stalling.why(err), reason)
+	}
+	if err := found.ended(from); err != nil {
 		return into.failed(stalling.why(err), reason)
 	}
 	*size = C.uint64_t(into.end)
@@ -285,13 +290,19 @@ func virtax_images_files(image, digest, username, password *C.char, stallMillis 
 	if err != nil {
 		return into.failed(stalling.why(err), reason)
 	}
-	files := mutate.Extract(img)
+	files, found, err := extracted(img)
+	if err != nil {
+		return into.failed(stalling.why(err), reason)
+	}
 	defer files.Close()
 	from := &watched{from: files, stalling: stalling}
 	if _, err := io.CopyBuffer(into, from, make([]byte, 1<<20)); err != nil {
 		if from.err != nil && !into.refused {
 			err = from.err
 		}
+		return into.failed(stalling.why(err), reason)
+	}
+	if err := found.ended(from); err != nil {
 		return into.failed(stalling.why(err), reason)
 	}
 	*size = C.uint64_t(into.end)

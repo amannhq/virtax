@@ -16,5 +16,8 @@ tracing.workspace = true
 virtax-pool.workspace = true
 virtax-storage.workspace = true
 
+[dev-dependencies]
+sha2.workspace = true
+
 [lints]
 workspace = true
