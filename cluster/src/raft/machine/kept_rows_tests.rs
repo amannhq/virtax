@@ -156,3 +156,127 @@ async fn a_node_opened_again_starts_from_the_store_and_a_fourth_rules_build_is_h
         "a build of the fourth rules is held"
     );
 }
+
+/// `changes` appended to the log of the keep in `directory` past what it
+/// holds and committed, applied by no node.
+async fn logged(directory: &std::path::Path, changes: &[proto::Change]) {
+    let mut log = Log::open(&directory.join("log")).expect("the log opens");
+    let last = {
+        use openraft::storage::RaftLogStorage as _;
+        log.get_log_state().await.expect("its state").last_log_id
+    };
+    let from = last.map_or(0, |id| id.index);
+    let entries: Vec<_> = entries(changes)
+        .into_iter()
+        .filter(|entry| entry.log_id.index > from)
+        .collect();
+    let end = entries.last().map(|entry| entry.log_id).expect("entries");
+    log.append(entries, IOFlushed::noop())
+        .await
+        .expect("appended");
+    log.save_committed(Some(end)).await.expect("committed");
+}
+
+/// A copy of the keep at `from`, file by file, at `to`.
+fn copied(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).expect("the copy");
+    for entry in std::fs::read_dir(from).expect("listed") {
+        let entry = entry.expect("an entry");
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copied(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("copied");
+        }
+    }
+}
+
+/// The rollout's replay gate from rules 5: the database beside the store is
+/// written for the last time at the raise and the log is purged up to the
+/// store, so a replay starts from the store, read as the node reads it at
+/// its start; a build of the fourth rules is held at once there.
+#[tokio::test]
+async fn a_replay_of_a_copy_kept_row_by_row_starts_from_the_store() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let keep = &directory.path().join("keep");
+    std::fs::create_dir_all(keep).expect("the keep");
+    kept(keep, FIFTH, &raised(40)).await;
+    let (frozen, _) = whole_copy(keep);
+    kept(keep, FIFTH, &raised(200)).await;
+    let stored = raised(200).len() as u64;
+    assert!(
+        frozen < Some(stored),
+        "the store went on past the whole copy"
+    );
+    logged(keep, &raised(260)).await;
+    {
+        let mut log = Log::open(&keep.join("log")).expect("the log opens");
+        log.kept()
+            .store(stored + 1, std::sync::atomic::Ordering::Release);
+        log.purge(entries(&raised(200))[stored as usize - 1].log_id)
+            .await
+            .expect("purged up to the store, past the whole copy, as a node does");
+    }
+
+    let fresh = |name: &str| {
+        let copy = directory.path().join(name);
+        copied(keep, &copy);
+        copy
+    };
+    let (for_fourth, for_part, for_all) = (fresh("fourth"), fresh("part"), fresh("all"));
+
+    let fourth = crate::raft::replay_applying(&for_fourth, None, FOURTH)
+        .await
+        .expect("a build that cannot follow says so");
+    assert!(fourth.held.is_some(), "a fourth rules build is held");
+    assert_eq!(fourth.at, stored, "and applies nothing past the store");
+
+    let part = crate::raft::replay(&for_part, Some(stored + 10))
+        .await
+        .expect("a replay stops where it is asked to");
+    assert_eq!(part.at, stored + 10);
+    assert!(part.state == applied(&raised(210)));
+
+    let all = crate::raft::replay(&for_all, None)
+        .await
+        .expect("a copy kept row by row replays");
+    assert_eq!(all.held, None);
+    assert_eq!(all.from, Some(stored), "from the store, not the whole copy");
+    assert_eq!(all.at, raised(260).len() as u64);
+    assert!(
+        all.state == applied(&raised(260)),
+        "{:?}",
+        all.state.differing_tables(&applied(&raised(260)))
+    );
+}
+
+/// The gate across the raise: a copy of a keep below rules 5 whose log
+/// holds the raise. A build of the fourth rules is held at the raise; the
+/// build that follows it, stopped at the entry before, comes to the same
+/// state there: that is what the gate compares, and what follows the raise
+/// only the build that follows it replays.
+#[tokio::test]
+async fn a_build_held_at_the_raise_and_one_that_follows_it_meet_where_the_first_is_held() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let (old, new) = (directory.path().join("a"), directory.path().join("b"));
+    kept(&old, FOURTH, &raised(0)[..2]).await;
+    logged(&old, &raised(60)).await;
+    copied(&old, &new);
+
+    let held = crate::raft::replay_applying(&old, None, FOURTH)
+        .await
+        .expect("a build that cannot follow the raise stops at it");
+    let raise_at = raised(0).len() as u64;
+    assert!(held.held.is_some());
+    assert_eq!(held.at, raise_at - 1, "held at the raise, the entry after");
+
+    let there = crate::raft::replay_applying(&new, Some(held.at), FIFTH)
+        .await
+        .expect("the build that follows it replays to where the other was held");
+    assert_eq!((there.at, there.held), (held.at, None));
+    assert!(
+        there.state == held.state,
+        "{:?}",
+        there.state.differing_tables(&held.state)
+    );
+}

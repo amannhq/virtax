@@ -178,7 +178,7 @@ impl Kept {
 /// Where a node keeps its state row by row from the rules where every kind
 /// stands in the order of its keys: beside the database it keeps it whole
 /// in before then.
-fn store_place(at: &Path) -> PathBuf {
+pub(super) fn store_place(at: &Path) -> PathBuf {
     at.with_extension("rows")
 }
 
