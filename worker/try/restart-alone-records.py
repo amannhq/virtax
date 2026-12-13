@@ -1,88 +1,70 @@
-# The cluster's record of some volumes, read from a control node's kept state (the one row of table kept in its
-# state.sqlite, a prost State), without touching it: opened read-only, nothing written. One JSON line per volume
-# asked for: its chain of layers in order (each "layer:frozen" or "layer:live"), its open, held and left; a
-# volume the record does not have is {"volume": NAME, "missing": true}. The first line is {"applied": INDEX}.
-# The field numbers are cluster/proto/virtax/cluster/{cluster,storage}.proto's: State.volumes = 15; Volume
-# name 1, size 2, chain 3, open 4, held 5, left 6; ChainLayer layer 1, is 2 (0 frozen, 1 live); LiveLeft layer 1,
-# end 2, sequence 3.
-# usage: python3 - STATE_SQLITE VOLUME... < restart-alone-records.py
+# The cluster's record of some volumes, as the control node running on this host answers it (virtax-control
+# layers DISK, the Volumes call, read-only): never read from the node's kept state, which from rules 5 is kept
+# row by row in its store and of which state.sqlite holds only the whole copy written at the raise. One JSON line
+# per volume asked for: its chain of layers in order (each "layer:frozen" or "layer:live"), its open and held; a
+# volume the control node does not have is {"volume": NAME, "missing": true}. The first line names the control
+# program asked. RECORDS_CONTROL, when set, is the command asked instead (a test's stand-in), given the same words.
+# usage: python3 - VOLUME... < restart-alone-records.py
 import json
-import sqlite3
+import os
+import shlex
+import subprocess
 import sys
 
 
-def varint(data, at):
-    value = shift = 0
-    while True:
-        byte = data[at]
-        at += 1
-        value |= (byte & 0x7F) << shift
-        if byte < 0x80:
-            return value, at
-        shift += 7
+# Where rollout starts control, for a process this user may not look into.
+STARTED_IN = "/var/tmp/virtax-control"
 
 
-def fields(data):
-    at = 0
-    while at < len(data):
-        key, at = varint(data, at)
-        number, kind = key >> 3, key & 7
-        if kind == 0:
-            value, at = varint(data, at)
-        elif kind == 1:
-            value, at = data[at:at + 8], at + 8
-        elif kind == 2:
-            length, at = varint(data, at)
-            value, at = data[at:at + length], at + length
-        elif kind == 5:
-            value, at = data[at:at + 4], at + 4
-        else:
-            raise ValueError(f"wire type {kind} at {at}")
-        yield number, value
+def running_control():
+    """The command line that asks the control node running here: its program and its --config, from /proc."""
+    for pid in sorted((p for p in os.listdir("/proc") if p.isdigit()), key=int):
+        try:
+            with open(f"/proc/{pid}/comm") as comm:
+                if comm.read().strip() != "virtax-control":
+                    continue
+            with open(f"/proc/{pid}/cmdline", "rb") as cmdline:
+                words = [w.decode() for w in cmdline.read().split(b"\0") if w]
+        except OSError:
+            continue
+        try:
+            program = os.readlink(f"/proc/{pid}/exe")
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            program, cwd = os.path.join(STARTED_IN, words[0]), STARTED_IN
+        config = next((words[i + 1] for i, w in enumerate(words[:-1]) if w == "--config"), None)
+        if config is None:
+            config = next((w.split("=", 1)[1] for w in words if w.startswith("--config=")), None)
+        if config is None:
+            continue
+        return [program.removesuffix(" (deleted)"), "--config", os.path.join(cwd, config)]
+    sys.exit("no virtax-control runs on this host with a --config")
 
 
-def volume(data):
-    out = {"chain": [], "open": None, "held": None, "left": None}
-    for number, value in fields(data):
-        if number == 1:
-            out["volume"] = value.decode()
-        elif number == 2:
-            out["size"] = value
-        elif number == 3:
-            layer, live = "", 0
-            for n, v in fields(value):
-                if n == 1:
-                    layer = v.decode()
-                elif n == 2:
-                    live = v
-            out["chain"].append(f"{layer}:{'live' if live == 1 else 'frozen' if live == 0 else live}")
-        elif number == 4:
-            out["open"] = value.decode()
-        elif number == 5:
-            out["held"] = value.decode()
-        elif number == 6:
-            left = {}
-            for n, v in fields(value):
-                if n == 1:
-                    left["layer"] = v.decode()
-                elif n == 2:
-                    left["end"] = v
-                elif n == 3:
-                    left["sequence"] = v
-            out["left"] = left
+def volume(name, shown):
+    """The record of NAME from what `layers NAME` printed."""
+    out = {"volume": name, "chain": [], "open": None, "held": None}
+    in_layers = False
+    for line in shown.splitlines():
+        words = line.split("\t")
+        if in_layers and len(words) >= 2:
+            out["chain"].append(f"{words[0]}:{words[1]}")
+        elif words[0] == "OPEN":
+            out["open"] = None if words[1] == "-" else words[1]
+        elif words[0] == "HELD":
+            out["held"] = None if words[1] == "-" else words[1]
+        elif words[0] == "LAYER":
+            in_layers = True
     return out
 
 
-connection = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
-applied, state = connection.execute("SELECT applied, state FROM kept").fetchone()
-connection.close()
-print(json.dumps({"applied": (json.loads(applied) or {}).get("index")}))
-wanted = sys.argv[2:]
-found = {}
-for number, value in fields(state):
-    if number == 15:
-        record = volume(value)
-        if record.get("volume") in wanted:
-            found[record["volume"]] = record
-for name in wanted:
-    print(json.dumps(found.get(name, {"volume": name, "missing": True}), sort_keys=True))
+asking = shlex.split(os.environ["RECORDS_CONTROL"]) if os.environ.get("RECORDS_CONTROL") else running_control()
+print(json.dumps({"asked": asking[0]}))
+for name in sys.argv[1:]:
+    done = subprocess.run(asking + ["layers", name], capture_output=True, text=True, timeout=60)
+    if done.returncode != 0:
+        if "no disk" in done.stderr:
+            print(json.dumps({"volume": name, "missing": True}, sort_keys=True))
+            continue
+        sys.exit(f"virtax-control layers {name} failed: {done.stderr.strip()[-300:]}")
+    print(json.dumps(volume(name, done.stdout), sort_keys=True))

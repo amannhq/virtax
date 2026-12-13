@@ -920,106 +920,119 @@ status() {
 
 # --- drained and verify --------------------------------------------------------
 
+# control's keep on ctl-0, which only the replay gate copies: from rules 5 its
+# state.sqlite holds only the whole copy written at the raise, and the state is
+# kept row by row in state.rows beside it.
 state_db=/var/tmp/virtax-control/ctl-0/control/state.sqlite
 
-# What control's kept state says of WORKER, read on ctl-0 as its user from
-# the one row of its state.sqlite (a prost State), opened read-only: one JSON
-# object with the index the row was kept at, the worker's membership, the
-# machines placed on it and moving to it, the volumes it opened or still
-# holds (a moved machine's disks until the worker lets them go), and the pool
-# segments it holds. A moved machine's memory left behind is the node's
-# regions (node_holds), not in control's record. Field numbers are cluster/proto/virtax/cluster/{cluster,storage}
-# .proto's: State members 1, machines 2, volumes 15, segments 16; Member node
-# 1 (Learner worker 2, Worker name 1), membership 2 (0 serving, 1 draining,
-# 2 drained); Placed id 1, on 7, name 10, moving 15; Volume name 1,
-# open 4, held 5; Segment held 4 (Held by 1, layer 2: StoredLayerName disk 1,
-# memory 2 or state 3); and the cluster's own names (State own_names 25,
-# OwnName hostname 2).
-control_record() {
-    local worker=$1
-    ssh "$control_host" "python3 - $state_db $worker" <<'PYTHON'
-import json, sqlite3, sys
+# On the control host, as its user: what the control node running there
+# answers, read only, of WORKER: the volumes it opened or still holds (a moved
+# machine's disks until the worker lets them go), as `virtax-control layers`
+# shows every disk, and the cluster's own names, as the node's configuration
+# names them ([common] api and console). The node is found from /proc, as
+# restart-alone-records.py finds it; ROLLOUT_CONTROL, when set, is the command
+# asked instead (a test's stand-in), with its --config. One JSON object.
+control_asked=$(
+    cat <<'PYTHON'
+import json, os, shlex, subprocess, sys
+
+STARTED_IN = "/var/tmp/virtax-control"
 
 
-def varint(data, at):
-    value = shift = 0
-    while True:
-        byte = data[at]
-        at += 1
-        value |= (byte & 0x7F) << shift
-        if byte < 0x80:
-            return value, at
-        shift += 7
+def running_control():
+    for pid in sorted((p for p in os.listdir("/proc") if p.isdigit()), key=int):
+        try:
+            with open(f"/proc/{pid}/comm") as comm:
+                if comm.read().strip() != "virtax-control":
+                    continue
+            with open(f"/proc/{pid}/cmdline", "rb") as cmdline:
+                words = [w.decode() for w in cmdline.read().split(b"\0") if w]
+        except OSError:
+            continue
+        try:
+            program = os.readlink(f"/proc/{pid}/exe")
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            program, cwd = os.path.join(STARTED_IN, words[0]), STARTED_IN
+        config = next((words[i + 1] for i, w in enumerate(words[:-1]) if w == "--config"), None)
+        if config is None:
+            config = next((w.split("=", 1)[1] for w in words if w.startswith("--config=")), None)
+        if config is None:
+            continue
+        return [program.removesuffix(" (deleted)"), "--config", os.path.join(cwd, config)]
+    sys.exit("no virtax-control runs on this host with a --config")
 
 
-def fields(data):
-    at = 0
-    while at < len(data):
-        key, at = varint(data, at)
-        number, kind = key >> 3, key & 7
-        if kind == 0:
-            value, at = varint(data, at)
-        elif kind == 1:
-            value, at = data[at:at + 8], at + 8
-        elif kind == 2:
-            length, at = varint(data, at)
-            value, at = data[at:at + length], at + length
-        elif kind == 5:
-            value, at = data[at:at + 4], at + 4
-        else:
-            raise ValueError("wire type %d at %d" % (kind, at))
-        yield number, value
+worker = sys.argv[1]
+asking = shlex.split(os.environ["ROLLOUT_CONTROL"]) if os.environ.get("ROLLOUT_CONTROL") else running_control()
+config = asking[asking.index("--config") + 1]
+done = subprocess.run(asking + ["layers"], capture_output=True, text=True, timeout=60)
+if done.returncode != 0:
+    sys.exit("virtax-control layers failed: " + done.stderr.strip()[-300:])
+volumes, disk, open_, held = [], None, None, None
 
 
-def text(data, wanted):
-    return {n: v.decode() for n, v in fields(data) if n in wanted and isinstance(v, bytes)}
+def ended():
+    if disk is not None and worker in (open_, held):
+        volumes.append(disk)
 
 
-path, worker = sys.argv[1], sys.argv[2]
-connection = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
-applied, state = connection.execute("SELECT applied, state FROM kept").fetchone()
-connection.close()
-out = {"applied": (json.loads(applied) or {}).get("index"), "member": False, "membership": None,
-       "on": [], "moving": [], "volumes": [], "segments": 0, "segment_layers": {}, "own_names": []}
-for number, value in fields(state):
-    if number == 1:
-        name, membership = None, 0
-        for n, v in fields(value):
-            if n == 1:
-                for kind, learner in fields(v):
-                    if kind == 2:
-                        name = text(learner, {1}).get(1)
-            elif n == 2:
-                membership = v
-        if name == worker:
-            out["member"] = True
-            out["membership"] = {0: "serving", 1: "draining", 2: "drained"}.get(membership, membership)
-    elif number == 2:
-        placed = text(value, {1, 7, 10, 15})
-        shown = placed.get(10) or placed.get(1)
-        for field, key in ((7, "on"), (15, "moving")):
-            if placed.get(field) == worker:
-                out[key].append(shown)
-    elif number == 15:
-        volume = text(value, {1, 4, 5})
-        if worker in (volume.get(4), volume.get(5)):
-            out["volumes"].append(volume.get(1))
-    elif number == 25:
-        name = text(value, {2}).get(2)
-        if name:
-            out["own_names"].append(name)
-    elif number == 16:
-        for n, v in fields(value):
-            if n == 4 and text(v, {1}).get(1) == worker:
-                out["segments"] += 1
-                layer = "?"
-                for m, named in fields(v):
-                    if m == 2:
-                        kinds = text(named, {1, 2, 3})
-                        layer = next(("%s %s" % ({1: "disk", 2: "memory", 3: "state"}[k], kinds[k]) for k in (1, 2, 3) if k in kinds), "?")
-                out["segment_layers"][layer] = out["segment_layers"].get(layer, 0) + 1
-print(json.dumps(out, sort_keys=True))
+for line in done.stdout.splitlines():
+    words = line.split("\t")
+    if words[0] == "DISK" and len(words) > 1:
+        ended()
+        disk, open_, held = words[1], None, None
+    elif words[0] == "OPEN" and len(words) > 1:
+        open_ = None if words[1] == "-" else words[1]
+    elif words[0] == "HELD" and len(words) > 1:
+        held = None if words[1] == "-" else words[1]
+ended()
+said = {"asked": asking[0], "volumes": volumes, "own_names": []}
+try:
+    import tomllib
+    with open(config, "rb") as configuration:
+        common = tomllib.load(configuration).get("common", {})
+    said["own_names"] = [named["hostname"] for named in (common.get("api"), common.get("console")) if isinstance(named, dict) and named.get("hostname")]
+except (ImportError, OSError, ValueError) as unread:
+    said["own_names_unread"] = "%s: %s" % (config, unread)
+print(json.dumps(said, sort_keys=True))
 PYTHON
+)
+
+# What control says of WORKER now, asked of the running cluster, read only,
+# never read from control's keep: one JSON object with the worker's
+# membership (vx node list), the machines placed on it and moving to it (vx
+# machine list), the room in the pool handed to it, as segments of 64 MiB,
+# and how many bytes (vx cluster pool), the volumes it opened or still holds
+# and the cluster's own names (control_asked, on the control host). vx is the
+# staged one of control's build (find_control_vx), else the newest staged on
+# the control host. A moved machine's memory left behind is the node's
+# regions (node_holds), not in control's record.
+control_record() {
+    local worker=$1 sha nodes machines pool asked
+    sha=${control_vx:-$(ssh "$control_host" 'ls -td /var/tmp/virtax-*/vx 2>/dev/null | head -n 1' | sed 's|/var/tmp/virtax-||; s|/vx||')}
+    [ -n "$sha" ] || { echo "rollout: no vx is staged on $control_host to ask control with" >&2; return 1; }
+    nodes=$(vx_on_control "$sha" --json node list) || return 1
+    machines=$(vx_on_control "$sha" --json machine list) || return 1
+    pool=$(vx_on_control "$sha" --json cluster pool) || return 1
+    asked=$(ssh "$control_host" "python3 - $(printf '%q' "$worker")" <<<"$control_asked") || return 1
+    python3 -c '
+import json, sys
+worker = sys.argv[1]
+nodes, machines, pool, asked = (json.loads(text) for text in sys.argv[2:6])
+member = next((m for m in nodes.get("members", []) if m.get("name") == worker), None)
+out = {"asked": asked["asked"], "member": member is not None,
+       "membership": None if member is None else member.get("membership", "serving"),
+       "on": [], "moving": [], "volumes": asked["volumes"], "own_names": asked["own_names"]}
+for machine in machines.get("machines", []):
+    shown = machine.get("name") or machine.get("id")
+    for key in ("on", "moving"):
+        if machine.get(key) == worker:
+            out[key].append(shown)
+handed = sum(by.get("handed", 0) for volume in pool.get("volumes", []) for by in volume.get("by", []) if by.get("node") == worker)
+out["handed"] = handed
+out["segments"] = -(-handed // (64 << 20))
+print(json.dumps(out, sort_keys=True))' "$worker" "$nodes" "$machines" "$pool" "$asked"
 }
 
 # Looks at processes only by /proc/PID/comm and /proc/PID/exe of the units'
@@ -1227,9 +1240,9 @@ if layers and regions == 0:
 drained() {
     local worker=$1 record holds failing=0
     case "$worker" in worker-0 | worker-1) ;; *) fail "no worker $worker (worker-0, worker-1)" ;; esac
-    record=$(control_record "$worker") || fail "control's kept state could not be read on $control_host"
+    record=$(control_record "$worker") || fail "control could not be asked of $worker (vx on $control_host, and the control node running there)"
     holds=$(ssh "$worker" "sudo bash -s" <<<"$(declare -f pids_named node_holds); node_holds $worker") || fail "$worker could not be read"
-    say "is $worker drained? (read only: control's kept state at applied index $(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["applied"])' "$record"), and $worker itself)"
+    say "is $worker drained? (read only: asked of the running cluster, vx and $(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["asked"])' "$record") on $control_host, and $worker itself)"
     proof() {
         local holds_it=$1 what=$2
         if [ "$holds_it" = yes ]; then
@@ -1255,9 +1268,7 @@ print("%s\tcontrol: %s" % ("yes" if r["member"] else "NO", "a member" if r["memb
 print("%s\tcontrol: membership %s" % ("yes" if r["membership"] == "drained" else "NO", r["membership"]))
 for key, said in (("on", "machines placed on it"), ("moving", "machines moving to it"), ("volumes", "volumes it opened or still holds")):
     print("%s\tcontrol: %s: %d%s" % ("yes" if not r[key] else "NO", said, len(r[key]), listed(r[key])))
-layers = sorted(r["segment_layers"].items(), key=lambda kv: -kv[1])
-print("%s\tcontrol: pool segments held by it (a sealed segment belongs to the pool and is not counted): %d%s" % ("yes" if r["segments"] == 0 else "WARN", r["segments"],
-    "" if not layers else ", of layers: " + ", ".join("%s (%d)" % kv for kv in layers[:6]) + (" ..." if len(layers) > 6 else "")))
+print("%s\tcontrol: pool segments held by it (a sealed segment belongs to the pool and is not counted): %d (%d bytes handed to it)" % ("yes" if r["segments"] == 0 else "WARN", r["segments"], r["handed"]))
 ' "$record")
     local name count some held_taps="" left
     while IFS=$'\t' read -r name count some; do
