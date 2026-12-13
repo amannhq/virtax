@@ -615,7 +615,7 @@ mod tests {
     fn cluster_with(had: &[cluster::MemoryRegion]) -> virtax_cluster::state::State {
         let mut agreed = crate::machines_held::with(
             cluster::State {
-                rules: virtax_cluster::rules::fifth::RULES,
+                rules: 5,
                 ..Default::default()
             },
             [cluster::Placed {
