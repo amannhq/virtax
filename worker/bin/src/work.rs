@@ -792,9 +792,11 @@ struct Shared<C, P> {
     cannot_release: AtomicBool,
     /// The disks followed here for a machine moving here, each with where
     /// the worker it comes from let it go at the switch once it said, until
-    /// the disk is opened here or no longer followed. Every order to follow
-    /// or stop following such a disk is given holding it, so that a disk
-    /// told pushed after its machine stopped coming is never followed again.
+    /// the disk is opened here or no longer followed. Every order that
+    /// follows, stops following, takes over or warms such a disk is given
+    /// holding it, as its entry goes in or out: a disk told pushed after its
+    /// machine stopped coming is never followed again, and the pass that
+    /// ends stray follows never stops one ahead of its take-over or warm.
     coming_disks: Mutex<BTreeMap<VolumeName, disks::Coming>>,
     /// What each worker said, expecting a machine, it takes of a move.
     takes: Mutex<BTreeMap<NodeName, straight::Takes>>,
@@ -4278,12 +4280,23 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// here: what this opens takes no write until it is resumed.
     async fn warm_as(&self, id: &MachineId, disks: &[Disk], held: bool) -> anyhow::Result<()> {
         let volumes: Vec<VolumeName> = disks.iter().map(|disk| disk.volume.clone()).collect();
-        let warm = self.parts.link.heard.read(|heard| heard.warm.clone());
-        for volume in volumes.iter().filter(|volume| !warm.contains(*volume)) {
-            self.parts.link.order(match held {
-                true => Order::WarmHeld(volume.clone()),
-                false => Order::Warm(volume.clone()),
-            });
+        {
+            // A disk followed for a coming machine stops being so as its warm
+            // is ordered, never before: the pass that ends stray follows
+            // would order its Unfollow first, giving up its frozen layers
+            // only for the warm to fetch them again.
+            let mut coming = lock(&self.coming_disks);
+            let warm = self.parts.link.heard.read(|heard| heard.warm.clone());
+            for volume in &volumes {
+                coming.remove(volume);
+                if warm.contains(volume) {
+                    continue;
+                }
+                self.parts.link.order(match held {
+                    true => Order::WarmHeld(volume.clone()),
+                    false => Order::Warm(volume.clone()),
+                });
+            }
         }
         let warming = self.until_heard(
             WARMING,
@@ -6961,7 +6974,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let disks_ready = match taken_over {
             true => self.take_over_disks(&volumes).await,
             false => {
-                self.no_longer_coming(&volumes);
                 self.warm_as(id, &wanted.disks, wanted.arriving.is_some())
                     .await
             }

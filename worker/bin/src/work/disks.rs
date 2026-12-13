@@ -430,15 +430,6 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
-    /// Lets `volumes` be no longer followed for a coming machine, as it is
-    /// opened here otherwise than from where it was followed.
-    pub(super) fn no_longer_coming(&self, volumes: &[VolumeName]) {
-        let mut coming = lock(&self.coming_disks);
-        for volume in volumes {
-            coming.remove(volume);
-        }
-    }
-
     /// Stops following every volume the storage server follows that no
     /// machine coming here has: one whose machine stopped coming while an
     /// order to follow it was on its way, or whose disk the cluster removed.
@@ -648,32 +639,30 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Opens each disk of a machine whose move here is agreed from where the
     /// worker it moved from let it go, its live layer still live.
+    /// Each disk stops being followed for a coming machine as its TakeOver is
+    /// ordered, holding the lock, so that the pass that ends stray follows
+    /// never orders its Unfollow ahead of the TakeOver.
     pub(super) async fn take_over_disks(&self, volumes: &[VolumeName]) -> anyhow::Result<()> {
-        let left: Vec<(VolumeName, Left)> = {
+        {
             let mut coming = lock(&self.coming_disks);
-            volumes
+            if let Some(volume) = volumes
                 .iter()
-                .map(|volume| {
-                    coming
-                        .remove(volume)
-                        .and_then(|disk| disk.left)
-                        .map(|left| (volume.clone(), left))
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "the worker it moved from did not say where it let disk {volume} go"
-                            )
-                        })
-                })
-                .collect::<anyhow::Result<_>>()?
-        };
-        for (volume, left) in left {
-            self.parts.link.order(Order::TakeOver {
-                volume,
-                live: left.live,
-                end: left.end,
-                sequence: left.sequence,
-                newest: left.newest,
-            });
+                .find(|volume| coming.get(*volume).is_none_or(|disk| disk.left.is_none()))
+            {
+                bail!("the worker it moved from did not say where it let disk {volume} go");
+            }
+            for volume in volumes {
+                let Some(left) = coming.remove(volume).and_then(|disk| disk.left) else {
+                    continue;
+                };
+                self.parts.link.order(Order::TakeOver {
+                    volume: volume.clone(),
+                    live: left.live,
+                    end: left.end,
+                    sequence: left.sequence,
+                    newest: left.newest,
+                });
+            }
         }
         self.until_heard(
             DISKS,
