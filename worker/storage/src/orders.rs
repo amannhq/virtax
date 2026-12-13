@@ -65,6 +65,11 @@ enum Job {
         until_resumed: bool,
     },
     Unfollow(VolumeName),
+    KeepLog {
+        volume: VolumeName,
+        live: LayerName,
+        from: u64,
+    },
 }
 
 /// The longest a release waits for a volume's live layer to reach the pool
@@ -83,7 +88,8 @@ impl Job {
             | Self::GiveUp(volume)
             | Self::Follow { volume, .. }
             | Self::TakeOver { volume, .. }
-            | Self::Unfollow(volume) => Subject::Volume(volume.clone()),
+            | Self::Unfollow(volume)
+            | Self::KeepLog { volume, .. } => Subject::Volume(volume.clone()),
             Self::Save(layer) | Self::Bring(layer) => Subject::Memory(layer.clone()),
             Self::Keep { point, .. } | Self::Fetch { point, .. } => Subject::Point(point.clone()),
             Self::Forget(_) | Self::Local => Subject::Local,
@@ -182,6 +188,13 @@ impl Job {
                 Self::Unfollow(volume) => crate::ordered::Order::Unfollow(crate::OrderUnfollow {
                     volume: volume.as_str().to_owned(),
                 }),
+                Self::KeepLog { volume, live, from } => {
+                    crate::ordered::Order::KeepLog(crate::OrderKeepLog {
+                        volume: volume.as_str().to_owned(),
+                        live: live.as_str().to_owned(),
+                        from: *from,
+                    })
+                }
             }),
             trace: None,
         }
@@ -208,6 +221,7 @@ impl Job {
             } => Some("follow to"),
             Self::TakeOver { .. } => Some("take over"),
             Self::Unfollow(_) => Some("unfollow"),
+            Self::KeepLog { .. } => Some("keep log"),
         }
     }
 }
@@ -311,6 +325,7 @@ impl Orders {
                 until_resumed,
             }],
             Order::Unfollow(volume) => vec![Job::Unfollow(volume)],
+            Order::KeepLog { volume, live, from } => vec![Job::KeepLog { volume, live, from }],
         };
         for job in jobs {
             self.queue(QueuedJob {
@@ -488,6 +503,9 @@ impl Orders {
             Job::Unfollow(volume) => {
                 self.engine.unfollow(volume);
                 self.link.unfollowed(volume);
+            }
+            Job::KeepLog { volume, live, from } => {
+                self.engine.keep_log(volume, live, *from);
             }
             Job::Save(layer) => {
                 let source = self.module.outgoing(layer).map_err(Failed::Module)?;

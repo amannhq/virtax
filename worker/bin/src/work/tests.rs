@@ -1735,6 +1735,9 @@ struct Here {
     followed_on_connect: Vec<String>,
     /// Volumes warmed after an order to stop following them.
     warmed_unfollowed: Vec<String>,
+    /// The logs kept for a worker following them, as ordered: volume, live
+    /// layer, from where.
+    kept_logs: Vec<(String, String, u64)>,
     /// Volumes warmed or taken over held, not resumed nor let go since: told
     /// held again to a worker that talks to it anew.
     held: BTreeSet<String>,
@@ -2007,6 +2010,14 @@ impl FakeStorage {
                     .unwrap()
                     .disks
                     .push(("unfollow", unfollow.volume));
+                Vec::new()
+            }
+            O::KeepLog(keep) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .kept_logs
+                    .push((keep.volume, keep.live, keep.from));
                 Vec::new()
             }
             O::Drop(drop) => {

@@ -397,6 +397,7 @@ message Ordered {
     OrderFollowTo follow_to = 16;
     OrderTakeOver take_over = 17;
     OrderUnfollow unfollow = 18;
+    OrderKeepLog keep_log = 19;
     OrderWarm warm = 1;
     OrderFreeze freeze = 2;
     OrderSave save = 3;
@@ -526,4 +527,14 @@ message OrderTakeOver {
 // Stop following a volume. Not answered.
 message OrderUnfollow {
   string volume = 1;
+}
+
+// Keeps the log of a volume's live layer from `from` on, not given back, for
+// a worker that follows the volume for a move and has read the layer up to
+// there. Only while `live` is the volume's live layer here, and for a while:
+// a move tells it again every second while its rounds run.
+message OrderKeepLog {
+  string volume = 1;
+  string live = 2;
+  uint64 from = 3;
 }

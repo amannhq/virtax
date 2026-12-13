@@ -384,6 +384,11 @@ pub enum Order {
         until_resumed: bool,
     },
     Unfollow(VolumeName),
+    KeepLog {
+        volume: VolumeName,
+        live: LayerName,
+        from: u64,
+    },
 }
 
 pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
@@ -472,6 +477,11 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         Some(crate::ordered::Order::Unfollow(unfollow)) => {
             volume_name(unfollow.volume).map(Order::Unfollow)
         }
+        Some(crate::ordered::Order::KeepLog(keep)) => Ok(Order::KeepLog {
+            volume: volume_name(keep.volume)?,
+            live: LayerName::from(keep.live.as_str()),
+            from: keep.from,
+        }),
         None => Err(Unreadable("an order of no kind")),
     }
 }

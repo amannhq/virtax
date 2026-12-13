@@ -16,6 +16,14 @@ use super::place::{PoolPlace, Stream, flush_all};
 use super::shared::Shared;
 use super::store::{LayerStore, StoreError};
 
+/// How long the log a follower has not read is kept after it last said how
+/// far it read: a move tells it every round, so a move called off or ended
+/// stops keeping it this long after.
+pub const KEPT_FOR_FOLLOWER: Duration = Duration::from_secs(10);
+/// The most segments of the log kept for a follower before the newest
+/// checkpoint: a follower further behind reads again from the checkpoint,
+/// as one that is not kept for does.
+pub const KEPT_FOR_FOLLOWER_MOST: u32 = 8;
 const MAX_PAYLOAD: u64 = 4 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +66,10 @@ pub struct Layer {
     checkpoints: Mutex<Checkpoints>,
     readers: RwLock<()>,
     given_back: Mutex<BTreeSet<u32>>,
+    /// Where a worker following this live layer for a move has read its log
+    /// up to, and when it said so: the log from there is kept, not given
+    /// back, while that is recent and not far behind (see [`give_back`]).
+    kept_for_follower: Mutex<Option<(u64, Instant)>>,
     last_read: std::sync::atomic::AtomicU64,
     written: std::sync::atomic::AtomicU64,
     spent: [std::sync::atomic::AtomicU64; 4],
@@ -340,6 +352,7 @@ impl Layer {
             checkpoints: Mutex::new(Checkpoints::default()),
             readers: RwLock::new(()),
             given_back: Mutex::new(BTreeSet::new()),
+            kept_for_follower: Mutex::new(None),
             last_read: std::sync::atomic::AtomicU64::new(now_ms()),
             written: std::sync::atomic::AtomicU64::new(0),
             spent: Default::default(),
@@ -492,6 +505,30 @@ impl Layer {
         appended.map(|()| moved)
     }
 
+    /// Keeps the log from `from` on, not given back, for a worker that
+    /// follows the layer for a move and has read it up to there.
+    pub fn keep_for_follower(&self, from: u64) {
+        *self
+            .kept_for_follower
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((from, Instant::now()));
+    }
+
+    /// The first segment of the log kept for a follower, if one is: it said
+    /// where it read up to within [`KEPT_FOR_FOLLOWER`], and that is at most
+    /// [`KEPT_FOR_FOLLOWER_MOST`] segments before `before`.
+    fn kept_from(&self, before: u32) -> Option<u32> {
+        let kept = *self
+            .kept_for_follower
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (from, said) = kept?;
+        let from = self.store.ordinal(from);
+        (said.elapsed() < KEPT_FOR_FOLLOWER
+            && before.saturating_sub(from) <= KEPT_FOR_FOLLOWER_MOST)
+            .then_some(from)
+    }
+
     fn given_back(&self) -> MutexGuard<'_, BTreeSet<u32>> {
         self.given_back
             .lock()
@@ -560,16 +597,44 @@ impl Layer {
             (Some(_), _) | (_, true) => 0,
         };
         let held = self.store.places_held() + unplaced;
-        let checkpoints = {
+        let (checkpoints, newest) = {
             let held = self.checkpoints();
-            (held.places[0].len() + held.places[1].len()) as u64
+            (
+                (held.places[0].len() + held.places[1].len()) as u64,
+                held.refs.iter().flatten().map(|refs| refs.at).max(),
+            )
         };
-        let reached: u64 = match self.map.read() {
-            Ok(map) => map.live().values().sum(),
-            Err(poisoned) => poisoned.into_inner().live().values().sum(),
+        let (reached, live): (u64, BTreeSet<u32>) = {
+            let map = self
+                .map
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                map.live().values().sum(),
+                map.live().keys().copied().collect(),
+            )
         };
         let bound = bound_segments(reached, segment, LOG_BOUND_PERCENT);
-        THROTTLE && held > bound + checkpoints
+        let kept = newest.map_or(0, |at| self.kept_unreached(self.store.ordinal(at), &live));
+        THROTTLE && held.saturating_sub(kept) > bound + checkpoints
+    }
+
+    /// The segments of the log before the newest checkpoint, at `before`,
+    /// that are kept for a follower only: the map reaches none of them, and
+    /// they would have been given back. They do not count toward the log's
+    /// bound, so that keeping them never makes the guest's writes wait.
+    fn kept_unreached(&self, before: u32, live: &BTreeSet<u32>) -> u64 {
+        let Some(from) = self.kept_from(before) else {
+            return 0;
+        };
+        let given_back = self.given_back().clone();
+        (from..before)
+            .filter(|ordinal| {
+                !live.contains(ordinal)
+                    && !given_back.contains(ordinal)
+                    && (self.store.has_ordinal(*ordinal) || self.store.place(*ordinal).is_some())
+            })
+            .count() as u64
     }
 
     /// The segments of the log between `pushed` and `end` that have no place
@@ -2008,6 +2073,9 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             return;
         };
         let before = layer.store.ordinal(newest.at);
+        let before = layer
+            .kept_from(before)
+            .map_or(before, |kept| kept.min(before));
         let given_back = layer.given_back().clone();
         let live: BTreeSet<u32> = layer
             .map

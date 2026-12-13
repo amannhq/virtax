@@ -92,6 +92,13 @@ pub enum Order {
     },
     /// Stops following a volume.
     Unfollow(VolumeName),
+    /// Keeps a volume's log from `from` on, not given back, for the worker
+    /// it moves to, which has read its live layer `live` up to there.
+    KeepLog {
+        volume: VolumeName,
+        live: LayerName,
+        from: u64,
+    },
     Grow {
         volume: VolumeName,
         size: u64,
@@ -186,6 +193,11 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 until_resumed: true,
             }),
             Order::Unfollow(volume) => O::Unfollow(wire::OrderUnfollow { volume: volume.0 }),
+            Order::KeepLog { volume, live, from } => O::KeepLog(wire::OrderKeepLog {
+                volume: volume.0,
+                live: live.0,
+                from,
+            }),
             Order::Grow { volume, size } => O::Grow(wire::OrderGrow {
                 volume: volume.0,
                 size,
@@ -248,6 +260,11 @@ impl TryFrom<wire::Ordered> for Order {
                 newest: take.newest_slot.zip(take.newest_at),
             },
             O::Unfollow(unfollow) => Order::Unfollow(unfollow.volume.into()),
+            O::KeepLog(keep) => Order::KeepLog {
+                volume: keep.volume.into(),
+                live: LayerName::from(keep.live.as_str()),
+                from: keep.from,
+            },
             O::Forget(forget) => Order::Forget(
                 forget
                     .layers
@@ -415,7 +432,11 @@ impl Order {
             | Order::GiveUp(_)
             | Order::Follow { .. }
             | Order::TakeOver { .. } => true,
-            Order::Grow { .. } | Order::Forget(_) | Order::Local | Order::Unfollow(_) => false,
+            Order::Grow { .. }
+            | Order::Forget(_)
+            | Order::Local
+            | Order::Unfollow(_)
+            | Order::KeepLog { .. } => false,
         }
     }
 
@@ -435,7 +456,8 @@ impl Order {
             | Order::GiveUp(_)
             | Order::Follow { .. }
             | Order::TakeOver { .. }
-            | Order::Unfollow(_) => true,
+            | Order::Unfollow(_)
+            | Order::KeepLog { .. } => true,
             Order::Freeze { .. }
             | Order::Save(_)
             | Order::Bring(_)
@@ -708,7 +730,8 @@ impl Link {
             | Order::Keep { .. }
             | Order::Grow { .. }
             | Order::Forget(_)
-            | Order::Local => {}
+            | Order::Local
+            | Order::KeepLog { .. } => {}
         }
         match &order {
             Order::Keep { point, state, seen } => {

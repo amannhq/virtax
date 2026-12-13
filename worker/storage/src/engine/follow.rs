@@ -660,6 +660,7 @@ impl Engine {
         segments: &[Segment],
     ) -> Result<CaughtUp, EngineError> {
         let mut again = true;
+        let mut relearned = false;
         let mut caught = CaughtUp::default();
         let mut reading_again: Option<(u64, Instant)> = None;
         let read_again = |reading_again: Option<(u64, Instant)>, at: u64| {
@@ -680,6 +681,25 @@ impl Engine {
                 }
             };
             match stopped {
+                Stopped::Lacks(ordinal) if !relearned => {
+                    // The segment's place may be one the follower knows under
+                    // an earlier segment: the writer gave it back, and it was
+                    // granted to the layer again for a later one, between two
+                    // follows, so the view lists the same place throughout.
+                    // The places of the segments read already are read again
+                    // for which segment they are now.
+                    relearned = true;
+                    let read: Vec<(PoolName, u64)> = following
+                        .log
+                        .range(..ordinal)
+                        .map(|(_, place)| (place.name.clone(), place.at))
+                        .collect();
+                    following.log.retain(|at, _| *at >= ordinal);
+                    for place in &read {
+                        following.known.remove(place);
+                    }
+                    self.learn(live, following, segments)?;
+                }
                 Stopped::Caught => {
                     caught.again = read_again(reading_again, following.replay.at);
                     return Ok(caught);

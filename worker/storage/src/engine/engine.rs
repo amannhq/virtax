@@ -229,6 +229,22 @@ impl Engine {
             .map(|live| live.name.clone())
     }
 
+    /// Keeps `volume`'s log from `from` on, not given back, for a worker
+    /// that follows it for a move and has read its live layer `live` up to
+    /// there; whether `live` is still the volume's live layer here, which
+    /// is when it is kept.
+    pub fn keep_log(&self, volume: &VolumeName, live: &LayerName, from: u64) -> bool {
+        let Some(disk) = self.disk(volume) else {
+            return false;
+        };
+        let chain = disk.chain();
+        let Some(layer) = chain.live.as_ref().filter(|layer| layer.name == *live) else {
+            return false;
+        };
+        layer.keep_for_follower(from);
+        true
+    }
+
     pub fn disk(&self, volume: &VolumeName) -> Option<Arc<Disk>> {
         let slot = self.volumes.lock().ok()?.get(volume).cloned()?;
         slot.lock().ok()?.clone()
