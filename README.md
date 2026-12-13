@@ -1,10 +1,45 @@
-# virtax
+# Virtax
 
-virtax runs virtual machines on a cluster of your own servers. Each machine is a KVM virtual machine with its own kernel. It can start from an OCI image, much like a container, or boot a whole system through firmware. You make machines and everything around them through one API, with the `vx` command line, the web console or the TypeScript SDK.
+Virtax is an open source virtualization platform that gives every team the primitives to build its own compute platform, on infrastructure it owns. Fast microVMs and their orchestration are one system, built to run thousands of machines from one template.
 
-A machine's disks and memory live in a storage pool that every server in the cluster reaches. So a machine is not tied to the server it runs on. You can take a point of a running machine, its memory and disks at one instant, and start new machines from it on any server. You can hibernate a machine and wake it elsewhere, or move it to another server while it runs, holding it still for about 50 ms.
+## Why
 
-virtax is a few programs that you run on your servers, and shared block storage for the pool, such as NVMe over TCP volumes that every server reaches. It needs no container runtime, no database and no load balancer of its own.
+Virtualization workloads are changing. It is no longer about running a few dozen virtual machines with no idea what runs inside them. It is about running the same kind of machine at huge scale: hundreds of thousands of CI jobs, AI sandboxes or game servers. You control what runs inside, and you want to own the compute layer too, usually for a multi-tenant product.
+
+Modern microVM hypervisors such as Firecracker fit these workloads well. What they lack is the infrastructure around them that traditional virtualization platforms such as ESXi provide: orchestration, integrated storage and networking, live migration and backups.
+
+That is why we built Virtax: a general-purpose virtualization platform for microVM workloads. It brings copy-on-write primitives for storage and memory, a clean network abstraction, and orchestration across bare-metal machines.
+
+## What is Virtax?
+
+Virtax is an open source virtualization platform, purpose-built for running thousands of machines at the same time, all started from a template: sandboxes, AI agents, CI jobs, or whatever you build on top. A template is a snapshot of a running machine, so every new machine starts already booted and set up. Compute, storage and network are one system behind one API. Virtax runs workloads in copy-on-write virtual machines, from microVMs that start straight from an OCI image to full virtual machines with UEFI boot. It combines the speed and efficiency of microVMs with built-in orchestration: live migration, placement and detached storage.
+
+## Overview
+
+The main components of Virtax are a virtual machine monitor (VMM), written in Rust on the Linux Kernel Virtual Machine (KVM), and the platform around it: a control plane that places machines across your servers, storage for disks and memory on shared block storage, a network, and ingress. Virtax has a [zero-compromise](#zero-compromise) design. It does not trade performance for live migration, for placement on any server, or for storage that is detached from compute. Memory and disks are copy-on-write by default (memory through a kernel module of our own), and a machine's state lives in the shared storage, so no machine is tied to the server it runs on. This is what makes a clone of a running machine usable in a fraction of a second, lets a machine hibernate and wake on another server, and lets it move while it runs. Virtax is made to be built on. Everything is one API and four things you make with it: machines, disks, networks and points (snapshots of a running machine). The product, the tenant model and the billing on top are yours.
+
+Virtax was developed by Boxd to run its own sandboxing infrastructure. Virtax is open sourced under `[licence, to be decided]`.
+
+## Zero compromise
+
+Workloads now range from a few long-lived servers to thousands of short-lived machines that start in bursts and run in parallel. Zero compromise means everything a modern workload needs, in one system: the virtualization of a modern hypervisor and the orchestration of a full platform.
+
+- **Full virtualization platforms (ESXi, Proxmox, OpenStack).** ESXi became the standard because it is a whole platform: install it on a server and you get virtual machines through an API, with storage and network included. But these platforms were built for a company's long-lived servers. A new VM takes seconds, and a running VM cannot be forked with its memory onto another server.
+- **Modern hypervisors (Firecracker, Cloud Hypervisor).** They made the VM itself fast: it starts in a fraction of a second and can be snapshotted with its memory. But each is one process that runs one VM on one host. Placement, shared storage, the network between hosts and everything else a cluster needs is yours to build.
+- **Virtax.** Both in one system: our own modern hypervisor, inside a full platform. Memory and disks are copy-on-write, a machine live-migrates and can be placed on any server, storage is detached from compute, and none of that is paid for in performance. Virtax is heavily optimized for overprovisioning and performance.
+
+## The four primitives
+
+Everything on Virtax is made from four components, we like to call the virtax primitives. Understand them and you understand the whole system.
+
+| Primitive | What it is | What you do with it |
+|---|---|---|
+| **Machine** | A KVM virtual machine on our own VMM in Rust. It starts from an OCI image like a container, or boots its own operating system through UEFI. Its disks live in shared storage, so it is not tied to the server it runs on. | create, start, stop, pause, resume, hibernate, wake, move, resize, plug and unplug devices, capture |
+| **Disk** | Block storage that exists on its own and outlives its machine. It is copy-on-write: a copy takes no time and no space until something writes to it. | create (empty, from an OCI image or from a URL), copy, grow, remove |
+| **Network** | A private network for a set of machines: they reach each other, and nothing on another network reaches them. eBPF programs on every server enforce it, with no bridges and no VLAN per network. | create, remove; a machine joins through a net, with its own address and egress rules |
+| **Point** | A machine at one instant: memory, processors, devices and disks. Taking one copies nothing, because memory is copy-on-write too, through our own kernel module. Machines started from it share its memory, so a clone is usable in 0.27 s. | capture from a machine; start new machines from it on any server |
+
+Together: capture a machine to snapshot it, start machines from the point to fork it, keep the point as a template, and start from an older point to roll back.
 
 ## The parts
 
@@ -21,16 +56,6 @@ virtax is a few programs that you run on your servers, and shared block storage 
 **`virtax-install`** sets up a cluster on your servers over SSH from one file that describes it, and upgrades it one node at a time.
 
 **The SDKs** are a TypeScript library (`@virtax/sdk`) and a Rust crate (`virtax-sdk`), for programs that make and manage machines.
-
-## What you make
-
-A **network** is a set of machines that reach each other. A machine joins a network through a net, which gets an address that no other net in the cluster has. Machines on different networks do not reach each other. What a machine sends to the outside leaves through the worker it runs on.
-
-A **disk** is storage that exists on its own. You make it empty, from an OCI image, from a raw disk image at a URL, or as a copy of another disk. A copy takes no time and no space up front, however large the disk is. Disks outlive the machines that use them.
-
-A **machine** is made from a boot disk, a size (processors and memory) and devices: more disks, mounted where you say, and nets. An `oci` machine runs a command from its image, with variables and secrets. An `efi` machine boots whatever system its disk holds. You can start, stop, pause, resume, hibernate and wake a machine, resize it, and plug in and unplug disks and nets while it runs.
-
-A **point** is a machine at one instant: its memory, its processors and its devices, and what each of its disks held. Taking one holds the machine still for a moment and copies nothing. A new machine started from a point carries on where the first one was, with its programs running.
 
 ## An example
 
@@ -118,6 +143,18 @@ $ vx machine create dsk_e7b2c4198a3f4d60b5c9 --point pnt_a83c0e6d27f14b59c6e2 --
 
 `web-2` gets an address of its own on the network. [Points](docs/points.md) says what else a machine from a point keeps and what changes.
 
+## More examples
+
+The SDKs come with short programs for the things people build most:
+
+- [Fork a running machine](sdk/typescript/examples/fork.ts) ([Rust](sdk/rust/examples/fork.rs))
+- [A template for every new machine](sdk/typescript/examples/template.ts)
+- [Roll back to an earlier point](sdk/typescript/examples/rollback.ts)
+- [Hibernate and wake](sdk/typescript/examples/hibernate.ts) ([Rust](sdk/rust/examples/hibernate.rs))
+- [Resize, plug in a disk, move to another worker](sdk/typescript/examples/operate.ts) ([Rust](sdk/rust/examples/operate.rs))
+- [Reach a machine from the outside](sdk/typescript/examples/ingress.ts) ([Rust](sdk/rust/examples/ingress.rs))
+- [A fresh machine with a network and a data disk](sdk/typescript/examples/fresh-machine.ts) ([Rust](sdk/rust/examples/fresh_machine.rs))
+
 ## The programs
 
 | Program | Where it runs | Directory |
@@ -134,7 +171,7 @@ $ vx machine create dsk_e7b2c4198a3f4d60b5c9 --point pnt_a83c0e6d27f14b59c6e2 --
 
 Every node runs Linux on x86-64, and workers need KVM and a kernel the release has virtax's host module for. [Installing](docs/installing.md) says how to set up a cluster from a release. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
 
-## More
+## Documentation
 
 The pages in [docs](docs/) explain each part in more detail:
 
@@ -148,3 +185,7 @@ The pages in [docs](docs/) explain each part in more detail:
 - [vx and the SDK](docs/vx-and-sdk.md)
 - [Installing](docs/installing.md)
 - [Monitoring](docs/monitoring.md)
+
+## Licence
+
+`[licence, to be decided]`. The kernel modules are GPL.
