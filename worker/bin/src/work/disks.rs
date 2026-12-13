@@ -518,6 +518,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             if followed.at >= request.through && followed.sequence == left.sequence {
                 break followed;
             }
+            tracing::info!(
+                %volume,
+                tries,
+                at = followed.at,
+                sequence = followed.sequence,
+                through = request.through,
+                let_go_sequence = left.sequence,
+                waited_ms = since.elapsed().as_millis(),
+                "a disk let go for a switch is read here short of where it was let go"
+            );
             if tries < 2 {
                 continue;
             }

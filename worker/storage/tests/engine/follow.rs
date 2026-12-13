@@ -2243,3 +2243,85 @@ fn a_follower_replaced_after_another_freeze_keeps_what_the_new_one_uses() {
         "the frozen layer both followers use stays here"
     );
 }
+
+/// The fields of each "answered short" line logged on this thread.
+#[derive(Clone, Default)]
+struct Shorts(Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
+
+impl tracing::field::Visit for FieldsOf<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name().to_owned(), format!("{value:?}"));
+    }
+}
+
+struct FieldsOf<'a>(&'a mut std::collections::BTreeMap<String, String>);
+
+impl tracing::Subscriber for Shorts {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = std::collections::BTreeMap::new();
+        event.record(&mut FieldsOf(&mut fields));
+        if fields
+            .get("message")
+            .is_some_and(|message| message.contains("answered short"))
+        {
+            self.0.lock().expect("the lines").push(fields);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A follow asked to read further than the pool has the live layer's log
+/// says so, once a follow: what stopped it, how far short it is, what it
+/// read again from the newest checkpoint, and how many follows in a row were
+/// answered short of the same bound. A follow that reads to its bound says
+/// nothing, and the count starts again.
+#[test]
+fn a_follow_answered_short_of_its_bound_says_why_and_how_many_times() {
+    let shorts = Shorts::default();
+    let _logged = tracing::subscriber::set_default(shorts.clone());
+    tracing::callsite::rebuild_interest_cache();
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 12, 100);
+    disk.flush().expect("a flush");
+    settle(&source);
+    let pushed = pushed(&place, "v-0");
+    let destination = place.worker("worker-1");
+    let beyond = pushed + (64 << 20);
+    for _ in 0..2 {
+        let followed = destination.follow(&volume, Some(beyond)).expect("a follow");
+        assert!(followed.at < beyond, "the pool has less: {followed:?}");
+    }
+    destination
+        .follow(&volume, Some(pushed))
+        .expect("a follow to where the pool has it");
+    let lines = shorts.0.lock().expect("the lines").clone();
+    assert_eq!(lines.len(), 2, "one line a short follow: {lines:?}");
+    for (at, line) in lines.iter().enumerate() {
+        assert_eq!(line["volume"], "v");
+        assert_eq!(line["through"], beyond.to_string());
+        assert_eq!(line["tries"], (at + 1).to_string(), "{line:?}");
+        assert!(line["stopped"].starts_with("Some(Lacks"), "{line:?}");
+        assert!(line.contains_key("read_again_bytes") && line.contains_key("read_again_ms"));
+    }
+    assert!(
+        lines[0]["read_again_for"].starts_with("Some(Lacks"),
+        "the first read again from the newest checkpoint for the segment it lacked: {:?}",
+        lines[0]
+    );
+}

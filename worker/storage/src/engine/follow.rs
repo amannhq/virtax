@@ -65,6 +65,23 @@ struct Following {
     /// name yet: read as the layer's until the view names them, and then as
     /// the view says. Only what a place's own header says is taken from it.
     carried: BTreeSet<(PoolName, u64)>,
+    /// The bound the last follow read short of, and how many follows in a
+    /// row read short of it: the worker asks again for the same bound when
+    /// a disk let go for a switch is not read up to where it was let go.
+    short: Option<(u64, u32)>,
+}
+
+/// How a follow's read of a live layer's log went: what stopped it before
+/// its bound, if anything, and how much of the log it read again from the
+/// newest checkpoint, and for how long.
+#[derive(Debug, Clone, Copy, Default)]
+struct CaughtUp {
+    /// What made it read the log again from the newest checkpoint.
+    again_for: Option<Stopped>,
+    /// What stopped it before its bound in the end.
+    stopped: Option<Stopped>,
+    /// Bytes of the log read again, and the time it took.
+    again: Option<(u64, Duration)>,
 }
 
 impl Follower {
@@ -234,6 +251,7 @@ impl Engine {
                         checkpoint,
                         known,
                         carried: BTreeSet::new(),
+                        short: None,
                     }),
                 });
                 tracing::info!(%volume, %live, frozen = record.chain.frozen.len(), "a volume open on another worker is followed here");
@@ -267,8 +285,34 @@ impl Engine {
                 _ => segments,
             };
             self.learn(&live, following, &segments)?;
-            self.catch_up(&live, following, through, &segments)?;
-            Ok(following.followed())
+            let caught = self.catch_up(&live, following, through, &segments)?;
+            let followed = following.followed();
+            match through.filter(|through| followed.at < *through) {
+                Some(through) => {
+                    let tries = match following.short {
+                        Some((bound, tries)) if bound == through => tries + 1,
+                        _ => 1,
+                    };
+                    following.short = Some((through, tries));
+                    tracing::info!(
+                        %volume,
+                        layer = %live,
+                        through,
+                        at = followed.at,
+                        short_by = through - followed.at,
+                        seq = followed.seq,
+                        tries,
+                        stopped = ?caught.stopped,
+                        read_again_for = ?caught.again_for,
+                        read_again_bytes = caught.again.map_or(0, |(bytes, _)| bytes),
+                        read_again_ms = caught.again.map_or(0, |(_, took)| took.as_millis()),
+                        took_ms = started.elapsed().as_millis(),
+                        "a follow is answered short of where it was asked to read"
+                    );
+                }
+                None => following.short = None,
+            }
+            Ok(followed)
         };
         let read = read();
         // Giving up layers takes the forgetting lock: the opening one goes
@@ -614,8 +658,13 @@ impl Engine {
         following: &mut Following,
         through: Option<u64>,
         segments: &[Segment],
-    ) -> Result<(), EngineError> {
+    ) -> Result<CaughtUp, EngineError> {
         let mut again = true;
+        let mut caught = CaughtUp::default();
+        let mut reading_again: Option<(u64, Instant)> = None;
+        let read_again = |reading_again: Option<(u64, Instant)>, at: u64| {
+            reading_again.map(|(from, since)| (at.saturating_sub(from), since.elapsed()))
+        };
         loop {
             let stopped = {
                 let pooled = Pooled {
@@ -631,10 +680,15 @@ impl Engine {
                 }
             };
             match stopped {
-                Stopped::Caught => return Ok(()),
+                Stopped::Caught => {
+                    caught.again = read_again(reading_again, following.replay.at);
+                    return Ok(caught);
+                }
                 Stopped::Lacks(ordinal) if !again => {
                     tracing::info!(layer = %live, ordinal, at = following.replay.at, ?through, "a followed live layer waits for its next segment's place");
-                    return Ok(());
+                    caught.stopped = Some(stopped);
+                    caught.again = read_again(reading_again, following.replay.at);
+                    return Ok(caught);
                 }
                 Stopped::Broken(at) if !again => {
                     return Err(EngineError::Invalid(format!(
@@ -643,7 +697,10 @@ impl Engine {
                 }
                 Stopped::Lacks(_) | Stopped::Broken(_) => {
                     tracing::info!(layer = %live, at = following.replay.at, ?stopped, "a followed live layer is read again from its newest checkpoint");
+                    let since = Instant::now();
                     let (replay, log, checkpoint, known) = self.read_from_newest(live, segments)?;
+                    caught.again_for = Some(stopped);
+                    reading_again = Some((replay.at, since));
                     following.replay = replay;
                     following.log = log;
                     following.checkpoint = checkpoint;
