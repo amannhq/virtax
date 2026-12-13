@@ -7990,9 +7990,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .running
             .as_ref()
             .is_some_and(|running| running.phase == Phase::Paused);
-        if before == Phase::Running && paused {
-            self.order(id, Steer::Resume).await?;
-        }
+        let resumed = match before == Phase::Running && paused {
+            true => self.order(id, Steer::Resume).await,
+            false => Ok(()),
+        };
         let said = format!("its state could not be saved: {why}");
         self.parts.cluster.register(Change::Stayed {
             machine: id.clone(),
@@ -8000,6 +8001,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             doing: crate::state::Doing::Hibernation,
             point: Some(point.clone()),
         });
+        // Never left shown running while its vmm holds it paused: said
+        // paused, and why, after the call-off (which sets the wish back to the
+        // phase the cluster has, running), so that it is resumed when it can
+        // be, as a move called off is.
+        if let Err(error) = resumed {
+            let why = format!(
+                "its hibernation was called off and it does not run on here yet: {error:#}; it stays paused and is tried again"
+            );
+            tracing::error!(%id, "{why}");
+            waiting::says(id, waiting::Source::Worker, why);
+            self.report(id, Phase::Paused);
+        }
         lock(&self.called_off).insert(id.clone(), point.clone());
         crate::metered::called_off(crate::metered::CalledOff::Hibernate);
         tracing::warn!(%id, "the hibernation is called off: {why:#}");

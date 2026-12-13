@@ -918,7 +918,8 @@ impl Move {
             return placed_answer(cx, &machine, view);
         };
         let saying = format!("Moving machine {}", machine.id);
-        match interruptible(following.until(out, &saying, arrive::Until::Moved)).await {
+        let until = arrive::Until::Moved(machine.moving.clone());
+        match interruptible(following.until(out, &saying, until)).await {
             Some(arrived) => {
                 let arrived = arrived?;
                 out.answer(arrived.json(), arrived.on_view());

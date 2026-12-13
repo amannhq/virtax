@@ -175,6 +175,46 @@ struct Setting {
     used: u64,
 }
 
+impl Setting {
+    /// Whether the driver may still set the queue's size, addresses and
+    /// enable: only before it enables the queue and before DRIVER_OK, as the
+    /// specification has it (4.1.4.3.2) and QEMU does. A write later would
+    /// change nothing the device runs on, only what a pause, a capture or a
+    /// move takes the queue up again from.
+    fn writable(&self, status: u8) -> bool {
+        !self.enabled && status & DRIVER_OK == 0
+    }
+
+    /// Whether the queue, as set, can be handed to its device ([`usable`]):
+    /// what taking it up again after a pause or from a saved state needs.
+    fn fits(&self, max: u16, memory: &GuestMemoryMmap) -> anyhow::Result<()> {
+        let mut queue = Queue::new(max)?;
+        queue.set_size(self.size);
+        queue.set_desc_table_address(Some(self.desc as u32), Some((self.desc >> 32) as u32));
+        queue.set_avail_ring_address(Some(self.avail as u32), Some((self.avail >> 32) as u32));
+        queue.set_used_ring_address(Some(self.used as u32), Some((self.used >> 32) as u32));
+        queue.set_ready(true);
+        usable(&queue, memory)
+    }
+}
+
+/// Why a device's queues could not be started: the queues the driver set
+/// do not hold (the device then needs a reset, which only the driver can
+/// give it), or what serves the device failed (it is lost until it can be
+/// had back).
+enum Unstarted {
+    Queues(anyhow::Error),
+    Backend(anyhow::Error),
+}
+
+impl Unstarted {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Queues(error) | Self::Backend(error) => error,
+        }
+    }
+}
+
 pub struct Windows(pub Vec<(u64, u64)>);
 
 impl Windows {
@@ -385,6 +425,18 @@ impl Transport {
         self.settings.get_mut(usize::from(self.queue_select))
     }
 
+    /// The selected queue, while the driver may still set it; a write once
+    /// it may not is ignored.
+    fn writable(&mut self) -> Option<&mut Setting> {
+        let status = self.status;
+        let setting = self.settings.get_mut(usize::from(self.queue_select))?;
+        if setting.writable(status) {
+            return Some(setting);
+        }
+        tracing::debug!(device = %self.label.name, queue = self.queue_select, "a write to a queue the driver started is ignored");
+        None
+    }
+
     fn read_common(&mut self, offset: u64) -> u64 {
         let features = self.backend.features();
         let queues = self.settings.len() as u64;
@@ -438,7 +490,7 @@ impl Transport {
             0x14 => self.set_status(value as u8),
             0x16 => self.queue_select = value as u16,
             0x18 => {
-                if let Some(setting) = self.selected() {
+                if let Some(setting) = self.writable() {
                     setting.size = value as u16;
                 }
             }
@@ -448,12 +500,12 @@ impl Transport {
                 }
             }
             0x1c => {
-                if let Some(setting) = self.selected() {
+                if let Some(setting) = self.writable() {
                     setting.enabled = value == 1;
                 }
             }
             0x20 | 0x24 | 0x28 | 0x2c | 0x30 | 0x34 => {
-                if let Some(setting) = self.selected() {
+                if let Some(setting) = self.writable() {
                     let field = match offset {
                         0x20 | 0x24 => &mut setting.desc,
                         0x28 | 0x2c => &mut setting.avail,
@@ -475,7 +527,8 @@ impl Transport {
             self.reset();
             return;
         }
-        let mut status = status;
+        // A device that needs a reset says so until the driver gives it one.
+        let mut status = status | (self.status & NEEDS_RESET);
         if status & FEATURES_OK != 0 && self.driver_features & !self.backend.features() != 0 {
             status &= !FEATURES_OK;
         }
@@ -492,6 +545,35 @@ impl Transport {
         activated: Activated,
         positions: &[Option<Position>],
     ) -> anyhow::Result<()> {
+        self.start(activated, positions)
+            .map_err(Unstarted::into_error)
+    }
+
+    /// Starts the device's queues as the driver set them, from `positions`
+    /// where it has them, and its backend with them.
+    fn start(
+        &mut self,
+        activated: Activated,
+        positions: &[Option<Position>],
+    ) -> Result<(), Unstarted> {
+        let queues = self
+            .queues_from(activated, positions)
+            .map_err(Unstarted::Queues)?;
+        self.backend
+            .activate(Activation {
+                activated,
+                memory: self.memory.clone(),
+                features: self.driver_features,
+                queues,
+            })
+            .map_err(Unstarted::Backend)
+    }
+
+    fn queues_from(
+        &self,
+        activated: Activated,
+        positions: &[Option<Position>],
+    ) -> anyhow::Result<Vec<Option<Active>>> {
         let event_idx = self.driver_features & RING_EVENT_IDX != 0;
         let max = self.backend.queue_size();
         let mut queues = Vec::with_capacity(self.settings.len());
@@ -500,6 +582,7 @@ impl Transport {
                 queues.push(None);
                 continue;
             }
+            setting.fits(max, &self.memory)?;
             let mut queue = Queue::new(max)?;
             queue.set_size(setting.size);
             queue.set_desc_table_address(
@@ -543,12 +626,18 @@ impl Transport {
                 },
             }));
         }
-        self.backend.activate(Activation {
-            activated,
-            memory: self.memory.clone(),
-            features: self.driver_features,
-            queues,
-        })
+        Ok(queues)
+    }
+
+    /// Leaves the device stopped and needing a reset, telling the driver:
+    /// the queues it set cannot be taken up again, and only it can set them
+    /// anew. The machine runs on without the device rather than not at all.
+    fn needs_reset(&mut self, error: &anyhow::Error) {
+        tracing::warn!(error = format!("{error:#}"), device = %self.label.name, "a device's queues cannot be taken up again; it needs a reset by its driver");
+        self.held = None;
+        self.lost = false;
+        self.status |= NEEDS_RESET;
+        self.config_changed();
     }
 
     fn reset(&mut self) {
@@ -600,14 +689,15 @@ impl Transport {
         let Some(positions) = self.held.take() else {
             return;
         };
-        match self.activate(Activated::AfterPause, &positions) {
+        match self.start(Activated::AfterPause, &positions) {
             Ok(()) => {
                 self.lost = false;
                 if self.label.kind == saved::Kind::Block {
                     self.announce();
                 }
             }
-            Err(error) => {
+            Err(Unstarted::Queues(error)) => self.needs_reset(&error),
+            Err(Unstarted::Backend(error)) => {
                 tracing::error!(error = format!("{error:#}"), device = %self.label.name, "a device cannot go on; it is lost until it can be had back");
                 self.held = Some(positions);
                 self.lost = true;
@@ -629,13 +719,14 @@ impl Transport {
             }
             return;
         }
-        match self.activate(Activated::AfterPause, &[]) {
+        match self.start(Activated::AfterPause, &[]) {
             Ok(()) => {
                 self.lost = false;
                 self.announce();
                 tracing::info!(device = %self.label.name, "a device whose link broke goes on");
             }
-            Err(error) => {
+            Err(Unstarted::Queues(error)) => self.needs_reset(&error),
+            Err(Unstarted::Backend(error)) => {
                 tracing::error!(error = format!("{error:#}"), device = %self.label.name, "a device whose link broke cannot go on; it is lost until it can be had back");
                 self.lost = true;
             }
@@ -650,6 +741,12 @@ impl Transport {
     /// what its queues hold: what was answered and not yet told is told.
     pub fn announce(&self) {
         let enabled = self.config.get16(self.msix_at + 2) & (1 << 15) != 0;
+        if self.status & (DRIVER_OK | NEEDS_RESET) == DRIVER_OK | NEEDS_RESET
+            && enabled
+            && self.config_vector != NO_VECTOR
+        {
+            self.msix.trigger(self.config_vector);
+        }
         if !self.running() || !enabled {
             return;
         }
@@ -794,8 +891,21 @@ impl Transport {
             self.status &= !NEEDS_RESET;
         }
         if self.running() {
-            self.activate(Activated::FromState, &positions)
-                .with_context(|| format!("{name} cannot go on"))?;
+            match self.start(Activated::FromState, &positions) {
+                Ok(()) => {}
+                // Queues the driver set that cannot be taken up (as a driver
+                // could set them before writes were ignored once it started)
+                // leave the device needing a reset, and the machine comes back:
+                // otherwise the state could never be had back.
+                Err(Unstarted::Queues(error)) => {
+                    tracing::warn!(error = format!("{error:#}"), device = %name, "a device's saved queues cannot be taken up; it comes back needing a reset by its driver");
+                    self.status |= NEEDS_RESET;
+                    self.generation = self.generation.wrapping_add(1);
+                }
+                Err(Unstarted::Backend(error)) => {
+                    return Err(error.context(format!("{name} cannot go on")));
+                }
+            }
         }
         Ok(())
     }
@@ -934,3 +1044,7 @@ impl Drop for Transport {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "transport_tests.rs"]
+mod tests;

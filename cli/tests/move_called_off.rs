@@ -21,6 +21,10 @@ const WHY: &str = "worker-1 did not take the machine within 0.05 s; it runs on h
 struct Fake {
     me: String,
     reads: Arc<AtomicUsize>,
+    /// After the first read, the machine is back on worker-0, paused, with
+    /// no move under way and no call-off said, as a source that resumed it
+    /// in place and could not resume it leaves it.
+    paused_on_source: bool,
 }
 
 fn placed(moving: bool) -> cluster::Placed {
@@ -104,11 +108,23 @@ impl machine::machine_server::Machine for Fake {
         _: Request<machine::GetRequest>,
     ) -> Result<Response<cluster::Placed>, Status> {
         let read = self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.paused_on_source && read > 0 {
+            return Ok(Response::new(cluster::Placed {
+                phase: model::Phase::Paused.into(),
+                moving: None,
+                called_off: None,
+                ..placed(true)
+            }));
+        }
         Ok(Response::new(placed(read == 0)))
     }
 }
 
 async fn serve() -> Fake {
+    serve_as(false).await
+}
+
+async fn serve_as(paused_on_source: bool) -> Fake {
     let at = IpAddr::V4(Ipv4Addr::new(
         127,
         75,
@@ -120,6 +136,7 @@ async fn serve() -> Fake {
         .expect("the fake API binds");
     let fake = Fake {
         me: at.to_string(),
+        paused_on_source,
         ..Fake::default()
     };
     tokio::spawn(
@@ -173,5 +190,32 @@ async fn a_waited_move_called_off_at_its_bound_fails_with_the_workers_words() {
     assert!(
         fake.reads.load(Ordering::SeqCst) >= 2,
         "the machine was read again after the change"
+    );
+}
+
+/// A move whose machine ends on the worker it left, paused, with no call-off
+/// said, is never answered as one that succeeded.
+#[tokio::test]
+async fn a_waited_move_that_leaves_the_machine_on_its_source_fails() {
+    let fake = serve_as(true).await;
+    let output = vx(
+        &fake,
+        &["machine", "move", "mch_1", "--to", "worker-1", "--wait"],
+    )
+    .await;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(output.status.code(), Some(0), "out: {printed}\nerr: {said}");
+    assert!(
+        !printed.contains("is on"),
+        "no success is printed: {printed}"
+    );
+    assert!(
+        said.contains("the move did not take the machine there"),
+        "{said}"
+    );
+    assert!(
+        said.contains("worker-0") && said.contains("paused"),
+        "{said}"
     );
 }
