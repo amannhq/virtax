@@ -2602,9 +2602,14 @@ fn a_place_granted_to_another_layer_between_two_follows_is_never_read_as_the_fol
 
 /// What is kept for a follower lapses when it is not told again (a move
 /// ended or called off): the kept segments are given back, and count toward
-/// the log's bound again.
+/// the log's bound again. The follower stays within what is kept for one all
+/// along, so only the lapse gives them back: nothing from where it read is
+/// given back while the keep holds (segments before it may be), and the same
+/// writes after it lapses give them back.
 #[test]
 fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
+    const SEGMENT: u64 = 4 * MIB;
+    const KEPT: Duration = Duration::from_secs(3);
     let place = Place::small();
     let volume = VolumeName::from("v");
     place
@@ -2617,12 +2622,18 @@ fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
     disk.flush().expect("a flush");
     settle(&source);
     let from = pushed(&place, "v-0");
-    assert!(source.keep_log_for(
-        &volume,
-        &LayerName::from("v-0"),
-        from,
-        Duration::from_secs(2)
-    ));
+    let within = |at: u64| {
+        at.saturating_sub(from) / SEGMENT
+            < u64::from(virtax_storage::engine::KEPT_FOR_FOLLOWER_MOST)
+    };
+    let kept_at = Instant::now();
+    assert!(source.keep_log_for(&volume, &LayerName::from("v-0"), from, KEPT));
+    let kept_for_it = |stats: &virtax_storage::engine::LogStats| {
+        stats
+            .given_back
+            .range(u32::try_from(from / SEGMENT).unwrap()..)
+            .count()
+    };
     for _ in 0..3 {
         overwrite(&mut model, &disk, 2, 2 * MIB);
         disk.flush().expect("a flush");
@@ -2630,21 +2641,41 @@ fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
     settle(&source);
     let kept = stats(&source, "v-0");
     assert!(
+        kept_at.elapsed() < KEPT,
+        "the writes while the keep holds took {:?}: too slow to tell the lapse apart",
+        kept_at.elapsed()
+    );
+    assert!(
+        within(pushed(&place, "v-0")),
+        "the follower is within what is kept for one: {kept:?}"
+    );
+    assert!(
         kept.kept_for_follower > 0,
         "segments are kept for the follower: {kept:?}"
     );
-    thread::sleep(Duration::from_millis(2100));
+    assert_eq!(
+        kept_for_it(&kept),
+        0,
+        "nothing from where the follower read is given back while the keep holds: {kept:?}"
+    );
+    thread::sleep(KEPT.saturating_sub(kept_at.elapsed()) + Duration::from_millis(100));
     let lapsed = tokio_free_until(Duration::from_secs(20), || {
-        overwrite(&mut model, &disk, 1, 2 * MIB);
-        disk.flush().expect("a flush");
+        if within(pushed(&place, "v-0") + 2 * MIB) {
+            overwrite(&mut model, &disk, 1, 2 * MIB);
+            disk.flush().expect("a flush");
+        }
         settle(&source);
         let now = stats(&source, "v-0");
-        (now.kept_for_follower == 0 && now.given_back.len() > kept.given_back.len()).then_some(now)
+        (now.kept_for_follower == 0 && kept_for_it(&now) > 0).then_some(now)
     });
     assert!(
         lapsed.is_some(),
         "the lapsed keep's segments are given back and nothing is kept: {:?}",
         stats(&source, "v-0")
+    );
+    assert!(
+        within(pushed(&place, "v-0")),
+        "given back with the follower still within what is kept for one"
     );
     model.check(&disk);
 }
