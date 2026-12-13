@@ -581,6 +581,32 @@ async fn a_moving_machines_disk_is_followed_from_round_0_and_handed_over_where_i
     );
 }
 
+/// A storage server of a build before KeepLog does not say it keeps logs,
+/// and is told to keep none: it would refuse the order as one of no kind,
+/// which the worker cannot tell from a release it does not know, and every
+/// switch after would go the old way. The move switches straight as before.
+#[tokio::test]
+async fn a_storage_server_that_does_not_say_it_keeps_logs_is_told_to_keep_none() {
+    let name = "prepared-old-storage";
+    let Handed { here, state, .. } = hand_over_named(name, Some(built())).await;
+    assert!(
+        !pushed_of(name).is_empty(),
+        "the other worker is told of the disk while the rounds run"
+    );
+    disk_orders_come_to(&here, name, &["give up"]).await;
+    let here = here.lock().unwrap();
+    assert_eq!(
+        here.released,
+        vec![volume_of(name)],
+        "the disk is let go as it is: the switch with no point"
+    );
+    assert_eq!(here.kept_logs, Vec::new(), "no log is asked kept");
+    assert_eq!(
+        state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+}
+
 /// A switch whose disk the other worker does not read up to where it was let
 /// go is called off before the change: the disk is taken back and the
 /// machine runs on here.

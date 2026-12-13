@@ -24,6 +24,10 @@ pub const KEPT_FOR_FOLLOWER: Duration = Duration::from_secs(10);
 /// checkpoint: a follower further behind reads again from the checkpoint,
 /// as one that is not kept for does.
 pub const KEPT_FOR_FOLLOWER_MOST: u32 = 8;
+/// The most bytes of the log kept for a follower before the newest
+/// checkpoint, whatever its segments' size: with the pool's segments larger
+/// than [`KEPT_FOR_FOLLOWER_MOST`] of them hold, fewer are kept.
+pub const KEPT_FOR_FOLLOWER_BYTES: u64 = 256 << 20;
 const MAX_PAYLOAD: u64 = 4 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +74,9 @@ pub struct Layer {
     /// up to, and when it said so: the log from there is kept, not given
     /// back, while that is recent and not far behind (see [`give_back`]).
     kept_for_follower: Mutex<Option<(u64, Instant)>>,
+    /// How many times the pool had no free segment and what was kept for a
+    /// follower was given back for it.
+    kept_given_back_for_room: std::sync::atomic::AtomicU64,
     last_read: std::sync::atomic::AtomicU64,
     written: std::sync::atomic::AtomicU64,
     spent: [std::sync::atomic::AtomicU64; 4],
@@ -267,6 +274,12 @@ pub struct LogStats {
     pub checkpoint: u64,
     pub replayed_from: u64,
     pub given_back: BTreeSet<u32>,
+    /// The segments of the log kept for a follower that nothing else keeps:
+    /// not counted toward the log's bound.
+    pub kept_for_follower: u64,
+    /// How many times the pool had no free segment and what was kept for a
+    /// follower was given back for it.
+    pub kept_given_back_for_room: u64,
     /// Where the newest written checkpoint is; nothing at or after it is
     /// given back.
     pub older_checkpoint: Option<u64>,
@@ -353,6 +366,7 @@ impl Layer {
             readers: RwLock::new(()),
             given_back: Mutex::new(BTreeSet::new()),
             kept_for_follower: Mutex::new(None),
+            kept_given_back_for_room: std::sync::atomic::AtomicU64::new(0),
             last_read: std::sync::atomic::AtomicU64::new(now_ms()),
             written: std::sync::atomic::AtomicU64::new(0),
             spent: Default::default(),
@@ -505,28 +519,43 @@ impl Layer {
         appended.map(|()| moved)
     }
 
-    /// Keeps the log from `from` on, not given back, for a worker that
-    /// follows the layer for a move and has read it up to there.
-    pub fn keep_for_follower(&self, from: u64) {
+    /// Keeps the log from `from` on, not given back, until `until`, for a
+    /// worker that follows the layer for a move and has read it up to there.
+    pub fn keep_for_follower(&self, from: u64, until: Instant) {
         *self
             .kept_for_follower
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((from, Instant::now()));
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((from, until));
+    }
+
+    /// Keeps nothing for a follower any more; whether something was kept.
+    fn keep_nothing_for_follower(&self) -> bool {
+        self.kept_for_follower
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .is_some()
     }
 
     /// The first segment of the log kept for a follower, if one is: it said
-    /// where it read up to within [`KEPT_FOR_FOLLOWER`], and that is at most
-    /// [`KEPT_FOR_FOLLOWER_MOST`] segments before `before`.
+    /// where it read up to recently enough (see [`KEPT_FOR_FOLLOWER`]), that
+    /// is at most [`KEPT_FOR_FOLLOWER_MOST`] segments and
+    /// [`KEPT_FOR_FOLLOWER_BYTES`] before `before`, and the push does not
+    /// wait for the pool's room: then nothing is kept for a follower.
     fn kept_from(&self, before: u32) -> Option<u32> {
+        if self.starved.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         let kept = *self
             .kept_for_follower
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (from, said) = kept?;
+        let (from, until) = kept?;
         let from = self.store.ordinal(from);
-        (said.elapsed() < KEPT_FOR_FOLLOWER
-            && before.saturating_sub(from) <= KEPT_FOR_FOLLOWER_MOST)
-            .then_some(from)
+        let most = u32::try_from(KEPT_FOR_FOLLOWER_BYTES / self.store.segment_size().max(1))
+            .unwrap_or(u32::MAX)
+            .min(KEPT_FOR_FOLLOWER_MOST);
+        (Instant::now() < until && before.saturating_sub(from) <= most).then_some(from)
     }
 
     fn given_back(&self) -> MutexGuard<'_, BTreeSet<u32>> {
@@ -601,7 +630,11 @@ impl Layer {
             let held = self.checkpoints();
             (
                 (held.places[0].len() + held.places[1].len()) as u64,
-                held.refs.iter().flatten().map(|refs| refs.at).max(),
+                held.refs
+                    .iter()
+                    .flatten()
+                    .max_by_key(|refs| refs.at)
+                    .map(|refs| (refs.at, refs.ordinals.clone())),
             )
         };
         let (reached, live): (u64, BTreeSet<u32>) = {
@@ -615,7 +648,9 @@ impl Layer {
             )
         };
         let bound = bound_segments(reached, segment, LOG_BOUND_PERCENT);
-        let kept = newest.map_or(0, |at| self.kept_unreached(self.store.ordinal(at), &live));
+        let kept = newest.map_or(0, |(at, reached)| {
+            self.kept_unreached(self.store.ordinal(at), &live, &reached)
+        });
         THROTTLE && held.saturating_sub(kept) > bound + checkpoints
     }
 
@@ -623,7 +658,9 @@ impl Layer {
     /// that are kept for a follower only: the map reaches none of them, and
     /// they would have been given back. They do not count toward the log's
     /// bound, so that keeping them never makes the guest's writes wait.
-    fn kept_unreached(&self, before: u32, live: &BTreeSet<u32>) -> u64 {
+    /// The newest checkpoint's own segments (`reached`) are never given
+    /// back, and are not counted here either.
+    fn kept_unreached(&self, before: u32, live: &BTreeSet<u32>, reached: &BTreeSet<u32>) -> u64 {
         let Some(from) = self.kept_from(before) else {
             return 0;
         };
@@ -631,6 +668,7 @@ impl Layer {
         (from..before)
             .filter(|ordinal| {
                 !live.contains(ordinal)
+                    && !reached.contains(ordinal)
                     && !given_back.contains(ordinal)
                     && (self.store.has_ordinal(*ordinal) || self.store.place(*ordinal).is_some())
             })
@@ -699,12 +737,29 @@ impl Layer {
                 pinned,
             )
         };
+        let kept_for_follower = older_checkpoint.map_or(0, |at| {
+            let reaching: BTreeSet<u32> = live.keys().copied().collect();
+            let reached: BTreeSet<u32> = {
+                let held = self.checkpoints();
+                held.refs
+                    .iter()
+                    .flatten()
+                    .max_by_key(|refs| refs.at)
+                    .map(|refs| refs.ordinals.clone())
+                    .unwrap_or_default()
+            };
+            self.kept_unreached(self.store.ordinal(at), &reaching, &reached)
+        });
         LogStats {
             end,
             pushed,
             live,
             checkpoint,
             replayed_from,
+            kept_for_follower,
+            kept_given_back_for_room: self
+                .kept_given_back_for_room
+                .load(std::sync::atomic::Ordering::Relaxed),
             given_back: self.given_back().clone(),
             older_checkpoint,
             checkpoint_segments,
@@ -1815,9 +1870,25 @@ const CLEAN_READ: u64 = 4 << 20;
 
 /// A segment the pool grants the layer's log; while the push waits for one,
 /// the log's unpushed tail does not hold the guest's writes back.
-fn segment_for(shared: &Shared, layer: &Layer, any: &AnyLayer) -> Result<Segment, EngineError> {
+fn segment_for(
+    shared: &Arc<Shared>,
+    layer: &Arc<Layer>,
+    any: &AnyLayer,
+) -> Result<Segment, EngineError> {
     if let Ok(segment) = shared.cluster.segment(any.clone()) {
         return Ok(segment);
+    }
+    // The pool is short: what is kept for a follower goes first, and its
+    // segments are given back before the push waits for any.
+    if layer.keep_nothing_for_follower() {
+        layer
+            .kept_given_back_for_room
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(layer = %layer.name, "the pool has no free segment: the log kept for a follower is given back");
+        give_back(shared, layer);
+        if let Ok(segment) = shared.cluster.segment(any.clone()) {
+            return Ok(segment);
+        }
     }
     layer
         .starved

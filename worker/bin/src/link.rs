@@ -315,6 +315,10 @@ pub struct Heard {
     /// The storage server does not know the order to let a volume go as it
     /// is: it is older than this worker.
     pub release_unknown: bool,
+    /// Whether the storage server said it takes KeepLog orders: one of a
+    /// build before would refuse one as an order of no kind, taken for a
+    /// release it does not know.
+    pub keeps_logs: bool,
     /// The released volumes taken back since they were last ordered.
     pub resumed: BTreeSet<VolumeName>,
     /// The volumes taken over here that the storage server holds released
@@ -1109,6 +1113,7 @@ async fn hear<C: Cluster>(
                 }
                 T::Sizes(sizes) => {
                     tracing::info!(?sizes, "told the pool volumes' sizes");
+                    heard.change(|heard| heard.keeps_logs = sizes.keeps_logs);
                     cluster.sizes(
                         sizes
                             .pools

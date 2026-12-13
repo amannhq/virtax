@@ -1738,6 +1738,8 @@ struct Here {
     /// The logs kept for a worker following them, as ordered: volume, live
     /// layer, from where.
     kept_logs: Vec<(String, String, u64)>,
+    /// Is of a build before KeepLog: it does not say it keeps logs.
+    old_build: bool,
     /// Volumes warmed or taken over held, not resumed nor let go since: told
     /// held again to a worker that talks to it anew.
     held: BTreeSet<String>,
@@ -2013,12 +2015,21 @@ impl FakeStorage {
                 Vec::new()
             }
             O::KeepLog(keep) => {
-                self.here
-                    .lock()
-                    .unwrap()
-                    .kept_logs
-                    .push((keep.volume, keep.live, keep.from));
-                Vec::new()
+                let mut here = self.here.lock().unwrap();
+                here.kept_logs.push((keep.volume, keep.live, keep.from));
+                match here.old_build {
+                    // A server of a build before reads the order as one of
+                    // no kind, and says so with no order in what failed.
+                    true => vec![told(wire::told::Told::Failed(wire::TellFailed {
+                        order: Some(wire::Ordered {
+                            order: None,
+                            trace: None,
+                        }),
+                        why: String::from("an order of no kind"),
+                        takes_writes: false,
+                    }))],
+                    false => Vec::new(),
+                }
             }
             O::Drop(drop) => {
                 self.here.lock().unwrap().held.remove(&drop.volume);
@@ -2194,6 +2205,14 @@ impl StorageLink for FakeStorage {
         let storage = self.clone();
         saying
             .send(storage.local())
+            .await
+            .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        let old_build = storage.here.lock().unwrap().old_build;
+        saying
+            .send(told(wire::told::Told::Sizes(wire::TellSizes {
+                pools: Vec::new(),
+                keeps_logs: !old_build,
+            })))
             .await
             .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         let released = storage.here.lock().unwrap().released_on_connect.clone();

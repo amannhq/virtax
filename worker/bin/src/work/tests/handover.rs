@@ -322,6 +322,7 @@ pub(super) async fn hand_over_shaped(
     let stop = CancellationToken::new();
     let link_at = directory.path().join("link.sock");
     let here: Arc<Mutex<Here>> = Arc::default();
+    here.lock().unwrap().old_build = name.starts_with("prepared-old-storage");
     let serving = {
         let (at, stop, storage) = (
             link_at.clone(),
