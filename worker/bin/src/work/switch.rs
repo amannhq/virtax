@@ -490,7 +490,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 remaining(),
                 straight::send_last(
                     &peers,
-                    reader,
+                    reader.share(),
                     straight::units(&runs),
                     &id.0,
                     state.bytes,
@@ -500,6 +500,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 ),
             )
             .await;
+            module_calls::let_go(reader).await;
             (sent, still.elapsed())
         };
         let releasing = async {
@@ -822,7 +823,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let bytes: u64 = units.iter().map(|unit| unit.len).sum();
         let sent = straight::send_round(
             &peers,
-            std::sync::Arc::clone(&reader),
+            reader.share(),
             units,
             &id.0,
             0,
@@ -851,9 +852,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .await
             .map_err(refused("save"))?
             .into_inner();
-        straight::send_last(
+        let sent_last = straight::send_last(
             &peers,
-            reader,
+            reader.share(),
             Vec::new(),
             &id.0,
             saved.bytes,
@@ -861,8 +862,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             &self.attempt,
             0,
         )
-        .await
-        .context("its state did not reach the worker it moved to again")?;
+        .await;
+        module_calls::let_go(reader).await;
+        sent_last.context("its state did not reach the worker it moved to again")?;
         tracing::info!(%id, %to, bytes, sent_bytes = sent.data, took_ms = started.elapsed().as_millis(), "the machine was sent again, whole, to the worker it moved to, which lost what was sent");
         crate::waiting::says(
             id,

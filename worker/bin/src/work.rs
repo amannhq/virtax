@@ -5299,7 +5299,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 })
                 .await?;
         }
-        let bytes = laying.done().await?.bytes;
+        let this_part = laying.done().await?;
+        let bytes = this_part.bytes;
         if parts > 1 {
             let laid = Arc::clone(
                 lock(&self.last_parts)
@@ -5308,7 +5309,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             );
             if part != 0 {
                 laid.send_modify(|count| *count += 1);
-                tracing::info!(%id, part, parts, bytes, took_us = started.elapsed().as_micros(), "a part of the last of a moving machine is laid");
+                tracing::info!(%id, part, parts, bytes, laid_us = this_part.took.as_micros(), took_us = started.elapsed().as_micros(), "a part of the last of a moving machine is laid");
                 return Ok(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
             }
             let mut counted = laid.subscribe();
@@ -5333,7 +5334,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         self.arriving(&id, true);
         lock(&self.try_now).insert(id.clone());
         let _ = self.wake.send(());
-        tracing::info!(%id, bytes, regions_us = made.as_micros(), written_us = written.as_micros(), ready_us = ready.as_micros(), "the last of a moving machine is here: it is ready to run");
+        tracing::info!(%id, bytes, laid_us = this_part.took.as_micros(), regions_us = made.as_micros(), written_us = written.as_micros(), ready_us = ready.as_micros(), "the last of a moving machine is here: it is ready to run");
         Ok(u64::try_from(ready.as_micros()).unwrap_or(u64::MAX))
     }
 
@@ -7576,16 +7577,25 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .map_err(refused("save"))?
                 .into_inner();
             let seen = seen_now(Some(&*running)).await?;
-            let mut frozen = Vec::new();
-            for region in &held.regions {
-                let own = MemoryLayerName::from(fresh(&id.0));
-                let (memory, region) = (Arc::clone(&memory), region.name.clone());
-                frozen.push(
-                    blocking(move || memory.freeze(&region, &own))
-                        .await
-                        .map_err(freeze_failed)?,
-                );
-            }
+            // Every region frozen in one call off the runtime: a task aborted
+            // as the worker stops never leaves some of them frozen and the
+            // others not.
+            let names: Vec<RegionName> = held
+                .regions
+                .iter()
+                .map(|region| region.name.clone())
+                .collect();
+            let (memory, machine) = (Arc::clone(&memory), id.0.clone());
+            let frozen = blocking(move || {
+                names
+                    .iter()
+                    .map(|region| {
+                        let own = MemoryLayerName::from(fresh(&machine));
+                        memory.freeze(region, &own).map_err(freeze_failed)
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()
+            })
+            .await?;
             anyhow::Ok((saved, frozen, seen))
         }
         .await;
@@ -8328,11 +8338,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .await
                     .context("the machine's memory cannot be read to be sent")?;
             let collected = still.elapsed();
-            let (sent, ready_us) = tokio::time::timeout(
+            let sent = tokio::time::timeout(
                 at_most.saturating_sub(still.elapsed()),
                 straight::send_last(
                     &peers,
-                    reader,
+                    reader.share(),
                     straight::units(&runs),
                     &id.0,
                     taken.state.0.clone(),
@@ -8341,8 +8351,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     self.again,
                 ),
             )
-            .await
-            .map_err(|_| {
+            .await;
+            module_calls::let_go(reader).await;
+            let (sent, ready_us) = sent.map_err(|_| {
                 anyhow!(
                     "{to} did not take the last of the machine within {} s; it runs on here",
                     at_most.as_secs_f64()
@@ -8590,7 +8601,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     bound.saturating_sub(round_began.elapsed()),
                     straight::send_round(
                         &peers,
-                        Arc::clone(&reader),
+                        reader.share(),
                         units.clone(),
                         &id.0,
                         round,
