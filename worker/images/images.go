@@ -341,7 +341,7 @@ func virtax_images_empty(write C.virtax_images_write, context unsafe.Pointer, si
 //export virtax_images_from_url
 func virtax_images_from_url(url, reachText *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, reason **C.char) C.int {
 	into := &sink{write: write, context: context}
-	r, err := reachOf(C.GoString(reachText))
+	r, err := urlReach(C.GoString(reachText))
 	if err != nil {
 		return into.failed(err, reason)
 	}

@@ -8,6 +8,16 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
+/// An address of this host's own that is not loopback: where a registry the
+/// cluster keeps a credential for may be, as staging's is on a node.
+pub(crate) fn host_address() -> std::net::IpAddr {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("a socket");
+    socket.connect("192.0.2.1:9").expect("a route");
+    let address = socket.local_addr().expect("an address").ip();
+    assert!(!address.is_loopback(), "{address}");
+    address
+}
+
 fn sha256(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -90,7 +100,7 @@ pub(crate) fn served(config: serde_json::Value, layers: Vec<Layer>) -> (ImageNam
             .into_iter()
             .map(|layer| (sha256(&layer.bytes), layer.bytes)),
     );
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let listener = TcpListener::bind((host_address(), 0)).expect("a port");
     let address = listener.local_addr().expect("an address");
     let served_digest = digest.clone();
     std::thread::spawn(move || {

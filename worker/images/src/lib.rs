@@ -198,9 +198,12 @@ pub enum Reach {
     Public(Public),
 }
 
-/// Public addresses only, and the registries the cluster keeps a credential
-/// for wherever they are; never an address of the host's own nor one of
-/// `cluster`, judged on each address dialed after its name is resolved.
+/// Judged on each address dialed, after its name is resolved: public
+/// addresses only, never the host's own nor one of `cluster`. For an image,
+/// a registry the cluster keeps a credential for is also dialed at its own
+/// host and port where it is not public, on the cluster's or the host's own
+/// addresses too, but never on loopback, link-local, unspecified or
+/// multicast. A URL never gets the registries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Public {
     registries: BTreeSet<String>,
@@ -233,6 +236,14 @@ impl Public {
     }
 
     fn told(&self) -> String {
+        self.told_with(&self.registries)
+    }
+
+    fn told_for_a_url(&self) -> String {
+        self.told_with(&BTreeSet::new())
+    }
+
+    fn told_with(&self, registries: &BTreeSet<String>) -> String {
         #[cfg(any(test, feature = "testing"))]
         let public: Vec<String> = self
             .treated_as_public
@@ -243,7 +254,7 @@ impl Public {
         let public: Vec<String> = Vec::new();
         serde_json::json!({
             "anywhere": false,
-            "registries": self.registries,
+            "registries": registries,
             "denied": self.cluster,
             "public": public,
         })
@@ -322,7 +333,7 @@ pub fn empty(sink: &mut dyn Sink) -> Result<Written, EmptyError> {
 /// Writes, byte for byte, what `url` serves with status 200, and returns how
 /// many bytes there were: a URL is fetched from a public address only.
 pub fn from_url(url: &str, public: &Public, sink: &mut dyn Sink) -> Result<u64, UrlError> {
-    match go::from_url(url, &public.told(), sink) {
+    match go::from_url(url, &public.told_for_a_url(), sink) {
         go::Outcome::Done { bytes, .. } => Ok(bytes),
         go::Outcome::Unusable(reason) => Err(UrlError::Unreadable {
             url: url.to_owned(),

@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::served_tests::{Layer, a_tar, served};
+use super::served_tests::{Layer, a_tar, host_address, served};
 use super::tests::{Memory, here};
 use super::*;
 
@@ -94,6 +94,9 @@ fn a_url_to_any_address_that_is_not_public_fails_before_it_is_dialed() {
         "[::ffff:10.0.0.1]",
         "[::ffff:127.0.0.1]",
         "[::]",
+        "[2001::1]",
+        "[fec0::1]",
+        "[::ffff:0:a00:1]",
     ] {
         let started = std::time::Instant::now();
         let failed = from_url(
@@ -224,4 +227,124 @@ fn the_operator_s_own_images_are_fetched_wherever_they_are() {
     let (image, digest) = an_image();
     let converted = converted(&image, &digest, &Reach::Operator).expect("it converts");
     assert_eq!(converted.says.args, ["/hello"]);
+}
+
+fn counting_on(at: IpAddr) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind((at, 0)).expect("a port");
+    let port = listener.local_addr().expect("an address").port();
+    let connected = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&connected);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret",
+            );
+        }
+    });
+    (port, connected)
+}
+
+#[test]
+fn a_url_never_gets_the_registries_the_cluster_keeps_a_credential_for() {
+    let host = host_address();
+    let (port, connected) = counting_on(host);
+    let (loopback, looped) = counting_on(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let public = Public::new(
+        [
+            format!("{host}:{port}"),
+            format!("127.0.0.1:{loopback}"),
+            String::from("169.254.169.254"),
+        ],
+        [],
+    );
+    for url in [
+        format!("http://{host}:{port}/"),
+        format!("http://127.0.0.1:{loopback}/"),
+        String::from("http://169.254.169.254/latest/meta-data/"),
+    ] {
+        let failed = from_url(&url, &public, &mut Memory(Vec::new()));
+        assert!(refused(&failed), "{url}: {failed:?}");
+    }
+    assert_eq!(connected.load(Ordering::SeqCst), 0);
+    assert_eq!(looped.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_known_registry_never_reaches_loopback_link_local_unspecified_or_multicast() {
+    let (port, connected) = counting_on(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    for registry in [
+        format!("127.0.0.1:{port}"),
+        String::from("169.254.169.254"),
+        String::from("[fe80::1]:5000"),
+        String::from("0.0.0.0:5000"),
+        String::from("224.0.0.1:5000"),
+    ] {
+        let image = ImageName::new(format!("{registry}/test/image:latest"));
+        let reach = Reach::Public(Public::new([registry.clone()], []));
+        let failed = resolve(&image, None, &reach);
+        assert!(
+            matches!(&failed, Err(ImageError::NoSuchImage { reason, .. }) if reason.contains(REFUSED)),
+            "{registry}: {failed:?}"
+        );
+    }
+    assert_eq!(connected.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_known_registry_on_an_address_of_the_cluster_s_own_is_fetched() {
+    let (image, digest) = an_image();
+    let (registry, _) = image.as_str().split_once('/').expect("a registry");
+    let host = host_address().to_string();
+    let reach = Reach::Public(Public::new(
+        [registry.to_owned()],
+        [host.clone(), format!("{host}/32")],
+    ));
+    let converted = converted(&image, &digest, &reach).expect("it converts");
+    assert_eq!(converted.says.args, ["/hello"]);
+    let failed = converted_without(&image, &digest, &host);
+    assert!(
+        matches!(&failed, Err(ImageError::NoSuchImage { reason, .. }) if reason.contains(REFUSED)),
+        "without its credential: {failed:?}"
+    );
+}
+
+fn converted_without(
+    image: &ImageName,
+    digest: &ImageDigest,
+    cluster: &str,
+) -> Result<Converted, ImageError> {
+    converted(
+        image,
+        digest,
+        &Reach::Public(Public::new([], [cluster.to_owned()])),
+    )
+}
+
+#[test]
+fn an_address_with_a_zone_is_judged_as_the_address() {
+    let failed = from_url(
+        "http://[2606:4700:4700::1111%25lo]:80/",
+        &Public::new([], [String::from("2606:4700:4700::1111")]),
+        &mut Memory(Vec::new()),
+    );
+    assert!(refused(&failed), "{failed:?}");
+}
+
+#[test]
+fn a_node_whose_name_does_not_resolve_fails_the_fetch_and_nothing_is_connected_to() {
+    let (port, connected) = counting(PUBLIC_HERE, serving("a disk"));
+    let failed = from_url(
+        &format!("http://{PUBLIC_HERE}:{port}/"),
+        &Public::new([], [String::from("no-such-node.invalid:7000")])
+            .treating_as_public(IpAddr::V4(PUBLIC_HERE)),
+        &mut Memory(Vec::new()),
+    );
+    assert!(
+        matches!(&failed, Err(UrlError::Unreadable { reason, .. }) if reason.contains("no-such-node.invalid does not resolve")),
+        "{failed:?}"
+    );
+    assert_eq!(connected.load(Ordering::SeqCst), 0);
 }

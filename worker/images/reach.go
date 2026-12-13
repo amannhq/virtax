@@ -27,6 +27,7 @@ type reach struct {
 	anywhere bool
 	known    map[string]bool
 	denied   []netip.Prefix
+	names    []string
 	own      []netip.Prefix
 	public   map[netip.Addr]bool
 }
@@ -45,7 +46,8 @@ var neverPublic = func() []netip.Prefix {
 	for _, text := range []string{
 		"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "198.18.0.0/15",
 		"198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4",
-		"::/96", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64", "2001:db8::/32", "2002::/16",
+		"::/96", "::ffff:0:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64", "2001::/32",
+		"2001:db8::/32", "2002::/16", "fec0::/10",
 	} {
 		prefixes = append(prefixes, netip.MustParsePrefix(text))
 	}
@@ -56,7 +58,7 @@ var neverPublic = func() []netip.Prefix {
 // host's own, not loopback, link-local, private, shared (100.64/10),
 // multicast, unspecified or reserved, nor such an address in an IPv6 form.
 func public(addr netip.Addr) bool {
-	addr = addr.Unmap()
+	addr = bare(addr)
 	if !addr.IsValid() || addr.IsUnspecified() || addr.IsLoopback() || addr.IsPrivate() ||
 		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
 		addr.IsInterfaceLocalMulticast() || addr.IsMulticast() {
@@ -68,6 +70,22 @@ func public(addr netip.Addr) bool {
 		}
 	}
 	return true
+}
+
+// bare is `addr` as it is judged: an IPv4 address in an IPv6 form as the
+// IPv4 address, without a zone, which netip.Prefix.Contains never matches.
+func bare(addr netip.Addr) netip.Addr {
+	return addr.Unmap().WithZone("")
+}
+
+// never is whether `addr` is one that no fetch reaches, a known registry's
+// included: loopback, link-local (the metadata address among them),
+// unspecified or multicast.
+func never(addr netip.Addr) bool {
+	addr = bare(addr)
+	return !addr.IsValid() || addr.IsLoopback() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() || addr.IsMulticast() ||
+		addr.IsUnspecified()
 }
 
 // registryKeys is the host:port pairs a registry named `name` is dialed at.
@@ -84,11 +102,13 @@ func registryKeys(name string) []string {
 }
 
 // deniedPrefixes reads each of `named` as an address, a block or a
-// host[:port], a name resolved to every address it has.
-func deniedPrefixes(named []string) []netip.Prefix {
+// host[:port]; a host that is a name is kept as a name, resolved as each
+// dial is judged.
+func deniedPrefixes(named []string) ([]netip.Prefix, []string) {
 	var prefixes []netip.Prefix
+	var names []string
 	add := func(addr netip.Addr) {
-		addr = addr.Unmap()
+		addr = bare(addr)
 		prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
 	}
 	for _, text := range named {
@@ -106,15 +126,11 @@ func deniedPrefixes(named []string) []netip.Prefix {
 			add(addr)
 			continue
 		}
-		if host == "" {
-			continue
-		}
-		addrs, _ := net.DefaultResolver.LookupNetIP(context.Background(), "ip", host)
-		for _, addr := range addrs {
-			add(addr)
+		if host != "" {
+			names = append(names, host)
 		}
 	}
-	return prefixes
+	return prefixes, names
 }
 
 // ownPrefixes is the host's own addresses, every interface's.
@@ -126,11 +142,22 @@ func ownPrefixes() []netip.Prefix {
 	}
 	for _, own := range interfaces {
 		if prefix, err := netip.ParsePrefix(own.String()); err == nil {
-			addr := prefix.Addr().Unmap()
+			addr := bare(prefix.Addr())
 			prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
 		}
 	}
 	return prefixes
+}
+
+// urlReach is the reach of a disk from a URL: public addresses only,
+// whatever registries the cluster keeps a credential for.
+func urlReach(text string) (*reach, error) {
+	r, err := reachOf(text)
+	if err != nil {
+		return nil, err
+	}
+	r.known = map[string]bool{}
+	return r, nil
 }
 
 func reachOf(text string) (*reach, error) {
@@ -147,22 +174,42 @@ func reachOf(text string) (*reach, error) {
 			r.known[key] = true
 		}
 	}
-	r.denied = deniedPrefixes(said.Denied)
+	r.denied, r.names = deniedPrefixes(said.Denied)
 	r.own = ownPrefixes()
 	for _, text := range said.Public {
 		if addr, err := netip.ParseAddr(text); err == nil {
-			r.public[addr.Unmap()] = true
+			r.public[bare(addr)] = true
 		}
 	}
 	return r, nil
 }
 
 // allowed is whether `addr`, the address about to be dialed, may be asked.
-func (r *reach) allowed(addr netip.Addr) error {
-	addr = addr.Unmap()
+// A known registry (`known`) skips the public test and the tests of the
+// cluster's and the host's own addresses, never the addresses no fetch
+// reaches.
+func (r *reach) allowed(addr netip.Addr, known bool) error {
+	addr = bare(addr)
+	if never(addr) && !r.public[addr] {
+		return &notPublic{addr: addr}
+	}
+	if known {
+		return nil
+	}
 	for _, prefix := range r.denied {
 		if prefix.Contains(addr) {
 			return &notPublic{addr: addr}
+		}
+	}
+	for _, name := range r.names {
+		addrs, err := net.DefaultResolver.LookupNetIP(context.Background(), "ip", name)
+		if err != nil {
+			return fmt.Errorf("the cluster's node %s does not resolve, so no address can be told apart from it: %w", name, err)
+		}
+		for _, node := range addrs {
+			if bare(node) == addr {
+				return &notPublic{addr: addr}
+			}
 		}
 	}
 	if r.public[addr] {
@@ -179,31 +226,34 @@ func (r *reach) allowed(addr netip.Addr) error {
 	return &notPublic{addr: addr}
 }
 
-// control judges each connection on the address it dials, after the name
-// was resolved: every redirect, blob and token endpoint is dialed through it.
-func (r *reach) control(network, address string, _ syscall.RawConn) error {
-	dialed, err := netip.ParseAddrPort(address)
-	if err != nil {
-		return fmt.Errorf("the address %s does not read: %w", address, err)
+// control judges a connection on the address it dials, after the name was
+// resolved: every redirect, blob and token endpoint is dialed through it,
+// those of a known registry (`known`) as well.
+func (r *reach) control(known bool) func(network, address string, _ syscall.RawConn) error {
+	return func(network, address string, _ syscall.RawConn) error {
+		dialed, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return fmt.Errorf("the address %s does not read: %w", address, err)
+		}
+		return r.allowed(dialed.Addr(), known)
 	}
-	return r.allowed(dialed.Addr())
 }
 
 // transport is the HTTP transport a fetch dials through: as Go's own when it
 // may reach anywhere; otherwise without a proxy, each connection judged on
-// its address, but a registry the cluster keeps a credential for, which is
-// dialed wherever it is.
+// its address in the dial hook, a registry the cluster keeps a credential for
+// too, by the rules for a known registry.
 func (r *reach) transport() http.RoundTripper {
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	if r.anywhere {
 		return base
 	}
 	base.Proxy = nil
-	guarded := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: r.control}
-	plain := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	guarded := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: r.control(false)}
+	registry := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: r.control(true)}
 	base.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		if r.known[strings.ToLower(address)] {
-			return plain.DialContext(ctx, network, address)
+			return registry.DialContext(ctx, network, address)
 		}
 		return guarded.DialContext(ctx, network, address)
 	}
