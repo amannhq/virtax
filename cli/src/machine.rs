@@ -1265,6 +1265,7 @@ async fn console(id: Id, cx: &mut Cx) -> Ran {
                     }
                 }
                 Ok(None) => {
+                    drop(output);
                     drop(raw);
                     if terminal {
                         let mut stderr = std::io::stderr();

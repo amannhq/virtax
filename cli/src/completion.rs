@@ -1,3 +1,4 @@
+use crate::inert::{Kept, inert};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -776,8 +777,8 @@ fn offered(thing: Thing, typed: &str, before: &str, after: &str) -> Vec<Completi
         .into_iter()
         .filter(|known| known.fits(typed))
         .map(|known| {
-            CompletionCandidate::new(format!("{before}{}{after}", known.id))
-                .help(Some(known.beside.into()))
+            CompletionCandidate::new(format!("{before}{}{after}", inert(&known.id, Kept::Cell)))
+                .help(Some(inert(&known.beside, Kept::Cell).into_owned().into()))
         })
         .collect()
 }
