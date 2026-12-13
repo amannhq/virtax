@@ -2507,22 +2507,61 @@ fn node_sends(kernel: &mut Kernel, flags: u8) {
     )));
 }
 
+fn flow_of(machine: Address) -> FlowKey {
+    FlowKey {
+        machine,
+        caller: THIS_HOST,
+        machine_port: MACHINE_PORT.to_be_bytes(),
+        caller_port: NODE_PORT.to_be_bytes(),
+        protocol: protocol::TCP,
+        _pad: [0; 3],
+    }
+}
+
+/// The record's value of a connection that ended when the host started: as
+/// a record ended longer ago than any tail looks.
+const ENDED_LONG_AGO: u64 = 4;
+
+/// Whether the record of `machine`'s flow is there and says its connection
+/// ended.
+fn ended(kernel: &mut Kernel, machine: Address) -> bool {
+    kernel
+        .hash::<FlowKey, u64>(names::BY_NODES)
+        .get(&flow_of(machine), 0)
+        .is_ok_and(|state| state & ENDED_LONG_AGO != 0)
+}
+
+/// As if the connection of `machine`'s flow had ended long before now.
+fn ended_long_ago(kernel: &mut Kernel, machine: Address) {
+    kernel
+        .hash::<FlowKey, u64>(names::BY_NODES)
+        .insert(&flow_of(machine), &ENDED_LONG_AGO, 0)
+        .expect("the record is there");
+}
+
 #[test]
 #[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
-fn a_connection_the_node_closes_first_ends_its_record_at_the_nodes_last_acknowledgement() {
+fn a_connection_the_node_closes_first_ends_at_the_nodes_last_acknowledgement_and_its_tail_still_passes()
+ {
     let mut kernel = Kernel::new();
     node_sends(&mut kernel, SYN);
     into_the_host(&answered(&mut kernel, SYN | ACK));
     node_sends(&mut kernel, FIN | ACK);
     into_the_host(&answered(&mut kernel, ACK));
     into_the_host(&answered(&mut kernel, FIN | ACK));
+    assert!(!ended(&mut kernel, SENDER));
     node_sends(&mut kernel, ACK);
+    assert!(ended(&mut kernel, SENDER));
+    into_the_host(&answered(&mut kernel, FIN | ACK));
+    into_the_host(&answered(&mut kernel, ACK));
+    ended_long_ago(&mut kernel, SENDER);
     dropped(&answered(&mut kernel, ACK), reason::NODE);
+    dropped(&answered(&mut kernel, FIN | ACK), reason::NODE);
 }
 
 #[test]
 #[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
-fn a_connection_the_machine_closes_first_ends_its_record_once_the_machines_last_acknowledgement_passed()
+fn a_connection_the_machine_closes_first_ends_at_the_machines_last_acknowledgement_and_its_tail_still_passes()
  {
     let mut kernel = Kernel::new();
     node_sends(&mut kernel, SYN);
@@ -2531,22 +2570,34 @@ fn a_connection_the_machine_closes_first_ends_its_record_once_the_machines_last_
     node_sends(&mut kernel, ACK);
     into_the_host(&answered(&mut kernel, ACK | PSH));
     node_sends(&mut kernel, FIN | ACK);
+    assert!(!ended(&mut kernel, SENDER));
     into_the_host(&answered(&mut kernel, ACK));
+    assert!(ended(&mut kernel, SENDER));
+    into_the_host(&answered(&mut kernel, ACK));
+    ended_long_ago(&mut kernel, SENDER);
     dropped(&answered(&mut kernel, ACK), reason::NODE);
 }
 
 #[test]
 #[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
-fn a_reset_from_either_side_ends_the_record_at_once() {
+fn what_the_machine_still_sends_after_a_reset_passes_until_the_tail_is_past() {
     let mut kernel = Kernel::new();
     node_sends(&mut kernel, SYN);
     into_the_host(&answered(&mut kernel, ACK));
     node_sends(&mut kernel, RST);
-    dropped(&answered(&mut kernel, ACK), reason::NODE);
+    assert!(ended(&mut kernel, SENDER));
+    for flags in [ACK | PSH, ACK, FIN | ACK] {
+        into_the_host(&answered(&mut kernel, flags));
+    }
+    ended_long_ago(&mut kernel, SENDER);
+    dropped(&answered(&mut kernel, ACK | PSH), reason::NODE);
 
     node_sends(&mut kernel, SYN);
     into_the_host(&answered(&mut kernel, ACK));
     into_the_host(&answered(&mut kernel, RST));
+    assert!(ended(&mut kernel, SENDER));
+    into_the_host(&answered(&mut kernel, ACK));
+    ended_long_ago(&mut kernel, SENDER);
     dropped(&answered(&mut kernel, ACK), reason::NODE);
 
     wrapped_to(
@@ -2554,19 +2605,30 @@ fn a_reset_from_either_side_ends_the_record_at_once() {
         OTHER_WORKER,
         wrapped::NORMAL,
     );
-    into_the_host(&kernel.sent_by_another_host(
-        &wrapped_back_to(REMOTE, THIS_HOST, protocol::TCP, RST | ACK),
-        OTHER_WORKER,
-        wrapped::NORMAL,
-    ));
-    dropped(
-        &kernel.sent_by_another_host(
-            &wrapped_back_to(REMOTE, THIS_HOST, protocol::TCP, ACK),
+    let from_remote = |kernel: &mut Kernel, flags: u8| {
+        kernel.sent_by_another_host(
+            &wrapped_back_to(REMOTE, THIS_HOST, protocol::TCP, flags),
             OTHER_WORKER,
             wrapped::NORMAL,
-        ),
-        reason::NODE,
-    );
+        )
+    };
+    into_the_host(&from_remote(&mut kernel, RST | ACK));
+    into_the_host(&from_remote(&mut kernel, ACK));
+    ended_long_ago(&mut kernel, REMOTE);
+    dropped(&from_remote(&mut kernel, ACK), reason::NODE);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_new_connection_on_the_addresses_and_ports_of_one_that_ended_starts_afresh() {
+    let mut kernel = Kernel::new();
+    node_sends(&mut kernel, SYN);
+    node_sends(&mut kernel, RST);
+    ended_long_ago(&mut kernel, SENDER);
+    node_sends(&mut kernel, SYN);
+    assert!(!ended(&mut kernel, SENDER));
+    into_the_host(&answered(&mut kernel, SYN | ACK));
+    into_the_host(&answered(&mut kernel, ACK | PSH));
 }
 
 #[test]
@@ -2577,14 +2639,7 @@ fn a_flow_put_out_of_the_record_is_recorded_again_by_the_nodes_next_segment() {
     into_the_host(&answered(&mut kernel, ACK));
     kernel
         .hash::<FlowKey, u64>(names::BY_NODES)
-        .remove(&FlowKey {
-            machine: SENDER,
-            caller: THIS_HOST,
-            machine_port: MACHINE_PORT.to_be_bytes(),
-            caller_port: NODE_PORT.to_be_bytes(),
-            protocol: protocol::TCP,
-            _pad: [0; 3],
-        })
+        .remove(&flow_of(SENDER))
         .expect("the flow is put out, as a full record does");
     dropped(&answered(&mut kernel, ACK), reason::NODE);
     node_sends(&mut kernel, ACK | PSH);
