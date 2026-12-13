@@ -201,9 +201,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                             let answer = answer.into_inner();
                             disk.followed = Some((answer.followed, answer.ready));
                             disk.failed = None;
-                            if kept
-                                .get(&volume)
-                                .is_none_or(|told| told.elapsed() >= KEEPING_EVERY)
+                            let keeps_logs = shared.parts.link.heard.read(|heard| heard.keeps_logs);
+                            if keeps_logs
+                                && kept
+                                    .get(&volume)
+                                    .is_none_or(|told| told.elapsed() >= KEEPING_EVERY)
                             {
                                 kept.insert(volume.clone(), tokio::time::Instant::now());
                                 shared.parts.link.order(Order::KeepLog {

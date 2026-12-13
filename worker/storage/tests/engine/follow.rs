@@ -2376,6 +2376,9 @@ struct UnderWrites {
     again_at_hand_over: usize,
     /// How long the hand-over's follow took.
     hand_over: Duration,
+    /// Places a follow found granted again to the layer for a later
+    /// segment, reading the places of the segments it had read again.
+    granted_again: usize,
 }
 
 /// worker-0 writes the volume steadily, its log given back behind its
@@ -2437,6 +2440,17 @@ fn follow_under_writes(keeping: bool) -> UnderWrites {
         "read up to where it was let go"
     );
     let again_at_hand_over = said.count("read again from its newest checkpoint") - again_in_rounds;
+    let granted_again = said
+        .0
+        .lock()
+        .expect("the lines")
+        .iter()
+        .filter(|line| line.contains("read again for which segment"))
+        .filter_map(|line| {
+            let at = line.find("\"granted_again\": \"")? + "\"granted_again\": \"".len();
+            line[at..].split('"').next()?.parse::<usize>().ok()
+        })
+        .sum();
     switched(&place, "v-0", "worker-0", "worker-1");
     let taken = destination
         .take_over(&volume, &released.tail, false)
@@ -2447,6 +2461,7 @@ fn follow_under_writes(keeping: bool) -> UnderWrites {
         again_in_rounds,
         again_at_hand_over,
         hand_over,
+        granted_again,
     }
 }
 
@@ -2479,6 +2494,10 @@ fn a_follower_whose_log_its_writer_keeps_never_reads_again_from_the_checkpoint()
     );
     assert_eq!(kept.again_in_rounds, 0, "{kept:?}");
     assert_eq!(kept.again_at_hand_over, 0, "{kept:?}");
+    assert!(
+        kept.granted_again > 0,
+        "the follower found places granted again to the layer, and read them for their segment: {kept:?}"
+    );
 }
 
 /// A follower further behind than the writer keeps the log for reads again
@@ -2512,4 +2531,207 @@ fn the_log_kept_for_a_follower_is_bounded() {
         "a follower more than KEPT_FOR_FOLLOWER_MOST segments behind keeps nothing: {:?}",
         stats.given_back
     );
+}
+
+/// Places of a volume's log given back while it is followed and granted to
+/// ANOTHER layer between two follows (the writer's second volume) are never
+/// read as the followed layer's: the follower reads the log on, and the
+/// followed disk's bytes are exact after the take-over.
+#[test]
+fn a_place_granted_to_another_layer_between_two_follows_is_never_read_as_the_followed_layers() {
+    let place = Place::new(128 * MIB, 4 * MIB, 2 * MIB);
+    let (volume, other) = (VolumeName::from("v"), VolumeName::from("w"));
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    place
+        .record
+        .put("w", SIZE, &[], Some("w-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let mut others = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let second = source.warm(&other).expect("warm the other");
+    scribble(&mut model, &disk, 4, 100);
+    disk.flush().expect("a flush");
+    let destination = place.worker("worker-1");
+    destination
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow");
+    let mut were_v: BTreeSet<(PoolName, u64)> =
+        held_by(&place, "worker-0", "v-0").into_iter().collect();
+    let mut taken_by_w = false;
+    for round in 0..12 {
+        overwrite(&mut model, &disk, 2, 2 * MIB);
+        disk.flush().expect("a flush");
+        settle(&source);
+        were_v.extend(held_by(&place, "worker-0", "v-0"));
+        // The writer gives back what its newest checkpoint no longer needs
+        // as its push idles: the other volume writes once it has.
+        thread::sleep(Duration::from_millis(1200));
+        scribble(&mut others, &second, 100 + round, 200);
+        second.flush().expect("a flush of the other");
+        settle(&source);
+        taken_by_w |= held_by(&place, "worker-0", "w-0")
+            .iter()
+            .any(|held| were_v.contains(held));
+        destination
+            .follow(&volume, Some(pushed(&place, "v-0")))
+            .expect("a round follow");
+        were_v.extend(held_by(&place, "worker-0", "v-0"));
+    }
+    assert!(
+        taken_by_w,
+        "a place the followed layer held was granted to the other layer meanwhile: v held {were_v:?}, w holds {:?}",
+        held_by(&place, "worker-0", "w-0")
+    );
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    let handed = destination
+        .follow(&volume, Some(released.tail.end))
+        .expect("the hand-over follow");
+    assert_eq!(handed.at, released.tail.end);
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let taken = destination
+        .take_over(&volume, &released.tail, false)
+        .expect("a take over");
+    model.check(&taken);
+    others.check(&second);
+}
+
+/// What is kept for a follower lapses when it is not told again (a move
+/// ended or called off): the kept segments are given back, and count toward
+/// the log's bound again. The follower stays within what is kept for one all
+/// along, so only the lapse gives them back: nothing from where it read is
+/// given back while the keep holds (segments before it may be), and the same
+/// writes after it lapses give them back.
+#[test]
+fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
+    const SEGMENT: u64 = 4 * MIB;
+    const KEPT: Duration = Duration::from_secs(3);
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 5, 100);
+    disk.flush().expect("a flush");
+    settle(&source);
+    let from = pushed(&place, "v-0");
+    let within = |at: u64| {
+        at.saturating_sub(from) / SEGMENT
+            < u64::from(virtax_storage::engine::KEPT_FOR_FOLLOWER_MOST)
+    };
+    let kept_at = Instant::now();
+    assert!(source.keep_log_for(&volume, &LayerName::from("v-0"), from, KEPT));
+    let kept_for_it = |stats: &virtax_storage::engine::LogStats| {
+        stats
+            .given_back
+            .range(u32::try_from(from / SEGMENT).unwrap()..)
+            .count()
+    };
+    for _ in 0..3 {
+        overwrite(&mut model, &disk, 2, 2 * MIB);
+        disk.flush().expect("a flush");
+    }
+    settle(&source);
+    let kept = stats(&source, "v-0");
+    assert!(
+        kept_at.elapsed() < KEPT,
+        "the writes while the keep holds took {:?}: too slow to tell the lapse apart",
+        kept_at.elapsed()
+    );
+    assert!(
+        within(pushed(&place, "v-0")),
+        "the follower is within what is kept for one: {kept:?}"
+    );
+    assert!(
+        kept.kept_for_follower > 0,
+        "segments are kept for the follower: {kept:?}"
+    );
+    assert_eq!(
+        kept_for_it(&kept),
+        0,
+        "nothing from where the follower read is given back while the keep holds: {kept:?}"
+    );
+    thread::sleep(KEPT.saturating_sub(kept_at.elapsed()) + Duration::from_millis(100));
+    let lapsed = tokio_free_until(Duration::from_secs(20), || {
+        if within(pushed(&place, "v-0") + 2 * MIB) {
+            overwrite(&mut model, &disk, 1, 2 * MIB);
+            disk.flush().expect("a flush");
+        }
+        settle(&source);
+        let now = stats(&source, "v-0");
+        (now.kept_for_follower == 0 && kept_for_it(&now) > 0).then_some(now)
+    });
+    assert!(
+        lapsed.is_some(),
+        "the lapsed keep's segments are given back and nothing is kept: {:?}",
+        stats(&source, "v-0")
+    );
+    assert!(
+        within(pushed(&place, "v-0")),
+        "given back with the follower still within what is kept for one"
+    );
+    model.check(&disk);
+}
+
+/// Retries `step` until it answers, for at most `within`.
+fn tokio_free_until<T>(within: Duration, mut step: impl FnMut() -> Option<T>) -> Option<T> {
+    let since = Instant::now();
+    while since.elapsed() < within {
+        if let Some(done) = step() {
+            return Some(done);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
+/// A pool with no free segment never makes the guest's writes wait for the
+/// log kept for a follower: the push gives the kept log back first, and
+/// writes go on, the disk's bytes exact.
+#[test]
+fn a_short_pool_gives_the_log_kept_for_a_follower_back_before_writes_wait() {
+    let place = Place::new(48 * MIB, 4 * MIB, 2 * MIB);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(8 * MIB);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 6, 50);
+    disk.flush().expect("a flush");
+    settle(&source);
+    let since = Instant::now();
+    for _ in 0..30 {
+        // A follower some segments behind, within what is kept for one: the
+        // pool, not that bound, runs short.
+        let from = pushed(&place, "v-0").saturating_sub(7 * 4 * MIB);
+        assert!(source.keep_log_for(
+            &volume,
+            &LayerName::from("v-0"),
+            from,
+            Duration::from_secs(600)
+        ));
+        overwrite(&mut model, &disk, 1, 2 * MIB);
+        disk.flush().expect("a flush");
+    }
+    settle(&source);
+    let took = since.elapsed();
+    let now = stats(&source, "v-0");
+    assert!(
+        now.kept_given_back_for_room > 0,
+        "the pool ran short, and the log kept for the follower was given back: {now:?}"
+    );
+    assert!(
+        now.escapes == 0,
+        "no write waited the longest a write waits: {now:?} in {took:?}"
+    );
+    model.check(&disk);
 }

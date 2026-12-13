@@ -699,6 +699,12 @@ impl Engine {
                         following.known.remove(place);
                     }
                     self.learn(live, following, segments)?;
+                    let granted_again = following
+                        .log
+                        .range(ordinal..)
+                        .filter(|(_, place)| read.contains(&(place.name.clone(), place.at)))
+                        .count();
+                    tracing::info!(layer = %live, lacked = ordinal, read_again = read.len(), granted_again, "the places of the segments read are read again for which segment they are");
                 }
                 Stopped::Caught => {
                     caught.again = read_again(reading_again, following.replay.at);

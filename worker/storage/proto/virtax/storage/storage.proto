@@ -218,6 +218,10 @@ message PoolSize {
 
 message TellSizes {
   repeated PoolSize pools = 1;
+  // This server takes OrderKeepLog. A server of a build before leaves it
+  // unset, and a worker sends it none: it would refuse it as an order of no
+  // kind, which a worker cannot tell from another order it does not know.
+  bool keeps_logs = 2;
 }
 
 message Told {

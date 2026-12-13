@@ -459,6 +459,7 @@ impl Link {
                 .into_iter()
                 .map(|(pool, size)| crate::PoolSize { pool, size })
                 .collect(),
+            keeps_logs: true,
         };
         let mut state = self.state();
         state.said.sizes = Some(told.clone());

@@ -315,6 +315,10 @@ pub struct Heard {
     /// The storage server does not know the order to let a volume go as it
     /// is: it is older than this worker.
     pub release_unknown: bool,
+    /// Whether the storage server said it takes KeepLog orders: one of a
+    /// build before would refuse one as an order of no kind, taken for a
+    /// release it does not know.
+    pub keeps_logs: bool,
     /// The released volumes taken back since they were last ordered.
     pub resumed: BTreeSet<VolumeName>,
     /// The volumes taken over here that the storage server holds released
@@ -367,6 +371,15 @@ impl Heard {
         self.frozen.contains_key(volume)
             || self.lives.contains_key(volume)
             || self.warm.contains(volume)
+    }
+
+    /// Forgets what the storage server said on the link before: a new
+    /// conversation may be with a server of another build, which says again
+    /// what it holds and whether it keeps logs, Sizes last of all.
+    fn forget_what_the_link_said(&mut self) {
+        self.held.clear();
+        self.server_holds = None;
+        self.keeps_logs = false;
     }
 }
 
@@ -771,10 +784,7 @@ async fn talk<C: Cluster>(
         };
         tracing::info!(again = connected_before, at = %at.display(), "talking with the storage server");
         connected_before = true;
-        heard.change(|heard| {
-            heard.held.clear();
-            heard.server_holds = None;
-        });
+        heard.change(Heard::forget_what_the_link_said);
         heard
             .cannot_forget_said
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -902,10 +912,7 @@ async fn send_again(
 /// instant after a reconnect: for tests.
 #[cfg(test)]
 pub fn not_said_yet_for_test(heard: &Hearing) {
-    heard.change(|heard| {
-        heard.held.clear();
-        heard.server_holds = None;
-    });
+    heard.change(Heard::forget_what_the_link_said);
 }
 
 /// A layer of memory the storage server said whole in the pool, saved from
@@ -1109,6 +1116,7 @@ async fn hear<C: Cluster>(
                 }
                 T::Sizes(sizes) => {
                     tracing::info!(?sizes, "told the pool volumes' sizes");
+                    heard.change(|heard| heard.keeps_logs = sizes.keeps_logs);
                     cluster.sizes(
                         sizes
                             .pools
@@ -1730,6 +1738,8 @@ mod dropped_tests;
 mod given_back_tests;
 #[cfg(test)]
 mod gone_tests;
+#[cfg(test)]
+mod keeps_logs_tests;
 #[cfg(test)]
 mod known_tests;
 #[cfg(test)]

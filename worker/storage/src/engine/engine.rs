@@ -13,7 +13,8 @@ use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
 use super::format::{BLOCK, BLOCK_U64, LayerState, MapHeader, Pushed, decode_extents, tag};
 use super::layer::{
-    Layer, Log, LogStats, Phase, keep_clean, newest_checkpoint, push, referenced, replay,
+    KEPT_FOR_FOLLOWER, Layer, Log, LogStats, Phase, keep_clean, newest_checkpoint, push,
+    referenced, replay,
 };
 use super::place::{Found, PoolPlace, Stream};
 use super::shared::Shared;
@@ -234,6 +235,19 @@ impl Engine {
     /// there; whether `live` is still the volume's live layer here, which
     /// is when it is kept.
     pub fn keep_log(&self, volume: &VolumeName, live: &LayerName, from: u64) -> bool {
+        self.keep_log_for(volume, live, from, KEPT_FOR_FOLLOWER)
+    }
+
+    /// As [`Engine::keep_log`], kept `kept` from now rather than
+    /// [`KEPT_FOR_FOLLOWER`].
+    #[doc(hidden)]
+    pub fn keep_log_for(
+        &self,
+        volume: &VolumeName,
+        live: &LayerName,
+        from: u64,
+        kept: Duration,
+    ) -> bool {
         let Some(disk) = self.disk(volume) else {
             return false;
         };
@@ -241,7 +255,7 @@ impl Engine {
         let Some(layer) = chain.live.as_ref().filter(|layer| layer.name == *live) else {
             return false;
         };
-        layer.keep_for_follower(from);
+        layer.keep_for_follower(from, Instant::now() + kept);
         true
     }
 

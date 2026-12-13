@@ -249,6 +249,10 @@ pub struct Orders {
     module: Arc<dyn Module>,
     blocks: Arc<Blocks>,
     queues: Mutex<HashMap<Subject, VecDeque<QueuedJob>>>,
+    /// The logs a worker asked to keep that are not this server's to keep
+    /// (the volume is not open here, or its live layer is another): each said
+    /// once, not at every order of a move's rounds.
+    keeps_refused: Mutex<std::collections::HashSet<(VolumeName, LayerName)>>,
 }
 
 impl Orders {
@@ -264,6 +268,7 @@ impl Orders {
             module,
             blocks,
             queues: Mutex::new(HashMap::new()),
+            keeps_refused: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -505,7 +510,16 @@ impl Orders {
                 self.link.unfollowed(volume);
             }
             Job::KeepLog { volume, live, from } => {
-                self.engine.keep_log(volume, live, *from);
+                let kept = self.engine.keep_log(volume, live, *from);
+                let first = !kept
+                    && self
+                        .keeps_refused
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert((volume.clone(), live.clone()));
+                if first {
+                    tracing::info!(%volume, %live, "a log a worker asked to keep for a move is not kept: the volume is not open here, or its live layer is another (said once a volume and layer)");
+                }
             }
             Job::Save(layer) => {
                 let source = self.module.outgoing(layer).map_err(Failed::Module)?;
