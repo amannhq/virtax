@@ -12,7 +12,8 @@ use virtax_vmm as vmm;
 
 use super::{
     Cluster, EXPECTING, Hand, Leaving, MOVING_ON, Phase, Processes, SENT_AGAIN_AT_MOST,
-    TELLING_RUN, disks, durable, fresh, lock, memory_name, redirect, refused, straight,
+    TELLING_RUN, disks, durable, fresh, lock, memory_name, module_calls, redirect, refused,
+    straight,
 };
 use crate::cluster::Placement;
 use crate::link::Order;
@@ -468,28 +469,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         let memory = self.parts.memory.clone();
         let carried: u64 = left.iter().map(|run| run.len).sum();
-        let mut runs = left;
-        let mut written = 0;
-        for region in &held.regions {
-            for (from, len) in memory
-                .written(&region.name, region.size)
-                .context("the host module does not say what the machine wrote last")?
-            {
-                written += len;
-                runs.push(straight::Run {
-                    at: region.at + from,
-                    len,
-                });
-            }
-        }
-        let regions: Vec<(RegionName, u64, u64)> = held
+        let regions: Vec<module_calls::Placed> = held
             .regions
             .iter()
             .map(|region| (region.name.clone(), region.at, region.size))
             .collect();
-        let reader = memory
-            .reading_last(&memory_name(id), &regions)
-            .context("the machine's memory cannot be read to be sent")?;
+        let fresh = module_calls::written(&memory, regions.clone())
+            .await
+            .context("the host module does not say what the machine wrote last")?;
+        let written: u64 = fresh.iter().map(|run| run.len).sum();
+        let mut runs = left;
+        runs.extend(fresh);
+        let reader =
+            module_calls::reading(&memory, memory_name(id), regions, module_calls::For::Last)
+                .await
+                .context("the machine's memory cannot be read to be sent")?;
         tracing::info!(%id, %to, carried_bytes = carried, written_bytes = written, "the last carries what the rounds left and what was written since");
         let sending = async {
             let sent = tokio::time::timeout(
@@ -803,34 +797,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .ok_or_else(|| anyhow!("it has no memory on this worker"))?;
         let state = self.parts.cluster.state();
         let memory = self.parts.memory.clone();
-        let mut runs = Vec::new();
+        let mut layers = Vec::new();
         let mut over = Vec::new();
         for region in &held.regions {
-            for (from, len) in memory.holds(&region.own)? {
-                runs.push(straight::Run {
-                    at: region.at + from,
-                    len,
-                });
-            }
+            layers.push((region.own.clone(), region.at));
             for layer in &region.under {
                 if state.memory.get(layer).is_some_and(|found| found.whole) {
                     continue;
                 }
                 over.push(layer.0.clone());
-                for (from, len) in memory.holds(layer)? {
-                    runs.push(straight::Run {
-                        at: region.at + from,
-                        len,
-                    });
-                }
+                layers.push((layer.clone(), region.at));
             }
         }
-        let regions: Vec<(crate::names::RegionName, u64, u64)> = held
+        let runs = module_calls::holding(&memory, layers).await?;
+        let regions: Vec<module_calls::Placed> = held
             .regions
             .iter()
             .map(|region| (region.name.clone(), region.at, region.size))
             .collect();
-        let reader = memory.reading(&memory_name(id), &regions)?;
+        let reader =
+            module_calls::reading(&memory, memory_name(id), regions, module_calls::For::Rounds)
+                .await?;
         let units = straight::units(&runs);
         let bytes: u64 = units.iter().map(|unit| unit.len).sum();
         let sent = straight::send_round(

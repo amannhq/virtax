@@ -7579,7 +7579,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let mut frozen = Vec::new();
             for region in &held.regions {
                 let own = MemoryLayerName::from(fresh(&id.0));
-                frozen.push(memory.freeze(&region.name, &own).map_err(freeze_failed)?);
+                let (memory, region) = (Arc::clone(&memory), region.name.clone());
+                frozen.push(
+                    blocking(move || memory.freeze(&region, &own))
+                        .await
+                        .map_err(freeze_failed)?,
+                );
             }
             anyhow::Ok((saved, frozen, seen))
         }
@@ -8306,29 +8311,22 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .ok_or_else(|| anyhow!("it has no memory on this worker"))?;
             let memory = self.parts.memory.clone();
             let carried: u64 = left.iter().map(|run| run.len).sum();
-            let mut runs = left;
-            let mut written_since = 0;
-            for region in &held.regions {
-                for (from, len) in memory
-                    .written(&region.name, region.size)
-                    .context("the host module does not say what the machine wrote last")?
-                {
-                    written_since += len;
-                    runs.push(straight::Run {
-                        at: region.at + from,
-                        len,
-                    });
-                }
-            }
-            tracing::info!(%id, %to, carried_bytes = carried, written_bytes = written_since, "the last carries what the rounds left and what was written since");
-            let regions: Vec<(RegionName, u64, u64)> = held
+            let regions: Vec<module_calls::Placed> = held
                 .regions
                 .iter()
                 .map(|region| (region.name.clone(), region.at, region.size))
                 .collect();
-            let reader = memory
-                .reading_last(&memory_name(id), &regions)
-                .context("the machine's memory cannot be read to be sent")?;
+            let fresh = module_calls::written(&memory, regions.clone())
+                .await
+                .context("the host module does not say what the machine wrote last")?;
+            let written_since: u64 = fresh.iter().map(|run| run.len).sum();
+            let mut runs = left;
+            runs.extend(fresh);
+            tracing::info!(%id, %to, carried_bytes = carried, written_bytes = written_since, "the last carries what the rounds left and what was written since");
+            let reader =
+                module_calls::reading(&memory, memory_name(id), regions, module_calls::For::Last)
+                    .await
+                    .context("the machine's memory cannot be read to be sent")?;
             let collected = still.elapsed();
             let (sent, ready_us) = tokio::time::timeout(
                 at_most.saturating_sub(still.elapsed()),
@@ -8510,18 +8508,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let mut peers = self.move_clients(peer.clone(), to);
         self.keep_move_peer(id, peers.clone());
         let memory = self.parts.memory.clone();
-        let regions_before: Vec<(RegionName, u64)> = lock(&self.held)
+        let regions_before: Vec<module_calls::Placed> = lock(&self.held)
             .0
             .get(id)
             .into_iter()
             .flat_map(|held| &held.regions)
-            .map(|region| (region.name.clone(), region.size))
+            .map(|region| (region.name.clone(), region.at, region.size))
             .collect();
-        for (region, size) in &regions_before {
-            memory
-                .written(region, *size)
-                .context("the host module does not say what the machine wrote")?;
-        }
+        module_calls::written(&memory, regions_before)
+            .await
+            .context("the host module does not say what the machine wrote")?;
         // When the host module was last asked what the machine wrote: what it
         // tells next was written since then, a stalled round and its resend
         // included.
@@ -8531,57 +8527,33 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow!("it has no memory on this worker"))?;
-        let written =
-            |memory: &Arc<dyn crate::memory::Memory>| -> anyhow::Result<Vec<straight::Run>> {
-                let mut runs = Vec::new();
-                for region in &held.regions {
-                    for (from, len) in memory
-                        .written(&region.name, region.size)
-                        .context("the host module does not say what the machine wrote")?
-                    {
-                        runs.push(straight::Run {
-                            at: region.at + from,
-                            len,
-                        });
-                    }
-                }
-                Ok(runs)
-            };
+        let regions: Vec<module_calls::Placed> = held
+            .regions
+            .iter()
+            .map(|region| (region.name.clone(), region.at, region.size))
+            .collect();
         let state = self.parts.cluster.state();
-        let mut runs = Vec::new();
         let mut sent: BTreeSet<MemoryLayerName> = BTreeSet::new();
+        let mut layers = Vec::new();
         for region in &held.regions {
-            for (from, len) in memory.holds(&region.own).context(
-                "the host module does not say what the machine's memory holds of its own",
-            )? {
-                runs.push(straight::Run {
-                    at: region.at + from,
-                    len,
-                });
-            }
+            layers.push((region.own.clone(), region.at));
             for layer in &region.under {
                 if state.memory.get(layer).is_some_and(|found| found.whole) {
                     continue;
                 }
                 sent.insert(layer.clone());
-                for (from, len) in memory.holds(layer).context(
-                    "the host module does not say what a layer of the machine's memory holds",
-                )? {
-                    runs.push(straight::Run {
-                        at: region.at + from,
-                        len,
-                    });
-                }
+                layers.push((layer.clone(), region.at));
             }
         }
-        let regions: Vec<(RegionName, u64, u64)> = held
-            .regions
-            .iter()
-            .map(|region| (region.name.clone(), region.at, region.size))
-            .collect();
-        let reader = memory
-            .reading(&memory_name(id), &regions)
-            .context("the machine's memory cannot be read to be sent")?;
+        let mut runs = module_calls::holding(&memory, layers).await?;
+        let reader = module_calls::reading(
+            &memory,
+            memory_name(id),
+            regions.clone(),
+            module_calls::For::Rounds,
+        )
+        .await
+        .context("the machine's memory cannot be read to be sent")?;
         let over = sent
             .iter()
             .map(|layer| layer.0.as_str())
@@ -8659,7 +8631,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             };
             prepared = sent.prepared;
             tracing::info!(%id, %to, round, "the host module is asked what the machine wrote since the round began");
-            runs = written(&memory)?;
+            runs = module_calls::written(&memory, regions.clone())
+                .await
+                .context("the host module does not say what the machine wrote")?;
             let writing = asked_at.elapsed();
             asked_at = Instant::now();
             let left: u64 = runs.iter().map(|run| run.len).sum();
@@ -8823,6 +8797,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
         }
+        module_calls::let_go(reader).await;
         Ok(Rounds {
             left: runs,
             prepared,
@@ -9617,6 +9592,7 @@ mod forgotten;
 mod guard;
 mod laying;
 mod left_over;
+mod module_calls;
 mod redirect;
 pub mod runs;
 mod stopping;
