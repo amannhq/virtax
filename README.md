@@ -11,13 +11,23 @@
 </p>
 
 <p align="center">
+  <a href="#install"><b>Install</b></a> ·
   <a href="#an-example">Example</a> ·
-  <a href="docs/installing.md">Install</a> ·
   <a href="docs/">Docs</a> ·
   <a href="#more-examples">SDK examples</a>
 </p>
 
 <br>
+
+## Install
+
+Install `vx`, the command line, on Linux or macOS:
+
+```sh
+curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh
+```
+
+To run Virtax on your own servers, `virtax-install` sets up the whole cluster over SSH from one file that describes it. [Installing](docs/installing.md) walks through it, from what the servers need to the first `vx node list`.
 
 ## Why
 
