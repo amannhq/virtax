@@ -3361,12 +3361,16 @@ cross_build_gate() {
 }
 
 # The replay gate: when SHA's cluster crate differs from that of the build control runs, both builds replay one copy
-# of control's keep each (from its replay base when the log still follows it, else from its kept state) and their
-# states must be the same, field by field. A difference, a build held up on the copy, or a copy that cannot be
-# replayed stops the roll before anything changes. The two replays are built here (each build's own `replay` and
-# `same` examples, else worker/try/rollout-replay's stand-ins), and run on the control host in a directory of
-# their own, on copies made through sqlite's backup and cp -a of the log, which is removed after; nothing of the
-# running control is touched and nothing of its keep is printed or leaves the host.
+# of control's keep each (from rules 5 from its row store, state.rows, as the node's own open reads it; below, from
+# its replay base when the log still follows it, else from its kept state) and their states must be the same, field
+# by field. When control's build is held up on the copy (a build of rules 4 at a raise to 5 in the log), it stops
+# at the entry before: SHA's build replays to that same entry and the two states are compared there, and SHA's
+# build must then replay the rest alone without being held. SHA's build held up anywhere, a difference, or a copy
+# that cannot be replayed stops the roll before anything changes. The two replays are built here (each build's
+# own `replay` example when it takes UPTO, else worker/try/rollout-replay's stand-in; its own `same`, else the
+# stand-in), and run on the control host in a directory of their own, on copies made through sqlite's backup and
+# cp -a of the row store and then the log (again while either changed under the copy), which are removed after;
+# nothing of the running control is touched and nothing of its keep is printed or leaves the host.
 replay_gate() {
     local sha=$1 running=$control_vx cluster_now cluster_new work side commit tree dir said code
     if [ -z "$running" ]; then
@@ -3390,13 +3394,15 @@ replay_gate() {
         commit=$([ "$side" = old ] && echo "$running" || echo "$sha")
         tree=$work/$side
         git -C "$src" worktree add --quiet --detach "$tree" "$commit" || { rm -rf "$work"; git -C "$src" worktree prune; fail "the replay gate: no worktree of ${commit:0:12}"; }
-        if [ ! -f "$tree/cluster/examples/same.rs" ]; then
-            mkdir -p "$tree/cluster/examples"
-            for example in replay same; do
-                git -C "$src" show "$sha:worker/try/rollout-replay/$example.rs" >"$tree/cluster/examples/$example.rs" 2>/dev/null ||
-                    git -C "$src" show "origin/main:worker/try/rollout-replay/$example.rs" >"$tree/cluster/examples/$example.rs"
-            done
-        fi
+        mkdir -p "$tree/cluster/examples"
+        for example in replay same; do
+            case $example in
+            replay) grep -q 'UPTO' "$tree/cluster/examples/replay.rs" 2>/dev/null && continue ;;
+            same) [ -f "$tree/cluster/examples/same.rs" ] && continue ;;
+            esac
+            git -C "$src" show "$sha:worker/try/rollout-replay/$example.rs" >"$tree/cluster/examples/$example.rs" 2>/dev/null ||
+                git -C "$src" show "origin/main:worker/try/rollout-replay/$example.rs" >"$tree/cluster/examples/$example.rs"
+        done
         if ! (cd "$tree" && PATH="$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$work/target-$side cargo build --quiet --release --locked -p virtax-cluster --example replay --example same) >"$work/build-$side.log" 2>&1; then
             tail -n 20 "$work/build-$side.log" >&2
             git -C "$src" worktree remove --force "$work/old" 2>/dev/null || :
@@ -3420,8 +3426,12 @@ replay_gate() {
 set -u
 cd $dir
 keep=\$(dirname $state_db)
-mkdir -m 0700 a
-python3 - "\$keep/state.sqlite" a/state.sqlite <<'PY' || { echo "the copy of the state is not made"; exit 3; }
+listed() { [ -d "\$1" ] && find "\$1" -type f -printf '%P %s\\n' | sort; }
+copied=""
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    rm -rf keep
+    mkdir -m 0700 keep
+    python3 - "\$keep/state.sqlite" keep/state.sqlite <<'PY' || { echo "the copy of the state is not made"; exit 3; }
 import sqlite3, sys
 src = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
 dst = sqlite3.connect(sys.argv[2])
@@ -3429,10 +3439,53 @@ src.backup(dst)
 dst.close()
 src.close()
 PY
-cp -a "\$keep/log" a/log || { echo "the copy of the log is not made"; exit 3; }
-cp -a a b
-echo "old \$(./replay-old a a.state 2>&1 | tail -n 1)"
-echo "new \$(./replay-new b b.state 2>&1 | tail -n 1)"
+    rows=\$(listed "\$keep/state.rows")
+    if [ -d "\$keep/state.rows" ]; then
+        cp -a "\$keep/state.rows" keep/state.rows || continue
+    fi
+    log=\$(listed "\$keep/log")
+    cp -a "\$keep/log" keep/log || continue
+    # The store unchanged through both copies: the log is purged no further than it.
+    if [ "\$(listed "\$keep/state.rows")" = "\$rows" ] && [ "\$(listed "\$keep/log")" = "\$log" ]; then
+        copied=yes
+        break
+    fi
+    echo "the keep changed while it was copied (attempt \$attempt); again"
+done
+[ -n "\$copied" ] || { echo "the keep changed under every copy"; exit 3; }
+[ -d keep/state.rows ] && echo "the copy holds the row store (rules 5 on): both builds start from it" || echo "the copy holds no row store: both builds start from state.sqlite"
+cp -a keep a
+cp -a keep b
+./replay-old a a.state >a.said 2>&1
+old=\$?
+said=\$(tail -n 1 a.said)
+echo "old \$said"
+case \$old in
+0)
+    ./replay-new b b.state >b.said 2>&1
+    new=\$?
+    said=\$(tail -n 1 b.said)
+    echo "new \$said"
+    [ "\$new" = 0 ] || { echo "the new build does not replay control's keep to its end"; exit 3; }
+    ;;
+2)
+    upto=\$(sed -n 's/^held at \\([0-9]*\\) .*/\\1/p' <<<"\$said")
+    [ -n "\$upto" ] || exit 3
+    echo "control's build is held at the entry after \$upto: the two states are compared at \$upto"
+    ./replay-new b b.state "\$upto" >b.said 2>&1
+    new=\$?
+    said=\$(tail -n 1 b.said)
+    echo "new to \$upto: \$said"
+    [ "\$new" = 0 ] || { echo "the new build does not replay control's keep to \$upto"; exit 3; }
+    cp -a keep c
+    ./replay-new c c.state >c.said 2>&1
+    new=\$?
+    said=\$(tail -n 1 c.said)
+    echo "new to the end, alone: \$said"
+    [ "\$new" = 0 ] || { echo "the new build is held, or cannot replay, past \$upto"; exit 3; }
+    ;;
+*) exit 3 ;;
+esac
 [ -s a.state ] && [ -s b.state ] || exit 3
 ./same-new a.state b.state
 REPLAY

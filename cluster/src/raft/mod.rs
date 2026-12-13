@@ -123,15 +123,50 @@ pub async fn start(
     start_applying(name, keep, network, crate::APPLIES).await
 }
 
+/// The store of a copy of a keep, opened; `None` when there is none.
+fn copied_store(keep: &Path) -> std::io::Result<Option<crate::state::Keeper>> {
+    let place = machine::store_place(&keep.join("state.sqlite"));
+    if !made::finished(&place)? {
+        return Ok(None);
+    }
+    crate::state::Keeper::open(&place).map(Some)
+}
+
+/// What [`replay`] came to.
+#[derive(Debug)]
+pub struct Replayed {
+    /// Where it started: the snapshot set aside, the row store, the replay
+    /// base or the kept state.
+    pub from: Option<u64>,
+    /// The last entry applied.
+    pub at: u64,
+    pub state: crate::state::State,
+    /// Why this build applied nothing past `at`, when it is held up there:
+    /// the state is then the one it was held up on.
+    pub held: Option<String>,
+}
+
 /// Brings a COPY of a node's keep from a snapshot it set aside (which this
-/// build installs, or is held up on), else from its replay base, else from
-/// the state kept there when the log no longer follows the base, to everything its log
-/// has committed, by this build's rules, and answers where it started, how
-/// far it came and the state. It refuses a log that lacks an entry after the
-/// state it starts from (purged past it), and a copy this build is held up on.
-/// Never point it at a keep a node uses: it writes the base over the kept
-/// state.
-pub async fn replay(keep: &Path) -> std::io::Result<(Option<u64>, u64, crate::state::State)> {
+/// build installs, or is held up on), else from the row store (from rules 5,
+/// where the database beside it was written for the last time at the raise
+/// and the log is purged up to the store, so no replay base is kept), else
+/// from its replay base, else from the state kept there when the log no
+/// longer follows the base, to everything its log has committed (to `upto`
+/// when given), by this build's rules. It refuses a log that lacks an entry
+/// after the state it starts from (purged past it). A build held up on the
+/// copy stops where it is held, and says why. Never point it at a keep a
+/// node uses: it writes the base over the kept state.
+pub async fn replay(keep: &Path, upto: Option<u64>) -> std::io::Result<Replayed> {
+    replay_applying(keep, upto, crate::APPLIES).await
+}
+
+/// [`replay`], for a build that applies `applies`.
+pub(crate) async fn replay_applying(
+    keep: &Path,
+    upto: Option<u64>,
+    applies: crate::proto::Applies,
+) -> std::io::Result<Replayed> {
+    use openraft::RaftLogReader;
     use openraft::storage::RaftLogStorage;
     let index_of = |applied: String| {
         serde_json::from_str::<Option<openraft::type_config::alias::LogIdOf<Types>>>(&applied)
@@ -145,22 +180,18 @@ pub async fn replay(keep: &Path) -> std::io::Result<(Option<u64>, u64, crate::st
         .await?
         .last_purged_log_id
         .map(|id| id.index);
+    let rows: Option<Option<u64>> = match copied_store(keep)? {
+        Some(keeper) => Some(
+            keeper
+                .position()
+                .map_err(std::io::Error::from)?
+                .and_then(|at| at.applied)
+                .map(|id| id.index),
+        ),
+        None => None,
+    };
     let connection =
         rusqlite::Connection::open(keep.join("state.sqlite")).map_err(std::io::Error::other)?;
-    let kept: Option<u64> = connection
-        .query_row("SELECT applied FROM kept", [], |row| {
-            row.get::<_, String>(0)
-        })
-        .ok()
-        .and_then(index_of);
-    let base: Option<u64> = connection
-        .query_row("SELECT applied FROM replay_base", [], |row| {
-            row.get::<_, String>(0)
-        })
-        .ok()
-        .and_then(index_of)
-        .filter(|base| purged.is_none_or(|purged| purged <= *base))
-        .filter(|base| kept.is_some_and(|kept| *base <= kept));
     let aside: Option<u64> = connection
         .query_row("SELECT meta FROM set_aside", [], |row| {
             row.get::<_, String>(0)
@@ -171,19 +202,38 @@ pub async fn replay(keep: &Path) -> std::io::Result<(Option<u64>, u64, crate::st
         })
         .and_then(|meta| meta.last_log_id)
         .map(|id| id.index);
-    let kept = match (aside, base) {
+    let kept = match (aside, rows) {
         (Some(aside), _) => Some(aside),
-        (None, Some(base)) => {
-            connection
-                .execute(
-                    "UPDATE kept SET applied = b.applied, membership = b.membership, state = b.state
-                     FROM (SELECT applied, membership, state FROM replay_base) AS b",
-                    [],
-                )
-                .map_err(std::io::Error::other)?;
-            Some(base)
+        (None, Some(rows)) => rows,
+        (None, None) => {
+            let kept: Option<u64> = connection
+                .query_row("SELECT applied FROM kept", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .ok()
+                .and_then(index_of);
+            let base: Option<u64> = connection
+                .query_row("SELECT applied FROM replay_base", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .ok()
+                .and_then(index_of)
+                .filter(|base| purged.is_none_or(|purged| purged <= *base))
+                .filter(|base| kept.is_some_and(|kept| *base <= kept));
+            match base {
+                Some(base) => {
+                    connection
+                        .execute(
+                            "UPDATE kept SET applied = b.applied, membership = b.membership, state = b.state
+                             FROM (SELECT applied, membership, state FROM replay_base) AS b",
+                            [],
+                        )
+                        .map_err(std::io::Error::other)?;
+                    Some(base)
+                }
+                None => kept,
+            }
         }
-        (None, None) => kept,
     };
     drop(connection);
     if let Some(purged) = purged
@@ -194,24 +244,38 @@ pub async fn replay(keep: &Path) -> std::io::Result<(Option<u64>, u64, crate::st
         )));
     }
     if let Some(committed) = log.read_committed().await?.map(|id| id.index) {
-        use openraft::RaftLogReader;
         let next = kept.map_or(0, |kept| kept + 1);
         if committed >= next && log.try_get_log_entries(next..next + 1).await?.is_empty() {
             return Err(std::io::Error::other(format!(
                 "the log lacks entry {next}, the one after the kept state: nothing can be replayed"
             )));
         }
+        if let Some(upto) = upto
+            && upto < committed
+        {
+            if kept.is_some_and(|kept| kept > upto) {
+                return Err(std::io::Error::other(format!(
+                    "the copy starts at {kept:?}, past {upto}, where the replay was asked to stop"
+                )));
+            }
+            let stop = log
+                .try_get_log_entries(upto..=upto)
+                .await?
+                .first()
+                .map(|entry| entry.log_id)
+                .ok_or_else(|| std::io::Error::other(format!("the log lacks entry {upto}")))?;
+            log.save_committed(Some(stop)).await?;
+        }
     }
-    let machine = Machine::open(&keep.join("state.sqlite"), &mut log).await?;
-    if let Some(why) = machine.shared().held() {
-        return Err(std::io::Error::other(format!("held up: {why}")));
-    }
+    let machine = Machine::open_applying(&keep.join("state.sqlite"), &mut log, applies).await?;
+    let held = machine.shared().held();
     let current = machine.shared().current();
-    Ok((
-        kept,
-        current.at.0,
-        crate::state::State::clone(&current.state),
-    ))
+    Ok(Replayed {
+        from: kept,
+        at: current.at.0,
+        state: crate::state::State::clone(&current.state),
+        held,
+    })
 }
 
 /// `start`, for a build that applies `applies`.

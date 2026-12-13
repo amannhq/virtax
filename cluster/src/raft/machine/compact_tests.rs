@@ -201,7 +201,12 @@ async fn the_replay_from_a_base_before_the_raise_ends_where_the_node_did() {
             "the replay base lies before the raise"
         );
     }
-    let (base, at, state) = crate::raft::replay(directory.path())
+    let crate::raft::Replayed {
+        from: base,
+        at,
+        state,
+        ..
+    } = crate::raft::replay(directory.path(), None)
         .await
         .expect("replayed");
     assert_eq!((base, at), (Some(5), 10));

@@ -458,7 +458,9 @@ async fn a_replay_refuses_a_log_purged_past_the_kept_state_and_replays_a_whole_o
             .expect("applied up to 5");
         machine.keep().expect("kept at 5");
     }
-    let (from, at, state) = super::super::replay(&keep)
+    let super::super::Replayed {
+        from, at, state, ..
+    } = super::super::replay(&keep, None)
         .await
         .expect("a whole log replays");
     assert_eq!(
@@ -495,7 +497,7 @@ async fn a_replay_refuses_a_log_purged_past_the_kept_state_and_replays_a_whole_o
             .await
             .expect("purged past the kept state, as only a broken copy can be");
     }
-    let refused = super::super::replay(&broken).await;
+    let refused = super::super::replay(&broken, None).await;
     assert!(
         matches!(&refused, Err(error) if error.to_string().contains("past the kept state")),
         "{refused:?}"
@@ -525,7 +527,9 @@ async fn a_replay_of_a_copy_with_a_snapshot_set_aside_says_it_starts_from_that_s
         assert!(machine.set_aside.is_some());
         written(&mut log, (11..=12).map(joined).collect()).await;
     }
-    let (from, at, state) = super::super::replay(&keep)
+    let super::super::Replayed {
+        from, at, state, ..
+    } = super::super::replay(&keep, None)
         .await
         .expect("a build that can follow the snapshot replays from it");
     assert_eq!(
