@@ -164,6 +164,7 @@ impl Alone {
             size: 64 * MIB,
             under: made.under,
             own: made.own,
+            unsure: false,
         }
     }
 
@@ -407,6 +408,7 @@ async fn at_a_start_what_was_kept_or_left_over_for_machines_gone_is_given_up() {
             size: 64 * MIB,
             under: made.under,
             own: made.own,
+            unsure: false,
         },
         durable::Keeping::Synced,
     );
