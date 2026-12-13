@@ -122,6 +122,45 @@ pub struct Images {
     pub node: NodeName,
     pub pools: virtax_images::Pools,
     pub scratch: PathBuf,
+    pub reach: Arc<dyn Fn() -> virtax_images::Public + Send + Sync>,
+}
+
+/// What a disk someone asked for may be fetched from, as the agreed state
+/// and the configuration have the cluster: public addresses, and the
+/// registries the cluster keeps a credential for; never the addresses of its
+/// nodes, of its ranges or of its machines.
+pub fn public_reach(
+    agreed: &virtax_cluster::state::State,
+    common: &virtax_cluster::configuration::Common,
+) -> virtax_images::Public {
+    use virtax_cluster::proto::learner::Kind;
+    let registries = agreed
+        .table::<virtax_cluster::state::Credentials>()
+        .in_order()
+        .filter_map(|kept| kept.credential.as_ref())
+        .map(|credential| credential.registry.clone());
+    let members = agreed
+        .table::<virtax_cluster::state::Members>()
+        .in_order()
+        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+            Kind::Worker(worker) => Some(worker.at.clone()),
+            Kind::Ingress(ingress) => Some(ingress.at.clone()),
+        });
+    let networks = agreed
+        .table::<virtax_cluster::state::Networks>()
+        .in_order()
+        .filter_map(|network| network.range.clone());
+    let controls = common.controls.iter().map(|control| control.at.to_string());
+    let ranges = common
+        .ranges
+        .iter()
+        .flat_map(|range| &range.blocks)
+        .chain(std::iter::once(&common.addresses))
+        .map(ToString::to_string);
+    virtax_images::Public::new(
+        registries,
+        members.chain(networks).chain(controls).chain(ranges),
+    )
 }
 
 struct Bridge(Arc<dyn Hooks>);
@@ -186,6 +225,7 @@ impl Maker for Images {
         let digest = virtax_images::resolve(
             &virtax_images::ImageName::new(image.image.as_str()),
             credentials(image).as_ref(),
+            &virtax_images::Reach::Public((self.reach)()),
         )?;
         Ok(ImageDigest::from(digest.as_str()))
     }
@@ -208,10 +248,12 @@ impl Maker for Images {
         };
         std::fs::create_dir_all(&self.scratch)?;
         let layer = engine::LayerName::from(layer.0.as_str());
+        let public = (self.reach)();
         let making = virtax_images::Making {
             node: engine::NodeName::from(self.node.0.as_str()),
             pools: &self.pools,
             scratch: &self.scratch,
+            public: &public,
         };
         let made =
             match virtax_images::make(&source, &layer, &making, Arc::new(Bridge(hooks.clone()))) {
@@ -303,3 +345,6 @@ mod checked_tests {
         assert_eq!(said.command, ["/app"]);
     }
 }
+
+#[cfg(test)]
+mod reach_tests;

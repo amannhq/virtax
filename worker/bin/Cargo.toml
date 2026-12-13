@@ -47,6 +47,7 @@ tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 tracing-subscriber.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
+virtax-images = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

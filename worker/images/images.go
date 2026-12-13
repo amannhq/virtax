@@ -176,9 +176,10 @@ func authenticator(username, password string) authn.Authenticator {
 	return authn.Anonymous
 }
 
-func fetch(ctx context.Context, reference name.Reference, username, password string) (v1.Image, error) {
+func fetch(ctx context.Context, reference name.Reference, username, password string, r *reach) (v1.Image, error) {
 	return remote.Image(reference,
 		remote.WithContext(ctx),
+		remote.WithTransport(r.transport()),
 		remote.WithAuth(authenticator(username, password)),
 		remote.WithPlatform(v1.Platform{OS: "linux", Architecture: runtime.GOARCH}),
 	)
@@ -214,15 +215,20 @@ func said(img v1.Image) ([]byte, error) {
 }
 
 //export virtax_images_resolve
-func virtax_images_resolve(image, username, password *C.char, stallMillis C.uint64_t, digest, reason **C.char) C.int {
+func virtax_images_resolve(image, username, password, reachText *C.char, stallMillis C.uint64_t, digest, reason **C.char) C.int {
 	reference, err := name.ParseReference(C.GoString(image))
+	if err != nil {
+		*reason = C.CString(err.Error())
+		return unusable
+	}
+	r, err := reachOf(C.GoString(reachText))
 	if err != nil {
 		*reason = C.CString(err.Error())
 		return unusable
 	}
 	stalling := watchdog("the registry", stallMillis)
 	defer stalling.stop()
-	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password))
+	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r)
 	if err != nil {
 		*reason = C.CString(stalling.why(err).Error())
 		return unusable
@@ -237,15 +243,19 @@ func virtax_images_resolve(image, username, password *C.char, stallMillis C.uint
 }
 
 //export virtax_images_from_image
-func virtax_images_from_image(image, digest, username, password *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
+func virtax_images_from_image(image, digest, username, password, reachText *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
 	into := &sink{write: write, context: context}
 	reference, err := pinned(C.GoString(image), C.GoString(digest))
 	if err != nil {
 		return into.failed(err, reason)
 	}
+	r, err := reachOf(C.GoString(reachText))
+	if err != nil {
+		return into.failed(err, reason)
+	}
 	stalling := watchdog("the registry", stallMillis)
 	defer stalling.stop()
-	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password))
+	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r)
 	if err != nil {
 		return into.failed(stalling.why(err), reason)
 	}
@@ -274,15 +284,19 @@ func virtax_images_from_image(image, digest, username, password *C.char, stallMi
 }
 
 //export virtax_images_files
-func virtax_images_files(image, digest, username, password *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
+func virtax_images_files(image, digest, username, password, reachText *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
 	into := &sink{write: write, context: context}
 	reference, err := pinned(C.GoString(image), C.GoString(digest))
 	if err != nil {
 		return into.failed(err, reason)
 	}
+	r, err := reachOf(C.GoString(reachText))
+	if err != nil {
+		return into.failed(err, reason)
+	}
 	stalling := watchdog("the registry", stallMillis)
 	defer stalling.stop()
-	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password))
+	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r)
 	if err != nil {
 		return into.failed(stalling.why(err), reason)
 	}
@@ -325,15 +339,19 @@ func virtax_images_empty(write C.virtax_images_write, context unsafe.Pointer, si
 }
 
 //export virtax_images_from_url
-func virtax_images_from_url(url *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, reason **C.char) C.int {
+func virtax_images_from_url(url, reachText *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, reason **C.char) C.int {
 	into := &sink{write: write, context: context}
+	r, err := urlReach(C.GoString(reachText))
+	if err != nil {
+		return into.failed(err, reason)
+	}
 	stalling := watchdog("the address", stallMillis)
 	defer stalling.stop()
 	request, err := http.NewRequestWithContext(stalling.ctx, http.MethodGet, C.GoString(url), nil)
 	if err != nil {
 		return into.failed(err, reason)
 	}
-	answer, err := http.DefaultClient.Do(request)
+	answer, err := (&http.Client{Transport: r.transport()}).Do(request)
 	if err != nil {
 		return into.failed(stalling.why(err), reason)
 	}

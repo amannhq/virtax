@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fs::File;
 use std::path::PathBuf;
 
-use virtax_images::{ImageName, convert, empty, finish, resolve};
+use virtax_images::{ImageName, Public, Reach, convert, empty, finish, resolve};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let usage = "usage: disk <image name|empty> <path> <size in bytes>";
@@ -17,8 +17,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         image => {
             let image = ImageName::new(image);
-            let digest = resolve(&image, None)?;
-            let converted = convert(&image, &digest, None, &mut file)?;
+            let digest = resolve(&image, None, &Reach::Public(Public::default()))?;
+            let converted = convert(
+                &image,
+                &digest,
+                None,
+                &Reach::Public(Public::default()),
+                &mut file,
+            )?;
             println!("{:?}", converted.says);
         }
     }

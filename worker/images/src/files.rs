@@ -5,7 +5,7 @@ use std::path::Path;
 
 use tar::{Archive, EntryType};
 
-use crate::{Credentials, ImageDigest, ImageName, ImageSays, Said, go};
+use crate::{Credentials, ImageDigest, ImageName, ImageSays, Reach, Said, go};
 
 const OWNER_MAY_WRITE: u32 = 0o700;
 
@@ -36,6 +36,7 @@ pub fn unpack(
     image: &ImageName,
     digest: &ImageDigest,
     credentials: Option<&Credentials>,
+    reach: &Reach,
     into: &Path,
 ) -> Result<Unpacked, UnpackError> {
     let unwritten = |error| UnpackError::Unwritten {
@@ -44,7 +45,13 @@ pub fn unpack(
     };
     fs::create_dir_all(into).map_err(unwritten)?;
     let mut tar = tempfile::tempfile_in(into).map_err(unwritten)?;
-    let text = match go::files(image.as_str(), digest.as_str(), credentials, &mut tar) {
+    let text = match go::files(
+        image.as_str(),
+        digest.as_str(),
+        credentials,
+        &reach.told(),
+        &mut tar,
+    ) {
         go::Outcome::Done { text, .. } => text,
         go::Outcome::Unusable(reason) => {
             return Err(UnpackError::NoSuchImage {

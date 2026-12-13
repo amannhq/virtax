@@ -12,8 +12,8 @@ use virtax_storage::engine::{
 };
 
 use crate::{
-    Credentials, EmptyError, FinishError, ImageDigest, ImageError, ImageName, ImageSays, UrlError,
-    convert, empty, finish, from_url,
+    Credentials, EmptyError, FinishError, ImageDigest, ImageError, ImageName, ImageSays, Public,
+    Reach, UrlError, convert, empty, finish, from_url,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +42,7 @@ pub struct Making<'a> {
     pub node: NodeName,
     pub pools: &'a Pools,
     pub scratch: &'a Path,
+    pub public: &'a Public,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +113,7 @@ pub fn make(
         .tempdir_in(making.scratch)
         .map_err(MakeError::Scratch)?;
     let path = scratch.path().join("disk");
-    let (says, size) = write(source, &path)?;
+    let (says, size) = write(source, making.public, &path)?;
     let engine = Engine::new(EngineConfig {
         node: making.node.clone(),
         local: scratch.path().join("engine"),
@@ -140,7 +141,11 @@ pub fn make(
     })
 }
 
-fn write(source: &Source, path: &Path) -> Result<(Option<ImageSays>, u64), MakeError> {
+fn write(
+    source: &Source,
+    public: &Public,
+    path: &Path,
+) -> Result<(Option<ImageSays>, u64), MakeError> {
     let mut file = File::create_new(path).map_err(MakeError::Scratch)?;
     match source {
         Source::Empty { size } => {
@@ -155,13 +160,14 @@ fn write(source: &Source, path: &Path) -> Result<(Option<ImageSays>, u64), MakeE
             credentials,
             size,
         } => {
-            let converted = convert(image, digest, credentials.as_ref(), &mut file)?;
+            let reach = Reach::Public(public.clone());
+            let converted = convert(image, digest, credentials.as_ref(), &reach, &mut file)?;
             drop(file);
             finish(path, *size)?;
             Ok((Some(converted.says), length(path)?))
         }
         Source::Url { url } => {
-            let bytes = from_url(url, &mut file)?;
+            let bytes = from_url(url, public, &mut file)?;
             let size = bytes.next_multiple_of(SECTOR);
             file.set_len(size).map_err(MakeError::Scratch)?;
             Ok((None, size))

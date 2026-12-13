@@ -536,6 +536,7 @@ fn maker(
     own: &virtax_cluster::Own,
     pools: Option<&std::path::Path>,
     scratch: Option<PathBuf>,
+    reach: Arc<dyn Fn() -> virtax_images::Public + Send + Sync>,
 ) -> anyhow::Result<Option<Arc<dyn maker::Maker>>> {
     let Some(pools) = pools else {
         return Ok(None);
@@ -545,6 +546,7 @@ fn maker(
         node: node.clone(),
         pools: virtax_images::open_pools(&config.pools)?,
         scratch: scratch.unwrap_or_else(|| own.keep.join("worker").join("scratch")),
+        reach,
     })))
 }
 
@@ -835,7 +837,11 @@ async fn serve<C: cluster::Cluster>(
             flags.pools.clone(),
             flags.scratch.clone(),
         );
-        tokio::task::spawn_blocking(move || maker(&node, &own, pools.as_deref(), scratch)).await??
+        let (repository, common) = (Arc::clone(nodes.repository()), nodes.common().clone());
+        let reach: Arc<dyn Fn() -> virtax_images::Public + Send + Sync> =
+            Arc::new(move || maker::public_reach(&repository.agreed().1, &common));
+        tokio::task::spawn_blocking(move || maker(&node, &own, pools.as_deref(), scratch, reach))
+            .await??
     };
     let link = link::Link::open(flags.link, cluster.clone());
     let heard = link.heard.clone();

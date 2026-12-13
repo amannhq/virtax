@@ -370,6 +370,10 @@ impl Pool {
                         node: "worker-0".into(),
                         pools: virtax_images::open_pools(&pools)?,
                         scratch: directory.join("worker-0").join("scratch"),
+                        reach: Arc::new(|| {
+                            virtax_images::Public::default()
+                                .treating_as_public(std::net::Ipv4Addr::LOCALHOST.into())
+                        }),
                     })),
                     network: None,
                     nets: nets(),

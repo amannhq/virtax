@@ -18,6 +18,7 @@ unsafe extern "C" {
         image: *const c_char,
         username: *const c_char,
         password: *const c_char,
+        reach: *const c_char,
         stall_millis: u64,
         digest: *mut *mut c_char,
         reason: *mut *mut c_char,
@@ -27,6 +28,7 @@ unsafe extern "C" {
         digest: *const c_char,
         username: *const c_char,
         password: *const c_char,
+        reach: *const c_char,
         stall_millis: u64,
         write: Write,
         context: *mut c_void,
@@ -39,6 +41,7 @@ unsafe extern "C" {
         digest: *const c_char,
         username: *const c_char,
         password: *const c_char,
+        reach: *const c_char,
         stall_millis: u64,
         write: Write,
         context: *mut c_void,
@@ -54,6 +57,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn virtax_images_from_url(
         url: *const c_char,
+        reach: *const c_char,
         stall_millis: u64,
         write: Write,
         context: *mut c_void,
@@ -183,9 +187,9 @@ pub(crate) enum Resolved {
     Unusable(String),
 }
 
-pub(crate) fn resolve(image: &str, credentials: Option<&Credentials>) -> Resolved {
+pub(crate) fn resolve(image: &str, credentials: Option<&Credentials>, reach: &str) -> Resolved {
     let (username, password) = secret(credentials);
-    let [image, username, password] = match words([image, username, password]) {
+    let [image, username, password, reach] = match words([image, username, password, reach]) {
         Ok(words) => words,
         Err(reason) => return Resolved::Unusable(reason),
     };
@@ -198,6 +202,7 @@ pub(crate) fn resolve(image: &str, credentials: Option<&Credentials>) -> Resolve
             image.as_ptr(),
             username.as_ptr(),
             password.as_ptr(),
+            reach.as_ptr(),
             millis(STALL),
             &raw mut digest.0,
             &raw mut reason.0,
@@ -213,13 +218,15 @@ pub(crate) fn from_image(
     image: &str,
     digest: &str,
     credentials: Option<&Credentials>,
+    reach: &str,
     sink: &mut dyn Sink,
 ) -> Outcome {
     let (username, password) = secret(credentials);
-    let [image, digest, username, password] = match words([image, digest, username, password]) {
-        Ok(words) => words,
-        Err(reason) => return Outcome::Unusable(reason),
-    };
+    let [image, digest, username, password, reach] =
+        match words([image, digest, username, password, reach]) {
+            Ok(words) => words,
+            Err(reason) => return Outcome::Unusable(reason),
+        };
     run(sink, |context, out| {
         // SAFETY: every pointer is alive for the call; Go reads the strings, writes
         // the outputs and calls `write` only before it returns.
@@ -229,6 +236,7 @@ pub(crate) fn from_image(
                 digest.as_ptr(),
                 username.as_ptr(),
                 password.as_ptr(),
+                reach.as_ptr(),
                 millis(STALL),
                 write,
                 context,
@@ -244,13 +252,15 @@ pub(crate) fn files(
     image: &str,
     digest: &str,
     credentials: Option<&Credentials>,
+    reach: &str,
     sink: &mut dyn Sink,
 ) -> Outcome {
     let (username, password) = secret(credentials);
-    let [image, digest, username, password] = match words([image, digest, username, password]) {
-        Ok(words) => words,
-        Err(reason) => return Outcome::Unusable(reason),
-    };
+    let [image, digest, username, password, reach] =
+        match words([image, digest, username, password, reach]) {
+            Ok(words) => words,
+            Err(reason) => return Outcome::Unusable(reason),
+        };
     run(sink, |context, out| {
         // SAFETY: every pointer is alive for the call; Go reads the strings, writes
         // the outputs and calls `write` only before it returns.
@@ -260,6 +270,7 @@ pub(crate) fn files(
                 digest.as_ptr(),
                 username.as_ptr(),
                 password.as_ptr(),
+                reach.as_ptr(),
                 millis(STALL),
                 write,
                 context,
@@ -279,16 +290,17 @@ pub(crate) fn empty(sink: &mut dyn Sink) -> Outcome {
     })
 }
 
-pub(crate) fn from_url(url: &str, sink: &mut dyn Sink) -> Outcome {
-    from_url_stalling(url, STALL, sink)
+pub(crate) fn from_url(url: &str, reach: &str, sink: &mut dyn Sink) -> Outcome {
+    from_url_stalling(url, reach, STALL, sink)
 }
 
 pub(crate) fn from_url_stalling(
     url: &str,
+    reach: &str,
     stall: std::time::Duration,
     sink: &mut dyn Sink,
 ) -> Outcome {
-    let [url] = match words([url]) {
+    let [url, reach] = match words([url, reach]) {
         Ok(words) => words,
         Err(reason) => return Outcome::Unusable(reason),
     };
@@ -298,6 +310,7 @@ pub(crate) fn from_url_stalling(
         unsafe {
             virtax_images_from_url(
                 url.as_ptr(),
+                reach.as_ptr(),
                 millis(stall),
                 write,
                 context,
