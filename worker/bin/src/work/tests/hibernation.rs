@@ -2573,3 +2573,61 @@ async fn the_worker_s_view_holds_the_disks_being_made_and_the_images_layers_of_t
     );
     staged.down().await;
 }
+
+/// A hibernation called off whose machine its vmm cannot resume: the cluster
+/// shows it paused, as its vmm holds it, never running, the hibernation is
+/// still said called off, and the machine runs again once it can.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hibernation_called_off_whose_machine_cannot_resume_is_shown_paused_not_running() {
+    let mut staged = Staged::up(11).await;
+    staged.machine("mch-stuck", SMALL).await;
+    staged.between.refusing.store(usize::MAX, Ordering::SeqCst);
+    staged.hibernate("mch-stuck").await;
+    tokio::time::timeout(PATIENCE, async {
+        while !worker_says("mch-stuck").is_some_and(|why| why.contains("no such point")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the storage server refuses to keep the state");
+    staged.states.saves_left("mch-stuck", 0);
+    staged
+        .processes
+        .starts
+        .refusing_resume
+        .store(true, Ordering::SeqCst);
+    staged.restart_worker().await;
+    tokio::time::timeout(PATIENCE, async {
+        while !staged.called_off("mch-stuck") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the hibernation is called off though the machine cannot resume");
+    tokio::time::timeout(PATIENCE, async {
+        while staged.placed("mch-stuck").map(|placed| placed.phase()) != Some(model::Phase::Paused)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine its vmm holds paused is shown paused, not running");
+    let why = worker_says("mch-stuck").expect("the machine says why it does not run");
+    assert!(why.contains("block boot cannot be had back"), "{why}");
+    staged
+        .processes
+        .starts
+        .refusing_resume
+        .store(false, Ordering::SeqCst);
+    tokio::time::timeout(PATIENCE, async {
+        while staged.placed("mch-stuck").map(|placed| placed.phase()) != Some(model::Phase::Running)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine runs again once it can be resumed");
+    staged.between.refusing.store(0, Ordering::SeqCst);
+    staged.states.saves_left("mch-stuck", usize::MAX);
+    staged.down().await;
+}

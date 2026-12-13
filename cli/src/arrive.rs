@@ -1,5 +1,5 @@
 use serde_json::json;
-use virtax::{Client, Doing, Machine, Phase};
+use virtax::{Client, Doing, Machine, NodeName, Phase};
 use virtax_client::api::cluster::{self as cluster_api, event::What, machine_called_off};
 
 use crate::failure::{Class, Failure};
@@ -9,10 +9,13 @@ use crate::out::{Out, Status, View};
 type Cluster = cluster_api::cluster_client::ClusterClient<virtax_client::Link>;
 
 /// What a wait ends at: a phase, or a move that has landed.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Until {
     Phase(Phase),
-    Moved,
+    /// The move over: the machine on the worker it was going to (`None`
+    /// when the answer to the move did not say), or the move ended without
+    /// taking it there.
+    Moved(Option<NodeName>),
 }
 
 /// The cluster's events, followed from before the operation is asked for so that none is missed: about one machine,
@@ -123,9 +126,9 @@ impl Arrived {
 }
 
 impl Until {
-    fn called_off_by(self) -> Option<Doing> {
+    fn called_off_by(&self) -> Option<Doing> {
         match self {
-            Self::Moved => Some(Doing::Move),
+            Self::Moved(_) => Some(Doing::Move),
             Self::Phase(Phase::Hibernated) => Some(Doing::Hibernation),
             Self::Phase(Phase::Running) => Some(Doing::Start),
             Self::Phase(_) => None,
@@ -133,13 +136,31 @@ impl Until {
     }
 }
 
-fn arrived(machine: &Machine, until: Until) -> bool {
+fn arrived(machine: &Machine, until: &Until) -> bool {
     match until {
-        Until::Phase(wanted) => machine.phase == wanted,
-        Until::Moved => {
+        Until::Phase(wanted) => machine.phase == *wanted,
+        Until::Moved(_) => {
             machine.moving.is_none() && matches!(machine.phase, Phase::Running | Phase::Paused)
         }
     }
+}
+
+/// A move over without the machine on the worker it was going to, and with
+/// no call-off said: never taken for one that succeeded.
+fn not_taken_there(machine: &Machine, until: &Until) -> Option<Failure> {
+    let Until::Moved(Some(to)) = until else {
+        return None;
+    };
+    (machine.on.as_ref() != Some(to)).then(|| {
+        Failure::new(Class::Conflict, "the move did not take the machine there")
+            .detail("machine", machine.id.as_str())
+            .detail("to", to.as_str())
+            .detail(
+                "on",
+                machine.on.as_ref().map_or("no worker", |on| on.as_str()),
+            )
+            .detail("phase", machine.phase.as_str())
+    })
 }
 
 fn called_off(machine: &str, off: &cluster_api::MachineCalledOff) -> Failure {
@@ -190,7 +211,10 @@ impl Following {
             {
                 return Err(called_off_as(&self.machine, off.doing, off.why.clone()));
             }
-            if arrived(&machine, until) {
+            if arrived(&machine, &until) {
+                if let Some(failure) = not_taken_there(&machine, &until) {
+                    return Err(failure);
+                }
                 return Ok(Arrived(machine));
             }
             if machine.waiting.is_some() && machine.waiting != said {
