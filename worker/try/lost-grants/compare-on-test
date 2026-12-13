@@ -59,7 +59,9 @@ SH
 chmod 755 "$work/bin/"* "$work/poolread"
 : >"$work/run/storage.log"
 
-python3 -I - "$work/control/state.sqlite" <<'PY'
+# A state with places of lyr-live held at the given positions (the second one is never written: a leak), its chain
+# naming it: kept in state.sqlite's kept row at INDEX, or written whole to BIN (what kept_state writes) with --bin.
+cat >"$work/make-state" <<'PY'
 import json, sqlite3, sys
 def varint(v):
     out = bytearray()
@@ -76,16 +78,43 @@ def field(n, v):
     return varint(n << 3 | 2) + varint(len(v)) + v
 def held(at):
     return field(16, field(1, "storage-1") + field(2, at) + field(4, field(1, "worker-1") + field(2, field(1, "lyr-live"))))
-blob = held(0) + held(64 << 20) + field(15, field(3, field(1, "lyr-live") + field(2, 1)))
-c = sqlite3.connect(sys.argv[1])
-c.execute("CREATE TABLE kept (applied TEXT, state BLOB)")
-c.execute("INSERT INTO kept VALUES (?, ?)", (json.dumps({"index": 7}), blob))
-c.commit()
-c.close()
+where, index, places = sys.argv[1], int(sys.argv[2]), [int(at) for at in sys.argv[3:] if at != "--bin"]
+blob = b"".join(held(at) for at in places) + field(15, field(3, field(1, "lyr-live") + field(2, 1)))
+if "--bin" in sys.argv:
+    open(where, "wb").write(blob)
+else:
+    c = sqlite3.connect(where)
+    c.execute("CREATE TABLE kept (applied TEXT, state BLOB)")
+    c.execute("INSERT INTO kept VALUES (?, ?)", (json.dumps({"index": index}), blob))
+    c.commit()
+    c.close()
 PY
+python3 -I "$work/make-state" "$work/control/state.sqlite" 7 0 $((64 << 20))
+
+# kept_state, standing in: the state of a copy of a keep, from its rows (state.rows/state.bin and its index in
+# state.rows/applied, as the stand-in keeps them) when it has them, from its state.sqlite otherwise.
+cat >"$work/kept_state" <<'PY'
+#!/usr/bin/env python3
+import json, os, shutil, sqlite3, sys
+keep, out = sys.argv[1], sys.argv[2]
+rows = os.path.join(keep, "state.rows")
+if os.path.isdir(rows):
+    shutil.copyfile(os.path.join(rows, "state.bin"), out)
+    print(json.dumps({"applied": int(open(os.path.join(rows, "applied")).read()), "rules": 5, "from": "rows"}))
+else:
+    c = sqlite3.connect(os.path.join(keep, "state.sqlite"))
+    applied, state = c.execute("SELECT applied, state FROM kept").fetchone()
+    c.close()
+    open(out, "wb").write(state)
+    print(json.dumps({"applied": json.loads(applied).get("index"), "rules": 4, "from": "copy"}))
+PY
+chmod 755 "$work/kept_state"
+# Whether a copy of the state, or kept_state's reading of one, is left in the run's directory.
+copies_left() { ls -d "$1"/before "$1"/after "$1"/*.state "$1"/*.state.json "$1"/*.sqlite* "$1"/kept_state >/dev/null 2>&1; }
 
 run() {
-    PATH="$work/bin:$PATH" POOLREAD="${POOLREAD_TRY-$work/poolread}" STATE="$work/control/state.sqlite" KEEP="$work/keep" \
+    PATH="$work/bin:$PATH" POOLREAD="${POOLREAD_TRY-$work/poolread}" KEPT_STATE="${KEPT_STATE_TRY-$work/kept_state}" \
+        STATE="$work/control/state.sqlite" KEEP="$work/keep" \
         PROC_ROOT="$work/proc" "${COMPARE_ON:-$here/compare-on}" ctl-0 worker-1 00000000-0000-0000-0000-000000000000 worker-1 \
         >"$work/out" 2>"$work/err"
 }
@@ -101,7 +130,7 @@ case_ "a place held and never written is told as a leak" $?
 kept=$(ls -d "$work/keep"/*/ | head -1)
 [ -f "$kept/headers.tsv" ] && [ -f "$kept/compared.jsonl" ]
 case_ "headers.tsv and compared.jsonl are kept" $?
-! ls "$kept"/*.sqlite* >/dev/null 2>&1
+! copies_left "$kept"
 case_ "no copy of the state is left" $?
 [ "$(ls -d /tmp/lost-grants-* 2>/dev/null | sort)" = "$left_before" ]
 case_ "nothing of the reader is left" $?
@@ -116,13 +145,13 @@ grep -q "STOPPED: the storage server of worker-1 reported a lost pool connection
 case_ "it says it stopped at the first sign, that it cannot tell whose connections caused it, and the line" $?
 ! grep -q '"applied"' "$work/out"
 case_ "it compares nothing" $?
-! ls "$work/keep"/*/*.sqlite >/dev/null 2>&1
+! copies_left "$(ls -d "$work/keep"/*/ | head -1)"
 case_ "no copy of the state is left after it" $?
 
 rm -rf "${work:?}/keep"/*
 left_before=$(ls -d /tmp/lost-grants-* 2>/dev/null | sort)
 (
-    export PATH="$work/bin:$PATH" POOLREAD="$work/poolread" STATE="$work/control/state.sqlite" KEEP="$work/keep" \
+    export PATH="$work/bin:$PATH" POOLREAD="$work/poolread" KEPT_STATE="$work/kept_state" STATE="$work/control/state.sqlite" KEEP="$work/keep" \
         PROC_ROOT="$work/proc" READ_FOR=60
     exec "$here/compare-on" ctl-0 worker-1 00000000-0000-0000-0000-000000000000 worker-1 >"$work/out" 2>"$work/err"
 ) &
@@ -134,7 +163,7 @@ wait "$running" 2>/dev/null
 sleep 1
 [ -n "$reader" ] && ! kill -0 "$reader" 2>/dev/null
 r=$?; [ $r = 0 ] || { echo "reader=$reader"; cat "$work/err"; ps -o pid,ppid,stat,comm -p "$reader" 2>&1 | tail -1; }; case_ "a run interrupted while the reader reads stops the reader" $r
-[ "$(ls -d /tmp/lost-grants-* 2>/dev/null | sort)" = "$left_before" ] && ! ls "$work/keep"/*/*.sqlite >/dev/null 2>&1
+[ "$(ls -d /tmp/lost-grants-* 2>/dev/null | sort)" = "$left_before" ] && ! copies_left "$(ls -d "$work/keep"/*/ | head -1)"
 case_ "and leaves nothing of it, nor a copy of the state" $?
 
 rm -rf "${work:?}/keep"/*
@@ -198,10 +227,27 @@ code=$?
 [ "$code" = 1 ]
 case_ "a command of its own that fails with 2 ends it with 1, never 2 or 3 (status $code)" $?
 
+# A keep raised to rules 5: its whole copy in state.sqlite written at the raise, at 3, when the place at 64 MiB was
+# not held yet; its rows, at 9, hold it. The rows are what is compared.
+rm -rf "${work:?}/keep"/* "$work/control/state.sqlite"
+python3 -I "$work/make-state" "$work/control/state.sqlite" 3 0
+mkdir -p "$work/control/state.rows"
+python3 -I "$work/make-state" "$work/control/state.rows/state.bin" 9 0 $((64 << 20)) --bin
+echo 9 >"$work/control/state.rows/applied"
+run
+code=$?
+[ "$code" = 0 ] && grep -q '"applied": 9' "$work/out" &&
+    grep -q '"leak": "control has this place held for the layer, and the pool holds no segment header there"' "$work/out"
+case_ "a keep raised to rules 5 is compared from its rows, not from the whole copy written at the raise" $?
+! copies_left "$(ls -d "$work/keep"/*/ | head -1)"
+case_ "and no copy of its rows is left" $?
+rm -rf "$work/control/state.rows" "$work/control/state.sqlite"
+python3 -I "$work/make-state" "$work/control/state.sqlite" 7 0 $((64 << 20))
+
 cp "$here/compare-on" "$work/compare-on"
 cp "$here/vmms-holding" "$work/vmms-holding"
 cat >"$work/compare.py" <<'SIDES'
-for side in ("before.sqlite-wal", "before.sqlite-shm", "after.sqlite-wal", "after.sqlite-shm", "after.sqlite-journal"):
+for side in ("before/state.sqlite-wal", "before/state.sqlite-shm", "after/state.sqlite-wal", "after/state.sqlite-shm", "after/state.sqlite-journal"):
     open(side, "w").write("left")
 print('{"applied": 7}')
 print('{"FLAGGED": 0, "headers": 2}')
@@ -209,13 +255,18 @@ SIDES
 rm -rf "${work:?}/keep"/*
 COMPARE_ON="$work/compare-on" run
 kept=$(ls -d "$work/keep"/*/ | head -1)
-[ -f "$kept/compared.jsonl" ] && ! ls "$kept"/*.sqlite* >/dev/null 2>&1
+[ -f "$kept/compared.jsonl" ] && ! copies_left "$kept"
 case_ "sqlite's side files of the copies are removed with them" $?
 
 POOLREAD_TRY="" COMPARE_ON="$work/compare-on" run
 code=$?
 [ "$code" = 2 ] && grep -q "POOLREAD names no virtax-poolread" "$work/err"
 case_ "outside a checkout it needs POOLREAD" $?
+
+KEPT_STATE_TRY="" COMPARE_ON="$work/compare-on" run
+code=$?
+[ "$code" = 2 ] && grep -q "KEPT_STATE names no kept_state" "$work/err"
+case_ "outside a checkout it needs KEPT_STATE" $?
 
 [ "$failed" = 0 ] && echo PASS || { echo FAIL; cat "$work/err"; }
 exit "$failed"

@@ -1,6 +1,7 @@
 //! The keeper as the power-cut rig (cluster/examples/powercut) drives it,
-//! behind the feature `keeper-rig`, which nothing but that example turns
-//! on: no program reaches the keeper through it.
+//! and as kept_state (cluster/examples/kept_state.rs) reads a copy of a
+//! node's keep, behind the feature `keeper-rig`, which nothing but those
+//! examples turns on: no program reaches the keeper through it.
 
 use std::io;
 use std::path::Path;

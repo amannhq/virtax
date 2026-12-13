@@ -67,6 +67,10 @@ name = "order"
 test = true
 
 [[example]]
+name = "kept_state"
+required-features = ["keeper-rig"]
+
+[[example]]
 name = "powercut"
 path = "examples/powercut/main.rs"
 required-features = ["keeper-rig"]
