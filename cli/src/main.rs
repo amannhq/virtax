@@ -10,6 +10,7 @@ mod cx;
 mod failure;
 mod files;
 mod gateways;
+mod inert;
 mod inside;
 mod json;
 mod machine;

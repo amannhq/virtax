@@ -103,6 +103,28 @@ fn placed() -> Placed {
     }
 }
 
+const TITLE: &str = "\x1b]0;owned\x07";
+const CLIPBOARD: &str = "\x1b]52;c;cm0gLXJmIH4=\x1b\\";
+const CSI: &str = "\u{9b}2J";
+
+fn hostile() -> Placed {
+    let mut placed = placed();
+    placed.id = "m-hostile".to_owned();
+    placed.name = format!("web{TITLE}");
+    placed.labels = HashMap::from([("team".to_owned(), format!("web{CLIPBOARD}"))]);
+    if let Some(inside) = placed.inside.as_mut()
+        && let Some(environment) = inside.environment.as_mut()
+    {
+        environment.env = HashMap::from([(
+            "PORT".to_owned(),
+            model::EnvValue {
+                env_value: Some(model::env_value::EnvValue::Value(format!("80{CSI}"))),
+            },
+        )]);
+    }
+    placed
+}
+
 fn entry(name: &str, kind: f::EntryType, size: u64) -> f::Entry {
     f::Entry {
         name: name.as_bytes().to_vec(),
@@ -363,6 +385,8 @@ impl m::machine_server::Machine for Fake {
             Ok(Response::new(placed))
         } else if machine == "m-1" {
             Ok(Response::new(placed()))
+        } else if machine == "m-hostile" {
+            Ok(Response::new(hostile()))
         } else if machine == "m-waiting" {
             Ok(Response::new(Placed {
                 id: machine,
@@ -621,8 +645,9 @@ impl i::inside_server::Inside for Fake {
 
     async fn logs(
         &self,
-        _: Request<i::LogsRequest>,
+        request: Request<i::LogsRequest>,
     ) -> Result<Response<BoxStream<i::Line>>, Status> {
+        let hostile = request.into_inner().machine == "m-hostile";
         let line = |stream: i::line::Stream, line: &str| {
             Ok(i::Line {
                 at: None,
@@ -630,10 +655,17 @@ impl i::inside_server::Inside for Fake {
                 line: line.to_owned(),
             })
         };
-        let answers = vec![
-            line(i::line::Stream::Output, "listening"),
-            line(i::line::Stream::Errors, "warning"),
-        ];
+        let answers = if hostile {
+            vec![
+                line(i::line::Stream::Output, &format!("listening\t{TITLE}")),
+                line(i::line::Stream::Errors, &format!("warning{CLIPBOARD}\r")),
+            ]
+        } else {
+            vec![
+                line(i::line::Stream::Output, "listening"),
+                line(i::line::Stream::Errors, "warning"),
+            ]
+        };
         Ok(Response::new(Box::pin(tokio_stream::iter(answers))))
     }
 
@@ -685,8 +717,15 @@ impl f::fs_server::Fs for Fake {
 
     async fn list(
         &self,
-        _: Request<f::ListRequest>,
+        request: Request<f::ListRequest>,
     ) -> Result<Response<BoxStream<f::Entry>>, Status> {
+        if request.into_inner().path == b"/hostile" {
+            let answers = vec![
+                Ok(entry(&format!("a{TITLE}"), f::EntryType::File, 2048)),
+                Ok(entry("plain.txt", f::EntryType::File, 2048)),
+            ];
+            return Ok(Response::new(Box::pin(tokio_stream::iter(answers))));
+        }
         let answers = vec![
             Ok(entry("b.txt", f::EntryType::File, 2048)),
             Ok(entry("a", f::EntryType::Directory, 4096)),
@@ -936,6 +975,69 @@ When it ends: restart
     assert_eq!(json["shape"]["kind"], "oci");
     assert_eq!(json["shape"]["devices"][0]["kind"], "block");
     assert_eq!(json["shape"]["most"]["cpus"], 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_machine_says_is_shown_inert_in_get_fs_list_and_logs() {
+    let api = serve(65).await;
+    let output = vx(api, &["machine", "get", "m-hostile"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let shown = text(&output.stdout);
+    assert!(!shown.contains(['\x1b', '\x07', '\u{9b}']), "{shown:?}");
+    assert!(
+        shown.contains("        Name: web\\x1b]0;owned\\x07\n"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("   Variables: PORT=80\\u{9b}2J\n"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("      Labels: team=web\\x1b]52;c;cm0gLXJmIH4=\\x1b\\\n"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("     Command: nginx -g daemon off;\n"),
+        "{shown}"
+    );
+
+    let output = vx(api, &["machine", "get", "m-hostile", "--json"], b"").await;
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(json["name"], format!("web{TITLE}"));
+
+    let output = vx(
+        api,
+        &["machine", "fs", "list", "m-hostile", "/hostile"],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "NAME               TYPE  SIZE   MODE  MODIFIED\n\
+         a\\x1b]0;owned\\x07  file  2 KiB  0644  2026-12-01 00:00:00Z\n\
+         plain.txt          file  2 KiB  0644  2026-12-01 00:00:00Z\n"
+    );
+
+    let output = vx(api, &["machine", "logs", "m-hostile"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "listening\t\\x1b]0;owned\\x07\n");
+    assert_eq!(
+        text(&output.stderr),
+        "warning\\x1b]52;c;cm0gLXJmIH4=\\x1b\\\\x0d\n"
+    );
+
+    let output = vx(
+        api,
+        &["machine", "exec", "m-hostile", "--", "printf", TITLE],
+        b"",
+    )
+    .await;
+    assert_eq!(
+        output.stdout,
+        format!("printf {TITLE}:").into_bytes(),
+        "a piped exec stays the command's own bytes"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
