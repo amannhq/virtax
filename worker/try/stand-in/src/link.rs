@@ -165,7 +165,8 @@ impl TryFrom<wire::Ordered> for Order {
             | O::Follow(_)
             | O::FollowTo(_)
             | O::TakeOver(_)
-            | O::Unfollow(_) => return Err(()),
+            | O::Unfollow(_)
+            | O::KeepLog(_) => return Err(()),
         })
     }
 }
