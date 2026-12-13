@@ -1,7 +1,23 @@
-# Virtax
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/virtax-logo-dark.svg">
+    <img alt="Virtax" src=".github/assets/virtax-logo-light.svg" width="340">
+  </picture>
+</p>
 
-Virtax is an open source, fully integrated, and performance focused virtualization platform.
-Fast microVMs, orchestration across nodes, storage and network management, all under a unified, easy to use API.
+<p align="center">
+  Virtax is an open source, fully integrated, and performance focused virtualization platform.<br>
+  Fast microVMs, orchestration across nodes, storage and network management, all under a unified, easy to use API.
+</p>
+
+<p align="center">
+  <a href="#an-example">Example</a> ·
+  <a href="docs/installing.md">Install</a> ·
+  <a href="docs/">Docs</a> ·
+  <a href="#more-examples">SDK examples</a>
+</p>
+
+<br>
 
 ## Why
 
