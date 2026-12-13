@@ -439,12 +439,29 @@ struct Module {
     /// What these layers hold, as runs, in place of `own_holds` for any of
     /// them that is a region's own and of nothing for any other.
     layer_holds: BTreeMap<MemoryLayerName, Vec<(u64, u64)>>,
+    /// How the module answers what its regions are.
+    listing: Listing,
+    /// Layers `held` fails for, as an ask that fails does, whether or not the
+    /// module has them.
+    held_fails: BTreeSet<MemoryLayerName>,
     /// What the module was asked and what was read, in order.
     seen: Vec<Seen>,
     /// The ask for what was written, counted from 0, that fails as one whose
     /// copy to the caller fails: the marks it took are lost.
     failing_ask: Option<usize>,
     asked: usize,
+}
+
+/// How a fake host module answers what its regions are.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Listing {
+    /// It lists them.
+    #[default]
+    Lists,
+    /// It cannot list them, as a module of ABI 1 cannot.
+    Cannot,
+    /// The ask fails.
+    Fails,
 }
 
 /// One thing the module was asked, or one read of the machine's memory.
@@ -699,6 +716,13 @@ impl Memory for FakeMemory {
 
     fn regions(&self) -> anyhow::Result<Option<Vec<(RegionName, MemoryLayerName)>>> {
         let module = self.0.lock().unwrap();
+        match module.listing {
+            Listing::Lists => {}
+            Listing::Cannot => return Ok(None),
+            Listing::Fails => {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO).into());
+            }
+        }
         Ok(Some(
             module
                 .regions
@@ -711,7 +735,9 @@ impl Memory for FakeMemory {
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {
         let (answer, takes) = {
             let mut module = self.0.lock().unwrap();
-            let answer = if !module.layers.contains(layer)
+            let answer = if module.held_fails.contains(layer) {
+                Err(anyhow!("the module was not asked about {layer}: EIO"))
+            } else if !module.layers.contains(layer)
                 && !module.regions.values().any(|(_, own)| own == layer)
             {
                 Err(anyhow!("no such layer of memory {layer}"))

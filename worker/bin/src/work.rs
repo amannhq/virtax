@@ -385,6 +385,14 @@ pub struct HeldRegion {
     pub size: u64,
     pub under: Vec<MemoryLayerName>,
     pub own: MemoryLayerName,
+    /// Whether the layers recorded may not be all the region stands on: a
+    /// worker started again could not ask the host module what its regions
+    /// are, and a hold cut before it was kept may have frozen the region
+    /// behind the record's back. The region's next move sends the whole of
+    /// it; its next freeze that is kept records the module's own answer and
+    /// ends this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
 }
 
 impl HeldRegion {
@@ -400,6 +408,22 @@ impl HeldRegion {
                 .collect(),
         }
     }
+}
+
+/// The whole of each of `regions` that is unsure, as runs of the machine's
+/// memory: what a move sends of such a region, whatever layers it stands on.
+fn unsure_whole(id: &MachineId, regions: &[HeldRegion]) -> Vec<straight::Run> {
+    regions
+        .iter()
+        .filter(|region| region.unsure)
+        .map(|region| {
+            tracing::warn!(%id, region = %region.name, bytes = region.size, "a region whose layers the record may not all name is sent whole");
+            straight::Run {
+                at: region.at,
+                len: region.size,
+            }
+        })
+        .collect()
 }
 
 /// How a volume is let go here.
@@ -448,11 +472,16 @@ impl Held {
     /// stopped meanwhile) leaves each region frozen with a fresh own layer the
     /// record does not name, the own it names now frozen right under it.
     /// Each such region takes the module's own layer, and the one recorded
-    /// goes on top of the layers under it, where the freeze put it, so that
-    /// what is read of the machine, given up or kept stands on the layers it
-    /// has. A region one freeze apart is the most a cut hold leaves: every
-    /// freeze that is kept records the module's own answer. Says whether the
-    /// record changed.
+    /// goes on top of the layers under it, where the freeze put it, unless
+    /// they name it already: so that what is read of the machine, given up or
+    /// kept stands on the layers it has. It goes there without asking the
+    /// module whether it still has it: a failing ask must not leave out the
+    /// pages it holds, and a layer that is really gone fails the move that
+    /// reads it, which is then called off. A region one freeze apart is the
+    /// most a cut hold leaves: every freeze that is kept records the module's
+    /// own answer. When the module cannot say what its regions are, every
+    /// region held is marked unsure, and its next move sends the whole of it.
+    /// Says whether the record changed.
     fn take_up(&mut self, memory: &dyn Memory) -> bool {
         if self.0.values().all(|held| held.regions.is_empty()) {
             return false;
@@ -461,15 +490,15 @@ impl Held {
             Ok(Some(listed)) => listed.into_iter().collect::<BTreeMap<_, _>>(),
             Ok(None) => {
                 tracing::warn!(
-                    "the host module cannot list its regions: the regions held are taken up as recorded"
+                    "the host module cannot list its regions: the regions held are taken up as recorded and marked unsure, so that the next move of each machine sends its whole memory; a move through its rounds could otherwise miss pages a hold cut before it was kept left in a layer the record does not name"
                 );
-                return false;
+                return self.unsure();
             }
             Err(error) => {
                 tracing::error!(
-                    "the host module does not list its regions: the regions held are taken up as recorded: {error:#}"
+                    "the host module does not list its regions: the regions held are taken up as recorded and marked unsure, so that the next move of each machine sends its whole memory; a move through its rounds could otherwise miss pages a hold cut before it was kept left in a layer the record does not name: {error:#}"
                 );
-                return false;
+                return self.unsure();
             }
         };
         let mut changed = false;
@@ -479,16 +508,27 @@ impl Held {
                     continue;
                 };
                 if *own == region.own {
+                    // Its own layer is the one recorded: no freeze came since
+                    // the record, which names the layers it stands on.
+                    changed |= std::mem::take(&mut region.unsure);
                     continue;
                 }
                 let recorded = std::mem::replace(&mut region.own, own.clone());
-                let frozen = !region.under.contains(&recorded) && memory.held(&recorded).is_ok();
-                if frozen {
+                if !region.under.contains(&recorded) {
                     region.under.push(recorded.clone());
                 }
-                tracing::warn!(%id, region = %region.name, %recorded, own = %region.own, frozen, "a region held here has an own layer its record did not name, as a hold cut after its freeze leaves it: it is taken up as the host module has it");
+                tracing::warn!(%id, region = %region.name, %recorded, own = %region.own, unsure = region.unsure, "a region held here has an own layer its record did not name, as a hold cut after its freeze leaves it: it is taken up as the host module has it, the own recorded right under it");
                 changed = true;
             }
+        }
+        changed
+    }
+
+    /// Marks every region held unsure. Says whether any was not already.
+    fn unsure(&mut self) -> bool {
+        let mut changed = false;
+        for region in self.0.values_mut().flat_map(|held| &mut held.regions) {
+            changed |= !std::mem::replace(&mut region.unsure, true);
         }
         changed
     }
@@ -4942,6 +4982,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 size: region.size,
                 under: region_made.under,
                 own: region_made.own,
+                unsure: false,
             });
         }
         if !lock(&self.expecting).contains_key(id) {
@@ -7274,6 +7315,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     size: region.size,
                     under: made.under,
                     own: made.own,
+                    unsure: false,
                 });
             self.parts.memory.map(&made.name, &memory, region.at)?;
         }
@@ -7734,6 +7776,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             for (region, made) in entry.regions.iter_mut().zip(&frozen) {
                 region.under.clone_from(&made.under);
                 region.own = made.own.clone();
+                region.unsure = false;
             }
         }
         self.keep_held(match held_for {
@@ -8612,6 +8655,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         }
         let mut runs = module_calls::holding(&memory, layers).await?;
+        runs.extend(unsure_whole(id, &held.regions));
         let reader = module_calls::reading(
             &memory,
             memory_name(id),

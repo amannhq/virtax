@@ -810,7 +810,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 layers.push((layer.clone(), region.at));
             }
         }
-        let runs = module_calls::holding(&memory, layers).await?;
+        let mut runs = module_calls::holding(&memory, layers).await?;
+        runs.extend(super::unsure_whole(id, &held.regions));
         let regions: Vec<module_calls::Placed> = held
             .regions
             .iter()

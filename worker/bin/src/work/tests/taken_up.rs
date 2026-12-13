@@ -56,6 +56,29 @@ fn start(
 /// as well as those of the layer frozen.
 #[tokio::test]
 async fn a_move_after_a_hold_cut_before_it_was_kept_sends_every_page_written_since() {
+    moved_after_a_cut_hold(Listing::Lists).await;
+}
+
+/// As above, with a host module that cannot list its regions (ABI 1): the
+/// region is marked unsure, and its move sends the whole of it.
+#[tokio::test]
+async fn a_move_after_a_cut_hold_with_a_module_that_cannot_list_its_regions_sends_the_whole_region()
+{
+    moved_after_a_cut_hold(Listing::Cannot).await;
+}
+
+/// As above, with a host module whose listing fails as the worker starts.
+#[tokio::test]
+async fn a_move_after_a_cut_hold_with_a_failing_listing_sends_the_whole_region() {
+    moved_after_a_cut_hold(Listing::Fails).await;
+}
+
+/// The machine run, its worker stopped, its region frozen behind the
+/// record's back as a cut hold leaves it, with a page written into the fresh
+/// own layer since, the worker started again with a host module that answers
+/// what its regions are as `listing` says, and the machine moved through the
+/// rounds.
+async fn moved_after_a_cut_hold(listing: Listing) {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -185,6 +208,7 @@ async fn a_move_after_a_hold_cut_before_it_was_kept_sends_every_page_written_sin
         ]
         .into();
         module.pending = vec![written_since];
+        module.listing = listing;
     }
 
     let second = start(
@@ -239,15 +263,30 @@ async fn a_move_after_a_hold_cut_before_it_was_kept_sends_every_page_written_sin
     );
 
     let taken_up = &held["m"]["regions"][0];
-    assert_eq!(
-        taken_up["own"], fresh.0,
-        "the region is taken up with the host module's own layer: {held}"
-    );
-    assert_eq!(
-        taken_up["under"].as_array().and_then(|under| under.last()),
-        Some(&serde_json::Value::from(recorded.0.clone())),
-        "the own layer recorded is kept as frozen right under it: {held}"
-    );
+    match listing {
+        Listing::Lists => {
+            assert_eq!(
+                taken_up["own"], fresh.0,
+                "the region is taken up with the host module's own layer: {held}"
+            );
+            assert_eq!(
+                taken_up["under"].as_array().and_then(|under| under.last()),
+                Some(&serde_json::Value::from(recorded.0.clone())),
+                "the own layer recorded is kept as frozen right under it: {held}"
+            );
+            assert!(taken_up.get("unsure").is_none(), "nor is it unsure: {held}");
+        }
+        Listing::Cannot | Listing::Fails => {
+            assert_eq!(
+                taken_up["own"], recorded.0,
+                "the region is taken up as recorded: {held}"
+            );
+            assert_eq!(
+                taken_up["unsure"], true,
+                "and marked unsure, so that its move sends the whole of it: {held}"
+            );
+        }
+    }
     let state = local.state();
     let point = state.machines[&MachineId::from("m")]
         .from
@@ -271,4 +310,137 @@ async fn a_move_after_a_hold_cut_before_it_was_kept_sends_every_page_written_sin
     let _ = serving.await;
     let _ = peer_serving.await;
     answering.abort();
+}
+
+fn region(name: &str, under: &[&str], own: &str) -> HeldRegion {
+    HeldRegion {
+        name: RegionName::from(name),
+        at: 0,
+        size: 4096,
+        under: under
+            .iter()
+            .map(|layer| MemoryLayerName::from(*layer))
+            .collect(),
+        own: MemoryLayerName::from(own),
+        unsure: false,
+    }
+}
+
+/// What the worker holds: machine m with `regions`.
+fn holding(regions: Vec<HeldRegion>) -> super::super::Held {
+    super::super::Held(
+        [(
+            MachineId::from("m"),
+            HeldMachine {
+                regions,
+                ..HeldMachine::default()
+            },
+        )]
+        .into(),
+    )
+}
+
+/// A fake host module with these regions, each its layers under and own.
+fn module_with(regions: &[(&str, &[&str], &str)]) -> FakeMemory {
+    let memory = FakeMemory::default();
+    {
+        let mut module = memory.0.lock().unwrap();
+        for (name, under, own) in regions {
+            let under: Vec<MemoryLayerName> = under
+                .iter()
+                .map(|layer| MemoryLayerName::from(*layer))
+                .collect();
+            module.layers.extend(under.iter().cloned());
+            module.regions.insert(
+                RegionName::from(*name),
+                (under, MemoryLayerName::from(*own)),
+            );
+        }
+    }
+    memory
+}
+
+fn regions_of(held: &super::super::Held) -> Vec<HeldRegion> {
+    held.0[&MachineId::from("m")].regions.clone()
+}
+
+/// Of a machine's several regions only the one a cut hold froze changes: it
+/// takes the module's own layer, the own recorded right under it, and it is
+/// not unsure, as the others are not.
+#[test]
+fn of_several_regions_only_the_one_a_cut_hold_froze_is_taken_up_anew() {
+    let mut held = holding(vec![
+        region("r1", &["u1"], "o1"),
+        region("r2", &["u2"], "o2"),
+        region("r3", &[], "o3"),
+    ]);
+    let memory = module_with(&[
+        ("r1", &["u1"], "o1"),
+        ("r2", &["u2", "o2"], "n2"),
+        ("r3", &[], "o3"),
+    ]);
+    assert!(held.take_up(&memory), "the record changed");
+    assert_eq!(
+        regions_of(&held),
+        vec![
+            region("r1", &["u1"], "o1"),
+            region("r2", &["u2", "o2"], "n2"),
+            region("r3", &[], "o3"),
+        ]
+    );
+    assert!(
+        !held.take_up(&memory),
+        "taken up once, it is as the module has it"
+    );
+}
+
+/// The own layer recorded goes under the module's own without asking the
+/// module whether it has it: an ask that fails as the worker starts must not
+/// leave out the pages it holds.
+#[test]
+fn the_own_recorded_goes_under_though_asking_about_it_fails() {
+    let mut held = holding(vec![region("r1", &["u1"], "o1")]);
+    let memory = module_with(&[("r1", &["u1", "o1"], "n1")]);
+    memory
+        .0
+        .lock()
+        .unwrap()
+        .held_fails
+        .insert(MemoryLayerName::from("o1"));
+    assert!(held.take_up(&memory));
+    assert_eq!(regions_of(&held), vec![region("r1", &["u1", "o1"], "n1")]);
+}
+
+/// A module that cannot list its regions, or whose listing fails, leaves
+/// every region held as recorded and unsure. A later start whose module
+/// lists them ends it for a region whose own is the one recorded, and keeps
+/// it for one whose own is not: a layer between may be missing there.
+#[test]
+fn regions_a_module_cannot_list_are_unsure_until_it_says_they_are_as_recorded() {
+    for listing in [Listing::Cannot, Listing::Fails] {
+        let mut held = holding(vec![region("r1", &["u1"], "o1"), region("r2", &[], "o2")]);
+        let memory = module_with(&[("r1", &["u1"], "o1"), ("r2", &["o2"], "n2")]);
+        memory.0.lock().unwrap().listing = listing;
+        assert!(held.take_up(&memory), "{listing:?}: the record changed");
+        let unsure = |held: &super::super::Held| {
+            regions_of(held)
+                .iter()
+                .map(|region| (region.own.0.clone(), region.unsure))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            unsure(&held),
+            vec![("o1".to_owned(), true), ("o2".to_owned(), true)],
+            "{listing:?}: as recorded, and unsure"
+        );
+        assert!(!held.take_up(&memory), "{listing:?}: unsure already");
+
+        memory.0.lock().unwrap().listing = Listing::Lists;
+        assert!(held.take_up(&memory));
+        assert_eq!(
+            unsure(&held),
+            vec![("o1".to_owned(), false), ("n2".to_owned(), true)],
+            "{listing:?}: sure where the module's own is the one recorded, still unsure where it is not"
+        );
+    }
 }

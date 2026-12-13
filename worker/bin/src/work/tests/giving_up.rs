@@ -136,6 +136,7 @@ async fn a_left_over_kept_while_others_are_swept_does_not_wait_for_their_removal
         size: 4096,
         under: Vec::new(),
         own: MemoryLayerName::from(format!("{name}.own").as_str()),
+        unsure: false,
     };
     memory.0.lock().unwrap().regions.insert(
         RegionName::from("left-1"),
@@ -202,6 +203,7 @@ async fn letting_go_of_a_coming_machines_regions_leaves_the_runtime_to_other_wor
                 size: 4096,
                 under: Vec::new(),
                 own: MemoryLayerName::from("coming-1.own"),
+                unsure: false,
             }],
         )
         .await;
@@ -317,6 +319,7 @@ async fn giving_up_a_machine_returns_once_its_layers_are_given_up() {
                 size: 4096,
                 under: vec![under.clone()],
                 own,
+                unsure: false,
             }],
             taps: Vec::new(),
             volumes: Vec::new(),
