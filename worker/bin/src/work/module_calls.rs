@@ -78,19 +78,63 @@ pub(super) async fn reading(
     name: String,
     regions: Vec<Placed>,
     what: For,
-) -> anyhow::Result<Arc<dyn PagesOut>> {
+) -> anyhow::Result<Reader> {
     let memory = Arc::clone(memory);
-    blocking(move || match what {
+    let reader = blocking(move || match what {
         For::Rounds => memory.reading(&name, &regions),
         For::Last => memory.reading_last(&name, &regions),
     })
-    .await
+    .await?;
+    Ok(Reader(Some(reader)))
+}
+
+/// A reader of a moving machine's memory that is never let go on a thread
+/// of the runtime: [`let_go`] lets go of it on a blocking thread and waits
+/// for that, and dropped otherwise, on an early return or as its task is
+/// aborted, it is handed to a blocking thread to let go of there.
+pub(super) struct Reader(Option<Arc<dyn PagesOut>>);
+
+impl Reader {
+    /// The reader, to read through: what is handed out of it is let go of
+    /// wherever its holder drops it, so it is held only while this is.
+    pub(super) fn share(&self) -> Arc<dyn PagesOut> {
+        Arc::clone(
+            self.0
+                .as_ref()
+                .expect("a reader is held until it is let go"),
+        )
+    }
+}
+
+impl std::ops::Deref for Reader {
+    type Target = dyn PagesOut;
+
+    fn deref(&self) -> &Self::Target {
+        &**self
+            .0
+            .as_ref()
+            .expect("a reader is held until it is let go")
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let Some(reader) = self.0.take() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(move || drop(reader))),
+            Err(_) => drop(reader),
+        }
+    }
 }
 
 /// Lets go of `reader`, its mapping undone on a blocking thread when this
 /// was the last of it, and waited for: what follows does not overlap it.
-pub(super) async fn let_go(reader: Arc<dyn PagesOut>) {
-    blocking(move || drop(reader)).await;
+pub(super) async fn let_go(mut reader: Reader) {
+    if let Some(reader) = reader.0.take() {
+        blocking(move || drop(reader)).await;
+    }
 }
 
 #[cfg(test)]
@@ -105,9 +149,13 @@ mod tests {
 
     /// Host module calls that take [`CALL`] each, as one through many runs
     /// does, and a reader that takes as long to let go.
-    struct Slow;
+    #[derive(Default)]
+    struct Slow {
+        /// How many of its readers were let go.
+        let_go: Arc<AtomicU64>,
+    }
 
-    struct SlowReader;
+    struct SlowReader(Arc<AtomicU64>);
 
     impl PagesOut for SlowReader {
         fn read(&self, _: u64, into: &mut [u8]) -> anyhow::Result<()> {
@@ -119,6 +167,7 @@ mod tests {
     impl Drop for SlowReader {
         fn drop(&mut self) {
             std::thread::sleep(CALL);
+            self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -167,11 +216,11 @@ mod tests {
         }
         fn reading(&self, _: &str, _: &[Placed]) -> anyhow::Result<Arc<dyn PagesOut>> {
             std::thread::sleep(CALL);
-            Ok(Arc::new(SlowReader))
+            Ok(Arc::new(SlowReader(Arc::clone(&self.let_go))))
         }
         fn reading_last(&self, _: &str, _: &[Placed]) -> anyhow::Result<Arc<dyn PagesOut>> {
             std::thread::sleep(CALL);
-            Ok(Arc::new(SlowReader))
+            Ok(Arc::new(SlowReader(Arc::clone(&self.let_go))))
         }
         fn write(&self, _: &str, _: u64, _: &[u8]) -> anyhow::Result<()> {
             unreachable!("not a move's call")
@@ -215,7 +264,7 @@ mod tests {
     /// a held machine wrote.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_moves_host_module_calls_leave_the_runtimes_thread_free() {
-        let memory: Arc<dyn Memory> = Arc::new(Slow);
+        let memory: Arc<dyn Memory> = Arc::new(Slow::default());
         let regions = || vec![(RegionName::from("region-1"), 1 << 30, 1 << 30)];
         let least = 100;
 
@@ -264,5 +313,37 @@ mod tests {
                 "the runtime went on while a reader for {what:?} was let go: {ticked} ticks"
             );
         }
+    }
+
+    /// A reader dropped rather than let go, as on an early return or with
+    /// its task aborted, is let go of all the same, off the runtime's thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_reader_dropped_is_let_go_off_the_runtimes_thread() {
+        let slow = Slow::default();
+        let let_go = Arc::clone(&slow.let_go);
+        let memory: Arc<dyn Memory> = Arc::new(slow);
+        let regions = vec![(RegionName::from("region-1"), 0, 1 << 30)];
+        let reader = reading(&memory, String::from("virtax-m"), regions, For::Last)
+            .await
+            .expect("a reader");
+        let shared = reader.share();
+        let seen = Arc::clone(&let_go);
+        let (read, ticked) = ticks_while(async move {
+            let mut page = [1u8; 8];
+            let read = shared.read(0, &mut page).map(|()| page);
+            drop(shared);
+            drop(reader);
+            while seen.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            read
+        })
+        .await;
+        assert_eq!(read.expect("read through it"), [0; 8]);
+        assert!(
+            ticked >= 100,
+            "the runtime went on while the dropped reader was let go: {ticked} ticks"
+        );
+        assert_eq!(let_go.load(Ordering::SeqCst), 1, "the reader was let go");
     }
 }
