@@ -227,15 +227,15 @@ pub fn under(rules: u32, mut reported: cluster::Reported) -> cluster::Reported {
     reported
 }
 
-/// `reported` as the agreed rules have it said: from rules 5 a machine's
-/// regions and what the storage keeps are said as what changed since the
-/// cluster's state, `agreed`, and not as all that is. A machine's regions are
-/// said whole while a report of them by `node` is still on its way (`own`):
-/// the agreed state is then not what the cluster will change by the new
-/// report.
+/// `reported` as the agreed rules have it said: from rules 5 what the
+/// storage keeps is said as what it no longer keeps of what the cluster's
+/// state, `agreed`, holds for `node`. A machine's regions are said whole at
+/// every rule: other changes than this worker's reports take them out in the
+/// cluster (a move's arrival, a hibernation, a stop, a switch), so what
+/// changed since the agreed state is not what changed since the state the
+/// report is applied to, and the regions left out as unchanged would be lost.
 pub fn said_as_changed(
     agreed: &virtax_cluster::state::State,
-    own: &[cluster::Change],
     node: &str,
     mut reported: cluster::Reported,
 ) -> cluster::Reported {
@@ -243,48 +243,10 @@ pub fn said_as_changed(
     if !virtax_cluster::rules::fifth(agreed) {
         return reported;
     }
-    match reported.reported.as_mut() {
-        Some(R::Regions(regions)) if !regions_on_their_way(own, &regions.machine) => {
-            regions_changed(agreed, regions);
-        }
-        Some(R::Local(local)) => local_changed(agreed, node, local),
-        _ => {}
+    if let Some(R::Local(local)) = reported.reported.as_mut() {
+        local_changed(agreed, node, local);
     }
     reported
-}
-
-fn regions_on_their_way(own: &[cluster::Change], machine: &str) -> bool {
-    use cluster::reported::Reported as R;
-    let names = |reported: &cluster::Reported| matches!(&reported.reported, Some(R::Regions(regions)) if regions.machine == machine);
-    own.iter().any(|change| match &change.change {
-        Some(cluster::change::Change::Reported(reported)) => names(reported),
-        Some(cluster::change::Change::ReportedMany(many)) => many.reports.iter().any(names),
-        _ => false,
-    })
-}
-
-/// Turns every region of a machine, `regions.are`, into what changed since
-/// the regions `agreed` has for it.
-fn regions_changed(agreed: &virtax_cluster::state::State, regions: &mut cluster::Regions) {
-    let had: std::collections::BTreeMap<u64, &cluster::MachineRegion> = agreed
-        .table::<virtax_cluster::state::Regions>()
-        .of_machine(&regions.machine)
-        .map(|region| (region.at, region))
-        .collect();
-    let are = std::mem::take(&mut regions.are);
-    regions.removed = had
-        .keys()
-        .filter(|at| !are.iter().any(|region| region.at == **at))
-        .copied()
-        .collect();
-    regions.put = are
-        .into_iter()
-        .filter(|region| {
-            had.get(&region.at)
-                .is_none_or(|known| known.size != region.size || known.layers != region.layers)
-        })
-        .collect();
-    regions.changed = true;
 }
 
 /// Turns every layer the storage keeps, `local.layers`, into the layers
@@ -563,7 +525,6 @@ mod tests {
         let now = vec![region(0, "a.2"), region(1 << 20, "b.1")];
         let said = said_regions(said_as_changed(
             &agreed_with(4, vec![region(0, "a.1")]),
-            &[],
             "worker-0",
             regions_now(now.clone()),
         ));
@@ -573,7 +534,12 @@ mod tests {
     }
 
     #[test]
-    fn from_the_fifth_rules_a_machines_regions_are_said_as_what_changed() {
+    fn from_the_fifth_rules_a_machines_regions_are_still_said_whole() {
+        let now = vec![
+            region(0, "a.2"),
+            region(1 << 20, "b.1"),
+            region(3 << 20, "d.1"),
+        ];
         let said = said_regions(said_as_changed(
             &agreed_with(
                 5,
@@ -583,36 +549,12 @@ mod tests {
                     region(2 << 20, "c.1"),
                 ],
             ),
-            &[],
-            "worker-0",
-            regions_now(vec![
-                region(0, "a.2"),
-                region(1 << 20, "b.1"),
-                region(3 << 20, "d.1"),
-            ]),
-        ));
-        assert!(said.changed);
-        assert!(said.are.is_empty(), "nothing is said whole");
-        assert_eq!(said.put, vec![region(0, "a.2"), region(3 << 20, "d.1")]);
-        assert_eq!(said.removed, vec![2 << 20]);
-    }
-
-    #[test]
-    fn a_machines_regions_are_said_whole_while_a_report_of_them_is_on_its_way() {
-        let on_its_way = cluster::Change {
-            change: Some(cluster::change::Change::Reported(regions_now(vec![
-                region(0, "a.2"),
-            ]))),
-        };
-        let now = vec![region(0, "a.3")];
-        let said = said_regions(said_as_changed(
-            &agreed_with(5, vec![region(0, "a.1")]),
-            &[on_its_way],
             "worker-0",
             regions_now(now.clone()),
         ));
-        assert!(!said.changed);
-        assert_eq!(said.are, now);
+        assert!(!said.changed, "never as what changed");
+        assert_eq!(said.are, now, "every region, the unchanged among them");
+        assert!(said.put.is_empty() && said.removed.is_empty());
     }
 
     #[test]
@@ -654,7 +596,7 @@ mod tests {
             ..Default::default()
         };
         let Some(cluster::reported::Reported::Local(local)) =
-            said_as_changed(&agreed, &[], "worker-0", reported).reported
+            said_as_changed(&agreed, "worker-0", reported).reported
         else {
             panic!("what the storage keeps is reported");
         };
@@ -666,5 +608,73 @@ mod tests {
             "once, and only this worker's"
         );
         assert_eq!((local.incarnation, local.sequence), (3, 7));
+    }
+
+    /// A cluster at the fifth rules with machine `m` running on worker-0,
+    /// whose regions are `had`.
+    fn cluster_with(had: &[cluster::MemoryRegion]) -> virtax_cluster::state::State {
+        let mut agreed = crate::machines_held::with(
+            cluster::State {
+                rules: virtax_cluster::rules::fifth::RULES,
+                ..Default::default()
+            },
+            [cluster::Placed {
+                id: "m".into(),
+                on: Some("worker-0".into()),
+                phase: virtax_machine::proto::Phase::Running.into(),
+                ..Default::default()
+            }],
+        );
+        let rows = (0u64..)
+            .zip(had)
+            .map(|(ordinal, region)| virtax_cluster::state::Region {
+                ordinal,
+                region: cluster::MachineRegion {
+                    machine: "m".into(),
+                    at: region.at,
+                    size: region.size,
+                    layers: region.layers.clone(),
+                },
+            });
+        let Ok(()) = agreed.put_many::<virtax_cluster::state::Regions>(rows);
+        agreed
+    }
+
+    /// The worker's view still has a machine's regions that the cluster has
+    /// already taken out by a change of another (a move's arrival, a
+    /// hibernation, a switch, as after a wake on this worker): what it
+    /// reports of the regions it has now leaves the cluster with all of
+    /// them, and never with none.
+    #[test]
+    fn a_machines_regions_reported_after_the_cluster_forgot_them_are_all_in_the_cluster() {
+        let now = vec![region(0, "m.under"), region(1 << 20, "m.own")];
+        let view = cluster_with(&now);
+        let mut forgot = cluster_with(&[]);
+        let said = said_as_changed(&view, "worker-0", regions_now(now.clone()));
+        let applied = virtax_cluster::apply::apply_to(
+            &mut forgot,
+            cluster::Change {
+                change: Some(cluster::change::Change::Reported(cluster::Reported {
+                    by: "worker-0".into(),
+                    ..said
+                })),
+            },
+        );
+        assert!(
+            matches!(applied, virtax_cluster::apply::Outcome::Done(_)),
+            "the report is taken: {applied:?}"
+        );
+        let regions: Vec<(u64, Vec<String>)> = forgot
+            .table::<virtax_cluster::state::Regions>()
+            .of_machine("m")
+            .map(|region| (region.at, region.layers.clone()))
+            .collect();
+        assert_eq!(
+            regions,
+            now.iter()
+                .map(|region| (region.at, region.layers.clone()))
+                .collect::<Vec<_>>(),
+            "the cluster knows every region of the machine"
+        );
     }
 }
