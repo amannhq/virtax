@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -38,6 +38,7 @@ enum Transport {
 pub struct Directory {
     networks: HashMap<Ipv4Addr, String>,
     names: HashMap<String, HashMap<LowerName, Vec<Ipv4Addr>>>,
+    shut: HashSet<Ipv4Addr>,
 }
 
 fn answers(machine: &cluster::Placed) -> bool {
@@ -56,6 +57,16 @@ fn nets(machine: &cluster::Placed) -> impl Iterator<Item = &model::NetDevice> {
             Some(model::device::Kind::Net(net)) => Some(net),
             _ => None,
         })
+}
+
+/// Whether `net` lets nothing out: its egress is none.
+fn lets_nothing_out(net: &model::NetDevice) -> bool {
+    matches!(
+        net.egress
+            .as_ref()
+            .and_then(|egress| egress.egress.as_ref()),
+        Some(model::egress::Egress::Everything(false))
+    )
 }
 
 fn whole(mut name: Name) -> Option<LowerName> {
@@ -85,6 +96,9 @@ impl Directory {
                     continue;
                 };
                 directory.networks.insert(address, net.network.clone());
+                if lets_nothing_out(net) {
+                    directory.shut.insert(address);
+                }
                 if !answering {
                     continue;
                 }
@@ -139,16 +153,23 @@ fn respond(directory: &Directory, from: Ipv4Addr, question: &[u8], transport: Tr
     let Some(network) = directory.network(from) else {
         return error(&request.metadata, ResponseCode::Refused);
     };
+    let elsewhere = || {
+        if directory.shut.contains(&from) {
+            no_such_name(&request)
+        } else {
+            Reply::Forward
+        }
+    };
     let (OpCode::Query, [query]) = (request.metadata.op_code, request.queries.as_slice()) else {
-        return Reply::Forward;
+        return elsewhere();
     };
     if query.query_class() != DNSClass::IN {
-        return Reply::Forward;
+        return elsewhere();
     }
     let Some(addresses) =
         whole(query.name().clone()).and_then(|asked| directory.named(network, &asked))
     else {
-        return Reply::Forward;
+        return elsewhere();
     };
     let mut response = Message::response(request.metadata.id, request.metadata.op_code);
     response.metadata = Metadata::response_from_request(&request.metadata);
@@ -177,6 +198,17 @@ fn respond(directory: &Directory, from: Ipv4Addr, question: &[u8], transport: Tr
         );
     }
     encoded(&response, limit)
+}
+
+/// The answer to a net that lets nothing out for a name that is not of its
+/// own network: there is no such name, so that nothing it asks leaves.
+fn no_such_name(request: &Message) -> Reply {
+    let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+    response.metadata = Metadata::response_from_request(&request.metadata);
+    response.metadata.recursion_available = true;
+    response.metadata.response_code = ResponseCode::NXDomain;
+    response.add_queries(request.queries.iter().cloned());
+    encoded(&response, PLAIN_UDP)
 }
 
 fn encoded(response: &Message, limit: u16) -> Reply {
@@ -860,6 +892,180 @@ mod tests {
         let ours = Message::from_vec(&buffer[..length]).unwrap();
         assert_eq!(addresses(&ours), vec!["10.64.0.2"]);
         let elsewhere = question("example.com.", RecordType::A);
+        machine.send_to(&elsewhere, at).await.unwrap();
+        let length = machine.recv(&mut buffer).await.unwrap();
+        assert_eq!(buffer[..length], upstream_answer(&elsewhere));
+        stop.cancel();
+        answering.await.unwrap();
+        serving.abort();
+    }
+
+    fn egress_of(mut placed: cluster::Placed, egress: model::egress::Egress) -> cluster::Placed {
+        for device in placed
+            .shape
+            .iter_mut()
+            .flat_map(|shape| shape.devices.iter_mut())
+        {
+            if let Some(model::device::Kind::Net(net)) = &mut device.kind {
+                net.egress = Some(model::Egress {
+                    egress: Some(egress.clone()),
+                });
+            }
+        }
+        placed
+    }
+
+    fn nothing_out() -> model::egress::Egress {
+        model::egress::Egress::Everything(false)
+    }
+
+    fn some_rules() -> model::egress::Egress {
+        model::egress::Egress::Rules(model::Rules {
+            rules: vec![model::Rule {
+                action: model::rule::Action::Deny.into(),
+                to: "10.0.0.0/8".into(),
+                protocol: None,
+                ports: Vec::new(),
+            }],
+        })
+    }
+
+    /// The directory of a worker where the asker's net has `egress`, beside
+    /// a net of its network named db.
+    fn asking_with(egress: Option<model::egress::Egress>) -> Directory {
+        let asker = machine("mch_e", model::Phase::Running, "net_a", "10.64.0.6", &[]);
+        Directory::new(&crate::machines_held::with(
+            cluster::State {
+                ..Default::default()
+            },
+            vec![
+                machine(
+                    "mch_a",
+                    model::Phase::Running,
+                    "net_a",
+                    "10.64.0.2",
+                    &["db"],
+                ),
+                match egress {
+                    Some(egress) => egress_of(asker, egress),
+                    None => asker,
+                },
+            ],
+        ))
+    }
+
+    #[test]
+    fn a_net_that_lets_nothing_out_hears_of_no_outside_name_over_udp_and_tcp_and_still_of_its_own()
+    {
+        let directory = asking_with(Some(nothing_out()));
+        for transport in [Transport::Udp, Transport::Tcp] {
+            for (asked, kind) in [
+                ("example.com.", RecordType::A),
+                ("example.com.", RecordType::TXT),
+                ("only.b.", RecordType::A),
+                ("db.example.com.", RecordType::AAAA),
+            ] {
+                let reply = answered(respond(
+                    &directory,
+                    ASKER,
+                    &question(asked, kind),
+                    transport,
+                ));
+                assert_eq!(
+                    reply.metadata.response_code,
+                    ResponseCode::NXDomain,
+                    "{asked} {kind:?} over {transport:?}"
+                );
+                assert_eq!(reply.metadata.id, 4242);
+                assert!(reply.answers.is_empty(), "{asked}");
+                assert_eq!(reply.queries.len(), 1);
+            }
+            let ours = answered(respond(
+                &directory,
+                ASKER,
+                &question("db.", RecordType::A),
+                transport,
+            ));
+            assert_eq!(ours.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(addresses(&ours), vec!["10.64.0.2"]);
+        }
+    }
+
+    #[test]
+    fn a_net_that_lets_everything_or_some_rules_out_is_answered_as_before() {
+        for egress in [
+            None,
+            Some(model::egress::Egress::Everything(true)),
+            Some(some_rules()),
+        ] {
+            let directory = asking_with(egress.clone());
+            for transport in [Transport::Udp, Transport::Tcp] {
+                assert_eq!(
+                    respond(
+                        &directory,
+                        ASKER,
+                        &question("example.com.", RecordType::A),
+                        transport
+                    ),
+                    Reply::Forward,
+                    "{egress:?} over {transport:?}"
+                );
+                assert_eq!(
+                    addresses(&answered(respond(
+                        &directory,
+                        ASKER,
+                        &question("db.", RecordType::A),
+                        transport,
+                    ))),
+                    vec!["10.64.0.2"]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_of_egress_is_followed_by_the_next_question() {
+        let (upstream, serving) = fake_upstream().await;
+        let served = |egress: Option<model::egress::Egress>| {
+            let asker = machine("mch_e", model::Phase::Running, "net_a", "127.0.0.1", &[]);
+            Arc::new(Directory::new(&crate::machines_held::with(
+                cluster::State {
+                    ..Default::default()
+                },
+                vec![match egress {
+                    Some(egress) => egress_of(asker, egress),
+                    None => asker,
+                }],
+            )))
+        };
+        let (change, current) = watch::channel(served(None));
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let at = socket.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let answering = tokio::spawn(datagrams(
+            socket,
+            current,
+            Arc::from([upstream]),
+            stop.clone(),
+        ));
+        let machine = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buffer = vec![0; LARGEST];
+        let elsewhere = question("example.com.", RecordType::A);
+        machine.send_to(&elsewhere, at).await.unwrap();
+        let length = machine.recv(&mut buffer).await.unwrap();
+        assert_eq!(buffer[..length], upstream_answer(&elsewhere));
+        change.send_replace(served(Some(nothing_out())));
+        machine.send_to(&elsewhere, at).await.unwrap();
+        let length = machine.recv(&mut buffer).await.unwrap();
+        assert_ne!(
+            buffer[..length],
+            upstream_answer(&elsewhere),
+            "answered by the worker itself, never asked upstream"
+        );
+        let refused = Message::from_vec(&buffer[..length]).unwrap();
+        assert_eq!(refused.metadata.response_code, ResponseCode::NXDomain);
+        assert!(!refused.metadata.truncation);
+        change.send_replace(served(Some(some_rules())));
         machine.send_to(&elsewhere, at).await.unwrap();
         let length = machine.recv(&mut buffer).await.unwrap();
         assert_eq!(buffer[..length], upstream_answer(&elsewhere));
