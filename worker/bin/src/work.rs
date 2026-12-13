@@ -505,6 +505,12 @@ impl Held {
         for (id, machine) in &mut self.0 {
             for region in &mut machine.regions {
                 let Some(own) = listed.get(&region.name) else {
+                    // The listing goes page by page and may miss a region made
+                    // or removed meanwhile: one it did not name is unsure.
+                    if !std::mem::replace(&mut region.unsure, true) {
+                        tracing::warn!(%id, region = %region.name, "a region held here is not among those the host module listed: it is taken up as recorded and marked unsure, so that its next move sends the whole of it");
+                        changed = true;
+                    }
                     continue;
                 };
                 if *own == region.own {
