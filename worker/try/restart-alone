@@ -11,7 +11,7 @@
 #      pieces, each piece's sha256 kept here; then a baseline: one plain stop and start of ra-a, whose refused
 #      Freeze orders are counted (a plain stop is known to log one per disk) and shown beside the restarts'.
 #   2. ra-a moves to WORKER_B and is captured (point ra-point); RA_MORE_GIB (1) more is written the same way.
-#   3. The cluster's record of ra-a's two volumes is read from control's kept state (restart-alone-records.py).
+#   3. The cluster's record of ra-a's two volumes is read from the running control node (restart-alone-records.py).
 #   4. WORKER_B's program is started again (sudo systemctl restart RA_UNIT, never the storage unit), then WORKER_A's;
 #      each time the test waits until the worker found its machines again, then RA_AFTER (120) s more. From 10 s
 #      before each restart to the end of its window ra-a also runs the load writer beside the slow writer: up to
@@ -62,8 +62,8 @@
 # usage: restart-alone [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
 # needs: vx (VX=...), jq, ssh with sudo -n to both workers, ssh to the control host. vx runs here with VIRTAX_API
 # and VIRTAX_API_KEY, or on RA_VX_ON (a host, after sourcing RA_VX_ENV there), so that no key leaves that host.
-# RA_CONTROL (ctl-0): the control host; RA_STATE (/var/tmp/virtax-control/ctl-0/control/state.sqlite) and
-# RA_CONTROL_LOG (/var/tmp/virtax-control/ctl-0.log) on it. RA_UNIT (virtax-worker-%s, %s the worker's name).
+# RA_CONTROL (ctl-0): the control host, whose running virtax-control answers the volumes' record; RA_CONTROL_LOG
+# (/var/tmp/virtax-control/ctl-0.log) on it. RA_UNIT (virtax-worker-%s, %s the worker's name).
 # RA_IMAGE (docker.io/library/alpine:3.20), RA_DATA_GIB (8), RA_FIRST_GIB (4), RA_MORE_GIB (1), RA_AFTER (120),
 # RA_ALLOWED (check): the names of the machines that may be on the cluster beside the run's own; any other machine,
 # or a machine list that cannot be read, makes the run refuse to start, and stops it before a restart. A machine
@@ -81,7 +81,6 @@ vx_bin=${VX:-vx}
 vx_on=${RA_VX_ON:-}
 vx_env=${RA_VX_ENV:-}
 control=${RA_CONTROL:-ctl-0}
-state_db=${RA_STATE:-/var/tmp/virtax-control/ctl-0/control/state.sqlite}
 control_log=${RA_CONTROL_LOG:-/var/tmp/virtax-control/ctl-0.log}
 unit_of=${RA_UNIT:-virtax-worker-%s}
 image=${RA_IMAGE:-docker.io/library/alpine:3.20}
@@ -199,9 +198,9 @@ count_window() {
 read_records() {
     local one two
     for _ in $(seq 10); do
-        one=$(on_fed "$control" "python3 - $(printf '%q ' "$state_db" "${volumes[@]}")" <<<"$records" 2>&1 | tail -n +2)
+        one=$(on_fed "$control" "python3 - $(printf '%q ' "${volumes[@]}")" <<<"$records" 2>&1 | tail -n +2)
         sleep 3
-        two=$(on_fed "$control" "python3 - $(printf '%q ' "$state_db" "${volumes[@]}")" <<<"$records" 2>&1 | tail -n +2)
+        two=$(on_fed "$control" "python3 - $(printf '%q ' "${volumes[@]}")" <<<"$records" 2>&1 | tail -n +2)
         [ -n "$one" ] && [ "$one" = "$two" ] && { echo "$one"; return 0; }
     done
     echo "$two"
@@ -363,8 +362,8 @@ done
 read -r a_worker_log a_storage_log <<<"$(logs_of "$a")"
 read -r b_worker_log b_storage_log <<<"$(logs_of "$b")"
 [ -n "${a_storage_log:-}" ] && [ -n "${b_storage_log:-}" ] || { say "a worker's program is not running on $a or $b"; exit 2; }
-on "$control" "test -r $(printf '%q' "$state_db") && test -r $(printf '%q' "$control_log")" ||
-    { say "control's state or log cannot be read on $control"; exit 2; }
+on "$control" "test -r $(printf '%q' "$control_log")" ||
+    { say "control's log cannot be read on $control"; exit 2; }
 build=$(json node list | jq -r '.controls[0].build // empty')
 [ -n "$build" ] || { say "vx node list does not answer"; exit 2; }
 say "every node should be on $build; logs: $a $a_worker_log, $b $b_worker_log"

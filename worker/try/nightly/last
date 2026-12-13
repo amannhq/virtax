@@ -7,8 +7,8 @@ holds such a machine it does nothing and says so.
     every 0.2 s, fsynced) on the chosen worker; that worker's PROGRAM is started again (systemctl restart
     virtax-worker-NAME; its storage server and vmms run on) and the stage waits until it found the machine again.
     Checked: the cluster's record of the machine's volume is the same before and after (worker/try/
-    restart-alone-records.py, read twice on ctl-0, read-only), every node alive and serving after, the writer's
-    longest gap under NIGHTLY_STALL_MS (3000).
+    restart-alone-records.py, asked twice of the control node running on ctl-0, read-only), every node alive and
+    serving after, the writer's longest gap under NIGHTLY_STALL_MS (3000).
 (b) A drain and undrain of that worker with three machines of the run on it, each with the slow writer as a light
     load: every one moved live to the other worker by a switch, none through a point, none stopped or started again
     (each writer's guest uptime goes on), and the worker undrained and seen serving at the end.
@@ -37,7 +37,6 @@ import hosts  # noqa: E402
 import nightly  # noqa: E402
 
 IMAGE = "docker.io/library/alpine:3.20"
-STATE_DB = "/var/tmp/virtax-control/ctl-0/control/state.sqlite"
 RECORDS = Path(__file__).resolve().parents[1] / "restart-alone-records.py"
 STALL_MS = 3000
 WRITER = ('f=/writer.log; i=$(tail -n 1 $f 2>/dev/null | cut -d" " -f1); i=${i:-0}; while :; do i=$((i + 1)); '
@@ -56,7 +55,7 @@ def vx_text(stage, *args, timeout=120):
 def records(volumes):
     """The cluster's record of VOLUMES, read until two reads 3 s apart agree: (text, agreed)."""
     script = RECORDS.read_text()
-    command = "python3 - " + " ".join(shlex.quote(v) for v in [STATE_DB, *volumes])
+    command = "python3 - " + " ".join(shlex.quote(v) for v in volumes)
     last = ""
     for _ in range(8):
         reads = []

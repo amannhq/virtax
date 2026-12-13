@@ -1,0 +1,50 @@
+#!/bin/bash
+# What restart-alone-records.py says of the cluster's record of volumes, tested with a stand-in for the control
+# program (RECORDS_CONTROL), so that nothing here reaches a host: a volume the control node has is said with its
+# chain, open and held, as `virtax-control layers DISK` shows them; one it does not have is said missing; the
+# record is asked of the running control node, never read from a kept state.sqlite, whose whole copy is not
+# written again from rules 5 (it said a volume made after the raise missing: nightly run 49017999978).
+#
+# usage: restart-alone-records-test [RECORDS]     prints one line per case, then PASS or FAIL
+set -uo pipefail
+tool=${1:-$(cd "$(dirname "$0")" && pwd)/restart-alone-records.py}
+here=$(mktemp -d)
+trap 'rm -rf "$here"' EXIT
+cat >"$here/control" <<'STAND_IN'
+#!/bin/bash
+[ "$1" = layers ] || { echo "asked $*" >&2; exit 2; }
+case "$2" in
+dsk_made_after_the_raise)
+    printf 'DISK\t%s\nOPEN\tw1\nHELD\tw1\nLAYER\tIS\tWHOLE\tSEGMENTS\n' "$2"
+    printf 'image-aa-n1\tfrozen\tyes\t3\ndsk-live\tlive\t-\t2\n'
+    ;;
+dsk_let_go)
+    printf 'DISK\t%s\nOPEN\t-\nHELD\t-\nLAYER\tIS\tWHOLE\tSEGMENTS\nold-live\tlive\t-\t0\n' "$2"
+    ;;
+*)
+    echo "Error: no disk $2" >&2
+    exit 1
+    ;;
+esac
+STAND_IN
+chmod +x "$here/control"
+said=$(cd "$here" && RECORDS_CONTROL="$here/control" python3 - dsk_made_after_the_raise dsk_let_go dsk_gone <"$tool" 2>&1)
+failed=0
+case_() {
+    if [ "$2" = "$3" ]; then
+        echo "ok: $1"
+    else
+        echo "FAILED: $1: wanted $3, said $2"
+        failed=1
+    fi
+}
+line() { sed -n "$1p" <<<"$said"; }
+case_ "the first line names the control asked" "$(line 1)" "{\"asked\": \"$here/control\"}"
+case_ "a volume made after the raise is said open and held, its chain in order" "$(line 2)" \
+    '{"chain": ["image-aa-n1:frozen", "dsk-live:live"], "held": "w1", "open": "w1", "volume": "dsk_made_after_the_raise"}'
+case_ "a volume let go is said open and held by none" "$(line 3)" \
+    '{"chain": ["old-live:live"], "held": null, "open": null, "volume": "dsk_let_go"}'
+case_ "a volume the control node does not have is said missing" "$(line 4)" \
+    '{"missing": true, "volume": "dsk_gone"}'
+case_ "nothing more is said" "$(sed -n '5,$p' <<<"$said")" ""
+if [ "$failed" = 0 ]; then echo PASS; else echo FAIL; exit 1; fi
