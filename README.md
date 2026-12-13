@@ -75,6 +75,11 @@ To run Virtax on your own servers, `virtax-install` sets up the whole cluster ov
 
 ## The parts
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/parts-dark.svg">
+  <img alt="How the parts of Virtax fit together: control nodes, workers with their machines, ingress, and the shared storage pool" src=".github/assets/parts-light.svg" width="100%">
+</picture>
+
 **Control nodes** hold the cluster's state and serve the API. They agree on every change before anything acts on it. With three of them the cluster keeps working while one is down, and with five while two are.
 
 **Workers** run the machines. Each worker has a virtual machine monitor per machine, a storage server that serves the machines' disks from the pool, and a network that gives every machine its addresses.
