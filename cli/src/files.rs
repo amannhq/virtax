@@ -16,7 +16,7 @@ use crate::cx::Cx;
 use crate::failure::{Class, Failure};
 use crate::inside::{INTERRUPTED, listen_for, lost, stdin};
 use crate::json;
-use crate::out::{Item, Shown, Table, View};
+use crate::out::{Item, Passed, Shown, Side, Table, Terminal, View};
 use crate::shown;
 use crate::words;
 
@@ -229,6 +229,7 @@ impl Read {
         let output = self.output.clone().unwrap_or(Here::Standard);
         let mut received = Received::default();
         let mut saving: Option<Saving> = None;
+        let mut standard = Passed::to(Side::Stdout, Terminal::Kept);
         let mut progress = cx.out.progress();
         loop {
             let answer = tokio::select! {
@@ -259,7 +260,7 @@ impl Read {
                 Some(api::read::Read::Bytes(bytes)) => {
                     received.arrived += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                     match &output {
-                        Here::Standard if !cx.out.json => cx.out.bytes(&bytes),
+                        Here::Standard if !cx.out.json => standard.write(&bytes),
                         Here::Standard => {}
                         Here::File(to) => {
                             if saving.is_none() {

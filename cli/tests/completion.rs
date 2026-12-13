@@ -309,7 +309,14 @@ impl Machine for Machines {
         _: Request<virtax_control_api::machine::ListRequest>,
     ) -> Result<Response<virtax_control_api::machine::ListAnswer>, Status> {
         Ok(Response::new(virtax_control_api::machine::ListAnswer {
-            machines: vec![placed()],
+            machines: vec![
+                placed(),
+                virtax_cluster::proto::Placed {
+                    id: "x-hostile".to_owned(),
+                    name: "evil\x1b]0;owned\x07".to_owned(),
+                    ..placed()
+                },
+            ],
         }))
     }
 
@@ -370,6 +377,15 @@ fn offers_each_thing_with_what_is_beside_it() {
     assert_eq!(
         values(offered(Shell::Zsh, &api, &["disk", "get", "d-9"])),
         ["d-91bc:logs, 512 MiB"]
+    );
+}
+
+#[test]
+fn what_is_beside_a_thing_is_offered_inert() {
+    let api = fake(9);
+    assert_eq!(
+        offered(Shell::Fish, &api, &["machine", "get", "x-"]),
+        ["x-hostile\tevil\\x1b]0;owned\\x07, oci, running"]
     );
 }
 

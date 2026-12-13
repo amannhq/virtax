@@ -16,9 +16,10 @@ use crate::Ran;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
 use crate::failure::Failure;
+use crate::inert::{Kept, inert};
 use crate::json;
 use crate::making;
-use crate::out::{Out, Status, View};
+use crate::out::{self, Out, Passed, Side, Status, Terminal, View};
 use crate::words::{self, Inner, Services};
 
 pub const EXEC_FAILED: u8 = 125;
@@ -212,6 +213,13 @@ impl Exec {
         let mut resized = listen_for(SignalKind::window_change())?;
         let raw = window.map(|_| Raw::enter()).transpose()?;
         let terminal = raw.is_some();
+        let passing = if terminal {
+            Terminal::Raw
+        } else {
+            Terminal::Kept
+        };
+        let mut output = Passed::to(Side::Stdout, passing);
+        let mut errors = Passed::to(Side::Stderr, passing);
         let reads = terminal || self.input;
         let mut keys = if reads {
             stdin()
@@ -269,8 +277,8 @@ impl Exec {
                         cx.out.item(json::of(&written, "virtax.control.inside.Written"), View::Nothing);
                     }
                     match written.written {
-                        Some(api::written::Written::Output(bytes)) if !cx.out.json => cx.out.bytes(&bytes),
-                        Some(api::written::Written::Errors(bytes)) if !cx.out.json => stderr(&bytes),
+                        Some(api::written::Written::Output(bytes)) if !cx.out.json => output.write(&bytes),
+                        Some(api::written::Written::Errors(bytes)) if !cx.out.json => errors.write(&bytes),
                         Some(api::written::Written::Exited(exited)) => {
                             drop(raw);
                             return Ok(match exited.exited {
@@ -327,9 +335,9 @@ impl Logs {
                     Err(status) => return Err(status.into()),
                     Ok(Some(line)) if cx.out.json => cx.out.item(json::of(&line, "virtax.control.inside.Line"), View::Nothing),
                     Ok(Some(line)) => {
-                        let text = format!("{}\n", line.line);
+                        let text = format!("{}\n", inert(&line.line, Kept::Line));
                         match line.stream() {
-                            api::line::Stream::Output => cx.out.bytes(text.as_bytes()),
+                            api::line::Stream::Output => out::write_out(text.as_bytes()),
                             api::line::Stream::Errors => stderr(text.as_bytes()),
                         }
                     }
@@ -448,6 +456,7 @@ impl Tunnel {
             .into_inner();
         let mut sender = Some(sender);
         let mut keys = stdin();
+        let mut output = Passed::to(Side::Stdout, Terminal::Kept);
         loop {
             tokio::select! {
                 key = keys.recv(), if sender.is_some() => match (key, &sender) {
@@ -458,7 +467,7 @@ impl Tunnel {
                 },
                 answer = answers.message() => match answer? {
                     Some(chunk) if cx.out.json => cx.out.item(json::of(&chunk, "virtax.control.inside.Chunk"), View::Nothing),
-                    Some(chunk) => cx.out.bytes(&chunk.bytes),
+                    Some(chunk) => output.write(&chunk.bytes),
                     None => return Ok(0),
                 },
                 _ = interrupt.recv() => return Ok(INTERRUPTED),
@@ -544,11 +553,12 @@ impl Call {
             .call(ReceiverStream::new(receiver))
             .await?
             .into_inner();
+        let mut output = Passed::to(Side::Stdout, Terminal::Kept);
         loop {
             tokio::select! {
                 answer = answers.message() => match answer? {
                     Some(chunk) if cx.out.json => cx.out.item(json::of(&chunk, "virtax.control.inside.Chunk"), View::Nothing),
-                    Some(chunk) => cx.out.bytes(&chunk.bytes),
+                    Some(chunk) => output.write(&chunk.bytes),
                     None => return Ok(0),
                 },
                 _ = interrupt.recv() => return Ok(INTERRUPTED),

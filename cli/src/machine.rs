@@ -17,7 +17,7 @@ use crate::files::Fs;
 use crate::inside::{self, Call, Env, Exec, GuestServices, INTERRUPTED, Logs, Raw, Tunnel};
 use crate::json::{self, Json};
 use crate::making::{self, Kind, Making, Start, described, filtered, redescribed};
-use crate::out::{Item, Shown, Status, Table, View};
+use crate::out::{self, Item, Passed, Shown, Side, Status, Table, View};
 use crate::shown;
 use crate::words::{
     self, Action, Describe, Filter, Inner, Ports, Protocol, Redescribe, Rule, Services,
@@ -1225,6 +1225,14 @@ async fn console(id: Id, cx: &mut Cx) -> Ran {
         );
     }
     let raw = if terminal { Some(Raw::enter()?) } else { None };
+    let mut output = Passed::to(
+        Side::Stdout,
+        if terminal {
+            out::Terminal::Raw
+        } else {
+            out::Terminal::Kept
+        },
+    );
     let mut keys = inside::stdin();
     let mut typing = true;
     loop {
@@ -1253,10 +1261,11 @@ async fn console(id: Id, cx: &mut Cx) -> Ran {
                     if cx.out.json {
                         cx.out.item(json::of(&chunk, "virtax.control.machine.Chunk"), View::Nothing);
                     } else {
-                        cx.out.bytes(&chunk.bytes);
+                        output.write(&chunk.bytes);
                     }
                 }
                 Ok(None) => {
+                    drop(output);
                     drop(raw);
                     if terminal {
                         let mut stderr = std::io::stderr();

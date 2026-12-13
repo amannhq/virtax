@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::failure::Failure;
+use crate::inert::{InertStream, Kept, inert};
 use crate::json::Json;
 use crate::shown;
 
@@ -63,8 +64,12 @@ impl Shown {
     fn cell(&self) -> String {
         match self {
             Self::None => String::new(),
-            Self::One(value) => value.clone(),
-            Self::Many(entries) => entries.join(", "),
+            Self::One(value) => inert(value, Kept::Cell).into_owned(),
+            Self::Many(entries) => entries
+                .iter()
+                .map(|entry| inert(entry, Kept::Cell))
+                .collect::<Vec<_>>()
+                .join(", "),
         }
     }
 }
@@ -107,9 +112,74 @@ enum Width {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Side {
+pub enum Side {
     Stdout,
     Stderr,
+}
+
+impl Side {
+    fn is_terminal(self) -> bool {
+        match self {
+            Self::Stdout => io::stdout().is_terminal(),
+            Self::Stderr => io::stderr().is_terminal(),
+        }
+    }
+
+    fn write(self, bytes: &[u8]) {
+        match self {
+            Self::Stdout => write_out(bytes),
+            Self::Stderr => {
+                let mut stderr = io::stderr().lock();
+                let _ = stderr.write_all(bytes).and_then(|()| stderr.flush());
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Terminal {
+    Raw,
+    Kept,
+}
+
+#[derive(Debug)]
+enum Passing {
+    Raw,
+    Inert(InertStream),
+}
+
+#[derive(Debug)]
+pub struct Passed {
+    side: Side,
+    passing: Passing,
+}
+
+impl Passed {
+    pub fn to(side: Side, terminal: Terminal) -> Self {
+        let passing = match terminal {
+            Terminal::Kept if side.is_terminal() => Passing::Inert(InertStream::default()),
+            Terminal::Kept | Terminal::Raw => Passing::Raw,
+        };
+        Self { side, passing }
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) {
+        match &mut self.passing {
+            Passing::Raw => self.side.write(bytes),
+            Passing::Inert(stream) => self.side.write(&stream.feed(bytes)),
+        }
+    }
+}
+
+impl Drop for Passed {
+    fn drop(&mut self) {
+        if let Passing::Inert(stream) = &mut self.passing {
+            let rest = stream.end();
+            if !rest.is_empty() {
+                self.side.write(&rest);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -120,10 +190,7 @@ pub struct Stream {
 
 impl Stream {
     fn of(side: Side) -> Self {
-        let terminal = match side {
-            Side::Stdout => io::stdout().is_terminal(),
-            Side::Stderr => io::stderr().is_terminal(),
-        };
+        let terminal = side.is_terminal();
         let colour = std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
         let styled = terminal && colour;
         Self {
@@ -220,10 +287,6 @@ impl Out {
         write_out(text.as_bytes());
     }
 
-    pub fn bytes(&self, bytes: &[u8]) {
-        write_out(bytes);
-    }
-
     pub fn status(&self, status: Status, message: &str) {
         let line = status_line(status, message, self.stderr);
         let _ = io::stderr().lock().write_all(line.as_bytes());
@@ -261,18 +324,18 @@ pub fn status_line(status: Status, message: &str, stream: Stream) -> String {
         Status::Done => stream.style(&[GREEN], BAR) + " ",
         Status::Warning => stream.style(&[YELLOW, BOLD], "warning:") + " ",
     };
-    format!("{lead}{message}\n")
+    format!("{lead}{}\n", inert(message, Kept::Line))
 }
 
 pub fn problem(failure: &Failure, stream: Stream) -> String {
     let mut text = format!(
         "{} {}\n",
         stream.style(&[RED, BOLD], "error:"),
-        failure.reason
+        inert(&failure.reason, Kept::Line)
     );
     for (name, value) in &failure.details {
         if let Some(value) = detail(name, value).filter(|shown| *shown != failure.reason) {
-            text.push_str(&format!("  {name}: {value}\n"));
+            text.push_str(&format!("  {name}: {}\n", inert(&value, Kept::Line)));
         }
     }
     text
@@ -373,8 +436,15 @@ pub fn progress_line(bytes: u64, total: Option<u64>, stream: Stream) -> String {
 pub fn render(view: &View, stream: Stream) -> String {
     match view {
         View::Nothing => String::new(),
-        View::Text(text) => format!("{text}\n"),
-        View::Row(cells) => format!("{}\n", cells.join("  ")),
+        View::Text(text) => format!("{}\n", inert(text, Kept::Text)),
+        View::Row(cells) => format!(
+            "{}\n",
+            cells
+                .iter()
+                .map(|cell| inert(cell, Kept::Cell))
+                .collect::<Vec<_>>()
+                .join("  ")
+        ),
         View::Column(children) => children.iter().map(|child| render(child, stream)).collect(),
         View::Item(item) => render_item(item, stream),
         View::Table(table) => render_table(table, stream),
@@ -397,7 +467,10 @@ fn render_item(item: &Item, stream: Stream) -> String {
         let pad = " ".repeat(widest - name.chars().count());
         let label = stream.style(&[BOLD], name);
         let entries = match value {
-            Shown::Many(entries) => entries.clone(),
+            Shown::Many(entries) => entries
+                .iter()
+                .map(|entry| inert(entry, Kept::Cell).into_owned())
+                .collect(),
             other => vec![other.cell()],
         };
         let indent = " ".repeat(widest + 2);
