@@ -1992,7 +1992,7 @@ const DEV_ONLY_FEATURES: &[(&str, &str)] = &[
     ),
     (
         "keeper-rig",
-        "the keeper reached from outside the crate, by the power-cut rig alone",
+        "the keeper reached from outside the crate, by the power-cut rig and kept_state alone",
     ),
 ];
 
@@ -2508,12 +2508,12 @@ fn keeper_rig_turned_on(metadata: &serde_json::Value) -> Vec<String> {
 
 /// The cluster crate's `keeper-rig` feature, which lets a program outside
 /// the crate reach the keeper, is turned on by nothing but the power-cut
-/// rig, the one example that requires it: turned on anywhere else it would
-/// be unified into every program's plain build. Read from `cargo metadata`,
+/// rig and kept_state, the two examples that require it: turned on anywhere
+/// else it would be unified into every program's plain build. Read from `cargo metadata`,
 /// not from the manifests' text, so that no spelling of a manifest passes
 /// it by.
 #[test]
-fn the_keeper_rig_feature_is_required_by_the_power_cut_example_alone() {
+fn the_keeper_rig_feature_is_required_by_the_power_cut_and_kept_state_examples_alone() {
     let output = std::process::Command::new(env!("CARGO"))
         .args([
             "metadata",
@@ -2545,7 +2545,10 @@ fn the_keeper_rig_feature_is_required_by_the_power_cut_example_alone() {
     );
     assert_eq!(
         keeper_rig_turned_on(&metadata),
-        ["virtax-cluster's target powercut requires it"]
+        [
+            "virtax-cluster's target kept_state requires it",
+            "virtax-cluster's target powercut requires it"
+        ]
     );
 }
 

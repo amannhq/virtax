@@ -1,5 +1,7 @@
 # Compares the segment headers the pool holds (virtax-poolread headers, run on a worker) with control's record
-# (copies of a control node's state.sqlite, opened read-only), both ways, and prints one JSON object a line:
+# (what cluster/examples/kept_state read from a copy of a control node's keep: its rows in state.rows from rules 5,
+# its whole copy in state.sqlite below them; or a copy of state.sqlite itself, opened read-only), both ways, and
+# prints one JSON object a line:
 # - every place whose header names a layer something in control's record refers to (a volume's chain, an image, a
 #   machine's region, a point, a point taken or carried) while control does not hold that place for it: the places a
 #   storage server wrote that control has as free, or holds for another layer ("flag"; "suspect" for a log segment
@@ -21,7 +23,8 @@
 # Volume.chain 3, ChainLayer.layer 1, ChainLayer.is 2; Segment on 1, at 2, free 3, held 4 (by 1, layer 2), sealed 5
 # (layer 1); StoredLayer.layer 1; StoredLayerName disk 1, memory 2, state 3; Point.id 1; PointTaken.point 1,
 # PointTaken.taken 2; Taken.memory 2; MemoryRegion.layers 3; MachineRegion.layers 4; ImageLayer.layer 3.
-# usage: python3 compare.py STATE_SQLITE HEADERS_TSV [STATE_BEFORE_SQLITE]
+# usage: python3 compare.py STATE HEADERS_TSV [STATE_BEFORE]   (each STATE kept_state's OUT, its line in STATE.json,
+#   or a copy of state.sqlite)
 import json
 import sqlite3
 import sys
@@ -96,10 +99,26 @@ def header_class(kind):
     return {"log": "disk", "map": "disk", "checkpoint": "disk", "memory": "memory", "state": "state"}.get(kind)
 
 
+def kept(path):
+    """The position and the whole state of PATH: a copy of state.sqlite (its kept row, below rules 5), or the state
+    kept_state wrote from a copy of a keep, with kept_state's line beside it in PATH.json."""
+    with open(path, "rb") as file:
+        if file.read(16) == b"SQLite format 3\0":
+            connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            applied, state = connection.execute("SELECT applied, state FROM kept").fetchone()
+            connection.close()
+            return (json.loads(applied) or {}).get("index"), state
+        file.seek(0)
+        state = file.read()
+    try:
+        with open(f"{path}.json") as said:
+            return json.load(said).get("applied"), state
+    except FileNotFoundError:
+        return None, state
+
+
 def load(path):
-    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    applied, state = connection.execute("SELECT applied, state FROM kept").fetchone()
-    connection.close()
+    index, state = kept(path)
     places = {}
     referenced = set()
     live = set()
@@ -146,7 +165,7 @@ def load(path):
             for n, v in fields(value):
                 if n == 2:
                     referenced.add(("state", v.decode()))
-    return (json.loads(applied) or {}).get("index"), places, referenced, live
+    return index, places, referenced, live
 
 
 applied, places, referenced, live = load(sys.argv[1])
