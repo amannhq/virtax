@@ -1,7 +1,7 @@
 //! A driver's writes to a queue it started, and a device whose queues
 //! cannot be taken up again after a pause or from a saved state.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use vm_memory::GuestAddress;
 
@@ -55,9 +55,11 @@ fn a_queue_outside_the_machines_memory_or_across_two_regions_does_not_fit() {
     );
 }
 
-/// A backend that takes whatever it is given, counting its activations.
+/// A backend that takes whatever it is given, counting its activations, or,
+/// while `failing`, cannot start, as when the host cannot serve the device.
 struct Taking {
     activated: Arc<AtomicUsize>,
+    failing: Arc<AtomicBool>,
 }
 
 impl Backend for Taking {
@@ -81,6 +83,10 @@ impl Backend for Taking {
     }
     fn activate(&mut self, _activation: Activation) -> anyhow::Result<()> {
         self.activated.fetch_add(1, Ordering::SeqCst);
+        anyhow::ensure!(
+            !self.failing.load(Ordering::SeqCst),
+            "the host cannot serve the device"
+        );
         Ok(())
     }
     fn quiesce(&mut self) -> anyhow::Result<Positions> {
@@ -106,17 +112,33 @@ fn two_regions() -> GuestMemoryMmap {
 
 #[cfg(target_arch = "x86_64")]
 fn transport_in(activated: &Arc<AtomicUsize>, memory: GuestMemoryMmap) -> Transport {
+    transport_of(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("root"),
+        },
+        activated,
+        &Arc::new(AtomicBool::new(false)),
+        memory,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+fn transport_of(
+    label: Label,
+    activated: &Arc<AtomicUsize>,
+    failing: &Arc<AtomicBool>,
+    memory: GuestMemoryMmap,
+) -> Transport {
     let kvm = kvm_ioctls::Kvm::new().expect("KVM");
     let vm = kvm.create_vm().expect("a VM");
     vm.create_irq_chip().expect("an interrupt chip");
     let routes = Arc::new(Routes::new(Arc::new(vm)).expect("routes"));
     Transport::new(
-        Label {
-            kind: saved::Kind::Block,
-            name: String::from("root"),
-        },
+        label,
         Box::new(Taking {
             activated: Arc::clone(activated),
+            failing: Arc::clone(failing),
         }),
         routes,
         Arc::new(Windows(Vec::new())),
@@ -221,6 +243,38 @@ fn queues_that_cannot_be_taken_up_leave_the_device_needing_a_reset() {
     assert_eq!(restored.needing_reset(), None, "reset, it is named no more");
     started(&mut restored, 0x1000);
     assert!(restored.running(), "set anew, it runs");
+}
+
+/// A device the host cannot start when its driver starts it needs a reset,
+/// but is not named as one the machine left so: the queues it set are sound,
+/// and the fault is not the machine's. Nor is it named once had back from a
+/// state saved so.
+#[test]
+#[cfg(target_arch = "x86_64")]
+#[ignore = "needs /dev/kvm"]
+fn a_device_the_host_cannot_start_is_not_named_as_left_needing_a_reset() {
+    let activated = Arc::new(AtomicUsize::new(0));
+    let failing = Arc::new(AtomicBool::new(true));
+    let eth0 = || Label {
+        kind: saved::Kind::Net,
+        name: String::from("eth0"),
+    };
+    let mut device = transport_of(eth0(), &activated, &failing, memory());
+    started(&mut device, 0x1000);
+    assert_eq!(activated.load(Ordering::SeqCst), 1, "the backend was asked");
+    assert_ne!(device.status & NEEDS_RESET, 0, "it needs a reset");
+    assert!(!device.running());
+    assert_eq!(device.needing_reset(), None, "not named: the host failed");
+
+    let saved = device.save().expect("saved");
+    failing.store(false, Ordering::SeqCst);
+    let mut restored = transport_of(eth0(), &activated, &failing, memory());
+    restored.restore(&saved).expect("restored");
+    assert_ne!(restored.status & NEEDS_RESET, 0, "it still needs a reset");
+    assert_eq!(restored.needing_reset(), None, "nor named once restored");
+    restored.write_common(0x14, 0);
+    started(&mut restored, 0x1000);
+    assert!(restored.running(), "reset and set anew, it runs");
 }
 
 /// A saved device whose ring runs from one region of the machine's memory
