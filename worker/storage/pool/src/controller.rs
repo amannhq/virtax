@@ -210,12 +210,22 @@ impl Controller {
     /// Each read asks for one descriptor more than the log is known to have.
     /// A target may count the descriptors of its answer, and of only the
     /// first command's answer when the log takes several, rather than those
-    /// of the log: a count as large as its answer holds is then taken as at
-    /// least that, and the descriptors there are counted instead, up to the
-    /// first that names no group (a read past the log's end gives zeroes,
-    /// and no group is numbered 0). When every descriptor asked for is
-    /// there the log may hold more, and it is read again asking for twice as
-    /// many, up to [`ANA_LOG_LARGEST`].
+    /// of the log. A count below what the first answer holds, or above it
+    /// (only a count of the whole log can be), says where the log ends, and
+    /// is taken. A count equal to it may be capped by the answer: the
+    /// descriptors there are counted instead, up to the first that names no
+    /// group (a read past the log's end gives zeroes, and no group is
+    /// numbered 0), and when every descriptor asked for is there the log may
+    /// hold more: it is read again asking for twice as many, up to
+    /// [`ANA_LOG_LARGEST`].
+    ///
+    /// No command starts at or past the log's end, which a controller
+    /// refuses: none past the end a count says, and, the end unknown, none
+    /// after a command whose answer showed a descriptor naming no group.
+    /// Commands end at multiples of 32 bytes and descriptors begin 16 bytes
+    /// past one, so the descriptor a command's end cuts shows its group in
+    /// that answer: one that names a group ends past the next command's
+    /// start.
     pub fn ana_groups(&mut self, described: usize) -> Result<AnaLog, Fault> {
         let largest = self.ana_largest();
         let most = (ANA_LOG_LARGEST - ANA_HEADER) / ANA_DESCRIPTOR;
@@ -224,22 +234,29 @@ impl Controller {
         let (read, held) = loop {
             let slots = described + 1;
             let total = ANA_HEADER + slots * ANA_DESCRIPTOR;
+            let first_holds = (total.min(largest) - ANA_HEADER) / ANA_DESCRIPTOR;
             let mut read = vec![0u8; total];
+            let mut end = total;
             let mut at = 0;
-            while at < total {
-                let len = (total - at).min(largest);
+            while at < end {
+                let len = (end - at).min(largest);
                 self.read_ana(&mut read[at..at + len], at as u64)?;
                 at += len;
+                let now = AnaLog::described(&read);
+                if now != first_holds {
+                    end = end.min(ANA_HEADER + now * ANA_DESCRIPTOR);
+                } else if AnaLog::unnamed_within(&read, at) {
+                    break;
+                }
             }
             let now = AnaLog::described(&read);
             let first = AnaLog::change_of(&read);
-            let first_holds = (total.min(largest) - ANA_HEADER) / ANA_DESCRIPTOR;
-            let held = match now >= first_holds {
+            let held = match now == first_holds {
                 true => AnaLog::named(&read),
                 false => now.min(slots),
             };
             if held == slots && slots < most {
-                described = (described * 2).max(1).min(most - 1);
+                described = (described * 2).max(now).max(1).min(most - 1);
                 continue;
             }
             let whole = now <= slots && (total <= largest || self.ana_change()?.0 == first);

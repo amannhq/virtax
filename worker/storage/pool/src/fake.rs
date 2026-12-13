@@ -83,6 +83,8 @@ pub(crate) struct State {
     refusing: Mutex<HashMap<(usize, u32), u16>>,
     change: AtomicU64,
     pub log_reads: AtomicU64,
+    /// Reads of the log refused for starting at or past its end.
+    pub log_past_end: AtomicU64,
     /// Refuses every Get Log Page.
     pub refuse_log: AtomicBool,
     /// Other hosts' groups added to the log right after the next read of it
@@ -130,6 +132,7 @@ impl Fake {
             refusing: Mutex::new(HashMap::new()),
             change: AtomicU64::new(0),
             log_reads: AtomicU64::new(0),
+            log_past_end: AtomicU64::new(0),
             refuse_log: AtomicBool::new(false),
             grow: AtomicU32::new(0),
             extra: AtomicU32::new(options.extra_groups),
@@ -339,8 +342,16 @@ impl State {
 
     /// The asymmetric access log as `path`'s controllers give it: a group for
     /// each group with a namespace attached there, and the other hosts'
-    /// groups, in ascending order; `len` bytes of it from `offset`.
-    fn ana_log(&self, path: usize, groups_only: bool, offset: usize, len: usize) -> Vec<u8> {
+    /// groups, in ascending order; `len` bytes of it from `offset`. None for
+    /// a read that starts at or past its end, which a controller refuses
+    /// (Invalid Field), as it does any offset past a log page's end.
+    fn ana_log(
+        &self,
+        path: usize,
+        groups_only: bool,
+        offset: usize,
+        len: usize,
+    ) -> Option<Vec<u8>> {
         let attached = self.attached_to(path);
         let mut groups: std::collections::BTreeMap<u32, Vec<u32>> =
             (0..self.extra.load(Ordering::SeqCst))
@@ -376,6 +387,9 @@ impl State {
                 }
             }
         }
+        if offset > 0 && offset >= b.len() {
+            return None;
+        }
         if self.options.counts_answer && offset == 0 {
             let held = (len.saturating_sub(pdu::ANA_HEADER) / pdu::ANA_DESCRIPTOR) as u16;
             let described = u16::from_le_bytes([b[8], b[9]]).min(held);
@@ -383,7 +397,7 @@ impl State {
         }
         let mut out: Vec<u8> = b.into_iter().skip(offset).take(len).collect();
         out.resize(len, 0);
-        out
+        Some(out)
     }
 
     /// The refusal a command on `nsid` through `path` gets for the path's
@@ -616,8 +630,16 @@ fn serve(state: &Arc<State>, path: usize, mut s: TcpStream) -> io::Result<()> {
                                     let more = state.grow.swap(0, Ordering::SeqCst);
                                     state.extra.fetch_add(more, Ordering::SeqCst);
                                 }
-                                send_data(&mut s, cid, &log, false)?;
-                                respond(&mut s, cid, 0, 0)?;
+                                match log {
+                                    Some(log) => {
+                                        send_data(&mut s, cid, &log, false)?;
+                                        respond(&mut s, cid, 0, 0)?;
+                                    }
+                                    None => {
+                                        state.log_past_end.fetch_add(1, Ordering::SeqCst);
+                                        respond(&mut s, cid, 0, 0x02 | (1 << 14))?;
+                                    }
+                                }
                             }
                             _ => respond(&mut s, cid, 0, 0x02 | (1 << 14))?,
                         }

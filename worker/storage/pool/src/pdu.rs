@@ -762,6 +762,16 @@ impl AnaLog {
             .count()
     }
 
+    /// Whether a descriptor whose group id lies within `b`'s first `upto`
+    /// bytes names no group: the log, asked for with its groups alone, ended
+    /// before it.
+    pub fn unnamed_within(b: &[u8], upto: usize) -> bool {
+        (0..)
+            .map(|i| ANA_HEADER + i * ANA_DESCRIPTOR)
+            .take_while(|at| at + 4 <= upto.min(b.len()))
+            .any(|at| le32(b, at) == 0)
+    }
+
     /// Reads a log asked for with its groups alone: its first `held`
     /// groups, as many as `b` holds.
     pub fn parse_groups(b: &[u8], held: usize) -> Self {
@@ -1101,6 +1111,15 @@ mod tests {
             AnaLog::named(&longer),
             2,
             "the zeroes read past the log's end name no group"
+        );
+        assert!(!AnaLog::unnamed_within(&longer, 16 + 2 * 32));
+        assert!(
+            !AnaLog::unnamed_within(&longer, 16 + 2 * 32 + 3),
+            "a group id not wholly read yet is not taken"
+        );
+        assert!(
+            AnaLog::unnamed_within(&longer, 16 + 2 * 32 + 4),
+            "the third descriptor's group id, read, names no group"
         );
         assert!(Status(0x0b | (1 << 14)).is_invalid_namespace());
         assert_eq!(Status(0x0302).ana(), Some(AnaState::Inaccessible));
