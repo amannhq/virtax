@@ -15,7 +15,8 @@
 # Per move: outcome, held still as the worker says, how the vmm it arrived in made it, and for each flow the
 # longest time without an answer within the move and whether its connection broke.
 # FAIL: a kept connection that breaks or answers nothing for longer than JUDGE_GAP (5 s) across a move, a plug
-# taken while the machine moves or refused then for another reason than its phase, a plug refused once it has
+# taken while the machine is still moving once it is taken (one taken after the move was called off or over is
+# "not tried in a move") or refused then for another reason than its phase, a plug refused once it has
 # arrived, or a plugged disk the machine does not have or cannot read after the move, a move
 # refused or not over in JUDGE_WAIT, or a flow that does not answer before the moves. Then everything the run made
 # is removed, from its own list of ids, never by a name (JUDGE_KEEP=1 keeps it).
@@ -171,6 +172,15 @@ plugged_seen() {
     fi
 }
 
+# Where the machine ID is on its way to, nothing when it is not moving, or "(not read)".
+moving_of() {
+    local got
+    got=$(json machine get "$1" 2>/dev/null) && jq -er '.moving // ""' <<<"$got" 2>/dev/null || echo "(not read)"
+}
+
+# The machine ID's last move called off, as "AT: WHY", or nothing.
+move_called_off() { json machine get "$1" 2>/dev/null | jq -r 'select(.calledOff.doing == "move") | "\(.calledOff.at // "-"): \(.calledOff.why)"' | tr '\n\t' '  ' | sed 's/ *$//'; }
+
 # Moves flows-mover to TO; N names the move; HOW is "running", "paused" or "plug".
 judge_move() {
     local to=$1 n=$2 how=$3 id from since t0 t1 until answer on outcome why=-
@@ -186,9 +196,13 @@ judge_move() {
             say "move $n: the move was not seen under way, so no plug was tried in it"
             echo "move $n: not tried, the move was not seen under way: $(tr '\n' ' ' <<<"$accepted" | cut -c1-200)" >>"$state/plug"
         else
-            local tries=0 taken=
+            local tries=0 taken= before after asked taken_at
             while :; do
+                before=$(moving_of "$id")
+                asked=$(date -u +%H:%M:%S.%N | cut -c1-12)
                 if answer=$("$vx" --json machine plug "$id" block extra "$extra" 2>&1); then
+                    taken_at=$(date -u +%H:%M:%S.%N | cut -c1-12)
+                    after=$(moving_of "$id")
                     taken=1
                     break
                 fi
@@ -197,10 +211,21 @@ judge_move() {
                 sleep 0.5
             done
             # The spec: while a machine is on its way, a plug is refused with WrongPhase, and the caller asks
-            # again once it has arrived.
-            if [ -n "$taken" ]; then
+            # again once it has arrived. A plug taken is a fault only when the machine was still on its way
+            # once it was taken; a move called off at once (or over) before the plug leaves nothing to refuse.
+            if [ -n "$taken" ] && [ -n "$after" ]; then
                 failed "move $n: a plug was taken while flows-mover moved; it is refused until the machine has arrived"
-                echo "move $n: taken while moving (it should have been refused)" >>"$state/plug"
+                echo "move $n: taken while moving (it should have been refused): still moving to $after once taken at $taken_at" >>"$state/plug"
+                plugged=1
+            elif [ -n "$taken" ]; then
+                local was
+                if [ -z "$before" ]; then
+                    was="the machine was no longer moving when the plug was asked at $asked"
+                else
+                    was="moving when the plug was asked at $asked, no longer once it was taken at $taken_at: not shown to have been on its way then"
+                fi
+                say "move $n: the plug was taken, but $was; not tried in a move"
+                echo "move $n: not tried in a move, the plug was taken but $was (on $(on_of "$id"); last move called off: $(move_called_off "$id"))" >>"$state/plug"
                 plugged=1
             elif jq -e '.failure == "conflict" and (.phase // "") != ""' <<<"$answer" >/dev/null 2>&1; then
                 echo "move $n: refused while moving, as it should be (the machine's phase: $(jq -r .phase <<<"$answer"))" >>"$state/plug"
