@@ -80,12 +80,47 @@ func bare(addr netip.Addr) netip.Addr {
 
 // never is whether `addr` is one that no fetch reaches, a known registry's
 // included: loopback, link-local (the metadata address among them),
-// unspecified or multicast.
+// unspecified or multicast, or such an IPv4 address embedded in NAT64,
+// 6to4, IPv4-compatible or IPv4-translated form.
 func never(addr netip.Addr) bool {
 	addr = bare(addr)
+	if neverItself(addr) {
+		return true
+	}
+	if embedded, ok := embeddedIPv4(addr); ok {
+		return neverItself(embedded)
+	}
+	return false
+}
+
+func neverItself(addr netip.Addr) bool {
 	return !addr.IsValid() || addr.IsLoopback() || addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() || addr.IsMulticast() ||
 		addr.IsUnspecified()
+}
+
+var (
+	nat64      = netip.MustParsePrefix("64:ff9b::/96")
+	sixToFour  = netip.MustParsePrefix("2002::/16")
+	compatible = netip.MustParsePrefix("::/96")
+	translated = netip.MustParsePrefix("::ffff:0:0:0/96")
+)
+
+// embeddedIPv4 is the IPv4 address `addr` carries in NAT64 (64:ff9b::/96),
+// 6to4 (2002::/16), IPv4-compatible (::/96) or IPv4-translated
+// (::ffff:0:0:0/96) form.
+func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
+	if !addr.Is6() {
+		return netip.Addr{}, false
+	}
+	bytes := addr.As16()
+	switch {
+	case nat64.Contains(addr), compatible.Contains(addr), translated.Contains(addr):
+		return netip.AddrFrom4([4]byte(bytes[12:16])), true
+	case sixToFour.Contains(addr):
+		return netip.AddrFrom4([4]byte(bytes[2:6])), true
+	}
+	return netip.Addr{}, false
 }
 
 // registryKeys is the host:port pairs a registry named `name` is dialed at.
