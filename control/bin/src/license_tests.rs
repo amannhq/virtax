@@ -63,3 +63,15 @@ fn a_license_that_stands_says_everything_it_names() {
     );
     assert!(shaped(None, &no_terms)["license"].get("terms").is_none());
 }
+
+#[test]
+fn no_license_is_proposed_below_the_sixth_rules() {
+    let at = |rules| {
+        virtax_cluster::state::State::from(virtax_cluster::proto::State {
+            rules,
+            ..Default::default()
+        })
+    };
+    assert!(!super::proposes(&at(5)));
+    assert!(super::proposes(&at(6)));
+}

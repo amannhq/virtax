@@ -1240,6 +1240,9 @@ mod logged;
 mod agreed_tests;
 
 #[cfg(test)]
+mod sixth_tests;
+
+#[cfg(test)]
 mod keeping_tests;
 
 #[cfg(test)]

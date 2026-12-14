@@ -1996,3 +1996,35 @@ fn the_rest_a_keep_writes_holds_no_kind_held_as_a_table() {
     };
     assert!(kept == state, "{:?}", kept.differing_tables(&state));
 }
+
+/// The cluster's id and its license are kept, and read back as they were:
+/// none of either, and both given.
+#[test]
+fn the_cluster_s_id_and_license_are_kept_and_read_back() {
+    for (id, license) in [(None, None), (Some([7; 16]), Some("virtax-lic1_text"))] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let place = dir.path().join("state");
+        let mut keeper = Keeper::open(&place).expect("a store");
+        let mut state = start();
+        if let Some(id) = id {
+            state.set_id(id);
+        }
+        state.set_license(license.map(String::from));
+        let touched = state.take_touched();
+        keeper.keep(&at(1), &touched, &state).expect("kept");
+        drop(keeper);
+        let keeper = Keeper::open(&place).expect("opens again");
+        let (_, kept) = read(&keeper);
+        assert_eq!((kept.id(), kept.license()), (id, license));
+        drop(keeper);
+        let mut keeper = Keeper::open(&place).expect("opens again");
+        let mut state = kept;
+        state.set_license(None);
+        let touched = state.take_touched();
+        keeper.keep(&at(2), &touched, &state).expect("kept");
+        drop(keeper);
+        let keeper = Keeper::open(&place).expect("opens again");
+        let (_, kept) = read(&keeper);
+        assert_eq!((kept.id(), kept.license()), (id, None), "a license removed");
+    }
+}

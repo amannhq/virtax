@@ -25,6 +25,13 @@ pub fn held(state: &State) -> Held {
     }
 }
 
+/// Whether a license is installed or removed by a change: only from the
+/// sixth rules, which keep it; below them the cluster's nodes do not all
+/// run a build that can.
+pub fn proposes(state: &State) -> bool {
+    virtax_cluster::rules::sixth(state)
+}
+
 pub fn at(now: SystemTime) -> At {
     At(now.duration_since(UNIX_EPOCH).map_or(0, |since| {
         i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
@@ -134,7 +141,7 @@ impl Service for Api {
         let state = self.state();
         let held = held(&state);
         virtax_license::read(&request.text, held.cluster.as_ref()).map_err(not_taken)?;
-        if !virtax_cluster::rules::sixth(&state) {
+        if !proposes(&state) {
             return Err(self.rules_not_agreed(&state, virtax_cluster::rules::SIXTH));
         }
         let text = request.text.trim().to_owned();
@@ -169,7 +176,7 @@ impl Service for Api {
         if held.text.is_none() {
             return Err(no_license());
         }
-        if !virtax_cluster::rules::sixth(&state) {
+        if !proposes(&state) {
             return Err(self.rules_not_agreed(&state, virtax_cluster::rules::SIXTH));
         }
         self.propose::<Noted>(Change::SetLicense(SetLicense { text: None }))

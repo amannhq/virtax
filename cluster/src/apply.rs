@@ -1938,8 +1938,11 @@ fn built(state: &mut State, built: proto::Built) -> Applied {
     Ok(Answer::of(&proto::Noted {}))
 }
 
-/// What a build of the fifth rules does with a change it does not know: it
-/// reads it as empty, and refuses it.
+/// This build's refusal of a change of the sixth rules while the cluster
+/// applies older ones: such a change is never proposed before then, so it
+/// is refused and changes nothing. (A build of the fifth rules never comes
+/// this far with one: it reads its bytes as no change it knows, and holds
+/// the node, applying nothing more.)
 fn unknown_below_sixth() -> Refusal {
     malformed("the change is empty")
 }

@@ -1,10 +1,13 @@
-//! A node of the sixth rules, in a cluster still at the fifth, ends where a
-//! build of the fifth rules ends over the same log: the changes only the
-//! sixth rules know are refused as a build of the fifth refuses a change it
-//! reads as empty, and the size a node says with its build is dropped as a
-//! build of the fifth drops a field it does not know. Long generated logs,
-//! with those changes and sizes mixed in, are applied both ways, and the
-//! outcome and the whole state compared after every change.
+//! A node of the sixth rules, in a cluster still at the fifth, ends where
+//! the fifth rules end over the same log: the changes only the sixth rules
+//! know are refused there and change nothing, and the size a node says
+//! with its build is dropped, as a build of the fifth drops a field it does
+//! not know. Long generated logs, with those changes and sizes mixed in, are
+//! applied as this build applies them and with those parts taken out, and
+//! the outcome and the whole state compared after every change. (A build of
+//! the fifth rules would not apply such a change at all: it holds the node,
+//! as raft::machine's sixth_tests show; none is proposed before the sixth
+//! rules are agreed.)
 
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 #![allow(dead_code, reason = "the harness's modules serve other tests too")]
