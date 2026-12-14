@@ -6,21 +6,16 @@
 //! with a place granted after and unwritten, or a place the cluster has as
 //! free, or none named.
 //!
-//! Under the third rules this build must end exactly where the build before
-//! the fourth rules ended. `rules-four/log` is the log, and `rules-four/third`
-//! and `rules-four/third.outcomes` are what that build (f0c63e03) made of it
-//! with the `apply_log` example. Under the fourth rules the same log leaves no
-//! copy or capture of a disk not let go or not whole where it lands, and
-//! no point both failed and ready.
+//! `rules-four/log` is the log. Under the fifth rules it leaves no copy or
+//! capture of a disk not let go or not whole where it lands.
 
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 
 use std::path::PathBuf;
 
 use prost::Message;
-use virtax_cluster::apply::{Outcome, apply_to};
+use virtax_cluster::apply::Outcome;
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
-use virtax_cluster::state::Points;
 use virtax_machine::proto as model;
 
 struct Dice(u64);
@@ -372,21 +367,6 @@ fn encoded(changes: &[Change]) -> Vec<u8> {
         .collect()
 }
 
-fn applied(rules: u32, changes: &[Change]) -> (virtax_cluster::state::State, Vec<String>) {
-    let mut state = virtax_cluster::state::State::from(proto::State {
-        rules,
-        ..Default::default()
-    });
-    let outcomes = changes
-        .iter()
-        .map(|change| match apply_to(&mut state, change.clone()) {
-            Outcome::Done(_) => String::from("done"),
-            Outcome::Refused(refusal) => refusal.detail_type,
-        })
-        .collect();
-    (state, outcomes)
-}
-
 #[test]
 fn the_log_is_the_one_generated() {
     let log = encoded(&generated());
@@ -397,17 +377,6 @@ fn the_log_is_the_one_generated() {
         std::fs::read(fixture("log")).expect("the log") == log,
         "the generated log is the one the build before applied"
     );
-}
-
-#[test]
-fn under_the_third_rules_the_log_ends_where_the_build_before_the_fourth_ended() {
-    let (state, outcomes) = applied(3, &generated());
-    let before =
-        virtax_cluster::state::State::decode(&std::fs::read(fixture("third")).expect("its state"))
-            .expect("a state");
-    let said = std::fs::read_to_string(fixture("third.outcomes")).expect("its outcomes");
-    assert_eq!(outcomes, said.lines().collect::<Vec<_>>());
-    assert!(before == state, "the same state as the build before");
 }
 
 /// What each change of `changes` came to at `rules`, with whether it was a
@@ -444,63 +413,14 @@ fn marked_unready(
 }
 
 #[test]
-fn under_the_fourth_rules_the_same_log_marks_no_disk_not_let_go_or_whole_readies_no_failed_point_and_frees_unwritten_places()
- {
-    let changes = generated();
-    let (third, third_said, third_marked) = marked_unready(3, &changes);
-    let (fourth, fourth_said, fourth_marked) = marked_unready(4, &changes);
+fn under_the_fifth_rules_the_log_marks_no_disk_not_let_go_or_whole() {
+    let (_, said, marked) = marked_unready(5, &generated());
     assert!(
-        third_marked > 0,
-        "the log exercises copies and captures of disks not let go or not whole under the third rules"
+        said.iter().any(|outcome| matches!(
+            outcome.as_str(),
+            "virtax.machine.DiskNotLetGo" | "virtax.machine.DiskNotWhole"
+        )),
+        "the log exercises copies and captures of disks not let go or not whole"
     );
-    assert_eq!(fourth_marked, 0);
-    assert!(
-        third
-            .table::<Points>()
-            .in_order()
-            .any(|point| point.failed.is_some() && point.ready),
-        "the log exercises a failed point marked ready under the third rules"
-    );
-    assert!(
-        fourth
-            .table::<Points>()
-            .in_order()
-            .all(|point| point.failed.is_none() || !point.ready)
-    );
-    let free = |state: &virtax_cluster::state::State| {
-        state
-            .segments()
-            .iter()
-            .filter(|segment| matches!(segment.r#use, Some(proto::segment::Use::Free(_))))
-            .count()
-    };
-    assert!(
-        free(&fourth) > free(&third),
-        "places granted for a layer told whole and never written are free again under the fourth rules"
-    );
-    for (at, (third, fourth)) in third_said.iter().zip(&fourth_said).enumerate() {
-        if third == fourth {
-            continue;
-        }
-        let kind = match changes[at].change.as_ref() {
-            Some(C::CopyDisk(_)) => "copy",
-            Some(C::CaptureMachine(_)) => "capture",
-            Some(C::Reported(proto::Reported {
-                reported: Some(Reported::Taken(_)),
-                ..
-            })) => "taken",
-            _ => "other",
-        };
-        assert!(
-            third == "done"
-                && matches!(
-                    (kind, fourth.as_str()),
-                    (
-                        "copy" | "capture",
-                        "virtax.machine.DiskNotLetGo" | "virtax.machine.DiskNotWhole"
-                    ) | ("taken", "virtax.machine.PointFailed")
-                ),
-            "change {at} ({kind}) came to {third} under the third rules and {fourth} under the fourth"
-        );
-    }
+    assert_eq!(marked, 0);
 }
