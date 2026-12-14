@@ -797,6 +797,10 @@ fn read_as_a_reader(derived: &crate::state::Derived) -> impl PartialEq + std::fm
 /// equal, that assertion fails and is to go.
 #[test]
 fn what_a_reader_of_the_places_figures_sees_is_built_again_after_every_write() {
+    reader_fed_is_built_again::<PoolPlaces>();
+}
+
+fn reader_fed_is_built_again<K: crate::state::Registered>() {
     use crate::state::derived::PlaceTaken;
     struct Roll(u64);
     impl Roll {

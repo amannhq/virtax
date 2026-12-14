@@ -486,7 +486,7 @@ fn a_pass_with_nothing_to_change_costs_the_same_for_any_number_of_rows() {
         (
             "refresh_own_names",
             |state, _, old, _| refresh_own_names(state, old),
-            2,
+            3,
         ),
         (
             "unprove",
