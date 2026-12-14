@@ -626,6 +626,7 @@ fn a_journal_sealed_with_a_kind_compacted_away_is_let_go_of_by_a_later_keep() {
     let touched = state.take_touched();
     keeper.keep(&at(2), &touched, &state).expect("kept");
     keeper.flushing_late(<Clashing as crate::state::Field>::FIELD);
+    keeper.flushing_late(<Accounts as crate::state::Field>::FIELD);
     let mut seeded = Seeded(17);
     let mut index = 3;
     while journals(&place).0 == 1 {
@@ -641,6 +642,7 @@ fn a_journal_sealed_with_a_kind_compacted_away_is_let_go_of_by_a_later_keep() {
         index += 1;
     }
     let accounts = <Accounts as crate::state::Field>::FIELD;
+    keeper.rotate_one(accounts).expect("flushed");
     for _ in 0..300 {
         if keeper.tables(accounts) > 0 {
             break;
@@ -807,6 +809,7 @@ fn a_journal_stuck_by_a_keyspace_of_a_later_build_compacted_away_is_let_go_of() 
         .expect("written");
     keeper.write_raw("later", b"k", None).expect("taken out");
     keeper.flushing_late(<Clashing as crate::state::Field>::FIELD);
+    keeper.flushing_late("later");
     let mut seeded = Seeded(31);
     let mut index = 1;
     while journals(&place).0 == 1 {
@@ -820,12 +823,6 @@ fn a_journal_stuck_by_a_keyspace_of_a_later_build_compacted_away_is_let_go_of() 
         let touched = state.take_touched();
         keeper.keep(&at(index), &touched, &state).expect("kept");
         index += 1;
-    }
-    for _ in 0..300 {
-        if keeper.every_table_count().expect("counted")["later"] > 0 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     keeper.compact_raw("later").expect("compacted");
     assert_eq!(

@@ -225,7 +225,7 @@ pub(crate) struct Keeper {
     /// The oldest sealed journal held, by the number of its file, and since
     /// when it is held.
     held: Option<(u64, Instant)>,
-    /// When the kinds were last flushed while a sealed journal was held.
+    /// When the kinds were last flushed for the journal's bound.
     flushed: Option<Instant>,
     /// Where the store is, to find its oldest journal.
     place: PathBuf,
@@ -239,10 +239,10 @@ pub(crate) struct Keeper {
     /// What the rounds for the journal did, for the tests that count it.
     #[cfg(test)]
     rounds: Rounds,
-    /// The kind the next flushes of every kind leave out, as one whose
-    /// memtable was empty then and is written before the journal is sealed.
+    /// The kinds the flushes of every kind leave out until a journal is
+    /// sealed, as ones whose memtable was empty then.
     #[cfg(test)]
-    late: Option<&'static str>,
+    late: Vec<&'static str>,
     /// Whether the next flushes of every kind fail.
     #[cfg(test)]
     fail_bound: bool,
@@ -334,7 +334,7 @@ impl Keeper {
             #[cfg(test)]
             rounds: Rounds::default(),
             #[cfg(test)]
-            late: None,
+            late: Vec::new(),
             #[cfg(test)]
             fail_bound: false,
         })
@@ -553,7 +553,8 @@ impl Keeper {
     /// - A sealed journal is let go of once every keyspace written in it
     ///   holds a table as late as its last write there. While one is held,
     ///   the keyspaces with something in memory are flushed again, at most
-    ///   once in [`HELD_AGAIN`]; one with nothing in memory is left be.
+    ///   once in [`HELD_AGAIN`] since the last flush of them, the one that
+    ///   sealed it included; one with nothing in memory is left be.
     /// - The oldest sealed journal held for [`STUCK`], or [`STUCK_JOURNALS`]
     ///   on disk, is stuck: held by what no flush lets go, a kind with
     ///   nothing in memory whose tables compaction took past its last write
@@ -595,6 +596,7 @@ impl Keeper {
         }
         let Some(since) = since else {
             if self.database.journal_disk_space().map_err(io)? > JOURNAL {
+                self.flushed = Some(Instant::now());
                 self.rotate_held()?;
             }
             return Ok(());
@@ -694,11 +696,16 @@ impl Keeper {
     fn rotate_held(&mut self) -> io::Result<()> {
         let keyspaces = self.keyspaces()?;
         #[cfg(test)]
-        let late = self.late.take();
+        let late = if self.database.journal_count() > 1 {
+            self.late.clear();
+            Vec::new()
+        } else {
+            self.late.clone()
+        };
         #[cfg(test)]
         let keyspaces = keyspaces
             .into_iter()
-            .filter(|(name, _)| late != Some(name.as_str()))
+            .filter(|(name, _)| !late.contains(&name.as_str()))
             .collect::<Vec<_>>();
         for (_, keyspace) in keyspaces {
             if keyspace.tree.get_highest_memtable_seqno().is_none() {
@@ -808,11 +815,12 @@ impl Keeper {
         self.kinds[field].major_compact().map_err(io)
     }
 
-    /// Makes the next flushes of every kind leave `field` out, for the
-    /// tests of a kind flushed late.
+    /// Makes the flushes of every kind leave `field` out, with any other
+    /// left out so, until a journal is sealed: for the tests of a kind
+    /// flushed late.
     #[cfg(test)]
     pub(crate) fn flushing_late(&mut self, field: &'static str) {
-        self.late = Some(field);
+        self.late.push(field);
     }
 
     /// Makes the next flushes of every kind fail, for the tests of a keep
