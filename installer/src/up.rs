@@ -36,6 +36,14 @@ pub(crate) struct ReleaseManifest {
     /// a node of an older release refuses.
     #[serde(default)]
     knows: Vec<String>,
+    /// The release's package of the host module's source, for a worker whose
+    /// kernel it carries no module for; none before releases carried one.
+    #[serde(default)]
+    host_module_deb: Option<String>,
+    /// The compiler that built each kernel the release's modules are built
+    /// against, as its build named it; none before releases said it.
+    #[serde(default)]
+    kernel_compilers: BTreeMap<String, String>,
 }
 
 /// The key of a range that says how the answers to its public ports leave.
@@ -104,22 +112,74 @@ impl ReleaseManifest {
     }
 }
 
-/// The worker's check that the running kernel is one this release carries the host module for.
-pub(crate) fn kernel_check(version: &str, kernels: &[String]) -> String {
-    let allowed = kernels
-        .iter()
-        .map(|kernel| shell_quote(kernel))
-        .collect::<Vec<_>>()
-        .join("|");
+/// The worker's check that the running kernel is one this release carries the
+/// host module for, built against a kernel of that name built by the same
+/// compiler (`compilers`, as each kernel's build named it; a release that names
+/// none is taken at the kernel's name), or, when the release carries the
+/// module's package, one the module can be built for there: install-node.sh's
+/// own `kernel_compiler` and `module_buildable`.
+pub(crate) fn kernel_check(
+    version: &str,
+    kernels: &[String],
+    compilers: &BTreeMap<String, String>,
+    package: bool,
+) -> String {
     let named = kernels.join(", ");
     let refusal = shell_quote(&format!(
         "and release {version} has the host module only for kernels {named}"
     ));
+    let arms = kernels
+        .iter()
+        .map(|kernel| {
+            format!(
+                "{}) listed=yes; wanted={} ;;\n",
+                shell_quote(kernel),
+                shell_quote(compilers.get(kernel).map_or("", String::as_str))
+            )
+        })
+        .collect::<String>();
+    let mut functions = vec!["kernel_compiler"];
+    if package {
+        functions.extend(["apt_has", "module_buildable"]);
+    }
+    let functions = functions
+        .iter()
+        .map(|name| install_node_function(name).unwrap_or_default())
+        .collect::<String>();
+    let otherwise = if package {
+        r#"module_buildable "$running" || exit 1"#.to_owned()
+    } else {
+        format!(
+            r#"if [ "$listed" = yes ]; then
+    echo "this host runs kernel $running built by $(kernel_compiler "$running"), and release $version has the host module for $running only as built by $wanted" >&2
+else
+    echo "this host runs kernel $running, "{refusal} >&2
+fi
+exit 1"#
+        )
+    };
     format!(
         r#"running=$(uname -r)
-case "$running" in {allowed}) ;; *) echo "this host runs kernel $running, "{refusal} >&2; exit 1 ;; esac
-"#
+version={version}
+{functions}listed=no
+wanted=''
+case "$running" in
+{arms}esac
+if [ "$listed" = yes ] && {{ [ -z "$wanted" ] || [ "$wanted" = "$(kernel_compiler "$running")" ]; }}; then
+    :
+else
+{otherwise}
+fi
+"#,
+        version = shell_quote(version)
     )
+}
+
+/// install-node.sh's own function `name`, as it stands in the script.
+fn install_node_function(name: &str) -> Option<&'static str> {
+    let start = INSTALL_NODE_SCRIPT.find(&format!("\n{name}() {{"))? + 1;
+    let end = start + INSTALL_NODE_SCRIPT[start..].find("\n}\n")? + 3;
+    Some(&INSTALL_NODE_SCRIPT[start..end])
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -416,7 +476,12 @@ async fn preflight(
     for node in &spec.worker {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let kernel = kernel_check(&manifest.version, &manifest.kernels());
+        let kernel = kernel_check(
+            &manifest.version,
+            &manifest.kernels(),
+            &manifest.kernel_compilers,
+            manifest.host_module_deb.is_some(),
+        );
         let check = strict_checks("worker");
         let asked = ask(&name)?;
         checks.spawn(async move {
@@ -1308,7 +1373,7 @@ pub(crate) fn worker_probe_script(version: &str, files: &RenderedWorker) -> Stri
         shell_quote(version)
     ));
     script.push_str(
-        "[ -x /usr/local/bin/virtax-worker ] && [ -x /usr/local/bin/virtax-vmm ] && [ -f \"/lib/modules/$(uname -r)/extra/virtax_host.ko\" ] || echo 'drain:worker binaries or kmod missing'\n",
+        "[ -x /usr/local/bin/virtax-worker ] && [ -x /usr/local/bin/virtax-vmm ] && /sbin/modinfo -n virtax_host >/dev/null 2>&1 || echo 'drain:worker binaries or kmod missing'\n",
     );
     script.push_str(&format!(
         "check_record /var/lib/virtax/installed-guest-version {} 'guest bundle'\n",
