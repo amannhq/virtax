@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s inherit_errexit
+
+if [ $# -eq 0 ]; then
+    echo "usage: release/takes-no-development-license <program>..." >&2
+    exit 2
+fi
+
+cd "$(dirname "$0")/.."
+
+cargo test --locked --release --package virtax-license --test release -- --ignored --exact this_build_takes_no_development_license
+
+# The development key's public half (control/license/src/keys.rs): a program that carries it takes its licenses.
+key='\x28\xb4\xc8\x38\x91\xf7\xd5\x62\x4e\xfb\x8e\x51\xd6\x9f\x9b\x54\xde\xef\xbb\xe0\x0d\xbf\x49\xb6\xfc\x5c\x9a\x23\x4b\x0d\x7a\xe2'
+pattern=$(printf '%b' "$key")
+for program in "$@"; do
+    if [ ! -f "$program" ]; then
+        echo "release: $program was not built" >&2
+        exit 1
+    fi
+    if LC_ALL=C grep -qaF -- "$pattern" "$program"; then
+        echo "release: $program carries the development key, so it would take a license signed by it" >&2
+        exit 1
+    fi
+done

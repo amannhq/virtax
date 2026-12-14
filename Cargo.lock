@@ -5482,6 +5482,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-license"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek 3.0.0",
+ "prost",
+ "sha2 0.11.1",
+ "thiserror",
+]
+
+[[package]]
 name = "virtax-machine"
 version = "0.0.0"
 dependencies = [

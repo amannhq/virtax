@@ -50,6 +50,8 @@ VIRTAX_RELEASE=$version VIRTAX_COMMIT=$(git rev-parse HEAD) cargo build --releas
 target_dir=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 bin_dir="$target_dir/release"
 
+"$repo/release/takes-no-development-license" "$bin_dir/vx" "$bin_dir/virtax-install"
+
 mkdir -p "$scratch/cli"
 install -m 0755 "$bin_dir/vx" "$scratch/cli/vx"
 tar -C "$scratch/cli" -czf "$out/vx-$os-$arch.tar.gz" vx

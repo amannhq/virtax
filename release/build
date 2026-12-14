@@ -47,6 +47,11 @@ VIRTAX_RELEASE=$version VIRTAX_COMMIT=$commit cargo build --release \
 target_dir=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 bin_dir="$target_dir/release"
 
+say "proving the programs take no license signed by the development key"
+"$here/takes-no-development-license" \
+    "$bin_dir/virtax-control" "$bin_dir/virtax-console" "$bin_dir/virtax-worker" "$bin_dir/virtax-vmm" \
+    "$bin_dir/virtax-ingress" "$bin_dir/vx" "$bin_dir/virtax-install"
+
 modinfo_bin=$(command -v modinfo || echo /sbin/modinfo)
 # shellcheck source=debian
 . "$here/debian"
