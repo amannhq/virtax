@@ -503,7 +503,8 @@ fn journals(place: &Path) -> (usize, u64) {
         })
 }
 
-/// Keeps small writes from position `from` on, a tenth of a second apart,
+/// Keeps small writes of one kind, Clashing, from position `from` on, a
+/// tenth of a second apart,
 /// until the store at `place` holds one journal file of at most
 /// [`JOURNAL`], or 30 seconds pass. The last position kept and the journal
 /// files then.
@@ -519,7 +520,7 @@ fn keep_until_one_journal(
         if held.0 == 1 && held.1 <= JOURNAL {
             return (index - 1, held);
         }
-        let Ok(_) = state.put::<Accounts>(account("small", &format!("{index}"), 3));
+        let _ = state.put::<Clashing>(account("small", &format!("small-{index}"), 3));
         let touched = state.take_touched();
         keeper.keep(&at(index), &touched, state).expect("kept");
         index += 1;
@@ -595,6 +596,72 @@ fn a_journal_sealed_with_a_kind_flushed_late_is_let_go_of_by_a_later_keep() {
     assert!(
         held.0 == 1 && held.1 <= JOURNAL,
         "{} journal files of {} bytes after the kind flushed late",
+        held.0,
+        held.1
+    );
+    reads_back(keeper, &place, &state, last);
+}
+
+/// A kind whose rows were put and all taken out, flushed and then compacted
+/// away to no table, holds no table as late as its writes in the sealed
+/// journal, and nothing in memory: a later keep gives it one and the journal
+/// is let go of. Another kind is flushed late, so that the journal is still
+/// held when the first kind's tables go; fjall's own bound is set past
+/// reach, so that only the keep's bound can let the journal go.
+#[test]
+fn a_journal_sealed_with_a_kind_compacted_away_is_let_go_of_by_a_later_keep() {
+    super::super::keeper::FJALL_JOURNAL.set(1 << 40);
+    let dir = tempfile::tempdir().expect("a directory");
+    let place = dir.path().join("state");
+    let (mut keeper, mut state) = spread_start(&place);
+    let issuers = ["a", "b", "c"];
+    for issuer in issuers {
+        let Ok(_) = state.put::<Accounts>(account(issuer, issuer, 1));
+    }
+    let touched = state.take_touched();
+    keeper.keep(&at(1), &touched, &state).expect("kept");
+    for issuer in issuers {
+        state.delete::<Accounts>(&issuer.to_string());
+    }
+    let touched = state.take_touched();
+    keeper.keep(&at(2), &touched, &state).expect("kept");
+    keeper.flushing_late(<Clashing as crate::state::Field>::FIELD);
+    let mut seeded = Seeded(17);
+    let mut index = 3;
+    while journals(&place).0 == 1 {
+        assert!(index < 400, "the journal is sealed");
+        let padding: String = (0..128 << 10)
+            .map(|_| char::from(b'a' + u8::try_from(seeded.below(26)).expect("a letter")))
+            .collect();
+        let directory = format!("{index}-{padding}");
+        let _ = state.put::<Clashing>(account(&format!("i{}", index % 4), &directory, 2));
+        set(&mut state, 0, &directory);
+        let touched = state.take_touched();
+        keeper.keep(&at(index), &touched, &state).expect("kept");
+        index += 1;
+    }
+    let accounts = <Accounts as crate::state::Field>::FIELD;
+    for _ in 0..300 {
+        if keeper.tables(accounts) > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        keeper.tables(accounts) > 0,
+        "the accounts taken out are flushed"
+    );
+    keeper.compact(accounts).expect("compacted");
+    assert_eq!(
+        keeper.tables(accounts),
+        0,
+        "the accounts' tables are compacted away"
+    );
+    let (last, held) = keep_until_one_journal(&mut keeper, &mut state, &place, index);
+    super::super::keeper::FJALL_JOURNAL.set(JOURNAL);
+    assert!(
+        held.0 == 1 && held.1 <= JOURNAL,
+        "{} journal files of {} bytes after a kind compacted away",
         held.0,
         held.1
     );

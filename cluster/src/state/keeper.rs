@@ -24,6 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable};
 use openraft::type_config::alias::{LogIdOf, StoredMembershipOf};
@@ -86,6 +87,18 @@ const FILL_ROWS: u64 = 10_000;
 /// and the journal and the memtables grow without end. So a keep that finds
 /// the journal past this flushes every kind itself ([`Keeper::bound_journal`]).
 pub(crate) const JOURNAL: u64 = 64 << 20;
+
+/// How long after the kinds were last flushed a sealed journal still held
+/// has them flushed again, at the soonest: in between, a keep asks nothing.
+#[cfg(not(test))]
+const HELD_AGAIN: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const HELD_AGAIN: Duration = Duration::from_secs(1);
+
+/// The key a keep writes in every keyspace kept before flushing them again
+/// for a sealed journal still held: taken out, or put back as it is when a
+/// row is kept under it, so that no row changes.
+const MARK: &[u8] = b"\xffjournal";
 
 #[cfg(test)]
 thread_local! {
@@ -183,6 +196,8 @@ pub(crate) struct Keeper {
     fail_before_commit: bool,
     /// The kind the next flushes of every kind leave out, as one whose
     /// memtable was empty then and is written before the journal is sealed.
+    /// When the kinds were last flushed for the journal's bound.
+    flushed: Option<Instant>,
     #[cfg(test)]
     late: Option<&'static str>,
     /// Whether the next flushes of every kind fail.
@@ -268,6 +283,7 @@ impl Keeper {
             durability: PersistMode::SyncAll,
             #[cfg(test)]
             fail_before_commit: false,
+            flushed: None,
             #[cfg(test)]
             late: None,
             #[cfg(test)]
@@ -471,19 +487,33 @@ impl Keeper {
     /// one written included, is past [`JOURNAL`], so that fjall seals the
     /// journal and lets it go once the flushes end. A file's length is at
     /// least what fjall lays out for one, so past [`JOURNAL`] the journal
-    /// written holds more than fjall seals at. A sealed journal still held
-    /// is asked again: a kind written after the last flushes and before the
-    /// seal holds it until flushed, and a kind with nothing in memory is
-    /// left as it is. Nothing is asked while a flush waits to be run.
+    /// written holds more than fjall seals at. Nothing is asked while a
+    /// flush waits to be run.
+    ///
+    /// fjall lets a sealed journal go only once every keyspace written in it
+    /// holds a table at least as late as its last write there. Compaction
+    /// can take that table away: a kind whose rows were put and taken out
+    /// is left with older tables or none, and with nothing in memory it is
+    /// never flushed again. So while a sealed journal is held, at most once
+    /// in [`HELD_AGAIN`], every keyspace is first given one write that
+    /// changes no row ([`Keeper::mark`]), and each is flushed past it.
     fn bound_journal(&mut self) -> io::Result<()> {
         if self.database.outstanding_flushes() > 0
             || self.database.journal_disk_space().map_err(io)? <= JOURNAL
         {
             return Ok(());
         }
+        let held = self.database.journal_count() > 1;
+        if held && self.flushed.is_some_and(|at| at.elapsed() < HELD_AGAIN) {
+            return Ok(());
+        }
+        self.flushed = Some(Instant::now());
         #[cfg(test)]
         if std::mem::take(&mut self.fail_bound) {
             return Err(io::Error::other("the flushes fail, for a test"));
+        }
+        if held {
+            self.mark()?;
         }
         #[cfg(test)]
         let late = self.late.take();
@@ -498,6 +528,32 @@ impl Keeper {
             keyspace.rotate_memtable().map_err(io)?;
         }
         Ok(())
+    }
+
+    /// One write of [`MARK`] in every keyspace kept, which changes no row.
+    fn mark(&self) -> io::Result<()> {
+        let mut batch = self.database.batch();
+        for keyspace in self.kinds.values().chain([&self.meta]) {
+            match keyspace.get(MARK).map_err(io)? {
+                Some(value) => batch.insert(keyspace, MARK, value),
+                None => batch.remove(keyspace, MARK),
+            }
+        }
+        batch.commit().map_err(io)
+    }
+
+    /// How many tables the keyspace of `field` holds, for the tests of a
+    /// kind's tables compacted away.
+    #[cfg(test)]
+    pub(crate) fn tables(&self, field: &str) -> usize {
+        self.kinds[field].table_count()
+    }
+
+    /// Compacts the keyspace of `field` into its last level, where what was
+    /// taken out is dropped, for the tests of a kind's tables compacted away.
+    #[cfg(test)]
+    pub(crate) fn compact(&self, field: &str) -> io::Result<()> {
+        self.kinds[field].major_compact().map_err(io)
     }
 
     /// Makes the next flushes of every kind leave `field` out, for the
