@@ -70,7 +70,9 @@ fn controls(api: &Api) -> Vec<Control> {
         .controls()
         .iter()
         .map(|control| {
-            let row = state.table::<ControlBuilds>().get(&control.name.to_string());
+            let row = state
+                .table::<ControlBuilds>()
+                .get(&control.name.to_string());
             Control {
                 name: control.name.to_string(),
                 at: control.at.to_string(),

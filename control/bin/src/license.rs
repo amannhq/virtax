@@ -13,8 +13,6 @@ use virtax_license::{At, ClusterId, Licensed, Rejection};
 use crate::api::Api;
 use crate::failure::failure;
 
-
-
 pub struct Held {
     pub cluster: Option<ClusterId>,
     pub text: Option<String>,
