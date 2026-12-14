@@ -1728,6 +1728,8 @@ enum LeftInTheRest {
 const REST: &[(&str, LeftInTheRest)] = &[
     ("image_names", LeftInTheRest::OneValue),
     ("rules", LeftInTheRest::OneValue),
+    ("id", LeftInTheRest::OneValue),
+    ("license", LeftInTheRest::OneValue),
 ];
 
 #[test]

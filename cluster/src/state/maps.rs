@@ -45,11 +45,23 @@ pub struct ControlBuild {
     pub node: String,
     #[prost(string, tag = "2")]
     pub build: String,
+    /// From rules 6: how many processors the control node's host has, as it
+    /// last said.
+    #[prost(uint32, optional, tag = "3")]
+    pub cpus: Option<u32>,
+    /// From rules 6: how much memory its host has, as it last said.
+    #[prost(uint64, optional, tag = "4")]
+    pub memory_total: Option<u64>,
 }
 
 impl ControlBuild {
     pub fn new(node: String, build: String) -> Self {
-        Self { node, build }
+        Self {
+            node,
+            build,
+            cpus: None,
+            memory_total: None,
+        }
     }
 }
 

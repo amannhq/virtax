@@ -124,6 +124,8 @@ message HereRequest {
   string build = 3;
   optional string held = 4;
   Applies applies = 5;
+  // How large the ingress node's host is; a leader of rules 6 keeps it.
+  optional Sized size = 6;
 }
 
 message HereAnswer {}

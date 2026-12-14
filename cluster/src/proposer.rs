@@ -839,19 +839,35 @@ pub(crate) fn capacity_told(
 mod capacity_tests;
 
 impl Nodes {
-    async fn record_build(&self, from: &str, build: &str, applies: Option<crate::proto::Applies>) {
+    async fn record_build(
+        &self,
+        from: &str,
+        build: &str,
+        applies: Option<crate::proto::Applies>,
+        size: Option<crate::proto::Sized>,
+    ) {
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let state = self.repository.agreed().1;
         let recorded = state
             .table::<crate::state::Members>()
             .get(&from.to_owned())
-            .map(|member| (member.build.as_deref(), member.applies));
-        let Some((recorded, recorded_applies)) = recorded else {
+            .map(|member| {
+                (
+                    member.build.as_deref(),
+                    member.applies,
+                    (member.cpus, member.memory_total),
+                )
+            });
+        let Some((recorded, recorded_applies, recorded_size)) = recorded else {
             return;
         };
         let applies = applies.filter(|_| crate::rules::all_run(&state, crate::BUILD));
         let applies_known = applies.is_none() || recorded_applies == applies;
-        if !leading || (recorded == Some(build) && applies_known) {
+        let size = size.filter(|size| {
+            crate::rules::sixth(&state)
+                && recorded_size != (Some(size.cpus), Some(size.memory_total))
+        });
+        if !leading || (recorded == Some(build) && applies_known && size.is_none()) {
             return;
         }
         let change = Change {
@@ -859,6 +875,7 @@ impl Nodes {
                 node: from.to_owned(),
                 build: build.to_owned(),
                 applies,
+                size,
             })),
         };
         if let Err(error) = self.proposer.propose(change).await {
@@ -1070,7 +1087,7 @@ impl nodes_server::Nodes for Nodes {
         self.told_applies(&request.from, request.applies);
         self.record_held(&request.from, request.held.as_ref());
         self.built(&request.from, &request.build);
-        self.record_build(&request.from, &request.build, request.applies)
+        self.record_build(&request.from, &request.build, request.applies, None)
             .await;
         let usage = request.usage.unwrap_or_default();
         if let Ok(mut known) = self.usage.lock() {
@@ -1237,7 +1254,7 @@ impl nodes_server::Nodes for Nodes {
         self.told_applies(&request.from, request.applies);
         self.record_held(&request.from, request.held.as_ref());
         self.built(&request.from, &request.build);
-        self.record_build(&request.from, &request.build, request.applies)
+        self.record_build(&request.from, &request.build, request.applies, request.size)
             .await;
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let config = request.config.unwrap_or_default();

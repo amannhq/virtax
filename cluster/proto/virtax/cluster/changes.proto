@@ -776,6 +776,26 @@ message Built {
   string node = 1;
   string build = 2;
   Applies applies = 3;
+  // From rules 6: how large the node's host is, as it says it.
+  optional Sized size = 4;
+}
+
+// How large a node's host is: its processors and its memory.
+message Sized {
+  uint32 cpus = 1;
+  uint64 memory_total = 2;
+}
+
+// From rules 6: the cluster's own id, drawn at random by the leader. A
+// change that brings an id to a cluster that has one changes nothing.
+message Identify {
+  bytes id = 1;
+}
+
+// From rules 6: the cluster's license, as the text it was installed from;
+// none removes it.
+message SetLicense {
+  optional string text = 1;
 }
 
 message Capacity {

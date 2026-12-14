@@ -69,7 +69,7 @@ type Wrote<K> = (
 impl Clone for State {
     fn clone(&self) -> Self {
         Self {
-            agreed: self.agreed,
+            agreed: self.agreed.clone(),
             tables: self.tables.clone(),
             derived: self.derived.clone(),
             touched: Touched::default(),
@@ -461,6 +461,27 @@ impl State {
     pub fn with_rules(mut self, rules: u32) -> Self {
         self.agreed.rules = rules;
         self
+    }
+
+    /// The cluster's own id, once it has one: from the sixth rules on.
+    pub fn id(&self) -> Option<[u8; 16]> {
+        <[u8; 16]>::try_from(self.agreed.id.as_slice()).ok()
+    }
+
+    /// Gives the cluster its id: only the change that brings one does.
+    pub(crate) fn set_id(&mut self, id: [u8; 16]) {
+        self.agreed.id = id.to_vec();
+    }
+
+    /// The license installed in the cluster, as the text it was installed
+    /// from: from the sixth rules on.
+    pub fn license(&self) -> Option<&str> {
+        Some(self.agreed.license.as_str()).filter(|text| !text.is_empty())
+    }
+
+    /// Installs `text` as the cluster's license, or none.
+    pub(crate) fn set_license(&mut self, text: Option<String>) {
+        self.agreed.license = text.unwrap_or_default();
     }
 
     /// How many names the cluster has given images' layers so far.

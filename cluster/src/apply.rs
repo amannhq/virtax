@@ -689,6 +689,8 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::Built(built) => self::built(state, built),
         Change::RaiseRules(raise) => raise_rules(state, &raise),
         Change::BringBack(back) => bring_back(state, &back),
+        Change::Identify(identify) => self::identify(state, &identify),
+        Change::SetLicense(set) => set_license(state, set),
         Change::Capacity(change) => place::capacity(state, change),
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),
@@ -1889,6 +1891,7 @@ fn empty(state: &mut State, layer: &str) -> Applied {
 
 fn built(state: &mut State, built: proto::Built) -> Applied {
     given(&built.node, "the node whose build is told")?;
+    let size = built.size.filter(|_| crate::rules::sixth(state));
     match member_at(state, &built.node) {
         Ok(_) => {
             in_place(state, &built.node, |member| {
@@ -1897,6 +1900,10 @@ fn built(state: &mut State, built: proto::Built) -> Applied {
                     member.applies = built.applies;
                 }
                 member.build = Some(built.build);
+                if let Some(size) = size {
+                    member.cpus = Some(size.cpus);
+                    member.memory_total = Some(size.memory_total);
+                }
             });
         }
         Err(_) => {
@@ -1915,10 +1922,52 @@ fn built(state: &mut State, built: proto::Built) -> Applied {
                 }
                 None => {}
             }
-            let Ok(_) = state.put::<ControlBuilds>(ControlBuild::new(built.node, built.build));
+            let said = state
+                .table::<ControlBuilds>()
+                .get(&built.node)
+                .map(|known| (known.cpus, known.memory_total))
+                .unwrap_or_default();
+            let (cpus, memory_total) = size.map_or(said, |size| {
+                (Some(size.cpus), Some(size.memory_total))
+            });
+            let mut row = ControlBuild::new(built.node, built.build);
+            row.cpus = cpus;
+            row.memory_total = memory_total;
+            let Ok(_) = state.put::<ControlBuilds>(row);
         }
     }
     Ok(Answer::of(&proto::Noted {}))
+}
+
+/// What a build of the fifth rules does with a change it does not know: it
+/// reads it as empty, and refuses it.
+fn unknown_below_sixth() -> Refusal {
+    malformed("the change is empty")
+}
+
+/// The cluster is given its id: the first that is agreed is its id for
+/// good, and one that comes after changes nothing. From the sixth rules.
+fn identify(state: &mut State, identify: &proto::Identify) -> Applied {
+    if !crate::rules::sixth(state) {
+        return Err(unknown_below_sixth());
+    }
+    let id = <[u8; 16]>::try_from(identify.id.as_slice())
+        .map_err(|_| malformed("a cluster id of 16 bytes"))?;
+    if state.id().is_none() {
+        state.set_id(id);
+    }
+    noted()
+}
+
+/// The cluster's license is the text given, in place of the one it had, or
+/// none: kept as the text alone, never as anything worked out from it. From
+/// the sixth rules.
+fn set_license(state: &mut State, set: proto::SetLicense) -> Applied {
+    if !crate::rules::sixth(state) {
+        return Err(unknown_below_sixth());
+    }
+    state.set_license(set.text);
+    noted()
 }
 
 /// The cluster's rules are raised: from this change on every node applies

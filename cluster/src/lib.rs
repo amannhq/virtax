@@ -1,7 +1,7 @@
 pub const BUILD: &str = env!("VIRTAX_CLUSTER_BUILD");
 
 /// The rules this build can apply changes by, oldest to newest.
-pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 5 };
+pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 6 };
 
 /// The rules `state` names; a state from before there were numbered rules
 /// names none, and is at the first.
@@ -473,4 +473,23 @@ impl Cluster {
             self.proof.check(),
         )
     }
+}
+
+/// How large this node's host is, as a control node and an ingress node say
+/// it from the sixth rules: its processors, and the memory /proc/meminfo
+/// says it has; none when that cannot be read.
+pub fn host_size() -> Option<proto::Sized> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib: u64 = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    Some(proto::Sized {
+        cpus: u32::try_from(cpus).unwrap_or(u32::MAX),
+        memory_total: kib.saturating_mul(1024),
+    })
 }
