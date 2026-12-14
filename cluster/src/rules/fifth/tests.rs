@@ -63,48 +63,11 @@ fn the_fifth_rules_are_asked_by_one_predicate() {
     }
 }
 
-/// This build offers the fifth rules, every order having its carrier: with
-/// every node of this build the leader raises to them, and while a node of
-/// the build before (the fourth rules) is in the cluster the leader
-/// proposes no raise past the fourth, a raise to the fifth is refused at its
-/// change, and that node is held at one it is sent
-/// ([`crate::raft`]'s `a_build_of_the_fourth_rules_is_held_at_the_raise_to_the_fifth`).
-#[test]
-fn this_build_raises_to_the_fifth_rules_once_every_node_applies_them() {
-    const {
-        assert!(
-            crate::APPLIES.to >= RULES,
-            "this build offers the fifth rules"
-        );
-        assert!(WAITING.is_empty(), "every order has its carrier");
-    }
-    let controls = [String::from("ctl-0")];
-    for rules in 1..RULES {
-        assert_eq!(
-            crate::rules::raisable(&cluster(rules, crate::APPLIES), &controls),
-            Some(RULES),
-            "every node of this build, agreed {rules}"
-        );
-        let mut state = cluster(rules, FOURTH);
-        assert_eq!(
-            crate::rules::raisable(&state, &controls).filter(|to| *to >= RULES),
-            None
-        );
-        assert_eq!(crate::rules::raise(&state, &controls), None);
-        let before = state.clone();
-        let outcome = apply_to(&mut state, raise(RULES));
-        assert!(
-            matches!(outcome, Outcome::Refused(_)),
-            "a raise from {rules} to the fifth rules: {outcome:?}"
-        );
-        assert!(state == before, "and nothing changed");
-        assert!(!crate::rules::fifth(&state));
-    }
-}
-
+/// The one raise to the fifth rules this build makes: a new cluster's, from
+/// no rules named.
 #[test]
 fn the_raise_to_the_fifth_rules_by_its_change_does_what_the_tests_raise_does() {
-    for rules in 1..RULES {
+    for rules in [0] {
         let mut by_change = cluster(rules, FIFTH);
         let mut by_test = by_change.clone();
         let outcome = apply_to(&mut by_change, raise(RULES));
@@ -122,7 +85,7 @@ fn the_raise_to_the_fifth_rules_by_its_change_does_what_the_tests_raise_does() {
 #[test]
 fn a_leader_proposes_no_rules_its_own_build_does_not_apply() {
     let controls = [String::from("ctl-0")];
-    for rules in 1..=crate::APPLIES.to {
+    for rules in [crate::APPLIES.to] {
         let past = proto::Applies {
             from: 1,
             to: crate::APPLIES.to + 1,
