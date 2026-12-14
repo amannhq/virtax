@@ -24,6 +24,8 @@ pub struct Payload {
     pub cluster: Option<String>,
     #[prost(uint32, tag = "7")]
     pub grace_days: u32,
+    #[prost(uint32, tag = "8")]
+    pub terms: u32,
     #[prost(uint32, repeated, tag = "10")]
     pub features: Vec<u32>,
 }

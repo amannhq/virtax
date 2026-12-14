@@ -4,7 +4,9 @@ use prost::Message;
 
 use crate::standing::At;
 use crate::wire::{Payload, Signed};
-use crate::{ClusterId, FORMAT, Feature, GRACE_AT_MOST_DAYS, License, LicenseId, MOST_BYTES};
+use crate::{
+    ClusterId, FORMAT, Feature, GRACE_AT_MOST_DAYS, License, LicenseId, MOST_BYTES, Terms,
+};
 
 pub const PREFIX: &str = "virtax-lic";
 pub const CONTEXT: &[u8; 18] = b"virtax-license-v1\0";
@@ -127,6 +129,7 @@ pub fn named(payload: &[u8], cluster: Option<&ClusterId>) -> Result<License, Rej
         issued: At(payload.issued),
         expires: At(payload.expires),
         grace_days: payload.grace_days.min(GRACE_AT_MOST_DAYS),
+        terms: Terms::of_number(payload.terms),
         cluster: bound,
         features,
     })

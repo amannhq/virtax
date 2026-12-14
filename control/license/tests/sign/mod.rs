@@ -32,6 +32,8 @@ pub struct Payload {
     pub cluster: Option<String>,
     #[prost(uint32, tag = "7")]
     pub grace_days: u32,
+    #[prost(uint32, tag = "8")]
+    pub terms: u32,
     #[prost(uint32, repeated, tag = "10")]
     pub features: Vec<u32>,
 }
@@ -52,6 +54,7 @@ pub fn payload() -> Payload {
         expires: 4_102_531_199,
         cluster: None,
         grace_days: 30,
+        terms: 4,
         features: vec![1],
     }
 }

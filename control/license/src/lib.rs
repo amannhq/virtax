@@ -114,6 +114,54 @@ impl Feature {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Terms {
+    Noncommercial,
+    SmallCompany,
+    Evaluation,
+    Commercial,
+}
+
+impl Terms {
+    pub const ALL: [Self; 4] = [
+        Self::Noncommercial,
+        Self::SmallCompany,
+        Self::Evaluation,
+        Self::Commercial,
+    ];
+
+    pub const fn number(self) -> u32 {
+        match self {
+            Self::Noncommercial => 1,
+            Self::SmallCompany => 2,
+            Self::Evaluation => 3,
+            Self::Commercial => 4,
+        }
+    }
+
+    pub fn of_number(number: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|terms| terms.number() == number)
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Noncommercial => "noncommercial",
+            Self::SmallCompany => "small-company",
+            Self::Evaluation => "evaluation",
+            Self::Commercial => "commercial",
+        }
+    }
+
+    pub const fn said(self) -> &'static str {
+        match self {
+            Self::Noncommercial => "Noncommercial use",
+            Self::SmallCompany => "Small Company Exception",
+            Self::Evaluation => "Evaluation",
+            Self::Commercial => "Commercial license",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct License {
     pub id: LicenseId,
@@ -121,6 +169,7 @@ pub struct License {
     pub issued: At,
     pub expires: At,
     pub grace_days: u32,
+    pub terms: Option<Terms>,
     pub cluster: Option<ClusterId>,
     pub features: Vec<Feature>,
 }
