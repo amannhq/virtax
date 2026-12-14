@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""The figures of a run of the test suite in worker/try/nightly, as docs/performance.md shows them, printed from
+its results directory.
+
+    figures DIR
+
+DIR is the run's results directory: stress/operations.tsv (every operation of the stress hour), soak/moves.tsv
+(every move of the soak), moves/judge.log (the move tests), and each stage's result.json (operations, postgres,
+disk, preflight). Percentiles are by linear interpolation between the two nearest samples. An action of the
+operations stage is a median with its worst and its number of runs, as the stage keeps it: its single runs are not
+kept. Reads only; needs nothing but Python 3.
+"""
+
+import csv
+import json
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+
+def percentile(values, p):
+    ordered = sorted(values)
+    at = (len(ordered) - 1) * p / 100
+    low = int(at)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (at - low)
+
+
+def spread(values):
+    return "%5d  %8.2f %8.2f %8.2f %8.2f" % (len(values), percentile(values, 50), percentile(values, 90),
+                                            percentile(values, 99), max(values))
+
+
+def stress(results):
+    path = results / "stress" / "operations.tsv"
+    if not path.exists():
+        return
+    times, failed = defaultdict(list), 0
+    with open(path) as rows:
+        for row in csv.DictReader(rows, delimiter="\t"):
+            if row["ok"] == "ok":
+                times[row["operation"]].append(float(row["seconds"]))
+            else:
+                failed += 1
+    print("stress hour, seconds (operation, n, p50, p90, p99, worst)")
+    for operation, values in sorted(times.items(), key=lambda item: -len(item[1])):
+        print("  %-13s %s" % (operation, spread(values)))
+    print("  %d operations, %d failed\n" % (sum(len(v) for v in times.values()) + failed, failed))
+
+
+def soak(results):
+    path = results / "soak" / "moves.tsv"
+    if not path.exists():
+        return
+    held, ways = defaultdict(list), defaultdict(int)
+    with open(path) as rows:
+        for row in csv.DictReader(rows, delimiter="\t"):
+            ways[(row["outcome"], row["path"])] += 1
+            if row["outcome"] == "moved" and row["held_ms"] not in ("", "-"):
+                held[row["machine"]].append(float(row["held_ms"]))
+    every = [value for values in held.values() for value in values]
+    if not every:
+        return
+    print("soak, held still in a live move, ms (machine, n, p50, p90, p99, worst)")
+    print("  %-13s %s" % ("all", spread(every)))
+    for machine, values in sorted(held.items()):
+        print("  %-13s %s" % (machine, spread(values)))
+    print("  " + ", ".join("%s by %s: %d" % (outcome, way, n) for (outcome, way), n in sorted(ways.items())) + "\n")
+
+
+def judged(results):
+    path = results / "moves" / "judge.log"
+    if not path.exists():
+        return
+    held, ways = defaultdict(list), defaultdict(int)
+    for line in path.read_text().splitlines():
+        found = re.search(r" (\S+) move \d+ \S+: moved by (\S+), still \d+ us, held (\d+) us", line)
+        if found:
+            held[found.group(1)].append(int(found.group(3)) / 1000)
+            ways[found.group(2)] += 1
+    every = [value for values in held.values() for value in values]
+    if not every:
+        return
+    print("move tests, held still, ms (machine, n, median, worst)")
+    print("  %-13s %5d  %8.1f %8.1f" % ("all", len(every), percentile(every, 50), max(every)))
+    for machine, values in sorted(held.items()):
+        print("  %-13s %5d  %8.1f %8.1f" % (machine, len(values), percentile(values, 50), max(values)))
+    print("  " + ", ".join("by %s: %d" % item for item in sorted(ways.items())) + "\n")
+
+
+def figures(results, stage, title):
+    path = results / stage / "result.json"
+    if not path.exists():
+        return
+    shown = json.loads(path.read_text()).get("figures", {})
+    print(title + " (figure, median or value, unit, worst, runs)")
+    for name, figure in shown.items():
+        if name.startswith("control_after_"):
+            continue
+        worst = figure.get("worst")
+        runs = figure.get("runs")
+        print("  %-38s %12s %-8s %s %s" % (name, figure.get("value"), figure.get("unit") or "",
+                                           "" if worst is None else "worst %s" % worst,
+                                           "" if runs is None else "of %s" % runs))
+    print()
+
+
+def postgres(results):
+    log = results / "postgres" / "stage.log"
+    if log.exists():
+        held = [float(x) for x in re.findall(r": move \S+: ok: moved .*?held ([0-9.]+) ms", log.read_text())]
+        if held:
+            print("postgres moves under load, held still, ms: " + ", ".join("%.1f" % h for h in held) + "\n")
+    figures(results, "postgres", "postgres")
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    results = Path(sys.argv[1])
+    stress(results)
+    soak(results)
+    judged(results)
+    postgres(results)
+    figures(results, "operations", "single operations")
+    figures(results, "disk", "a disk from inside a machine")
+    figures(results, "preflight", "the control node before the tests")
+
+
+main()
