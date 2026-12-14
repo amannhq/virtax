@@ -137,7 +137,8 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
     let rest = proto::State {
         image_names: 3,
         rules: 5,
-        ..Default::default()
+        id: vec![7; 16],
+        license: String::from("virtax-lic1_text"),
     };
     let entries = [
         (

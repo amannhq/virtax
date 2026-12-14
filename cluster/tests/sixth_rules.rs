@@ -56,8 +56,8 @@ fn mixed(changes: Vec<proto::Change>) -> Vec<proto::Change> {
 /// `change` as a build of the fifth rules reads it.
 fn as_the_fifth_reads(change: &proto::Change) -> proto::Change {
     let bytes = prost::Message::encode_to_vec(change);
-    let mut read: proto::Change =
-        prost::Message::decode(bytes.as_slice()).expect("a change reads as itself");
+    let mut read = <proto::Change as prost::Message>::decode(bytes.as_slice())
+        .expect("a change reads as itself");
     match read.change.as_mut() {
         Some(Change::Identify(_) | Change::SetLicense(_)) => read.change = None,
         Some(Change::Built(built)) => built.size = None,
