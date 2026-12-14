@@ -235,9 +235,9 @@ while read -r kind first second third fourth fifth sixth; do
     fi
     # The C that Zig writes out is the same for every kernel: the packages
     # carry it once, from a build made here, so every such build must have
-    # compiled the same (a tree kernel's is built in the tree's container,
-    # which keeps only the module).
-    if [ -z "$tree_commit" ]; then
+    # compiled the same (a tree kernel's and an archive kernel's are built in
+    # their own containers, which keep only the module).
+    if [ -z "$tree_commit" ] && [ "${#archived[@]}" -eq 0 ]; then
         host_c=$(sha256sum <"$(dirname "$host_module")/host.c" | cut -d' ' -f1)
         if [ -n "${module_dir:-}" ] && [ "$host_c" != "$(sha256sum <"$module_dir/host.c" | cut -d' ' -f1)" ]; then
             echo "the C that Zig wrote out for kernel $kernel_release differs from the one for an earlier kernel: the module's packages carry one" >&2
