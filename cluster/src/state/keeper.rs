@@ -559,9 +559,10 @@ impl Keeper {
     ///   nothing in memory whose tables compaction took past its last write
     ///   ([`Keeper::stuck_kinds`]). Those kinds alone are given one write
     ///   that changes no row, and flushed with every keyspace that holds
-    ///   something. When two such rounds in a row find no such kind, every
-    ///   keyspace in the store with nothing in memory is marked, a later
-    ///   build's included.
+    ///   something. When two such rounds for the same oldest journal find
+    ///   no such kind, every keyspace in the store with nothing in memory is
+    ///   marked, a later build's included. A round for a stuck journal, as
+    ///   a round for one held, runs at most once in [`HELD_AGAIN`].
     ///
     /// Nothing is asked while a flush waits to be run.
     fn bound_journal(&mut self) -> io::Result<()> {
@@ -574,12 +575,14 @@ impl Keeper {
         let since = match (oldest, self.held) {
             (None, _) => {
                 self.held = None;
+                self.unfound = 0;
                 None
             }
             (Some(oldest), Some((held, since))) if held == oldest => Some(since),
             (Some(oldest), _) => {
                 let now = Instant::now();
                 self.held = Some((oldest, now));
+                self.unfound = 0;
                 Some(now)
             }
         };
@@ -596,12 +599,12 @@ impl Keeper {
             }
             return Ok(());
         };
-        if journals < STUCK_JOURNALS && since.elapsed() < STUCK {
-            if self.flushed.is_none_or(|at| at.elapsed() >= HELD_AGAIN) {
-                self.flushed = Some(Instant::now());
-                self.rotate_held()?;
-            }
+        if self.flushed.is_some_and(|at| at.elapsed() < HELD_AGAIN) {
             return Ok(());
+        }
+        if journals < STUCK_JOURNALS && since.elapsed() < STUCK {
+            self.flushed = Some(Instant::now());
+            return self.rotate_held();
         }
         if let Some((oldest, _)) = self.held {
             self.held = Some((oldest, Instant::now()));
