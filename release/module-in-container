@@ -8,7 +8,7 @@
 #
 # usage: release/module-in-container PIN DIRECTORY MOUNT HEADERS OUT
 #   DIRECTORY: seen at MOUNT in the container, read only; HEADERS: the kernel's build directory as the container sees
-#   it; OUT: where virtax_host.ko is put
+#   it; OUT: where virtax_host.ko is put, with the host.c it was built from beside it
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -44,7 +44,7 @@ docker run --rm -v "$repo:/src:ro" -v "$directory:$mount:ro" -v "$out:/out" -v "
     module=\$(sed -n 's/.*\"reason\":\"build-script-executed\".*\"package_id\":\"[^\"]*worker\/kernel[^\"]*\".*\"out_dir\":\"\([^\"]*\)\".*/\1/p' /build/said.json |
         tail -n 1)/module
     head -n 1 \"\$module/frames\" >&2
-    install -m 0644 \"\$module/virtax_host.ko\" /out/virtax_host.ko
-    chown $(id -u):$(id -g) /out/virtax_host.ko
+    install -m 0644 \"\$module/virtax_host.ko\" \"\$module/host.c\" /out/
+    chown $(id -u):$(id -g) /out/virtax_host.ko /out/host.c
 " </dev/null >&2
 printf '%s\n' "$out/virtax_host.ko"
