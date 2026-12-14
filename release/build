@@ -133,19 +133,20 @@ gated_field() {
 }
 modules_stage="$scratch/modules"
 kernel_releases=()
-while read -r kind first second third fourth fifth; do
+while read -r kind first second third fourth fifth sixth; do
     case "$kind" in '' | '#'*) continue ;; esac
     tree_commit=""
     archived=()
+    pin=""
     case "$kind" in
     tree)
         kernel_release=$first repository=$second branch=$third tree_commit=$fourth
         package="the tree $repository at $tree_commit"
         ;;
     archive)
-        kernel_release=$first
-        archived=("$second" "$third" "$fourth" "$fifth")
-        package="Ubuntu's headers of $kernel_release from $(dirname "$second")"
+        kernel_release=$first pin=$second
+        archived=("$third" "$fourth" "$fifth" "$sixth")
+        package="Ubuntu's headers of $kernel_release from $(dirname "$third")"
         ;;
     linux-headers-*)
         package=$kind
@@ -202,6 +203,12 @@ while read -r kind first second third fourth fifth; do
             exit 1
         fi
         say "virtax_host.ko for kernel $kernel_release is the gate's: sha256 $shipped_sha"
+    elif [ -n "$pin" ]; then
+        # Built by the compiler that built the kernel, in a container of its release: the headers' own programs run
+        # there, against that release's libraries, at the path a host of that release has them.
+        host_module=$("$here/module-in-container" "$pin" "$(dirname "$headers")" /usr/src "/usr/src/linux-headers-$kernel_release" \
+            "$scratch/archive-modules/$kernel_release")
+        say "virtax_host.ko for kernel $kernel_release, built in release/$pin: sha256 $(sha256sum "$host_module" | cut -d' ' -f1)"
     else
         host_module=$(
             env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json </dev/null |

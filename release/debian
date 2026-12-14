@@ -5,3 +5,6 @@ debian_image=debian@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3
 debian_snapshot=20261123T000000Z
 # The words that point the container's apt at the snapshot, run first inside it.
 debian_sources="rm -f /etc/apt/sources.list.d/debian.sources && printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/$debian_snapshot bookworm main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian/$debian_snapshot bookworm-updates main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/$debian_snapshot bookworm-security main\n' >/etc/apt/sources.list"
+# As release/module-in-container reads a pin.
+container_image=$debian_image
+container_sources=$debian_sources

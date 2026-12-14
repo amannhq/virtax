@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# The host module for a kernel whose compiler is not the builder's, built in a container of the release that built
+# that kernel, with that release's own compiler: the container's image by digest and its packages from a dated
+# snapshot, both as the pin file release/PIN names them (container_image, container_sources). The kernel's build
+# directory is seen at a fixed path in the container, which the module's bytes carry, so that every builder gets the
+# same bytes. The Zig and Rust are this machine's own, as ./setup installed them. What is built is the checkout as it
+# is on disk, changes and all.
+#
+# usage: release/module-in-container PIN DIRECTORY MOUNT HEADERS OUT
+#   DIRECTORY: seen at MOUNT in the container, read only; HEADERS: the kernel's build directory as the container sees
+#   it; OUT: where virtax_host.ko is put
+set -euo pipefail
+shopt -s inherit_errexit
+
+if [ $# -ne 5 ]; then
+    echo "usage: release/module-in-container PIN DIRECTORY MOUNT HEADERS OUT" >&2
+    exit 2
+fi
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/.." && pwd)
+pin=$1 directory=$(cd "$2" && pwd) mount=$3 headers=$4
+mkdir -p "$5"
+out=$(cd "$5" && pwd)
+if [ ! -f "$here/$pin" ]; then
+    echo "release/$pin is missing: no container is pinned by that name" >&2
+    exit 1
+fi
+# shellcheck source=/dev/null
+. "$here/$pin"
+zig=$(dirname "$(readlink -f "$(command -v zig)")")
+rust=$(cd "$repo" && rustc --print sysroot)
+
+docker run --rm -v "$repo:/src:ro" -v "$directory:$mount:ro" -v "$out:/out" -v "$zig:/opt/zig:ro" -v "$rust:/opt/rust:ro" \
+    "$container_image" bash -c "
+    set -euo pipefail
+    $container_sources
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends build-essential bc bison flex libelf-dev libssl-dev kmod ca-certificates git >/dev/null
+    mkdir -p /build
+    export PATH=/opt/zig:/opt/rust/bin:\$PATH CARGO_HOME=/build/cargo CARGO_TARGET_DIR=/build/target
+    cd /src
+    env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS='$headers' \
+        cargo build --locked --release --package virtax-host-module --message-format=json </dev/null >/build/said.json
+    module=\$(sed -n 's/.*\"reason\":\"build-script-executed\".*\"package_id\":\"[^\"]*worker\/kernel[^\"]*\".*\"out_dir\":\"\([^\"]*\)\".*/\1/p' /build/said.json |
+        tail -n 1)/module
+    head -n 1 \"\$module/frames\" >&2
+    install -m 0644 \"\$module/virtax_host.ko\" /out/virtax_host.ko
+    chown $(id -u):$(id -g) /out/virtax_host.ko
+" </dev/null >&2
+printf '%s\n' "$out/virtax_host.ko"
