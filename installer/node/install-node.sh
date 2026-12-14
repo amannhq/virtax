@@ -872,10 +872,10 @@ keep_loaded_module() {
 }
 
 # A worker gets its host module one way only. Where the release's own module is installed for kernel $1, DKMS's
-# modules for it leave first, before anything is stopped: modprobe takes updates/ before extra/. When no other kernel
-# here has a module DKMS built, the package goes too; otherwise only this kernel's builds go, and the package stays
-# for the others. The module loaded stays loaded. What was removed is said in swap_dkms_removed, so that a swap that
-# does not finish can put it back.
+# modules for it leave, once the release's file is in extra/ (modprobe takes updates/ before extra/), so that the
+# kernel always has a module on disk. When no other kernel here has a module DKMS built, the package goes too;
+# otherwise only this kernel's builds go, and the package stays for the others. The module loaded stays loaded. What
+# was removed is said in swap_dkms_removed, so that a swap that does not finish can put it back.
 drop_dkms_modules() {
     local running=$1 builds others
     command -v dkms >/dev/null 2>&1 || return 0
@@ -947,8 +947,9 @@ install_host_module() {
 
     mkdir -p "$(dirname "$dest")"
     put_text /etc/modules-load.d/virtax.conf 0644 $'virtax_host\n'
-    drop_dkms_modules "$running"
 
+    # DKMS's modules for this kernel go only once the release's file is in extra/, so that whatever ends the run
+    # before leaves the disk as it was, with a module for the kernel's next boot.
     if [ "$kept" = yes ]; then
         if ! { [ -f "$dest" ] && cmp -s "$module" "$dest"; }; then
             say "the loaded host module is built from the release's source $source: it stays loaded, and $dest is the release's for its next load"
@@ -956,6 +957,7 @@ install_host_module() {
             /sbin/depmod -a "$running"
             modules_whole "$dest"
         fi
+        drop_dkms_modules "$running"
         note_module_source "$dest" "$source" "$running"
         return 0
     fi
@@ -981,7 +983,7 @@ install_host_module() {
         done
         # Asked again with the worker's programs stopped, when nothing can give the module anything more: an undrain
         # during the install included.
-        if module_swap_refused "$module" "$source" "DKMS's modules for kernel $running are removed${swap_dkms_removed:+ ($swap_dkms_removed)}, and the worker's programs are started again on the module loaded"; then
+        if module_swap_refused "$module" "$source" "nothing on the worker's disk is changed, and its programs are started again on the module loaded"; then
             exit 1
         fi
         if ! /sbin/rmmod virtax_host; then
@@ -994,6 +996,7 @@ install_host_module() {
         /sbin/depmod -a "$running"
         modules_whole "$dest"
     fi
+    drop_dkms_modules "$running"
     if ! /sbin/modprobe virtax_host; then
         echo "the new host module does not load" >&2
         exit 1
@@ -1073,9 +1076,11 @@ install_package_module() {
         echo "$built was built with the module's test hooks: it is not loaded" >&2
         exit 1
     fi
-    drop_prebuilt_module "$running"
+    # An earlier release's module in extra/ goes only once nothing can refuse the swap any more (a loaded module of
+    # the same source stays; another is unloaded first), so that a refusal leaves the disk as it was.
     if grep -q '^virtax_host ' /proc/modules; then
         if [ "$kept" = yes ]; then
+            drop_prebuilt_module "$running"
             say "the loaded host module is built from the release's source $source: it stays loaded"
             return 0
         fi
@@ -1098,6 +1103,7 @@ install_package_module() {
             exit 1
         fi
     fi
+    drop_prebuilt_module "$running"
     if ! /sbin/modprobe virtax_host; then
         echo "the host module DKMS built for kernel $running does not load" >&2
         exit 1
