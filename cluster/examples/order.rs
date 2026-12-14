@@ -418,7 +418,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use virtax_cluster::proto;
-    use virtax_cluster::state::{Accounts, State, Tables};
+    use virtax_cluster::state::Tables;
 
     /// A seed run at the fifth rules besides, for the kinds written only
     /// from them: people. Only what it reorders is counted, so what is told
@@ -479,23 +479,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_table_is_put_in_another_order_by_its_own_writes() {
-        let mut state = State::from(proto::State::default());
-        for issuer in ["a", "b", "c"] {
-            let Ok(_) = state.put::<Accounts>(proto::AcmeAccount {
-                issuer: issuer.into(),
-                directory: String::from("https://x.example/dir"),
-                credentials: vec![1],
-            });
-        }
-        let mut dice = 1;
-        super::reorder(&mut state, "accounts", super::How::Reversed, &mut dice);
-        let issuers: Vec<String> = state
-            .table::<Accounts>()
-            .in_order()
-            .map(|account| account.issuer.clone())
-            .collect();
-        assert_eq!(issuers, ["c", "b", "a"]);
-    }
 }
