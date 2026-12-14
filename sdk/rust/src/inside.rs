@@ -18,6 +18,61 @@ use crate::words::words;
 
 type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Error>> + Send>>;
 
+struct Through<S, F> {
+    stream: Option<S>,
+    last: F,
+}
+
+fn through<S, F>(stream: S, last: F) -> Through<S, F>
+where
+    S: Stream + Unpin,
+    F: FnMut(&S::Item) -> bool + Unpin,
+{
+    Through {
+        stream: Some(stream),
+        last,
+    }
+}
+
+impl<S, F> Stream for Through<S, F>
+where
+    S: Stream + Unpin,
+    F: FnMut(&S::Item) -> bool + Unpin,
+{
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<S::Item>> {
+        use std::task::Poll;
+        let Some(stream) = self.stream.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match Pin::new(stream).poll_next(context) {
+            Poll::Ready(Some(item)) => {
+                if (self.last)(&item) {
+                    self.stream = None;
+                }
+                Poll::Ready(Some(item))
+            }
+            Poll::Ready(None) => {
+                self.stream = None;
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+fn last_typed(typed: &Typed) -> bool {
+    matches!(typed, Typed::End)
+}
+
+fn last_written(written: &Result<Written, Error>) -> bool {
+    matches!(written, Ok(Written::Exited(_) | Written::Taken))
+}
+
 words! {
     /// A signal a caller can send a command it runs.
     Signal, "signal" {
@@ -259,7 +314,7 @@ impl Client {
                 exec: Some(exec.wire()?),
             })),
         };
-        let typed = typed.map(|typed| api::ExecRequest {
+        let typed = through(Box::pin(typed), last_typed).map(|typed| api::ExecRequest {
             request: Some(api::exec_request::Request::Typed(typed.wire())),
         });
         let written = self
@@ -268,11 +323,12 @@ impl Client {
             .clone()
             .exec(tokio_stream::once(start).chain(typed))
             .await?;
-        Ok(Box::pin(written.into_inner().filter_map(
-            |written| match written {
+        Ok(Box::pin(through(
+            Box::pin(written.into_inner().filter_map(|written| match written {
                 Ok(written) => Written::from_wire(written).map(Ok),
                 Err(status) => Some(Err(Error::from(status))),
-            },
+            })),
+            last_written,
         )))
     }
 
@@ -288,7 +344,7 @@ impl Client {
                 exec: name,
             })),
         };
-        let typed = typed.map(|typed| api::JoinRequest {
+        let typed = through(Box::pin(typed), last_typed).map(|typed| api::JoinRequest {
             request: Some(api::join_request::Request::Typed(typed.wire())),
         });
         let written = self
@@ -297,11 +353,12 @@ impl Client {
             .clone()
             .join(tokio_stream::once(start).chain(typed))
             .await?;
-        Ok(Box::pin(written.into_inner().filter_map(
-            |written| match written {
+        Ok(Box::pin(through(
+            Box::pin(written.into_inner().filter_map(|written| match written {
                 Ok(written) => Written::from_wire(written).map(Ok),
                 Err(status) => Some(Err(Error::from(status))),
-            },
+            })),
+            last_written,
         )))
     }
 
