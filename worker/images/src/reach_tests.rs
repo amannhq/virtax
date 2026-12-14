@@ -348,3 +348,34 @@ fn a_node_whose_name_does_not_resolve_fails_the_fetch_and_nothing_is_connected_t
     );
     assert_eq!(connected.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn a_known_registry_never_reaches_such_an_address_embedded_in_an_ipv6_form() {
+    for registry in [
+        "[64:ff9b::7f00:1]:5000",
+        "[64:ff9b::a9fe:a9fe]:5000",
+        "[64:ff9b::]:5000",
+        "[64:ff9b::e000:1]:5000",
+        "[2002:7f00:1::]:5000",
+        "[2002:a9fe:a9fe::1]:5000",
+        "[2002:e000:1::]:5000",
+        "[::7f00:1]:5000",
+        "[::a9fe:a9fe]:5000",
+        "[::ffff:0:7f00:1]:5000",
+        "[::ffff:0:a9fe:a9fe]:5000",
+        "[::ffff:0:e000:1]:5000",
+    ] {
+        let image = ImageName::new(format!("{registry}/test/image:latest"));
+        let reach = Reach::Public(Public::new([String::from(registry)], []));
+        let started = std::time::Instant::now();
+        let failed = resolve(&image, None, &reach);
+        assert!(
+            matches!(&failed, Err(ImageError::NoSuchImage { reason, .. }) if reason.contains(REFUSED)),
+            "{registry}: {failed:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{registry} is refused before anything is dialed"
+        );
+    }
+}
