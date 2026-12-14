@@ -72,11 +72,60 @@ struct Reading {
     moved: u64,
     pushes: u64,
     pending: bool,
-    /// The register a `lea N(%rsp),REG` kept the stack pointer in, as gcc
-    /// does before it aligns the stack (its dynamic realignment pointer):
-    /// `lea M(REG),%rsp` then puts the stack pointer back, and moves it no
-    /// lower.
-    kept: Option<String>,
+    kept: Option<Kept>,
+}
+
+/// The stack pointer gcc keeps in a register before it aligns the stack (its
+/// dynamic realignment pointer): `lea N(%rsp),REG`, REG one of %r8 to %r15.
+/// `lea M(REG),%rsp` then puts the stack pointer back, and is read as moving
+/// nothing only when it lands at or above where the pointer was kept (M at
+/// least -N) and REG still holds it: pushed and popped again, or not written
+/// since. Any other write to REG while it is not pushed forgets it.
+struct Kept {
+    register: String,
+    above: i64,
+    pushed: bool,
+}
+
+/// What an instruction does with the kept register.
+enum Touch {
+    Restores(i64),
+    Pushes,
+    Pops,
+    Writes,
+    Leaves,
+}
+
+impl Kept {
+    fn touch(&self, instruction: &str) -> Touch {
+        let register = format!("%{}", self.register);
+        if let Some(lands) = instruction
+            .strip_prefix("leaq")
+            .or_else(|| instruction.strip_prefix("lea"))
+            .and_then(|operands| operands.strip_suffix(",%rsp"))
+            .and_then(|source| source.strip_suffix(&format!("({register})")))
+            .and_then(displacement)
+        {
+            return Touch::Restores(lands);
+        }
+        let mnemonic: String = instruction
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let operands = &instruction[mnemonic.len()..];
+        let last = operands.rsplit(',').next().unwrap_or("");
+        let written = last == register
+            || ["d", "w", "b"]
+                .iter()
+                .any(|part| last == format!("{register}{part}"));
+        match mnemonic.trim_end_matches('q') {
+            "push" if last == register => Touch::Pushes,
+            "pop" if last == register => Touch::Pops,
+            "push" | "cmp" | "test" | "bt" => Touch::Leaves,
+            _ if written => Touch::Writes,
+            _ => Touch::Leaves,
+        }
+    }
 }
 
 /// The function a part belongs to: NAME for NAME.cold or NAME.cold.N (gcc's
@@ -157,15 +206,23 @@ pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
             }
             reading.pushes += 1;
         }
-        if let Some(register) = kept_in(&instruction) {
-            reading.kept = Some(register.to_owned());
-        }
-        if reading
-            .kept
-            .as_deref()
-            .is_some_and(|register| restored_from(&instruction, register))
-        {
+        if let Some((register, above)) = kept_in(&instruction) {
+            reading.kept = Some(Kept {
+                register: register.to_owned(),
+                above,
+                pushed: false,
+            });
             continue;
+        }
+        if let Some(kept) = reading.kept.as_mut() {
+            match kept.touch(&instruction) {
+                Touch::Restores(lands) if !kept.pushed && lands >= -kept.above => continue,
+                Touch::Restores(_) | Touch::Leaves => {}
+                Touch::Pushes => kept.pushed = true,
+                Touch::Pops => kept.pushed = false,
+                Touch::Writes if kept.pushed => {}
+                Touch::Writes => reading.kept = None,
+            }
         }
         match stack_move(&instruction) {
             Move::Down(bytes) => reading.moved = reading.moved.saturating_add(bytes),
@@ -275,27 +332,17 @@ fn stack_move(instruction: &str) -> Move {
     }
 }
 
-/// The register `lea N(%rsp),REG` keeps the stack pointer in, its spaces
-/// dropped.
-fn kept_in(instruction: &str) -> Option<&str> {
+/// The register, %r8 to %r15, and the N of `lea N(%rsp),REG`, its spaces
+/// dropped: the stack pointer kept above where it was by N.
+fn kept_in(instruction: &str) -> Option<(&str, i64)> {
     let operands = instruction
         .strip_prefix("leaq")
         .or_else(|| instruction.strip_prefix("lea"))?;
     let (source, register) = operands.split_once(",%")?;
-    displacement(source.strip_suffix("(%rsp)")?)?;
-    (register != "rsp" && register.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-        .then_some(register)
-}
-
-/// Whether the instruction, its spaces dropped, is `lea M(REG),%rsp`.
-fn restored_from(instruction: &str, register: &str) -> bool {
-    instruction
-        .strip_prefix("leaq")
-        .or_else(|| instruction.strip_prefix("lea"))
-        .and_then(|operands| operands.strip_suffix(",%rsp"))
-        .and_then(|source| source.strip_suffix(&format!("(%{register})")))
-        .and_then(displacement)
-        .is_some()
+    let above = displacement(source.strip_suffix("(%rsp)")?)?;
+    ["r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+        .contains(&register)
+        .then_some((register, above))
 }
 
 /// `$0x20`, `$-0x10` or a 64-bit two's complement such as `$0xfffffffffffffff0`.
@@ -398,6 +445,46 @@ mod tests {
         assert_eq!(
             frames.taken,
             vec![("virtax_control_ioctl".to_owned(), 0x10 + 0x100 + 16)]
+        );
+    }
+
+    #[test]
+    fn a_restore_below_the_kept_point_is_refused() {
+        let text = "\
+0000000000000010 <a>:
+      10:\tlea    0x8(%rsp),%r10
+      14:\tand    $0xfffffffffffffff0,%rsp
+      18:\tlea    -0x2008(%r10),%rsp
+";
+        let error = frames_of(text).unwrap_err();
+        assert!(error.to_string().contains("a moves the stack pointer"));
+    }
+
+    #[test]
+    fn a_kept_register_written_while_not_pushed_is_forgotten() {
+        let text = "\
+0000000000000010 <a>:
+      10:\tlea    0x8(%rsp),%r10
+      14:\tand    $0xfffffffffffffff0,%rsp
+      18:\tmov    %rax,%r10
+      1b:\tlea    -0x8(%r10),%rsp
+";
+        let error = frames_of(text).unwrap_err();
+        assert!(error.to_string().contains("a moves the stack pointer"));
+        let pushed = "\
+0000000000000010 <a>:
+      10:\tlea    0x8(%rsp),%r10
+      14:\tand    $0xfffffffffffffff0,%rsp
+      18:\tpush   %r10
+      1a:\tsub    $0x20,%rsp
+      1e:\tmov    $0x1000,%r10d
+      24:\txor    %r10d,%r10d
+      27:\tpop    %r10
+      29:\tlea    -0x8(%r10),%rsp
+";
+        assert_eq!(
+            frames_of(pushed).unwrap().taken,
+            vec![("a".to_owned(), 0x10 + 0x20 + 8)]
         );
     }
 

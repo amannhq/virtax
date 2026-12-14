@@ -21,6 +21,12 @@ repo=$(cd "$here/.." && pwd)
 pin=$1 directory=$(cd "$2" && pwd) mount=$3 headers=$4
 mkdir -p "$5"
 out=$(cd "$5" && pwd)
+case $pin in
+'' | .* | *[!a-z0-9.-]*)
+    echo "$pin is not the name of a pin: release/kernels names one of a-z, 0-9, dot and dash, not starting with a dot" >&2
+    exit 1
+    ;;
+esac
 if [ ! -f "$here/$pin" ]; then
     echo "release/$pin is missing: no container is pinned by that name" >&2
     exit 1
@@ -31,6 +37,7 @@ zig=$(dirname "$(readlink -f "$(command -v zig)")")
 rust=$(cd "$repo" && rustc --print sysroot)
 
 docker run --rm -v "$repo:/src:ro" -v "$directory:$mount:ro" -v "$out:/out" -v "$zig:/opt/zig:ro" -v "$rust:/opt/rust:ro" \
+    -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/builder-ca.crt:ro \
     "$container_image" bash -c "
     set -euo pipefail
     $container_sources
