@@ -72,6 +72,11 @@ struct Reading {
     moved: u64,
     pushes: u64,
     pending: bool,
+    /// The register a `lea N(%rsp),REG` kept the stack pointer in, as gcc
+    /// does before it aligns the stack (its dynamic realignment pointer):
+    /// `lea M(REG),%rsp` then puts the stack pointer back, and moves it no
+    /// lower.
+    kept: Option<String>,
 }
 
 /// The function a part belongs to: NAME for NAME.cold or NAME.cold.N (gcc's
@@ -122,6 +127,7 @@ pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
                 moved: 0,
                 pushes: 0,
                 pending: false,
+                kept: None,
             });
             continue;
         }
@@ -150,6 +156,16 @@ pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
                 continue;
             }
             reading.pushes += 1;
+        }
+        if let Some(register) = kept_in(&instruction) {
+            reading.kept = Some(register.to_owned());
+        }
+        if reading
+            .kept
+            .as_deref()
+            .is_some_and(|register| restored_from(&instruction, register))
+        {
+            continue;
         }
         match stack_move(&instruction) {
             Move::Down(bytes) => reading.moved = reading.moved.saturating_add(bytes),
@@ -259,6 +275,29 @@ fn stack_move(instruction: &str) -> Move {
     }
 }
 
+/// The register `lea N(%rsp),REG` keeps the stack pointer in, its spaces
+/// dropped.
+fn kept_in(instruction: &str) -> Option<&str> {
+    let operands = instruction
+        .strip_prefix("leaq")
+        .or_else(|| instruction.strip_prefix("lea"))?;
+    let (source, register) = operands.split_once(",%")?;
+    displacement(source.strip_suffix("(%rsp)")?)?;
+    (register != "rsp" && register.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        .then_some(register)
+}
+
+/// Whether the instruction, its spaces dropped, is `lea M(REG),%rsp`.
+fn restored_from(instruction: &str, register: &str) -> bool {
+    instruction
+        .strip_prefix("leaq")
+        .or_else(|| instruction.strip_prefix("lea"))
+        .and_then(|operands| operands.strip_suffix(",%rsp"))
+        .and_then(|source| source.strip_suffix(&format!("(%{register})")))
+        .and_then(displacement)
+        .is_some()
+}
+
 /// `$0x20`, `$-0x10` or a 64-bit two's complement such as `$0xfffffffffffffff0`.
 fn immediate(source: &str) -> Option<i64> {
     displacement(source.strip_prefix('$')?)
@@ -335,6 +374,30 @@ mod tests {
                 ("b".to_owned(), 0x500),
                 ("d".to_owned(), 0x500)
             ]
+        );
+    }
+
+    #[test]
+    fn a_stack_realigned_through_a_kept_pointer_is_read() {
+        let text = "\
+000000000000d0f0 <virtax_control_ioctl>:
+    d0f5:\tlea    0x8(%rsp),%r10
+    d0fa:\tand    $0xfffffffffffffff0,%rsp
+    d0fe:\tpush   -0x8(%r10)
+    d102:\tpush   %rbp
+    d114:\tsub    $0x100,%rsp
+    d2e5:\tpop    %r10
+    d2f0:\tlea    -0x8(%r10),%rsp
+    d2f4:\tret
+0000000000000040 <other>:
+      40:\tlea    -0x8(%r10),%rsp
+";
+        let error = frames_of(text).unwrap_err();
+        assert!(error.to_string().contains("other moves the stack pointer"));
+        let frames = frames_of(text.split("0000000000000040").next().unwrap()).unwrap();
+        assert_eq!(
+            frames.taken,
+            vec![("virtax_control_ioctl".to_owned(), 0x10 + 0x100 + 16)]
         );
     }
 
