@@ -83,11 +83,13 @@ fn the_machines_of_a_disk_are_listed_in_the_order_they_were_made_not_by_id() {
 
 #[test]
 fn from_the_fifth_rules_the_list_answers_the_machines_in_the_order_they_were_made() {
-    let mut state = crate::machines_held::with(
-        proto::State::default(),
+    let state = crate::machines_held::with(
+        proto::State {
+            rules: 5,
+            ..Default::default()
+        },
         [on("mch_z", "w1"), on("mch_m", "w2"), on("mch_a", "w1")],
     );
-    virtax_cluster::rules::fifth::raised(&mut state);
     assert_eq!(
         ids(&listed(&state, &ListRequest::default())),
         ["mch_z", "mch_m", "mch_a"],

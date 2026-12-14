@@ -7,7 +7,10 @@ use super::{got, listed, settled};
 
 fn made(ids: &[&str]) -> State {
     let mut state = crate::machines_held::with(
-        proto::State::default(),
+        proto::State {
+            rules: 5,
+            ..Default::default()
+        },
         vec![proto::Placed {
             id: String::from("mch_1"),
             shape: Some(Shape {
@@ -111,7 +114,6 @@ fn a_disk_is_got_and_waited_for_by_its_id_from_the_table() {
 #[test]
 fn from_rules_5_disks_are_listed_in_the_order_they_were_taken_in_not_by_id() {
     let mut state = made(&["dsk_z", "dsk_m", "dsk_af"]);
-    virtax_cluster::rules::fifth::raised(&mut state);
     for id in ["dsk_b", "dsk_a"] {
         let Ok(_) = state.put::<Disks>(Disk {
             id: id.to_owned(),

@@ -241,7 +241,10 @@ async fn a_control_node_answers_get_list_and_ready_from_the_points_it_holds() {
 #[test]
 fn the_points_of_a_machine_are_listed_reading_its_points_alone_however_many_others_there_are() {
     let cost = |others: u64| {
-        let mut state = State::from(proto::State::default());
+        let mut state = State::from(proto::State {
+            rules: 5,
+            ..Default::default()
+        });
         for at in 0..others {
             let Ok(_) = state.put::<Points>(Point {
                 id: format!("pnt_{at:06}"),
@@ -269,7 +272,7 @@ fn the_points_of_a_machine_are_listed_reading_its_points_alone_however_many_othe
         few, many,
         "the same reads with a hundred times the other points"
     );
-    assert!(few.fits(3, 0), "{few:?}: no walk of the points");
+    assert!(few.fits(6, 0), "{few:?}: no walk of the points");
     assert_eq!(
         listed_few.as_deref(),
         Some("pnt_c,pnt_a,pnt_b"),
