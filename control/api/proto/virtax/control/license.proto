@@ -1,0 +1,7 @@
+syntax = "proto3";
+
+package virtax.control.license;
+
+enum Feature {
+  FEATURE_USAGE_REPORTS_OPT_OUT = 0;
+}

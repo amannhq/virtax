@@ -25,6 +25,8 @@ services! {
     guest_service => "virtax.control.guest_service",
     inside => "virtax.control.inside",
     fs => "virtax.control.fs",
+    license => "virtax.control.license",
+    usage_reports => "virtax.control.usage_reports",
 }
 
 #[expect(

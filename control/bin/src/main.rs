@@ -45,6 +45,14 @@ mod secret;
 mod services;
 mod signing;
 mod things;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the leader's sender and the usage reports service make reports"
+    )
+)]
+mod usage;
 mod world;
 mod zone;
 use virtax_control_api::access::access_server::AccessServer;

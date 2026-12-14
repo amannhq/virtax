@@ -33,12 +33,14 @@ tracing.workspace = true
 virtax-cluster = { workspace = true, features = ["telemetry"] }
 virtax-control-api.workspace = true
 virtax-init-proto.workspace = true
+virtax-license.workspace = true
 virtax-machine.workspace = true
 tracing-opentelemetry.workspace = true
 virtax-program = { workspace = true, features = ["otel"] }
 x509-parser.workspace = true
 
 [dev-dependencies]
+virtax-client.workspace = true
 virtax-cluster = { workspace = true, features = ["counted", "from-rest", "rules-five", "telemetry"] }
 protox.workspace = true
 axum = { workspace = true, features = ["json", "form"] }
