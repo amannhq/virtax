@@ -84,6 +84,44 @@ fn preflight_package_with(
     dkms_installed: Option<&str>,
     dkms_candidate: &str,
 ) -> (bool, String) {
+    let (ok, said, _) = preflight_package_reaching(
+        running,
+        config,
+        apt,
+        here,
+        dkms_installed,
+        dkms_candidate,
+        Archive::Answers,
+    );
+    (ok, said)
+}
+
+/// What apt says of the distribution's archive in a preflight run.
+#[derive(Clone, Copy)]
+enum Archive {
+    /// apt prints where it would fetch from (two places), and both answer.
+    Answers,
+    /// No place answers apt's downloader.
+    Silent,
+    /// The first place answers; the second (security.…) does not.
+    SecondSilent,
+    /// apt cannot say where it would fetch from (a held lock).
+    AptCannotSay,
+    /// apt has everything in its cache, so it prints nothing.
+    NothingToFetch,
+}
+
+/// As [`preflight_package_with`], with the distribution's archive as
+/// `archive` says; also what apt's downloader was asked for.
+fn preflight_package_reaching(
+    running: &str,
+    config: &str,
+    apt: &[&str],
+    here: &[(&str, u32)],
+    dkms_installed: Option<&str>,
+    dkms_candidate: &str,
+    archive: Archive,
+) -> (bool, String, Vec<String>) {
     let dir = TempDir::new().expect("temp dir");
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).expect("bin dir");
@@ -111,6 +149,29 @@ fn preflight_package_with(
             &format!("#!/bin/sh\necho {major}.2.0\n"),
         );
     }
+    let asked = dir.path().join("asked");
+    let uris = "'http://archive.ubuntu.example/ubuntu/pool/main/g/gcc-15/gcc-15.deb' gcc-15.deb 20000000 SHA256:00\n'http://archive.ubuntu.example/ubuntu/pool/main/l/linux/linux-headers.deb' linux-headers.deb 3000000 SHA256:00\n'http://security.ubuntu.example/ubuntu/pool/main/d/dkms/dkms.deb' dkms.deb 90000 SHA256:00";
+    let apt_get = match archive {
+        Archive::AptCannotSay => "#!/bin/sh\necho 'E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 4242 (apt-get)'\nexit 100\n".to_owned(),
+        Archive::NothingToFetch => "#!/bin/sh\nexit 0\n".to_owned(),
+        _ => {
+            std::fs::write(dir.path().join("uris"), format!("{uris}\n")).expect("apt's lines");
+            format!("#!/bin/sh\ncat {}\n", dir.path().join("uris").display())
+        }
+    };
+    crate::stubs::executable(&bin.join("apt-get"), &apt_get);
+    let refused = match archive {
+        Archive::Silent => "*",
+        Archive::SecondSilent => "http://security.*",
+        _ => "nothing-is-refused",
+    };
+    crate::stubs::executable(
+        &bin.join("apt-helper"),
+        &format!(
+            "#!/bin/sh\necho \"$2\" >> {asked}\ncase \"$2\" in\n{refused}) echo \"E: Failed to fetch $2  Could not connect to the archive\"; exit 100 ;;\nesac\n: > \"$3\"\n",
+            asked = asked.display()
+        ),
+    );
     let script = crate::up::kernel_check(
         "r2",
         &["6.17.0-42-generic".to_owned()],
@@ -124,6 +185,10 @@ fn preflight_package_with(
     .replace(
         "/boot/config-$running",
         &dir.path().join("config").display().to_string(),
+    )
+    .replace(
+        "/usr/lib/apt/apt-helper",
+        &bin.join("apt-helper").display().to_string(),
     );
     let output = Command::new("sh")
         .arg("-c")
@@ -134,6 +199,11 @@ fn preflight_package_with(
     (
         output.status.success(),
         String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        std::fs::read_to_string(&asked)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect(),
     )
 }
 
@@ -408,4 +478,59 @@ fn a_kernel_built_by_clang_is_refused_until_the_package_is_tried_with_one() {
         said.ends_with("it lacks a kernel built by gcc (this one was built by clang, which the host module's package is not yet tried with)"),
         "{said}"
     );
+}
+
+#[test]
+fn a_host_whose_archive_does_not_answer_apt_is_refused_before_anything_is_changed() {
+    let gcc15 = "CONFIG_CC_VERSION_TEXT=\"gcc-15 (Ubuntu) 15.2.0\"\nCONFIG_GCC_VERSION=150200\nCONFIG_CC_IS_GCC=y\n";
+    let apt = ["linux-headers-7.0.0-44-generic-other", "gcc-15"];
+    let run = |archive| {
+        preflight_package_reaching(
+            "7.0.0-44-generic-other",
+            gcc15,
+            &apt,
+            &[],
+            None,
+            "3.2.2-1ubuntu1",
+            archive,
+        )
+    };
+    let lacks = "this host runs kernel 7.0.0-44-generic-other, which release r2 has no host module built for, and the module cannot be built here: it lacks ";
+    let (ok, said, asked) = run(Archive::Answers);
+    assert!(ok, "{said}");
+    assert_eq!(
+        asked,
+        [
+            "http://archive.ubuntu.example/ubuntu/pool/main/l/linux/linux-headers.deb",
+            "http://security.ubuntu.example/ubuntu/pool/main/d/dkms/dkms.deb",
+        ],
+        "each place once (by place), for its smallest file"
+    );
+    let (ok, said, _) = run(Archive::Silent);
+    assert!(!ok);
+    assert_eq!(
+        said,
+        format!(
+            "{lacks}its distribution's archive, which does not answer apt (http://archive.ubuntu.example/ubuntu: Failed to fetch http://archive.ubuntu.example/ubuntu/pool/main/l/linux/linux-headers.deb  Could not connect to the archive; http://security.ubuntu.example/ubuntu: Failed to fetch http://security.ubuntu.example/ubuntu/pool/main/d/dkms/dkms.deb  Could not connect to the archive), from which it would get linux-headers-7.0.0-44-generic-other gcc-15 dkms"
+        )
+    );
+    let (ok, said, _) = run(Archive::SecondSilent);
+    assert!(!ok, "a second place that does not answer is found too");
+    assert!(
+        said.contains(
+            "does not answer apt (http://security.ubuntu.example/ubuntu: Failed to fetch"
+        ) && !said.contains("(http://archive.ubuntu.example"),
+        "{said}"
+    );
+    let (ok, said, _) = run(Archive::AptCannotSay);
+    assert!(!ok);
+    assert_eq!(
+        said,
+        format!(
+            "{lacks}an apt that can say where it would get linux-headers-7.0.0-44-generic-other gcc-15 dkms (it says: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 4242 (apt-get))"
+        )
+    );
+    let (ok, said, asked) = run(Archive::NothingToFetch);
+    assert!(ok, "apt has it all already: {said}");
+    assert!(asked.is_empty());
 }

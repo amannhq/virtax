@@ -810,10 +810,58 @@ module_buildable() {
         ! { [ -n "$candidate" ] && dpkg --compare-versions "$candidate" ge 3.0.11; }; then
         missing="$missing; dkms 3.0.11 or later (installed: ${installed:-none}; apt has: ${candidate:-none})"
     fi
+    # What the run installs from the distribution's archive: the headers and the kernel's compiler when they are not
+    # here, and dkms with what it depends on. apt says where it would fetch them from, and each place is asked now,
+    # through apt's own downloader (its proxy, credentials and methods), or the run would stop halfway, after the host
+    # was changed. apt that cannot say is refused in its own words; apt that has all of it already fetches nothing.
+    if [ -z "$missing" ]; then
+        fetched=""
+        [ -f "$headers" ] || fetched="$fetched linux-headers-$running"
+        [ -z "${major:-}" ] || command -v "gcc-$major" >/dev/null 2>&1 ||
+            [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ] || fetched="$fetched gcc-$major"
+        [ -n "$installed" ] || fetched="$fetched dkms"
+        if [ -n "$fetched" ]; then
+            # shellcheck disable=SC2086
+            if ! uris=$(apt-get -qq --print-uris install $fetched 2>&1); then
+                missing="$missing; an apt that can say where it would get${fetched} (it says: $(printf '%s\n' "$uris" | grep -m 1 '^E:' | sed 's/^E: //'))"
+            else
+                unanswered=$(archive_unanswered "$uris")
+                [ -z "$unanswered" ] ||
+                    missing="$missing; its distribution's archive, which does not answer apt (${unanswered}), from which it would get${fetched}"
+            fi
+        fi
+    fi
     if [ -n "$missing" ]; then
         echo "this host runs kernel $running, which release $version has no host module built for, and the module cannot be built here: it lacks ${missing#; }" >&2
         return 1
     fi
+}
+
+# Of the files apt says it would fetch ($1, apt-get --print-uris' lines: 'URI' name size hash), the places that do not
+# answer, each as "place: apt's reason", or nothing. Each place (the address before /pool/, or its scheme and host) is
+# asked once, for its smallest file, through apt's own downloader, so that apt's proxy, credentials and methods count;
+# the file goes to a directory of this run's own and is removed. POSIX sh, as module_buildable.
+archive_unanswered() {
+    helper=/usr/lib/apt/apt-helper
+    if [ ! -x "$helper" ]; then
+        echo "apt's downloader $helper is not here to ask it"
+        return 0
+    fi
+    probe=$(mktemp -d)
+    printf '%s\n' "$1" | sed -n "s/^'\([^']*\)' [^ ]* \([0-9]*\) .*/\2 \1/p" | sort -n |
+        while read -r size uri; do
+            case $uri in
+            */pool/*) place=${uri%%/pool/*} ;;
+            *) place=$(printf '%s\n' "$uri" | sed -E 's|^([^:]+:/*[^/]*).*|\1|') ;;
+            esac
+            printf '%s %s\n' "$place" "$uri"
+        done | sort -u -k1,1 -s | while read -r place uri; do
+        if ! said=$("$helper" download-file "$uri" "$probe/probe" 2>&1); then
+            printf '%s: %s; ' "$place" "$(printf '%s\n' "$said" | grep -m 1 '^E:' | sed 's/^E: //')"
+        fi
+        rm -f "$probe/probe"
+    done | sed 's/; $//'
+    rm -rf "$probe"
 }
 
 # The package that brings the compiler that built kernel $1 when none is here, or nothing.
@@ -901,7 +949,31 @@ drop_dkms_modules() {
 # The other way round: where DKMS's module from the release's package is installed for kernel $1, a module built ahead
 # of time that an earlier release put in extra/ leaves it. The module loaded stays loaded.
 drop_prebuilt_module() {
-    local dest="/lib/modules/$1/extra/virtax_host.ko"
+    local dest="/lib/modules/$1/extra/virtax_host.ko" kept="/var/lib/dkms/virtax-host/original_module/$1" file sum
+    case $1 in
+    '' | */* | *..*)
+        echo "the kernel release $1 is not one a path may be made of: nothing is removed" >&2
+        exit 1
+        ;;
+    esac
+    # DKMS keeps the file it found there when it installed its own, as the "original" module it puts back when its
+    # own is uninstalled: that copy goes too, so that the earlier release's module never comes back; but only when it
+    # is one of ours (it says its source, or the installer recorded it), never a module of the distribution's own.
+    if [ -d "$kept" ]; then
+        for file in "$kept"/*/virtax_host.ko*; do
+            case $file in *.origin) continue ;; esac
+            [ -f "$file" ] || continue
+            sum=$(sha256sum <"$file" | cut -d' ' -f1)
+            if [ -n "$(/sbin/modinfo -F virtax_source "$file" 2>/dev/null)" ] ||
+                { [ -f "$module_sources" ] && awk -v sum="$sum" '$1 == sum { found = 1 } END { exit !found }' "$module_sources"; }; then
+                say "removing $kept: DKMS's kept copy of an earlier release's host module for kernel $1"
+                rm -rf "$kept"
+            else
+                say "keeping $kept: the module DKMS kept there is not one of virtax's releases"
+            fi
+            break
+        done
+    fi
     [ -f "$dest" ] || return 0
     say "removing $dest: the host module for kernel $1 is DKMS's, from release $version's package"
     rm -f "$dest"
