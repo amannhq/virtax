@@ -68,7 +68,7 @@ fn messages<M: Message + Default + PartialEq>(
 /// The state every map filled, as prost writes it.
 fn filled() -> Vec<u8> {
     let mut whole = proto::State {
-        rules: 4,
+        rules: 5,
         ..Default::default()
     }
     .encode_to_vec();
@@ -80,7 +80,7 @@ fn filled() -> Vec<u8> {
     messages(
         "control_applies",
         vec![
-            ("ctl-0", proto::Applies { from: 1, to: 4 }),
+            ("ctl-0", proto::Applies { from: 5, to: 5 }),
             ("ctl-1", proto::Applies::default()),
         ],
         &mut whole,
