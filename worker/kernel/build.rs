@@ -1,16 +1,37 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "src/externs.rs"]
+mod externs;
 #[path = "src/frames.rs"]
 mod frames;
 
 const MODULE: &str = "virtax_host";
-const SOURCES: [&str; 3] = ["Kbuild", "c", "zig"];
+/// What the module is built from beside host.c: the Makefile and compiler
+/// script are those a package carries, so that the module is built one way.
+const SOURCES: [&str; 6] = ["Makefile", "compiler", "Kbuild", "c", "zig-kernel", "zig.c"];
 const HEADERS: &str = "VIRTAX_KERNEL_HEADERS";
 /// Set to 1 by the module's test rigs only: the module is built with the
 /// parameters its tests drive (`fail_writebacks`, `hold_writebacks`). Unset,
 /// it has neither; a release never sets it.
 const TEST_HOOKS: &str = "VIRTAX_MODULE_TEST_HOOKS";
+/// The Zig whose zig.h is in zig-kernel: the C it writes out needs that
+/// zig.h, so no other Zig writes it.
+const ZIG_VERSION: &str = "0.17.1";
+/// How the module's Zig is written out as C (`host.c`): the C a kernel's own
+/// build compiles with the C that touches the kernel. The same words in
+/// release/build give the same bytes.
+const ZIG_AS_C: [&str; 9] = [
+    "build-obj",
+    "-ofmt=c",
+    "-target",
+    "x86_64-linux-none",
+    "-mcpu=x86_64-sse-sse2-mmx-x87",
+    "-mno-red-zone",
+    "-fno-stack-check",
+    "-O",
+    "ReleaseSmall",
+];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-env-changed={HEADERS}");
@@ -25,51 +46,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = PathBuf::from(std::env::var("OUT_DIR")?).join("module");
     std::fs::create_dir_all(&out)?;
     println!("cargo::rerun-if-changed=src/frames.rs");
+    println!("cargo::rerun-if-changed=src/externs.rs");
+    println!("cargo::rerun-if-changed=zig");
     for source in SOURCES {
         println!("cargo::rerun-if-changed={source}");
         copy(Path::new(source), &out.join(source))?;
     }
-    for stale in [
-        "host.o",
-        ".host.o.cmd",
-        "host.o.zig.bc",
-        "host.o.ll",
-        "host.o.attributed.ll",
-    ] {
+    for stale in ["zig.o", ".zig.o.cmd", "host.c"] {
         match std::fs::remove_file(out.join(stale)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             _ => {}
         }
     }
-    let started = std::time::SystemTime::now();
+    let zig = Command::new("zig").arg("version").output()?;
+    let version = String::from_utf8(zig.stdout)?;
+    if !zig.status.success() || version.trim() != ZIG_VERSION {
+        return Err(format!(
+            "zig-kernel/zig.h is the one of zig {ZIG_VERSION}, and the zig here is {}: {MODULE}'s Zig is written out as C only by zig {ZIG_VERSION}",
+            if zig.status.success() { version.trim() } else { "none that says its version" }
+        )
+        .into());
+    }
+    let written = Command::new("zig")
+        .args(ZIG_AS_C)
+        .arg(format!("-femit-bin={}", out.join("host.c").display()))
+        .arg("zig/host.zig")
+        .status()?;
+    if !written.success() {
+        return Err(format!("zig did not write {MODULE}'s Zig out as C: {written}").into());
+    }
+    let host_c = std::fs::read_to_string(out.join("host.c"))?;
+    let header = std::fs::read_to_string(out.join("c/virtax.h"))?;
+    let crossing = externs::compare(&host_c, &header).map_err(|mismatches| {
+        format!(
+            "the functions between {MODULE}'s Zig and its C do not match: {}",
+            mismatches
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    })?;
+    std::fs::write(
+        out.join("externs"),
+        format!(
+            "{crossing} functions between {MODULE}'s Zig and its C, each as c/virtax.h has it\n"
+        ),
+    )?;
     let headers = headers()?;
-    for built in ["include/config/kernel.release", "Module.symvers"] {
+    for built in [
+        "include/config/kernel.release",
+        "include/config/auto.conf",
+        "Module.symvers",
+    ] {
         println!("cargo::rerun-if-changed={}", headers.join(built).display());
     }
-    let clang = clang_version()?;
+    // The Makefile chooses the kernel's own compiler (compiler) and reads the
+    // test hooks only from its command line, so the builder's environment
+    // cannot set them: empty unless the rig asked for them.
     let status = Command::new("make")
         .arg("-C")
-        .arg(&headers)
-        .arg(format!("M={}", out.display()))
-        .arg(format!("LLVM=-{}", clang.major))
-        .args([
-            "CONFIG_CC_IS_GCC=",
-            "CONFIG_CC_IS_CLANG=y",
-            "CONFIG_GCC_VERSION=0",
-            "CONFIG_UBSAN_BOUNDS_STRICT=",
-            "CONFIG_FTRACE_MCOUNT_USE_CC=",
-            "CONFIG_CC_IMPLICIT_FALLTHROUGH=-Wimplicit-fallthrough",
-            // Kconfig asked gcc whether it takes -fmin-function-alignment
-            // (gcc 14 and later do); clang does not, and the kernel's
-            // Makefile gives it -falign-functions of the same
-            // CONFIG_FUNCTION_ALIGNMENT instead, as for a kernel built by
-            // clang.
-            "CONFIG_CC_HAS_MIN_FUNCTION_ALIGNMENT=",
-            "delay-objtool=y",
-        ])
-        .arg(format!("CONFIG_CLANG_VERSION={}", clang.number()))
-        // Always on the command line, so that the builder's environment
-        // cannot set it: empty unless the rig asked for the test hooks.
+        .arg(&out)
+        .arg(format!("KERNELDIR={}", headers.display()))
         .arg(format!(
             "VIRTAX_TEST_HOOKS={}",
             if hooks { "y" } else { "" }
@@ -83,22 +121,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    let zig = out.join("host.o");
-    let compiled = std::fs::metadata(&zig)
-        .and_then(|zig| zig.modified())
-        .map_err(|error| {
-            format!(
-                "the Zig part of {MODULE} was not compiled ({}): {error}",
-                zig.display()
-            )
-        })?;
-    if compiled < started {
-        return Err(format!(
-            "the Zig part of {MODULE} ({}) is older than this build",
-            zig.display()
-        )
-        .into());
-    }
     let module = out.join(format!("{MODULE}.ko"));
     if !module.exists() {
         return Err(format!("{} was not built", module.display()).into());
@@ -106,7 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Every build reads the frames of the module it made, and fails on one
     // larger than the kernels' mark or one it cannot read (src/frames.rs);
     // what it read is said in `frames` beside the module.
-    let read = frames::read(&disassembled(&module, clang.major)?)
+    let read = frames::read(&disassembled(&module, &objdumps(&headers)?)?)
         .map_err(|unreadable| format!("{}: {unreadable}", module.display()))?;
     let said = format!(
         "{MODULE}.ko: {} functions read, {} with a frame, {} of them moving the stack pointer, largest {}\n",
@@ -140,25 +162,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The disassembly of `module`, by the first of llvm-objdump-<llvm>,
-/// llvm-objdump and objdump that is here.
-fn disassembled(module: &Path, llvm: u32) -> Result<String, Box<dyn std::error::Error>> {
-    let output = [
-        format!("llvm-objdump-{llvm}"),
+/// The disassembly of `module`, by the first of `objdumps` that is here.
+fn disassembled(module: &Path, objdumps: &[String]) -> Result<String, Box<dyn std::error::Error>> {
+    let output = objdumps
+        .iter()
+        .find_map(|tool| {
+            Command::new(tool)
+                .args(["-d", "--no-show-raw-insn"])
+                .arg(module)
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+        })
+        .ok_or_else(|| {
+            format!(
+                "no objdump here reads the module's frames ({})",
+                objdumps.join(" or ")
+            )
+        })?;
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// The objdumps that read the code of the compiler that built the kernel at
+/// `headers`, the one of its own version first.
+fn objdumps(headers: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let config =
+        std::fs::read_to_string(headers.join("include/config/auto.conf")).map_err(|error| {
+            format!(
+                "{} has no include/config/auto.conf: {error}",
+                headers.display()
+            )
+        })?;
+    let value = |key: &str| {
+        config
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+            .map(|value| value.trim_matches('"').to_owned())
+    };
+    if value("CONFIG_CC_IS_CLANG").as_deref() != Some("y") {
+        return Ok(vec!["objdump".to_owned()]);
+    }
+    let major = value("CONFIG_CLANG_VERSION")
+        .and_then(|number| number.parse::<u32>().ok())
+        .map(|number| number / 10000)
+        .ok_or_else(|| format!("{} says no CONFIG_CLANG_VERSION", headers.display()))?;
+    Ok(vec![
+        format!("llvm-objdump-{major}"),
         "llvm-objdump".to_owned(),
         "objdump".to_owned(),
-    ]
-    .iter()
-    .find_map(|tool| {
-        Command::new(tool)
-            .args(["-d", "--no-show-raw-insn"])
-            .arg(module)
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-    })
-    .ok_or("no objdump here reads the module's frames (llvm-objdump or objdump)")?;
-    Ok(String::from_utf8(output.stdout)?)
+    ])
 }
 
 fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -199,35 +251,4 @@ fn headers() -> Result<PathBuf, Box<dyn std::error::Error>> {
         )
         .into()
     })
-}
-
-struct Clang {
-    major: u32,
-    minor: u32,
-    patch: u32,
-}
-
-impl Clang {
-    fn number(&self) -> u32 {
-        self.major * 10000 + self.minor * 100 + self.patch
-    }
-}
-
-fn clang_version() -> Result<Clang, Box<dyn std::error::Error>> {
-    let output = Command::new("zig").args(["cc", "--version"]).output()?;
-    let text = String::from_utf8(output.stdout)?;
-    let version = text
-        .split_whitespace()
-        .skip_while(|word| *word != "version")
-        .nth(1)
-        .ok_or("zig cc does not say its clang version")?;
-    let mut parts = version.split('.').map(str::parse::<u32>);
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch))) => Ok(Clang {
-            major,
-            minor,
-            patch,
-        }),
-        _ => Err(format!("cannot read the clang version {version}").into()),
-    }
 }

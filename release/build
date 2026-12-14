@@ -48,6 +48,8 @@ target_dir=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_d
 bin_dir="$target_dir/release"
 
 modinfo_bin=$(command -v modinfo || echo /sbin/modinfo)
+# shellcheck source=debian
+. "$here/debian"
 
 # A kernel tree at one commit, configured as release/config-<release> and built as far as a module build needs: with
 # CONFIG_MODVERSIONS the module carries the CRC of every kernel symbol it uses, which only a build of the kernel itself
@@ -62,7 +64,7 @@ prepare_tree() {
         echo "release/kernels builds $kernel_release from a tree, and release/config-$kernel_release is missing" >&2
         exit 1
     fi
-    local stamp="$commit $(sha256sum <"$config" | cut -d' ' -f1)"
+    local stamp="$commit $(sha256sum <"$config" | cut -d' ' -f1) $debian_image $debian_snapshot"
     if [ -f "$tree/prepared" ] && [ "$(cat "$tree/prepared")" = "$stamp" ]; then
         printf '%s\n' "$tree/linux"
         return 0
@@ -81,8 +83,9 @@ prepare_tree() {
     fi
     cp "$config" "$tree/config"
     say "building kernel $kernel_release for its symbol versions" >&2
-    docker run --rm -v "$tree:/work" -w /work/linux debian:12 bash -c "
+    docker run --rm -v "$tree:/work" -w /work/linux "$debian_image" bash -c "
         set -euo pipefail
+        $debian_sources
         apt-get update -qq
         apt-get install -y -qq --no-install-recommends build-essential bc bison flex libelf-dev libssl-dev cpio git kmod openssl python3 rsync zstd dwarves gawk >/dev/null
         git config --global --add safe.directory /work/linux
@@ -124,21 +127,26 @@ unpack_headers() {
     fi
     printf '%s\n' "$unpacked/usr/src/linux-headers-$kernel_release"
 }
+# The value of field $1 (name=value) of the release/gated-modules line on standard input.
+gated_field() {
+    awk -v name="$1=" '{ for (i = 2; i <= NF; i++) if (index($i, name) == 1) print substr($i, length(name) + 1) }'
+}
 modules_stage="$scratch/modules"
 kernel_releases=()
-while read -r kind first second third fourth fifth; do
+while read -r kind first second third fourth fifth sixth; do
     case "$kind" in '' | '#'*) continue ;; esac
     tree_commit=""
     archived=()
+    pin=""
     case "$kind" in
     tree)
         kernel_release=$first repository=$second branch=$third tree_commit=$fourth
         package="the tree $repository at $tree_commit"
         ;;
     archive)
-        kernel_release=$first
-        archived=("$second" "$third" "$fourth" "$fifth")
-        package="Ubuntu's headers of $kernel_release from $(dirname "$second")"
+        kernel_release=$first pin=$second
+        archived=("$third" "$fourth" "$fifth" "$sixth")
+        package="Ubuntu's headers of $kernel_release from $(dirname "$third")"
         ;;
     linux-headers-*)
         package=$kind
@@ -171,11 +179,43 @@ while read -r kind first second third fourth fifth; do
     fi
 
     say "building virtax_host.ko for kernel $kernel_release"
-    host_module=$(
-        env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json </dev/null |
-            sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' |
-            tail -n 1
-    )/module/virtax_host.ko
+    if [ -n "$tree_commit" ]; then
+        host_module=$("$here/tree-module" "$headers" "$scratch/tree-modules/$kernel_release")
+        # A tree kernel's module ships only as the very bytes the module's gate ran, from the source it ran: both as
+        # release/gated-modules names them, the file the gate wrote and the change it gated committed.
+        shipped_sha=$(sha256sum "$host_module" | cut -d' ' -f1)
+        source_now=$("$here/module-source" "$kernel_release")
+        gated=$(awk -v kernel="$kernel_release" '$1 == kernel' "$here/gated-modules")
+        if [ -z "$gated" ]; then
+            echo "release/gated-modules names no module for kernel $kernel_release: run the module's gate (worker/try/demo) and commit what it writes there" >&2
+            exit 1
+        fi
+        if [ "$(grep -c . <<<"$gated")" -ne 1 ]; then
+            echo "release/gated-modules has more than one line for kernel $kernel_release: the gate writes one, in place of any before it" >&2
+            exit 1
+        fi
+        if [ "$(gated_field source <<<"$gated")" != "$source_now" ]; then
+            echo "the host module's source for kernel $kernel_release is $source_now, and release/gated-modules was written by a gate run on another ($gated): run the module's gate again and commit what it writes" >&2
+            exit 1
+        fi
+        if [ "$(gated_field module <<<"$gated")" != "$shipped_sha" ]; then
+            echo "virtax_host.ko for kernel $kernel_release is sha256 $shipped_sha, and the gate ran $gated from the same source: the module is not built the same here as where the gate ran, and is not shipped" >&2
+            exit 1
+        fi
+        say "virtax_host.ko for kernel $kernel_release is the gate's: sha256 $shipped_sha"
+    elif [ -n "$pin" ]; then
+        # Built by the compiler that built the kernel, in a container of its release: the headers' own programs run
+        # there, against that release's libraries, at the path a host of that release has them.
+        host_module=$("$here/module-in-container" "$pin" "$(dirname "$headers")" /usr/src "/usr/src/linux-headers-$kernel_release" \
+            "$scratch/archive-modules/$kernel_release")
+        say "virtax_host.ko for kernel $kernel_release, built in release/$pin: sha256 $(sha256sum "$host_module" | cut -d' ' -f1)"
+    else
+        host_module=$(
+            env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json </dev/null |
+                sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' |
+                tail -n 1
+        )/module/virtax_host.ko
+    fi
     if [ ! -f "$host_module" ]; then
         echo "virtax_host.ko was not found at $host_module" >&2
         exit 1
