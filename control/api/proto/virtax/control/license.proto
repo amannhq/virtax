@@ -14,6 +14,13 @@ enum Feature {
   FEATURE_USAGE_REPORTS_OPT_OUT = 0;
 }
 
+enum Terms {
+  TERMS_NONCOMMERCIAL = 0;
+  TERMS_SMALL_COMPANY = 1;
+  TERMS_EVALUATION = 2;
+  TERMS_COMMERCIAL = 3;
+}
+
 enum Rejection {
   REJECTION_NOT_A_LICENSE = 0;
   REJECTION_NEWER_FORMAT = 1;
@@ -31,6 +38,7 @@ message LicenseNamed {
   uint32 grace = 5;
   optional string cluster = 6;
   repeated Feature features = 7;
+  optional Terms terms = 8;
 }
 
 message LicenseSeen {

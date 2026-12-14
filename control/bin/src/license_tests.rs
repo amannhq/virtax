@@ -39,8 +39,9 @@ fn a_license_that_stands_says_everything_it_names() {
                 "id": "0f0e0d0c0b0a09080706050403020100",
                 "licensee": "Example-Ltd",
                 "issued": "2026-01-01T00:00:00Z",
-                "expires": "2026-06-30T23:59:59Z",
-                "grace": 7,
+                "expires": "2026-01-30T23:59:59Z",
+                "grace": 0,
+                "terms": "evaluation",
                 "features": [],
             },
         })
@@ -54,4 +55,11 @@ fn a_license_that_stands_says_everything_it_names() {
         shaped(None, &opt_out)["license"]["features"],
         json!(["usage-reports-opt-out"])
     );
+    assert_eq!(shaped(None, &opt_out)["license"]["terms"], "commercial");
+    let no_terms = Keys::DEBUG.licensed(
+        Some(include_str!("../../license/tests/vectors/no-terms.txt")),
+        None,
+        At(1_797_206_400),
+    );
+    assert!(shaped(None, &no_terms)["license"].get("terms").is_none());
 }

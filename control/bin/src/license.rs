@@ -5,7 +5,7 @@ use virtax_cluster::state::State;
 use virtax_control_api::license::license_server::License as Service;
 use virtax_control_api::license::{
     self as wire, Feature, GetRequest, InstallRequest, LicenseSeen, NoLicense, NotTaken,
-    Rejection as WireRejection, RemoveRequest, license_seen,
+    Rejection as WireRejection, RemoveRequest, Terms, license_seen,
 };
 use virtax_license::{At, ClusterId, Licensed, Rejection};
 
@@ -69,6 +69,7 @@ fn license_of(license: &virtax_license::License) -> wire::LicenseNamed {
         expires: Some(time(license.expires)),
         grace: license.grace_days,
         cluster: license.cluster.as_ref().map(ToString::to_string),
+        terms: license.terms.map(|terms| i32::from(terms_of(terms))),
         features: license
             .features
             .iter()
@@ -80,6 +81,15 @@ fn license_of(license: &virtax_license::License) -> wire::LicenseNamed {
 pub const fn feature_of(feature: virtax_license::Feature) -> Feature {
     match feature {
         virtax_license::Feature::UsageReportsOptOut => Feature::UsageReportsOptOut,
+    }
+}
+
+const fn terms_of(terms: virtax_license::Terms) -> Terms {
+    match terms {
+        virtax_license::Terms::Noncommercial => Terms::Noncommercial,
+        virtax_license::Terms::SmallCompany => Terms::SmallCompany,
+        virtax_license::Terms::Evaluation => Terms::Evaluation,
+        virtax_license::Terms::Commercial => Terms::Commercial,
     }
 }
 
