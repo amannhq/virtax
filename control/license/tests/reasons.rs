@@ -1,10 +1,12 @@
+#![cfg(debug_assertions)]
+
 mod sign;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use prost::Message;
+use sign::Signed;
 use sign::{payload, signature_over, signed, text, text_of};
-use virtax_license::wire::Signed;
 use virtax_license::{ClusterId, Feature, Keys, MOST_BYTES, Rejection};
 
 fn read(text: &str) -> Result<virtax_license::License, Rejection> {
@@ -289,4 +291,12 @@ fn every_reason_has_its_words_and_shows_none_of_the_text() {
     bad.signature[0] ^= 1;
     let why = read(&text_of(&bad)).expect_err("refused");
     assert!(!format!("{why:?} {why}").contains(&text[12..30]));
+}
+
+#[test]
+fn a_newer_format_is_newer_whatever_follows_it() {
+    for rest in ["!", "!!", "=", "AA=", "+/", " x", ""] {
+        let text = format!("virtax-lic2_{rest}");
+        assert_eq!(read(&text), Err(Rejection::NewerFormat), "{text:?}");
+    }
 }

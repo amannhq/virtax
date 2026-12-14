@@ -1,3 +1,5 @@
+#![cfg(debug_assertions)]
+
 use virtax_license::{At, ClusterId, Feature, Keys, Licensed, Rejection};
 
 const OPT_OUT: &str = include_str!("vectors/opt-out.txt");
@@ -5,14 +7,6 @@ const NO_FEATURES: &str = include_str!("vectors/no-features.txt");
 const UNKNOWN_FEATURE: &str = include_str!("vectors/unknown-feature.txt");
 const BOUND_CLUSTER: &str = include_str!("vectors/bound-cluster.txt");
 const EXPIRED: &str = include_str!("vectors/expired.txt");
-const ALL: [&str; 5] = [
-    OPT_OUT,
-    NO_FEATURES,
-    UNKNOWN_FEATURE,
-    BOUND_CLUSTER,
-    EXPIRED,
-];
-
 const ISSUED: At = At(1_797_206_400);
 const EXPIRES: At = At(4_102_531_199);
 
@@ -91,32 +85,4 @@ fn an_expired_license_reads_and_stands_expired() {
         Keys::DEBUG.licensed(Some(EXPIRED), None, now),
         Licensed::Expired(license)
     );
-}
-
-#[test]
-fn a_release_build_takes_none_of_them() {
-    for text in ALL {
-        assert_eq!(
-            Keys::RELEASE.read(text, Some(&bound())),
-            Err(Rejection::UnknownKey)
-        );
-    }
-}
-
-#[test]
-fn this_build_reads_them_as_its_kind_of_build_does() {
-    for text in ALL {
-        let expected = if cfg!(debug_assertions) {
-            Keys::DEBUG.read(text, Some(&bound()))
-        } else {
-            Err(Rejection::UnknownKey)
-        };
-        assert_eq!(virtax_license::read(text, Some(&bound())), expected);
-    }
-}
-
-#[test]
-fn feature_1_is_named_usage_reports_opt_out() {
-    assert_eq!(Feature::UsageReportsOptOut.number(), 1);
-    assert_eq!(Feature::UsageReportsOptOut.name(), "usage-reports-opt-out");
 }

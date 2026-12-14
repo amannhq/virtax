@@ -1,9 +1,11 @@
 mod keys;
 mod standing;
 mod text;
-pub mod wire;
+mod wire;
 
-pub use keys::{DEVELOPMENT, Key, KeyId, Keys};
+#[cfg(debug_assertions)]
+pub use keys::DEVELOPMENT;
+pub use keys::{Key, KeyId, Keys};
 pub use standing::{At, Licensed};
 pub use text::Rejection;
 

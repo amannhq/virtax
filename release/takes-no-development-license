@@ -14,6 +14,10 @@ cargo test --locked --release --package virtax-license --test release -- --ignor
 # The development key's public half (control/license/src/keys.rs): a program that carries it takes its licenses.
 key='\x28\xb4\xc8\x38\x91\xf7\xd5\x62\x4e\xfb\x8e\x51\xd6\x9f\x9b\x54\xde\xef\xbb\xe0\x0d\xbf\x49\xb6\xfc\x5c\x9a\x23\x4b\x0d\x7a\xe2'
 pattern=$(printf '%b' "$key")
+if [ "$(LC_ALL=C; printf '%s' "${#pattern}")" -ne 32 ]; then
+    echo "release: the development key does not read as 32 bytes to search for" >&2
+    exit 1
+fi
 for program in "$@"; do
     if [ ! -f "$program" ]; then
         echo "release: $program was not built" >&2

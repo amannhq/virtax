@@ -1,3 +1,5 @@
+#![cfg(debug_assertions)]
+
 mod sign;
 
 use sign::{payload, text};

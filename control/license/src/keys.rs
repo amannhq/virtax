@@ -25,6 +25,7 @@ const KEY_1: Key = Key {
     ],
 };
 
+#[cfg(debug_assertions)]
 pub const DEVELOPMENT: Key = Key {
     id: KeyId(0xFFFF_0001),
     public: [
@@ -36,12 +37,12 @@ pub const DEVELOPMENT: Key = Key {
 
 impl Keys {
     pub const RELEASE: Self = Self(&[KEY_1]);
+    #[cfg(debug_assertions)]
     pub const DEBUG: Self = Self(&[KEY_1, DEVELOPMENT]);
-    pub const BUILT: Self = if cfg!(debug_assertions) {
-        Self::DEBUG
-    } else {
-        Self::RELEASE
-    };
+    #[cfg(debug_assertions)]
+    pub const BUILT: Self = Self::DEBUG;
+    #[cfg(not(debug_assertions))]
+    pub const BUILT: Self = Self::RELEASE;
 
     pub const fn keys(&self) -> &'static [Key] {
         self.0
