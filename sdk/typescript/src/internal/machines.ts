@@ -834,6 +834,13 @@ function processOf(call: ReturnType<Wire["duplex"]>): Process {
     exited = resolve;
     broken = reject;
   });
+  let finished = false;
+  const finish = (how: { code: number } | { signal: string } | { taken: true }) => {
+    finished = true;
+    exited(how);
+    output.end();
+    errors.end();
+  };
   void (async () => {
     try {
       for await (const written of call.answers) {
@@ -841,18 +848,20 @@ function processOf(call: ReturnType<Wire["duplex"]>): Process {
         else if (written["written"] === "errors") errors.push(new Uint8Array(written["errors"]));
         else if (written["written"] === "exited") {
           const how = written["exited"];
-          exited(how["exited"] === "signal" ? { signal: how["signal"] } : { code: how["code"] ?? 0 });
-        } else if (written["written"] === "taken") exited({ taken: true });
+          finish(how["exited"] === "signal" ? { signal: how["signal"] } : { code: how["code"] ?? 0 });
+          break;
+        } else if (written["written"] === "taken") {
+          finish({ taken: true });
+          break;
+        }
       }
-      exited({ signal: "lost" });
+      if (!finished) finish({ signal: "lost" });
     } catch (error) {
+      if (finished) return;
       broken(error);
       output.fail(error);
       errors.fail(error);
-      return;
     }
-    output.end();
-    errors.end();
   })();
   exit.catch(() => {});
   return {
@@ -860,7 +869,10 @@ function processOf(call: ReturnType<Wire["duplex"]>): Process {
     errors: errors.iterable,
     exit,
     write: (data) => call.send({ typed: { bytes: bytes(data) } }),
-    end: () => call.send({ typed: { end: true } }),
+    end: async () => {
+      await call.send({ typed: { end: true } });
+      await call.end();
+    },
     close: async () => call.cancel(),
     resize: (size) => call.send({ typed: { resize: { columns: size.columns, rows: size.rows } } }),
     signal: (signal) => call.send({ typed: { signal: enumValue(signal, "signal") } }),
