@@ -37,7 +37,7 @@ fn opt_out_reads_for_any_cluster_with_its_feature() {
         assert_eq!((license.issued, license.expires), (ISSUED, EXPIRES));
         assert_eq!(license.grace_days, 30);
         assert_eq!(license.cluster, None);
-        assert_eq!(license.features, [Feature::TelemetryOptOut]);
+        assert_eq!(license.features, [Feature::UsageReportsOptOut]);
     }
 }
 
@@ -63,7 +63,7 @@ fn a_bound_license_is_taken_only_in_its_cluster() {
         .read(BOUND_CLUSTER, Some(&bound()))
         .expect("taken");
     assert_eq!(license.cluster, Some(bound()));
-    assert_eq!(license.features, [Feature::TelemetryOptOut]);
+    assert_eq!(license.features, [Feature::UsageReportsOptOut]);
     assert_eq!(
         Keys::DEBUG.read(BOUND_CLUSTER, Some(&other())),
         Err(Rejection::OtherCluster)
@@ -113,4 +113,10 @@ fn this_build_reads_them_as_its_kind_of_build_does() {
         };
         assert_eq!(virtax_license::read(text, Some(&bound())), expected);
     }
+}
+
+#[test]
+fn feature_1_is_named_usage_reports_opt_out() {
+    assert_eq!(Feature::UsageReportsOptOut.number(), 1);
+    assert_eq!(Feature::UsageReportsOptOut.name(), "usage-reports-opt-out");
 }

@@ -87,15 +87,15 @@ fn hex(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Feature {
-    TelemetryOptOut,
+    UsageReportsOptOut,
 }
 
 impl Feature {
-    pub const ALL: [Self; 1] = [Self::TelemetryOptOut];
+    pub const ALL: [Self; 1] = [Self::UsageReportsOptOut];
 
     pub const fn number(self) -> u32 {
         match self {
-            Self::TelemetryOptOut => 1,
+            Self::UsageReportsOptOut => 1,
         }
     }
 
@@ -107,7 +107,7 @@ impl Feature {
 
     pub const fn name(self) -> &'static str {
         match self {
-            Self::TelemetryOptOut => "telemetry-opt-out",
+            Self::UsageReportsOptOut => "usage-reports-opt-out",
         }
     }
 }

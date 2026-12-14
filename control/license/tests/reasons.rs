@@ -24,7 +24,7 @@ fn encoded(signed: &Signed) -> String {
 #[test]
 fn a_text_signed_with_the_development_key_is_taken() {
     let license = read(&text(&payload())).expect("taken");
-    assert_eq!(license.features, [Feature::TelemetryOptOut]);
+    assert_eq!(license.features, [Feature::UsageReportsOptOut]);
 }
 
 #[test]
@@ -262,7 +262,7 @@ fn features_this_build_does_not_know_are_dropped() {
     many.features = vec![99, 1, 0, 1, 2];
     assert_eq!(
         read(&text(&many)).map(|license| license.features),
-        Ok(vec![Feature::TelemetryOptOut])
+        Ok(vec![Feature::UsageReportsOptOut])
     );
 }
 
