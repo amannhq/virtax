@@ -884,14 +884,15 @@ drop_dkms_modules() {
     others=$(printf '%s\n' "$builds" | awk -F', ' -v k="$running" 'NF >= 3 && $2 != k && $3 ~ /installed/ { print }')
     if [ -z "$others" ] && dpkg -s virtax-host-dkms >/dev/null 2>&1; then
         say "removing virtax-host-dkms: release $version carries the host module built for kernel $running, and no other kernel here has a module DKMS built"
-        DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq virtax-host-dkms >/dev/null
+        # Said before it is done: a purge that fails may have removed the module's files already.
         swap_dkms_removed=package
+        DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq virtax-host-dkms >/dev/null
     else
         local module_version
         for module_version in $(printf '%s\n' "$builds" | awk -F', ' -v k="$running" '$2 == k { split($1, a, "/"); print a[2] }' | sort -u); do
             say "removing DKMS's virtax-host $module_version for kernel $running: release $version carries the host module built for it"
-            dkms remove -m virtax-host -v "$module_version" -k "$running" >/dev/null
             swap_dkms_removed="$swap_dkms_removed $module_version"
+            dkms remove -m virtax-host -v "$module_version" -k "$running" >/dev/null
         done
     fi
     /sbin/depmod -a "$running"

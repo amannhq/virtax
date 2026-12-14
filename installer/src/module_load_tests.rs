@@ -52,6 +52,8 @@ struct Host {
     modprobe_works: bool,
     /// The package's build fails (apt-get install of the .deb).
     build_fails: bool,
+    /// apt-get purge removes the module's files and then fails.
+    purge_fails: bool,
     /// Asked again once the worker's programs are stopped, the loaded module
     /// holds a memory layer (an undrain between the wait and the stop).
     holds_after_stop: bool,
@@ -67,6 +69,7 @@ const BARE: Host = Host {
     removal_works: true,
     modprobe_works: true,
     build_fails: false,
+    purge_fails: false,
     holds_after_stop: false,
 };
 
@@ -212,9 +215,10 @@ fn run(host: Host, call: &str) -> Ran {
             format!(
                 "echo \"apt-get $*\" >> {calls}\n\
                  case \"$*\" in\n\
-                 *purge*) {removal} ;;\n\
+                 *purge*) {removal} {} ;;\n\
                  *install*.deb*) {} printf 'rebuilt' > {dkms}; printf '{SOURCE}' > {dkms}.source; echo 0.2.0 > {d}/dpkg-version; echo 'install ok installed' > {d}/dpkg-status; : > {d}/package ;;\n\
                  esac\n",
+                if host.purge_fails { "exit 100;" } else { "" },
                 if host.build_fails {
                     format!(
                         "echo 0.2.0 > {d}/dpkg-version; echo 'install ok half-configured' > {d}/dpkg-status; exit 100;"
@@ -621,4 +625,36 @@ fn a_package_swap_refused_after_the_stop_leaves_the_earlier_releases_module_on_d
     assert_eq!(ran.extra.as_deref(), Some("old"), "extra/ is as it was");
     assert!(!ran.unloaded(), "{:?}", ran.calls);
     assert_eq!(ran.loaded.as_deref(), Some("old"));
+}
+
+#[test]
+fn a_purge_that_fails_after_removing_dkms_s_files_leaves_the_releases_module_on_disk() {
+    let ran = prebuilt(Host {
+        dkms: Some(("built", OTHER)),
+        loaded: Some("built"),
+        package: Some(("0.1.9", "install ok installed")),
+        purge_fails: true,
+        ..BARE
+    });
+    assert!(!ran.ok, "the run stops");
+    assert!(
+        !ran.dkms_left,
+        "the purge took DKMS's files before it failed"
+    );
+    assert_eq!(
+        ran.extra.as_deref(),
+        Some("new"),
+        "the kernel's next boot has the release's module: {}",
+        ran.said
+    );
+    assert!(
+        ran.calls.contains(&"insmod built".to_owned()),
+        "{:?}",
+        ran.calls
+    );
+    assert_eq!(
+        ran.loaded.as_deref(),
+        Some("built"),
+        "the module before runs now"
+    );
 }
