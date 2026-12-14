@@ -380,6 +380,7 @@ pub struct Nodes {
     builds: Mutex<std::collections::HashSet<(String, String)>>,
     raise_due: crate::RaiseDue,
     raise_answer: crate::RaiseAnswer,
+    reports_answer: crate::ReportsAnswer,
 }
 
 fn parse_v4(text: &str) -> Option<(u32, u32)> {
@@ -1021,6 +1022,19 @@ impl nodes_server::Nodes for Nodes {
         }))
     }
 
+    async fn usage_reports(
+        &self,
+        _request: Request<crate::proto::UsageReportsRequest>,
+    ) -> Result<Response<crate::proto::UsageReportsAnswer>, Status> {
+        let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
+        let reporting = self
+            .reports_answer
+            .get()
+            .filter(|_| leading)
+            .map(|answering| answering());
+        Ok(Response::new(crate::proto::UsageReportsAnswer { reporting }))
+    }
+
     async fn compact(
         &self,
         _request: Request<crate::proto::CompactRequest>,
@@ -1141,6 +1155,7 @@ pub(crate) fn nodes(cluster: &crate::Cluster) -> Nodes {
         builds: Mutex::default(),
         raise_due: Arc::clone(&cluster.raise_due),
         raise_answer: Arc::clone(&cluster.raise_answer),
+        reports_answer: Arc::clone(&cluster.reports_answer),
     }
 }
 

@@ -7,7 +7,7 @@ use tonic::Status;
 use virtax_cluster::proto::{HostTarget, Learner, Target, learner};
 use virtax_control_api::{
     access, certificate, cluster, disk, fs, gateway, guest_service, host, host_service, inside,
-    issuer, machine, network, point, port, range, registry, secret, zone,
+    issuer, license, machine, network, point, port, range, registry, secret, zone,
 };
 use virtax_machine::proto::{
     Device, Egress, Environment, PortOrRange, SecretRef, Size, Start, UsesService, device,
@@ -207,6 +207,7 @@ macro_rules! ids {
 }
 
 ids! {
+    license::InstallRequest => text;
     machine::GetRequest => machine;
     machine::UpdateRequest => machine;
     machine::RemoveRequest => machine;

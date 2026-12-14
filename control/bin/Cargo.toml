@@ -29,9 +29,12 @@ tokio-stream.workspace = true
 tokio-util.workspace = true
 tower.workspace = true
 url.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 virtax-cluster = { workspace = true, features = ["telemetry"] }
 virtax-control-api.workspace = true
+virtax-client.workspace = true
+flate2.workspace = true
 virtax-init-proto.workspace = true
 virtax-license.workspace = true
 virtax-machine.workspace = true
@@ -40,7 +43,6 @@ virtax-program = { workspace = true, features = ["otel"] }
 x509-parser.workspace = true
 
 [dev-dependencies]
-virtax-client.workspace = true
 virtax-cluster = { workspace = true, features = ["counted", "from-rest", "rules-five", "telemetry"] }
 protox.workspace = true
 axum = { workspace = true, features = ["json", "form"] }

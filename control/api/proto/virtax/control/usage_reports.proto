@@ -5,6 +5,12 @@ package virtax.control.usage_reports;
 import "google/protobuf/timestamp.proto";
 import "virtax/control/license.proto";
 
+service UsageReports {
+  rpc Get(GetRequest) returns (Reporting);
+}
+
+message GetRequest {}
+
 enum NodeKind {
   NODE_KIND_CONTROL = 0;
   NODE_KIND_WORKER = 1;

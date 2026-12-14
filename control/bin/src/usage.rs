@@ -2,7 +2,6 @@ use std::time::SystemTime;
 
 use virtax_cluster::proto::{Member, learner};
 use virtax_cluster::state::{Disks, Machines, Members, Networks, Points, State};
-use virtax_control_api::license::Feature;
 use virtax_control_api::usage_reports::{
     NodeKind, NodeSize, ReportLicense, UsageReport, report_license,
 };
@@ -16,7 +15,6 @@ pub struct Made {
     pub commit: &'static str,
 }
 
-#[cfg_attr(test, allow(dead_code))]
 pub const THIS: Made = Made {
     release: match option_env!("VIRTAX_RELEASE") {
         Some(release) => release,
@@ -128,7 +126,7 @@ pub fn license(licensed: &Licensed) -> ReportLicense {
         features: license
             .features
             .iter()
-            .map(|feature| i32::from(feature_of(*feature)))
+            .map(|feature| i32::from(crate::license::feature_of(*feature)))
             .collect(),
     };
     let state = match licensed {
@@ -140,12 +138,6 @@ pub fn license(licensed: &Licensed) -> ReportLicense {
         Licensed::Expired(license) => Stands::Expired(held(license)),
     };
     ReportLicense { state: Some(state) }
-}
-
-const fn feature_of(feature: virtax_license::Feature) -> Feature {
-    match feature {
-        virtax_license::Feature::UsageReportsOptOut => Feature::UsageReportsOptOut,
-    }
 }
 
 #[cfg(test)]

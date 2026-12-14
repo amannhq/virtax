@@ -33,8 +33,9 @@ commit=$(git rev-parse HEAD)
 releases=${VIRTAX_RELEASES_URL:-https://storage.googleapis.com/virtax-releases}
 
 say "building release binaries"
-# vx says the release and the commit it was built from (vx version); only the
-# cli crate reads these, so no other program's bytes change with them.
+# vx says the release and the commit it was built from (vx version), and the leading control node says them in its
+# usage reports; only the cli and the control crates read these, so no other program's bytes, and nothing a
+# machine carries, change with them.
 VIRTAX_RELEASE=$version VIRTAX_COMMIT=$commit cargo build --release \
     --package virtax-control \
     --package virtax-console \
