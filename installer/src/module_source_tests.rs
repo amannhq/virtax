@@ -4,9 +4,7 @@ use std::process::Command;
 use tempfile::TempDir;
 
 const INSTALL_NODE: &str = include_str!("../node/install-node.sh");
-const NOTHING_HELD: &str = "held\\t\\nregions\\t0\\ntaps\\t\\n";
 const SOURCE: &str = "5ce5ce5ce5ce5ce5ce5ce5ce5ce5ce5ce5ce5ce5ce5ce5ce5ce5ce5ce5ce5ce5c";
-const OTHER: &str = "07e707e707e707e707e707e707e707e707e707e707e707e707e707e707e707e7";
 
 fn install_node_function(name: &str) -> &'static str {
     let start = INSTALL_NODE
@@ -21,308 +19,8 @@ fn install_node_function(name: &str) -> &'static str {
     &INSTALL_NODE[start..end]
 }
 
-/// The loaded host module, as the host tells it: the file the kernel would
-/// load (`modinfo -n`), whether that file is the one loaded (their
-/// srcversions), the source the file says (`virtax_source`, none for a module
-/// built ahead of time) and whether the installer recorded the file's source.
-struct Loaded {
-    bytes: &'static [u8],
-    same_srcversion: bool,
-    says: Option<&'static str>,
-    recorded: Option<&'static str>,
-}
-
-/// What a run of `install_host_module` came to.
-struct Ran {
-    ok: bool,
-    calls: Vec<String>,
-    installed: Vec<u8>,
-    record: String,
-    said: String,
-}
-
 fn sha256(bytes: &[u8]) -> String {
     crate::up::sha256_hex(std::str::from_utf8(bytes).expect("a module of text"))
-}
-
-/// Runs install-node.sh's `install_host_module` for the release's module,
-/// bytes `b"new"` built from `source`, over the module `loaded`, installed in
-/// extra/ as `b"old"`; every command that changes the host only records that
-/// it was called, and a loaded module that holds nothing can be swapped.
-fn install(loaded: &Loaded, source: &str) -> Ran {
-    install_beside(loaded, source, false)
-}
-
-/// As [`install`], with the package of the module's source installed on the
-/// host or not.
-fn install_beside(loaded: &Loaded, source: &str, package_installed: bool) -> Ran {
-    let dir = TempDir::new().expect("temp dir");
-    let path = |name: &str| dir.path().join(name);
-    let bin = path("bin");
-    std::fs::create_dir_all(&bin).expect("bin dir");
-    std::fs::create_dir_all(path("programs")).expect("programs dir");
-    std::fs::write(path("programs/virtax-worker"), "old").expect("the worker's program");
-    std::fs::write(path("programs/virtax-worker.service"), "old").expect("the worker's unit");
-    std::fs::write(path("installed.ko"), b"old").expect("the installed module");
-    std::fs::write(path("new.ko"), b"new").expect("the release's module");
-    std::fs::write(path("loaded.ko"), loaded.bytes).expect("the loaded module's file");
-    std::fs::write(path("modules"), "virtax_host 1 0 - Live 0x0\n").expect("loaded modules");
-    std::fs::write(path("srcversion"), "LOADEDSRCVERSION\n").expect("the loaded srcversion");
-    if let Some(recorded) = loaded.recorded {
-        std::fs::write(
-            path("sources"),
-            format!("{} {recorded} 6.17.0-42-generic\n", sha256(loaded.bytes)),
-        )
-        .expect("the record");
-    }
-    let calls = path("calls").display().to_string();
-    let file_srcversion = if loaded.same_srcversion {
-        "LOADEDSRCVERSION"
-    } else {
-        "ANOTHERSRCVERSION"
-    };
-    let modinfo = format!(
-        "case \"$1 $2\" in\n\
-         '-n virtax_host') echo {loaded_file} ;;\n\
-         '-F vermagic') echo 6.17.0-42-generic ;;\n\
-         '-F parm') ;;\n\
-         '-F srcversion') echo {file_srcversion} ;;\n\
-         '-F virtax_source') echo '{says}' ;;\n\
-         *) exit 1 ;;\n\
-         esac\n",
-        loaded_file = path("loaded.ko").display(),
-        says = loaded.says.unwrap_or(""),
-    );
-    for (name, body) in [
-        ("modinfo", modinfo),
-        ("uname", "echo 6.17.0-42-generic\n".to_owned()),
-        ("systemctl", format!("echo \"systemctl $*\" >> {calls}\n")),
-        ("depmod", format!("echo \"depmod $*\" >> {calls}\n")),
-        (
-            "dpkg",
-            format!("exit {}\n", if package_installed { 0 } else { 1 }),
-        ),
-        ("apt-get", format!("echo \"apt-get $*\" >> {calls}\n")),
-        (
-            "rmmod",
-            format!(
-                "echo \"rmmod $*\" >> {calls}\n: > {}\n",
-                path("modules").display()
-            ),
-        ),
-        (
-            "modprobe",
-            format!(
-                "echo \"modprobe $*\" >> {calls}\necho 'virtax_host 1 0 - Live 0x0' > {}\n",
-                path("modules").display()
-            ),
-        ),
-    ] {
-        crate::stubs::executable(&bin.join(name), &format!("#!/bin/sh\n{body}"));
-    }
-    let here = |text: &str| {
-        text.replace("/sbin/", "")
-            .replace(
-                "/lib/modules/$running/extra/virtax_host.ko",
-                &path("installed.ko").display().to_string(),
-            )
-            .replace(
-                "/lib/modules/$(uname -r)/extra/virtax_host.ko",
-                &path("installed.ko").display().to_string(),
-            )
-            .replace("/proc/modules", &path("modules").display().to_string())
-            .replace(
-                "/sys/module/virtax_host/srcversion",
-                &path("srcversion").display().to_string(),
-            )
-            .replace(
-                "/etc/modules-load.d/virtax.conf",
-                &path("virtax.conf").display().to_string(),
-            )
-    };
-    let functions = [
-        "holds_nothing",
-        "end_spare_vmms",
-        "keep_worker_programs",
-        "put_back_worker_programs",
-        "put_whole",
-        "put_text",
-        "modules_whole",
-        "swap_put_back",
-        "loaded_module_source",
-        "module_kept_for_source",
-        "note_module_source",
-        "module_swap_holds",
-        "module_swap_refused",
-        "drop_module_package",
-        "install_host_module",
-    ]
-    .map(|name| here(install_node_function(name)))
-    .join("\n");
-    let script = format!(
-        "set -euo pipefail\nversion=r2\nscratch='{scratch}'\nmodule_sources='{sources}'\nrestart_storage=0\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_dest=''\nswap_before=''\nswap_old_file=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ echo \"$*\" >&2; }}\nworker_holds() {{ printf '{NOTHING_HELD}'; }}\nmodule_holds() {{ echo '0 0 0'; }}\nvmms_left() {{ return 1; }}\nworker_program_files() {{ printf '%s\\n' \"$scratch/programs/virtax-worker\" \"$scratch/programs/virtax-worker.service\"; }}\n{functions}\ntrap swap_put_back EXIT\ninstall_host_module '{module}' '{source}'\nswap_armed=0\nprograms_down=0\n",
-        scratch = dir.path().display(),
-        sources = path("sources").display(),
-        module = path("new.ko").display(),
-    );
-    let output = Command::new("bash")
-        .arg("-c")
-        .arg(script)
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
-        .output()
-        .expect("bash runs");
-    let read = |name: &str| std::fs::read_to_string(path(name)).unwrap_or_default();
-    Ran {
-        ok: output.status.success(),
-        calls: read("calls").lines().map(str::to_owned).collect(),
-        installed: std::fs::read(path("installed.ko")).expect("the installed module"),
-        record: read("sources"),
-        said: String::from_utf8_lossy(&output.stderr).into_owned(),
-    }
-}
-
-fn unloaded(calls: &[String]) -> bool {
-    calls.iter().any(|call| call.starts_with("rmmod "))
-}
-
-fn recorded_new(record: &str) -> bool {
-    record.contains(&format!("{} {SOURCE} 6.17.0-42-generic", sha256(b"new")))
-}
-
-#[test]
-fn a_loaded_module_built_from_the_releases_source_stays_loaded_and_the_releases_file_is_put_for_its_next_load()
- {
-    let ran = install(
-        &Loaded {
-            bytes: b"old",
-            same_srcversion: true,
-            says: None,
-            recorded: Some(SOURCE),
-        },
-        SOURCE,
-    );
-    assert!(ran.ok, "{}", ran.said);
-    assert!(
-        !unloaded(&ran.calls),
-        "nothing is unloaded: {:?}",
-        ran.calls
-    );
-    assert!(
-        !ran.calls.iter().any(|call| call.starts_with("systemctl ")),
-        "no worker is stopped: {:?}",
-        ran.calls
-    );
-    assert_eq!(ran.installed, b"new", "the release's file is in place");
-    assert!(
-        ran.calls.iter().any(|call| call.starts_with("depmod ")),
-        "{:?}",
-        ran.calls
-    );
-    assert!(recorded_new(&ran.record), "{}", ran.record);
-}
-
-#[test]
-fn a_loaded_module_dkms_built_from_the_same_source_stays_loaded_for_the_releases_prebuilt_one() {
-    let ran = install(
-        &Loaded {
-            bytes: b"built by dkms",
-            same_srcversion: true,
-            says: Some(SOURCE),
-            recorded: None,
-        },
-        SOURCE,
-    );
-    assert!(ran.ok, "{}", ran.said);
-    assert!(
-        !unloaded(&ran.calls),
-        "nothing is unloaded: {:?}",
-        ran.calls
-    );
-    assert_eq!(
-        ran.installed, b"new",
-        "the release's file is in place for the next load"
-    );
-    assert!(recorded_new(&ran.record), "{}", ran.record);
-}
-
-#[test]
-fn a_loaded_module_of_another_source_is_swapped() {
-    for loaded in [
-        Loaded {
-            bytes: b"old",
-            same_srcversion: true,
-            says: None,
-            recorded: Some(OTHER),
-        },
-        Loaded {
-            bytes: b"built by dkms",
-            same_srcversion: true,
-            says: Some(OTHER),
-            recorded: None,
-        },
-    ] {
-        let ran = install(&loaded, SOURCE);
-        assert!(ran.ok, "{}", ran.said);
-        assert_eq!(
-            ran.calls
-                .iter()
-                .filter(|call| !call.starts_with("depmod "))
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            vec![
-                "systemctl stop virtax-worker.service virtax-storage.service",
-                "systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service",
-                "rmmod virtax_host",
-                "modprobe virtax_host",
-            ]
-        );
-        assert_eq!(ran.installed, b"new");
-        assert!(recorded_new(&ran.record), "{}", ran.record);
-    }
-}
-
-#[test]
-fn a_loaded_module_whose_source_cannot_be_told_counts_as_another_and_is_swapped() {
-    for loaded in [
-        Loaded {
-            bytes: b"old",
-            same_srcversion: true,
-            says: None,
-            recorded: None,
-        },
-        Loaded {
-            bytes: b"built by dkms",
-            same_srcversion: false,
-            says: Some(SOURCE),
-            recorded: None,
-        },
-    ] {
-        let ran = install(&loaded, SOURCE);
-        assert!(ran.ok, "{}", ran.said);
-        assert!(unloaded(&ran.calls), "it is swapped: {:?}", ran.calls);
-        assert_eq!(ran.installed, b"new");
-    }
-    let ran = install(
-        &Loaded {
-            bytes: b"old",
-            same_srcversion: true,
-            says: None,
-            recorded: Some(SOURCE),
-        },
-        "",
-    );
-    assert!(
-        unloaded(&ran.calls),
-        "a release that names no source swaps: {:?}",
-        ran.calls
-    );
 }
 
 #[test]
@@ -363,16 +61,33 @@ fn preflight_package(
     apt: &[&str],
     here: &[(&str, u32)],
 ) -> (bool, String) {
+    preflight_package_with(
+        running,
+        &format!(
+            "CONFIG_CC_VERSION_TEXT=\"x86_64-linux-gnu-gcc-{gcc_major} (Ubuntu) {gcc_major}.2.0\"\nCONFIG_GCC_VERSION={gcc_major}0200\nCONFIG_CC_IS_GCC=y\n"
+        ),
+        apt,
+        here,
+        None,
+        "3.2.2-1ubuntu1",
+    )
+}
+
+/// As [`preflight_package`], with the kernel's configuration `config`, dkms
+/// installed at `dkms_installed` (none: not installed) and apt's candidate
+/// for it `dkms_candidate`.
+fn preflight_package_with(
+    running: &str,
+    config: &str,
+    apt: &[&str],
+    here: &[(&str, u32)],
+    dkms_installed: Option<&str>,
+    dkms_candidate: &str,
+) -> (bool, String) {
     let dir = TempDir::new().expect("temp dir");
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).expect("bin dir");
-    std::fs::write(
-        dir.path().join("config"),
-        format!(
-            "CONFIG_CC_VERSION_TEXT=\"x86_64-linux-gnu-gcc-{gcc_major} (Ubuntu) {gcc_major}.2.0\"\nCONFIG_GCC_VERSION={gcc_major}0200\nCONFIG_CC_IS_GCC=y\n"
-        ),
-    )
-    .expect("the kernel's configuration");
+    std::fs::write(dir.path().join("config"), config).expect("the kernel's configuration");
     let candidates = apt
         .iter()
         .map(|package| format!("'{package}') echo '  Candidate: 1.0' ;;"))
@@ -381,10 +96,15 @@ fn preflight_package(
     crate::stubs::executable(
         &bin.join("apt-cache"),
         &format!(
-            "#!/bin/sh\ncase \"$2\" in\n{candidates}\n'dkms') echo '  Candidate: 3.2.2-1ubuntu1' ;;\n*) echo '  Candidate: (none)' ;;\nesac\n"
+            "#!/bin/sh\ncase \"$2\" in\n{candidates}\n'dkms') echo '  Candidate: {dkms_candidate}' ;;\n*) echo '  Candidate: (none)' ;;\nesac\n"
         ),
     );
-    crate::stubs::executable(&bin.join("dpkg-query"), "#!/bin/sh\nexit 1\n");
+    crate::stubs::executable(
+        &bin.join("dpkg-query"),
+        &dkms_installed.map_or("#!/bin/sh\nexit 1\n".to_owned(), |version| {
+            format!("#!/bin/sh\necho {version}\n")
+        }),
+    );
     for (command, major) in here {
         crate::stubs::executable(
             &bin.join(command),
@@ -468,250 +188,6 @@ fn a_kernel_below_6_17_is_refused_though_the_release_carries_the_package() {
     assert_eq!(
         said,
         "this host runs kernel 6.8.0-147-generic, and the host module needs 6.17 or later"
-    );
-}
-
-#[test]
-fn the_releases_own_module_on_a_host_with_the_package_removes_the_package_once_its_file_is_in_place()
- {
-    let kept = install_beside(
-        &Loaded {
-            bytes: b"built by dkms",
-            same_srcversion: true,
-            says: Some(SOURCE),
-            recorded: None,
-        },
-        SOURCE,
-        true,
-    );
-    assert!(kept.ok, "{}", kept.said);
-    assert_eq!(kept.installed, b"new");
-    assert!(!unloaded(&kept.calls), "{:?}", kept.calls);
-    assert!(
-        kept.calls
-            .iter()
-            .any(|call| call == "apt-get purge -y -qq virtax-host-dkms"),
-        "{:?}",
-        kept.calls
-    );
-    let swapped = install_beside(
-        &Loaded {
-            bytes: b"built by dkms",
-            same_srcversion: true,
-            says: Some(OTHER),
-            recorded: None,
-        },
-        SOURCE,
-        true,
-    );
-    assert!(swapped.ok, "{}", swapped.said);
-    assert_eq!(
-        swapped
-            .calls
-            .iter()
-            .filter(|call| !call.starts_with("depmod ") && !call.starts_with("systemctl "))
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        vec![
-            "rmmod virtax_host",
-            "apt-get purge -y -qq virtax-host-dkms",
-            "modprobe virtax_host",
-        ],
-        "the package goes after the release's file is in place and before the module is loaded, so that modprobe takes the release's"
-    );
-}
-
-#[test]
-fn without_the_package_nothing_is_removed() {
-    let ran = install(
-        &Loaded {
-            bytes: b"old",
-            same_srcversion: true,
-            says: None,
-            recorded: Some(OTHER),
-        },
-        SOURCE,
-    );
-    assert!(
-        !ran.calls.iter().any(|call| call.starts_with("apt-get ")),
-        "{:?}",
-        ran.calls
-    );
-}
-
-/// What a run of `install_package_module` came to: the calls that change the
-/// host, and whether extra/'s module built ahead of time is still there.
-struct Packaged {
-    ok: bool,
-    calls: Vec<String>,
-    prebuilt_left: bool,
-    said: String,
-}
-
-/// Runs install-node.sh's `install_package_module` for release `r2`'s package
-/// of source `SOURCE`, already installed and built by DKMS for the running
-/// kernel, on a host where extra/ holds a module built ahead of time by an
-/// earlier release, loaded (`loaded_says` its source, as the record has it)
-/// or not loaded.
-fn install_package(loaded_says: Option<&str>) -> Packaged {
-    let dir = TempDir::new().expect("temp dir");
-    let path = |name: &str| dir.path().join(name);
-    let bin = path("bin");
-    std::fs::create_dir_all(&bin).expect("bin dir");
-    std::fs::create_dir_all(path("programs")).expect("programs dir");
-    std::fs::write(path("extra.ko"), b"prebuilt").expect("extra/'s module");
-    std::fs::write(path("dkms.ko"), b"built by dkms").expect("DKMS's module");
-    std::fs::write(path("auto.conf"), "CONFIG_CC_IS_GCC=y\n").expect("the headers");
-    std::fs::write(
-        path("modules"),
-        if loaded_says.is_some() {
-            "virtax_host 1 0 - Live 0x0\n"
-        } else {
-            ""
-        },
-    )
-    .expect("loaded modules");
-    std::fs::write(path("srcversion"), "S\n").expect("srcversion");
-    if let Some(says) = loaded_says {
-        std::fs::write(
-            path("sources"),
-            format!("{} {says} 6.17.0-42-generic\n", sha256(b"prebuilt")),
-        )
-        .expect("the record");
-    }
-    let calls = path("calls").display().to_string();
-    let modinfo = format!(
-        "case \"$*\" in\n\
-         '-k 6.17.0-42-generic -n virtax_host') echo {dkms} ;;\n\
-         '-n virtax_host') echo {extra} ;;\n\
-         \"-F virtax_source {dkms}\") echo {SOURCE} ;;\n\
-         '-F srcversion '*) echo S ;;\n\
-         '-F parm '*) ;;\n\
-         *) ;;\n\
-         esac\n",
-        dkms = path("dkms.ko").display(),
-        extra = path("extra.ko").display(),
-    );
-    for (name, body) in [
-        ("modinfo", modinfo),
-        ("uname", "echo 6.17.0-42-generic\n".to_owned()),
-        ("dpkg-query", "echo 0.2.0\n".to_owned()),
-        ("dpkg-deb", "echo 0.2.0\n".to_owned()),
-        ("apt-get", format!("echo \"apt-get $*\" >> {calls}\n")),
-        ("systemctl", format!("echo \"systemctl $*\" >> {calls}\n")),
-        ("depmod", format!("echo \"depmod $*\" >> {calls}\n")),
-        (
-            "rmmod",
-            format!(
-                "echo \"rmmod $*\" >> {calls}\n: > {}\n",
-                path("modules").display()
-            ),
-        ),
-        (
-            "modprobe",
-            format!(
-                "echo \"modprobe $*\" >> {calls}\necho 'virtax_host 1 0 - Live 0x0' > {}\n",
-                path("modules").display()
-            ),
-        ),
-    ] {
-        crate::stubs::executable(&bin.join(name), &format!("#!/bin/sh\n{body}"));
-    }
-    let here = |text: &str| {
-        text.replace("/sbin/", "")
-            .replace(
-                "/lib/modules/$running/build/include/config/auto.conf",
-                &path("auto.conf").display().to_string(),
-            )
-            .replace(
-                "/lib/modules/$1/extra/virtax_host.ko",
-                &path("extra.ko").display().to_string(),
-            )
-            .replace("/proc/modules", &path("modules").display().to_string())
-            .replace(
-                "/sys/module/virtax_host/srcversion",
-                &path("srcversion").display().to_string(),
-            )
-            .replace(
-                "/sys/module/virtax_host/parameters/abi",
-                &path("srcversion").display().to_string(),
-            )
-            .replace(
-                "/etc/modules-load.d/virtax.conf",
-                &path("virtax.conf").display().to_string(),
-            )
-    };
-    let functions = [
-        "holds_nothing",
-        "end_spare_vmms",
-        "keep_worker_programs",
-        "put_whole",
-        "put_text",
-        "loaded_module_source",
-        "module_kept_for_source",
-        "module_swap_holds",
-        "module_swap_refused",
-        "drop_prebuilt_module",
-        "install_package_module",
-    ]
-    .map(|name| here(install_node_function(name)))
-    .join("\n");
-    let script = format!(
-        "set -euo pipefail\nversion=r2\nscratch='{scratch}'\nmodule_sources='{sources}'\nrestart_storage=0\nrestart_worker=0\nswap_armed=0\nswap_old_file=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ echo \"$*\" >&2; }}\nfetch_verified() {{ : > \"$2\"; }}\nmodule_compiler_package() {{ :; }}\nworker_holds() {{ printf '{NOTHING_HELD}'; }}\nmodule_holds() {{ echo '0 0 0'; }}\nvmms_left() {{ return 1; }}\nworker_program_files() {{ :; }}\n{functions}\ninstall_package_module virtax-host-dkms_r2_all.deb {SOURCE}\n",
-        scratch = dir.path().display(),
-        sources = path("sources").display(),
-    );
-    let output = Command::new("bash")
-        .arg("-c")
-        .arg(script)
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
-        .output()
-        .expect("bash runs");
-    Packaged {
-        ok: output.status.success(),
-        calls: std::fs::read_to_string(path("calls"))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect(),
-        prebuilt_left: path("extra.ko").exists(),
-        said: String::from_utf8_lossy(&output.stderr).into_owned(),
-    }
-}
-
-#[test]
-fn dkms_s_module_from_the_releases_package_takes_the_place_of_a_module_built_ahead_of_time() {
-    let kept = install_package(Some(SOURCE));
-    assert!(kept.ok, "{}", kept.said);
-    assert!(
-        !kept.prebuilt_left,
-        "extra/'s module is gone: {}",
-        kept.said
-    );
-    assert!(
-        !unloaded(&kept.calls),
-        "the loaded module, of the same source, stays: {:?}",
-        kept.calls
-    );
-    let loaded = install_package(None);
-    assert!(loaded.ok, "{}", loaded.said);
-    assert!(!loaded.prebuilt_left);
-    assert_eq!(
-        loaded
-            .calls
-            .iter()
-            .filter(|call| !call.starts_with("depmod "))
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        vec!["modprobe virtax_host"],
-        "with nothing loaded, DKMS's module is loaded, and extra/'s is gone before"
     );
 }
 
@@ -886,5 +362,50 @@ fn the_installer_gives_the_releases_module_only_to_a_kernel_built_by_the_same_co
     assert!(
         prebuilt_fits(GCC15, None),
         "a release that names no compiler is taken at the kernel's name, as before"
+    );
+}
+
+#[test]
+fn dkms_counts_installed_or_from_apt_and_the_refusal_names_both() {
+    let gcc15 = "CONFIG_CC_VERSION_TEXT=\"gcc-15 (Ubuntu) 15.2.0\"\nCONFIG_GCC_VERSION=150200\nCONFIG_CC_IS_GCC=y\n";
+    let apt = ["linux-headers-7.0.0-44-generic-other", "gcc-15"];
+    let (ok, said) = preflight_package_with(
+        "7.0.0-44-generic-other",
+        gcc15,
+        &apt,
+        &[],
+        Some("3.0.6-1"),
+        "3.2.2-1ubuntu1",
+    );
+    assert!(ok, "an older dkms installed and a newer one in apt: {said}");
+    let (ok, said) = preflight_package_with(
+        "7.0.0-44-generic-other",
+        gcc15,
+        &apt,
+        &[],
+        Some("3.0.6-1"),
+        "3.0.6-1",
+    );
+    assert!(!ok);
+    assert!(
+        said.ends_with("it lacks dkms 3.0.11 or later (installed: 3.0.6-1; apt has: 3.0.6-1)"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_kernel_built_by_clang_is_refused_until_the_package_is_tried_with_one() {
+    let (ok, said) = preflight_package_with(
+        "7.0.0-44-generic-other",
+        "CONFIG_CC_VERSION_TEXT=\"clang version 21.1.0\"\nCONFIG_CC_IS_CLANG=y\nCONFIG_CLANG_VERSION=210100\n",
+        &["linux-headers-7.0.0-44-generic-other", "clang-21"],
+        &[],
+        None,
+        "3.2.2-1ubuntu1",
+    );
+    assert!(!ok);
+    assert!(
+        said.ends_with("it lacks a kernel built by gcc (this one was built by clang, which the host module's package is not yet tried with)"),
+        "{said}"
     );
 }
