@@ -70,6 +70,10 @@ pub struct Control {
     pub build: Option<String>,
     /// The rules its build can apply, once it has said.
     pub applies: Option<Applies>,
+    /// How many processors its host has, once it has said.
+    pub cpus: Option<u32>,
+    /// How much memory its host has, once it has said.
+    pub memory_total: Option<Bytes>,
 }
 
 impl Control {
@@ -79,6 +83,8 @@ impl Control {
             at: control.at,
             build: control.build,
             applies: control.applies.map(applies),
+            cpus: control.cpus,
+            memory_total: control.memory_total.map(Bytes::new),
         }
     }
 }

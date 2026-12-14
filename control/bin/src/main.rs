@@ -28,6 +28,7 @@ mod health;
 mod host;
 mod inside;
 mod issue;
+mod identity;
 mod issuer;
 mod license;
 mod limits;
@@ -217,6 +218,7 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     tokio::spawn(world::watch(api.clone(), stop.clone()));
     tokio::spawn(own::keep(api.clone(), stop.clone()));
     tokio::spawn(build::tell(api.clone(), stop.clone()));
+    tokio::spawn(identity::give(api.clone(), stop.clone()));
     reports::answer_others(&api);
     tokio::spawn(reports::send(
         api.clone(),

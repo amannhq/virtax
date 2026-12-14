@@ -63,7 +63,20 @@ impl Api {
         let held = held(&state);
         let licensed = licensed(&held, now);
         let because = because(&held, &licensed, self.cluster.common().usage_reports);
-        let controls = vec![Sized::default(); self.cluster.controls().len()];
+        let controls: Vec<Sized> = self
+            .cluster
+            .controls()
+            .iter()
+            .map(|control| {
+                let row = state
+                    .table::<virtax_cluster::state::ControlBuilds>()
+                    .get(&control.name.to_string());
+                Sized {
+                    cpus: row.and_then(|row| row.cpus),
+                    memory: row.and_then(|row| row.memory_total),
+                }
+            })
+            .collect();
         let report = held.cluster.as_ref().map(|cluster| {
             next(
                 &state,

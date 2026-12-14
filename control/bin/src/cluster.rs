@@ -69,20 +69,22 @@ fn controls(api: &Api) -> Vec<Control> {
     api.cluster
         .controls()
         .iter()
-        .map(|control| Control {
-            name: control.name.to_string(),
-            at: control.at.to_string(),
-            build: state
-                .table::<ControlBuilds>()
-                .get(&control.name.to_string())
-                .map(|row| row.build.clone()),
-            held: (&control.name == api.cluster.node().name())
-                .then(|| api.cluster.repository().said_held())
-                .flatten(),
-            applies: state
-                .table::<ControlApplies>()
-                .get(&control.name.to_string())
-                .map(|row| *row.applies()),
+        .map(|control| {
+            let row = state.table::<ControlBuilds>().get(&control.name.to_string());
+            Control {
+                name: control.name.to_string(),
+                at: control.at.to_string(),
+                build: row.map(|row| row.build.clone()),
+                held: (&control.name == api.cluster.node().name())
+                    .then(|| api.cluster.repository().said_held())
+                    .flatten(),
+                applies: state
+                    .table::<ControlApplies>()
+                    .get(&control.name.to_string())
+                    .map(|row| *row.applies()),
+                cpus: row.and_then(|row| row.cpus),
+                memory_total: row.and_then(|row| row.memory_total),
+            }
         })
         .collect()
 }

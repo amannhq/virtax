@@ -1,6 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tonic::{Code, Request, Response, Status};
+use virtax_cluster::proto::{Noted, SetLicense, change::Change};
 use virtax_cluster::state::State;
 use virtax_control_api::license::license_server::License as Service;
 use virtax_control_api::license::{
@@ -12,17 +13,17 @@ use virtax_license::{At, ClusterId, Licensed, Rejection};
 use crate::api::Api;
 use crate::failure::failure;
 
-pub const RULES: u32 = 6;
+
 
 pub struct Held {
     pub cluster: Option<ClusterId>,
     pub text: Option<String>,
 }
 
-pub fn held(_state: &State) -> Held {
+pub fn held(state: &State) -> Held {
     Held {
-        cluster: None,
-        text: None,
+        cluster: state.id().map(ClusterId::new),
+        text: state.license().map(str::to_owned),
     }
 }
 
@@ -135,7 +136,22 @@ impl Service for Api {
         let state = self.state();
         let held = held(&state);
         virtax_license::read(&request.text, held.cluster.as_ref()).map_err(not_taken)?;
-        Err(self.rules_not_agreed(&state, RULES))
+        if !virtax_cluster::rules::sixth(&state) {
+            return Err(self.rules_not_agreed(&state, virtax_cluster::rules::SIXTH));
+        }
+        let text = request.text.trim().to_owned();
+        self.propose::<Noted>(Change::SetLicense(SetLicense {
+            text: Some(text.clone()),
+        }))
+        .await?;
+        let installed = Held {
+            cluster: held.cluster,
+            text: Some(text),
+        };
+        Ok(Response::new(seen(
+            installed.cluster.as_ref(),
+            &licensed(&installed, SystemTime::now()),
+        )))
     }
 
     async fn get(&self, _request: Request<GetRequest>) -> Result<Response<LicenseSeen>, Status> {
@@ -151,10 +167,16 @@ impl Service for Api {
         _request: Request<RemoveRequest>,
     ) -> Result<Response<LicenseSeen>, Status> {
         let state = self.state();
-        match held(&state).text {
-            None => Err(no_license()),
-            Some(_) => Err(self.rules_not_agreed(&state, RULES)),
+        let held = held(&state);
+        if held.text.is_none() {
+            return Err(no_license());
         }
+        if !virtax_cluster::rules::sixth(&state) {
+            return Err(self.rules_not_agreed(&state, virtax_cluster::rules::SIXTH));
+        }
+        self.propose::<Noted>(Change::SetLicense(SetLicense { text: None }))
+            .await?;
+        Ok(Response::new(seen(held.cluster.as_ref(), &Licensed::None)))
     }
 }
 
