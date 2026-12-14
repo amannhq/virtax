@@ -7,4 +7,4 @@
 # Nothing but review keeps this file honest. A reviewer checks that commit= is the change's own base, that the counts
 # are the suite's, and asks for the gate's two logs (kept under target/virtax-try/gate-logs/<module sha256>/), whose
 # sha256 must be hooks-log= and shipped-log=.
-6.17.0-boxd+ module=7a06b642b2ef5f5176bf5ebd6d80555a847cb37b0bd414d7172e300b6032d627 source=9b9da6be77da8e1cb3b837c8ab10f26bc9160c806963c2d9ff4eb1b4a12f4f17 commit=51d8d13cdf713dc6a823c5424e473d5b4608e293 hooks=92 shipped=84 left-out=8 hooks-log=397bb540961e27ef60d7430917684e46dc9efcdde2069fe223a8fca33764a984 shipped-log=1764467bb3314fd4fbdeda623354411cd93e6818087c2a8ac571528c014911a6
+6.17.0-boxd+ module=7a06b642b2ef5f5176bf5ebd6d80555a847cb37b0bd414d7172e300b6032d627 source=76784cd6b1d461ccd312a8e93456cbaf0fa31420c6b360af4d1796ac33aeca24 commit=9cdcc38f1d062da53c939c3e918c487a53b048dd hooks=92 shipped=84 left-out=8 hooks-log=5bbe359bb98f9e1e596df4395ae4ed61433ec616eb10b0dd4cb9ae88c5f3df52 shipped-log=e6a62573d555f9aca5ee7444c50b935b39e3dc490c5c81ad9dcc1b3521636a8a
