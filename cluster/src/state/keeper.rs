@@ -23,10 +23,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable};
+use fjall::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable};
 use openraft::type_config::alias::{LogIdOf, StoredMembershipOf};
 
 use super::keys::Kept;
@@ -40,6 +40,11 @@ use crate::raft::Types;
 
 mod check;
 mod places;
+
+/// The keyspace of the pools' places, for the tests that name the kinds a
+/// keep writes.
+#[cfg(test)]
+pub(crate) const PLACES: &str = places::PLACES;
 
 /// The keyspace of what is not a kind's row.
 pub(crate) const META: &str = "#meta";
@@ -89,15 +94,25 @@ const FILL_ROWS: u64 = 10_000;
 pub(crate) const JOURNAL: u64 = 64 << 20;
 
 /// How long after the kinds were last flushed a sealed journal still held
-/// has them flushed again, at the soonest: in between, a keep asks nothing.
+/// has those with something in memory flushed again, at the soonest.
 #[cfg(not(test))]
 const HELD_AGAIN: Duration = Duration::from_secs(10);
 #[cfg(test)]
-const HELD_AGAIN: Duration = Duration::from_secs(1);
+pub(crate) const HELD_AGAIN: Duration = Duration::from_secs(1);
 
-/// The key a keep writes in every keyspace kept before flushing them again
-/// for a sealed journal still held: taken out, or put back as it is when a
-/// row is kept under it, so that no row changes.
+/// How long the oldest sealed journal is held before it is taken for stuck.
+#[cfg(not(test))]
+const STUCK: Duration = Duration::from_secs(60);
+#[cfg(test)]
+pub(crate) const STUCK: Duration = Duration::from_secs(4);
+
+/// How many journals on disk, the one written included, are taken for
+/// stuck however long they were held.
+const STUCK_JOURNALS: usize = 3;
+
+/// The key a keep writes in a keyspace that holds a stuck journal back with
+/// nothing to flush: taken out, or put back as it is when a row is kept
+/// under it, so that no row changes.
 const MARK: &[u8] = b"\xffjournal";
 
 #[cfg(test)]
@@ -125,6 +140,19 @@ pub(crate) struct Wrote {
     pub(crate) removed: u64,
     /// The bytes of the rest, written whole.
     pub(crate) rest: u64,
+}
+
+/// What the rounds for the journal did, for the tests that count it.
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Rounds {
+    /// Keyspaces flushed, each with something in memory.
+    pub(crate) rotated: u64,
+    /// Rounds for a stuck journal.
+    pub(crate) stuck: u64,
+    /// The kinds each round for a stuck journal found holding it with
+    /// nothing to flush and marked, and how many keyspaces it flushed.
+    pub(crate) marked: Vec<(Vec<&'static str>, u64)>,
 }
 
 /// Why a store is not read: it is not opened, and nothing is made anew over
@@ -194,12 +222,27 @@ pub(crate) struct Keeper {
     kinds: BTreeMap<&'static str, Keyspace>,
     #[cfg(test)]
     fail_before_commit: bool,
-    /// The kind the next flushes of every kind leave out, as one whose
-    /// memtable was empty then and is written before the journal is sealed.
+    /// The oldest sealed journal held, by the number of its file, and since
+    /// when it is held.
+    held: Option<(u64, Instant)>,
     /// When the kinds were last flushed for the journal's bound.
     flushed: Option<Instant>,
+    /// Where the store is, to find its oldest journal.
+    place: PathBuf,
+    /// How many rounds for a stuck journal in a row found no kind holding
+    /// it with nothing to flush.
+    unfound: u32,
+    /// The highest seqno of each kind's own writes, meta's included: a kind
+    /// with nothing in memory whose tables stop short of it lost them to
+    /// compaction, and may hold a sealed journal that no flush lets go.
+    written: BTreeMap<&'static str, u64>,
+    /// What the rounds for the journal did, for the tests that count it.
     #[cfg(test)]
-    late: Option<&'static str>,
+    rounds: Rounds,
+    /// The kinds the flushes of every kind leave out until a journal is
+    /// sealed, as ones whose memtable was empty then.
+    #[cfg(test)]
+    late: Vec<&'static str>,
     /// Whether the next flushes of every kind fail.
     #[cfg(test)]
     fail_bound: bool,
@@ -283,9 +326,15 @@ impl Keeper {
             durability: PersistMode::SyncAll,
             #[cfg(test)]
             fail_before_commit: false,
+            held: None,
             flushed: None,
+            place: at.to_path_buf(),
+            unfound: 0,
+            written: BTreeMap::new(),
             #[cfg(test)]
-            late: None,
+            rounds: Rounds::default(),
+            #[cfg(test)]
+            late: Vec::new(),
             #[cfg(test)]
             fail_bound: false,
         })
@@ -477,69 +526,279 @@ impl Keeper {
             ));
         }
         batch.commit().map_err(io)?;
+        self.note_written();
         if let Err(error) = self.bound_journal() {
             tracing::warn!(%error, "the store's journal is past its bound and its kinds could not be flushed: the keep is kept, and the next keep flushes them");
         }
         Ok(wrote)
     }
 
-    /// Flushes every kind's memtable when the journal, sealed files and the
-    /// one written included, is past [`JOURNAL`], so that fjall seals the
-    /// journal and lets it go once the flushes end. A file's length is at
-    /// least what fjall lays out for one, so past [`JOURNAL`] the journal
-    /// written holds more than fjall seals at. Nothing is asked while a
-    /// flush waits to be run.
+    /// Notes the highest seqno of each kind's own writes, as its memtables
+    /// hold it right after a write.
+    fn note_written(&mut self) {
+        for (name, keyspace) in self.kinds.iter().chain([(&META, &self.meta)]) {
+            if let Some(seqno) = keyspace.tree.get_highest_memtable_seqno() {
+                let written = self.written.entry(name).or_default();
+                *written = (*written).max(seqno);
+            }
+        }
+    }
+
+    /// Keeps the journal bounded.
     ///
-    /// fjall lets a sealed journal go only once every keyspace written in it
-    /// holds a table at least as late as its last write there. Compaction
-    /// can take that table away: a kind whose rows were put and taken out
-    /// is left with older tables or none, and with nothing in memory it is
-    /// never flushed again. So while a sealed journal is held, at most once
-    /// in [`HELD_AGAIN`], every keyspace is first given one write that
-    /// changes no row ([`Keeper::mark`]), and each is flushed past it.
+    /// - With no sealed journal and the journal written past [`JOURNAL`],
+    ///   every keyspace with something in memory is flushed, so that fjall
+    ///   seals the journal: fjall flushes on its own only a memtable past
+    ///   64 MiB, and with the rows spread over every kind none may reach it.
+    /// - A sealed journal is let go of once every keyspace written in it
+    ///   holds a table as late as its last write there. While one is held,
+    ///   the keyspaces with something in memory are flushed again, at most
+    ///   once in [`HELD_AGAIN`] since the last flush of them, the one that
+    ///   sealed it included; one with nothing in memory is left be.
+    /// - The oldest sealed journal held for [`STUCK`], or [`STUCK_JOURNALS`]
+    ///   on disk, is stuck: held by what no flush lets go, a kind with
+    ///   nothing in memory whose tables compaction took past its last write
+    ///   ([`Keeper::stuck_kinds`]). Those kinds alone are given one write
+    ///   that changes no row, and flushed with every keyspace that holds
+    ///   something. When two such rounds for the same oldest journal find
+    ///   no such kind, every keyspace in the store with nothing in memory is
+    ///   marked, a later build's included. A round for a stuck journal, as
+    ///   a round for one held, runs at most once in [`HELD_AGAIN`].
+    ///
+    /// Nothing is asked while a flush waits to be run.
     fn bound_journal(&mut self) -> io::Result<()> {
-        if self.database.outstanding_flushes() > 0
-            || self.database.journal_disk_space().map_err(io)? <= JOURNAL
-        {
+        let journals = self.database.journal_count();
+        let oldest = if journals > 1 {
+            self.oldest_journal()?
+        } else {
+            None
+        };
+        let since = match (oldest, self.held) {
+            (None, _) => {
+                self.held = None;
+                self.unfound = 0;
+                None
+            }
+            (Some(oldest), Some((held, since))) if held == oldest => Some(since),
+            (Some(oldest), _) => {
+                let now = Instant::now();
+                self.held = Some((oldest, now));
+                self.unfound = 0;
+                Some(now)
+            }
+        };
+        if self.database.outstanding_flushes() > 0 {
             return Ok(());
         }
-        let held = self.database.journal_count() > 1;
-        if held && self.flushed.is_some_and(|at| at.elapsed() < HELD_AGAIN) {
-            return Ok(());
-        }
-        self.flushed = Some(Instant::now());
         #[cfg(test)]
         if std::mem::take(&mut self.fail_bound) {
             return Err(io::Error::other("the flushes fail, for a test"));
         }
-        if held {
-            self.mark()?;
+        let Some(since) = since else {
+            if self.database.journal_disk_space().map_err(io)? > JOURNAL {
+                self.flushed = Some(Instant::now());
+                self.rotate_held()?;
+            }
+            return Ok(());
+        };
+        if self.flushed.is_some_and(|at| at.elapsed() < HELD_AGAIN) {
+            return Ok(());
+        }
+        if journals < STUCK_JOURNALS && since.elapsed() < STUCK {
+            self.flushed = Some(Instant::now());
+            return self.rotate_held();
+        }
+        if let Some((oldest, _)) = self.held {
+            self.held = Some((oldest, Instant::now()));
+        }
+        self.flushed = Some(Instant::now());
+        let stuck = self.stuck_kinds();
+        self.unfound = if stuck.is_empty() {
+            self.unfound + 1
+        } else {
+            0
+        };
+        let marked = if self.unfound >= 2 {
+            self.keyspaces()?
+                .into_iter()
+                .filter(|(_, keyspace)| keyspace.tree.get_highest_memtable_seqno().is_none())
+                .map(|(_, keyspace)| keyspace)
+                .collect::<Vec<_>>()
+        } else {
+            stuck
+                .iter()
+                .map(|name| self.keyspace_of(name).clone())
+                .collect()
+        };
+        tracing::info!(journals, held = ?since.elapsed(), ?stuck, marked = marked.len(), "a sealed journal is stuck: what holds it back with nothing to flush is marked, and flushed with what holds something");
+        if !marked.is_empty() {
+            self.mark(&marked)?;
+            self.note_written();
         }
         #[cfg(test)]
-        let late = self.late.take();
-        let kinds = self
-            .kinds
-            .iter()
-            .map(|(name, keyspace)| (*name, keyspace))
-            .chain([(META, &self.meta)]);
+        let before = self.rounds.rotated;
+        self.rotate_held()?;
         #[cfg(test)]
-        let kinds = kinds.filter(|(name, _)| late != Some(*name));
-        for (_, keyspace) in kinds {
+        {
+            self.rounds.stuck += 1;
+            let flushed = self.rounds.rotated - before;
+            self.rounds.marked.push((stuck, flushed));
+        }
+        Ok(())
+    }
+
+    /// The number of the oldest journal file in the store, `None` when
+    /// there is none.
+    fn oldest_journal(&self) -> io::Result<Option<u64>> {
+        let mut oldest: Option<u64> = None;
+        for entry in std::fs::read_dir(&self.place)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|extension| extension == "jnl")
+                && let Some(number) = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(|stem| stem.parse::<u64>().ok())
+            {
+                oldest = Some(oldest.map_or(number, |oldest| oldest.min(number)));
+            }
+        }
+        Ok(oldest)
+    }
+
+    /// The kinds with nothing in memory whose tables stop short of their
+    /// last write: compaction took what was taken out with what it shadowed.
+    fn stuck_kinds(&self) -> Vec<&'static str> {
+        self.kinds
+            .iter()
+            .chain([(&META, &self.meta)])
+            .filter(|(name, keyspace)| {
+                keyspace.tree.get_highest_memtable_seqno().is_none()
+                    && self.written.get(*name).is_some_and(|written| {
+                        keyspace
+                            .tree
+                            .get_highest_persisted_seqno()
+                            .is_none_or(|persisted| persisted < *written)
+                    })
+            })
+            .map(|(name, _)| *name)
+            .collect()
+    }
+
+    fn keyspace_of(&self, name: &str) -> &Keyspace {
+        if name == META {
+            &self.meta
+        } else {
+            &self.kinds[name]
+        }
+    }
+
+    /// Flushes every keyspace in the store with something in memory.
+    fn rotate_held(&mut self) -> io::Result<()> {
+        let keyspaces = self.keyspaces()?;
+        #[cfg(test)]
+        let late = if self.database.journal_count() > 1 {
+            self.late.clear();
+            Vec::new()
+        } else {
+            self.late.clone()
+        };
+        #[cfg(test)]
+        let keyspaces = keyspaces
+            .into_iter()
+            .filter(|(name, _)| !late.contains(&name.as_str()))
+            .collect::<Vec<_>>();
+        for (_, keyspace) in keyspaces {
+            if keyspace.tree.get_highest_memtable_seqno().is_none() {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.rounds.rotated += 1;
+            }
             keyspace.rotate_memtable().map_err(io)?;
         }
         Ok(())
     }
 
-    /// One write of [`MARK`] in every keyspace kept, which changes no row.
-    fn mark(&self) -> io::Result<()> {
+    /// Every keyspace in the store: the kinds this build keeps, meta, and
+    /// any a later build made.
+    fn keyspaces(&self) -> io::Result<Vec<(String, Keyspace)>> {
+        self.database
+            .list_keyspace_names()
+            .into_iter()
+            .map(|name| {
+                let keyspace = self
+                    .database
+                    .keyspace(&name, KeyspaceCreateOptions::default)
+                    .map_err(io)?;
+                Ok((String::from(&*name), keyspace))
+            })
+            .collect()
+    }
+
+    /// One write of [`MARK`] in each of `keyspaces`, which changes no row.
+    fn mark(&self, keyspaces: &[Keyspace]) -> io::Result<()> {
         let mut batch = self.database.batch();
-        for keyspace in self.kinds.values().chain([&self.meta]) {
+        for keyspace in keyspaces {
             match keyspace.get(MARK).map_err(io)? {
                 Some(value) => batch.insert(keyspace, MARK, value),
                 None => batch.remove(keyspace, MARK),
             }
         }
         batch.commit().map_err(io)
+    }
+
+    /// How many tables each keyspace in the store holds, for the tests of
+    /// what the rounds for the journal flush.
+    #[cfg(test)]
+    pub(crate) fn every_table_count(&self) -> io::Result<BTreeMap<String, usize>> {
+        Ok(self
+            .keyspaces()?
+            .into_iter()
+            .map(|(name, keyspace)| (name, keyspace.table_count()))
+            .collect())
+    }
+
+    /// What the rounds for the journal did so far, for the tests that count
+    /// it.
+    #[cfg(test)]
+    pub(crate) fn rounds(&self) -> &Rounds {
+        &self.rounds
+    }
+
+    /// Writes `value` under `key` in the keyspace `name`, made when there is
+    /// none, or takes `key` out when `value` is `None`; then, when `compact`,
+    /// flushes it and compacts it into its last level: the tests of a
+    /// later build's keyspace write what no keep of this build writes.
+    #[cfg(test)]
+    pub(crate) fn write_raw(&self, name: &str, key: &[u8], value: Option<&[u8]>) -> io::Result<()> {
+        let keyspace = self
+            .database
+            .keyspace(name, KeyspaceCreateOptions::default)
+            .map_err(io)?;
+        match value {
+            Some(value) => keyspace.insert(key, value),
+            None => keyspace.remove(key),
+        }
+        .map_err(io)
+    }
+
+    /// Flushes the keyspace `name` and compacts it into its last level.
+    #[cfg(test)]
+    pub(crate) fn compact_raw(&self, name: &str) -> io::Result<()> {
+        let keyspace = self
+            .database
+            .keyspace(name, KeyspaceCreateOptions::default)
+            .map_err(io)?;
+        keyspace.rotate_memtable_and_wait().map_err(io)?;
+        keyspace.major_compact().map_err(io)
+    }
+
+    /// Flushes the memtable of `field` alone, as fjall does when it fills,
+    /// for the tests of a journal sealed by a flush of one kind.
+    #[cfg(test)]
+    pub(crate) fn rotate_one(&self, field: &str) -> io::Result<()> {
+        self.kinds[field].rotate_memtable().map(drop).map_err(io)
     }
 
     /// How many tables the keyspace of `field` holds, for the tests of a
@@ -556,11 +815,12 @@ impl Keeper {
         self.kinds[field].major_compact().map_err(io)
     }
 
-    /// Makes the next flushes of every kind leave `field` out, for the
-    /// tests of a kind flushed late.
+    /// Makes the flushes of every kind leave `field` out, with any other
+    /// left out so, until a journal is sealed: for the tests of a kind
+    /// flushed late.
     #[cfg(test)]
     pub(crate) fn flushing_late(&mut self, field: &'static str) {
-        self.late = Some(field);
+        self.late.push(field);
     }
 
     /// Makes the next flushes of every kind fail, for the tests of a keep
