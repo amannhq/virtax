@@ -1047,7 +1047,9 @@ install_package_module() {
     # that failed leaves it half-configured): then DKMS builds the module again.
     if [ "$(dpkg-query -W -f '${Version}' virtax-host-dkms 2>/dev/null)" != "$(dpkg-deb -f "$deb" Version)" ]; then
         say "installing $package: DKMS builds the host module for kernel $running"
-        if ! apt-get install -y -qq "$deb" >"$scratch/package.log" 2>&1; then
+        # Only what the package depends on: dkms, and through it gcc and make; not the compilers of other languages
+        # and the build tools dkms and dpkg-dev only recommend.
+        if ! apt-get install -y -qq --no-install-recommends "$deb" >"$scratch/package.log" 2>&1; then
             cat "$scratch/package.log" >&2
             echo "the host module could not be built for kernel $running from $package; the package is left as apt left it, and the module loaded is not changed" >&2
             exit 1
