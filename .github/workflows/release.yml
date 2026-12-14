@@ -1,3 +1,14 @@
+# The rules for this repository's workflows, which hold once the repository
+# is public and anyone can open a pull request:
+# - no pull_request_target trigger, in any workflow;
+# - no workflow_run or issue_comment trigger that checks out, builds or runs
+#   code from a fork or from a pull request;
+# - no secret in a workflow a pull_request runs, and no id-token: write there;
+# - permissions are given per job, and a job gets only what it uses;
+# - every action is pinned by commit, with its version in a comment;
+# - an input or anything else a caller writes reaches a shell only through an
+#   environment variable, never pasted into the script;
+# - only this workflow, on main, in the environment release, can publish.
 name: Release
 
 on:
@@ -12,23 +23,31 @@ concurrency:
   group: release-main
   cancel-in-progress: false
 
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
 
 jobs:
   version:
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.compute.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 1
+          persist-credentials: false
       - id: compute
+        env:
+          ASKED: ${{ inputs.version }}
         run: |
-          if [ -n "${{ inputs.version }}" ]; then
-            version="${{ inputs.version }}"
+          set -euo pipefail
+          if [ -n "$ASKED" ]; then
+            if ! [[ "$ASKED" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
+              echo "::error::a version is letters, digits, dots, dashes and underscores" >&2
+              exit 1
+            fi
+            version="$ASKED"
           else
             version="$(date -u +%Y%m%d)-$(git rev-parse --short=12 HEAD)"
           fi
@@ -40,8 +59,17 @@ jobs:
     # build in parallel, and a release is run by hand and waited on.
     runs-on: blacksmith-32vcpu-ubuntu-2404
     timeout-minutes: 90
+    permissions:
+      contents: read
+    # The two read tokens may be repository secrets or secrets of the
+    # environment release-build: a job in an environment reads that
+    # environment's secrets first and the repository's otherwise.
+    environment: release-build
     steps:
-      - uses: actions/checkout@v4
+      # Keeps its read-only token: release/build fetches the commit of the
+      # release before from origin, which needs it while the repository is
+      # private.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Configure git auth for private Go modules
         env:
@@ -66,6 +94,9 @@ jobs:
       - name: Install build toolchain
         run: ./setup
 
+      # These disks are the release build's alone: their keys are used by no
+      # other workflow, and no workflow that runs code from a pull request may
+      # ever mount them, or what it leaves there ends up in a release.
       # Sticky disks keep the whole target directory between runs, the
       # workspace's own crates included, and release/build keeps the guest
       # kernel (guestlinux/) and the firmware (release-cache/) in it too, so an
@@ -74,13 +105,13 @@ jobs:
       - name: Sticky disk — cargo target
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
         with:
-          key: ${{ github.repository }}-cargo-target
+          key: virtax-release-only-cargo-target
           path: /home/runner/cargo-target
 
       - name: Sticky disk — cargo registry
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
         with:
-          key: ${{ github.repository }}-cargo-registry
+          key: virtax-release-only-cargo-registry
           path: /home/runner/.cargo/registry
 
       - name: Point cargo at the sticky disk
@@ -98,7 +129,7 @@ jobs:
           ./release/build "$VERSION"
 
       - name: Upload Linux release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-linux
           path: dist/${{ needs.version.outputs.version }}
@@ -110,8 +141,12 @@ jobs:
     # runners have gone unacquired for 15 minutes at a time.
     runs-on: blacksmith-12vcpu-macos-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         run: |
@@ -124,7 +159,7 @@ jobs:
         run: ./release/build-cli "$VERSION"
 
       - name: Upload macOS release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-macos
           path: |
@@ -139,17 +174,24 @@ jobs:
       - build-macos
     if: github.ref == 'refs/heads/main'
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    # The environment's reviewers approve each publish, and it is kept to main.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Download Linux artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-linux
           path: dist/${{ needs.version.outputs.version }}
 
       - name: Download macOS artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-macos
           path: dist/${{ needs.version.outputs.version }}
@@ -169,13 +211,13 @@ jobs:
           )
 
       - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
         with:
           workload_identity_provider: projects/597122183658/locations/global/workloadIdentityPools/github/providers/virtax-repo
           service_account: virtax-release@boxd-prod-491613.iam.gserviceaccount.com
 
       - name: Set up gcloud
-        uses: google-github-actions/setup-gcloud@v2
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
 
       - name: Publish release to GCS
         env:
