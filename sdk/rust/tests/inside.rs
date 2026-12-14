@@ -457,3 +457,91 @@ async fn a_kept_command_is_joined_by_its_name_and_the_caller_that_had_it_is_told
         "{error:?}"
     );
 }
+
+fn said_last(last: api::written::Written) -> [api::Written; 3] {
+    [
+        api::Written {
+            written: Some(api::written::Written::Output(b"hi\n".to_vec())),
+        },
+        api::Written {
+            written: Some(api::written::Written::Errors(b"err\n".to_vec())),
+        },
+        api::Written {
+            written: Some(last),
+        },
+    ]
+}
+
+async fn all_within(
+    written: impl tokio_stream::Stream<Item = Result<Written, Error>>,
+) -> Vec<Written> {
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        written.map(Result::unwrap).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("what a command writes ends at its last word, though control holds its answers open")
+}
+
+#[tokio::test]
+async fn an_exec_ends_at_exited_and_ending_its_input_ends_the_callers_side() {
+    let (fake, client) = Fake::start().await;
+    fake.hold_open("Inside.Exec");
+    fake.stream(
+        "Inside.Exec",
+        &said_last(api::written::Written::Exited(api::Exited {
+            exited: Some(api::exited::Exited::Code(0)),
+        })),
+    );
+    let typed = tokio_stream::iter([Typed::End]).chain(tokio_stream::pending());
+    let written = client
+        .machine("mch_1")
+        .exec(Exec::new(["sh", "-c", "echo hi; echo err >&2"]), typed)
+        .await
+        .unwrap();
+    assert_eq!(
+        all_within(written).await,
+        [
+            Written::Output(b"hi\n".to_vec()),
+            Written::Errors(b"err\n".to_vec()),
+            Written::Exited(Ended::Code(0))
+        ]
+    );
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        fake.seen(|fake| fake.closed("Inside.Exec")),
+    )
+    .await
+    .expect("the caller's side ends once it has said the end of its input");
+}
+
+#[tokio::test]
+async fn an_exec_whose_caller_types_on_ends_at_exited_and_a_join_at_taken() {
+    let (fake, client) = Fake::start().await;
+    fake.hold_open("Inside.Exec");
+    fake.hold_open("Inside.Join");
+    fake.stream(
+        "Inside.Exec",
+        &said_last(api::written::Written::Exited(api::Exited {
+            exited: Some(api::exited::Exited::Code(3)),
+        })),
+    );
+    fake.stream(
+        "Inside.Join",
+        &said_last(api::written::Written::Taken(api::Taken {})),
+    );
+    let machine = client.machine("mch_1");
+    let written = machine
+        .exec(Exec::new(["cat"]), tokio_stream::pending())
+        .await
+        .unwrap();
+    assert_eq!(
+        all_within(written).await.last(),
+        Some(&Written::Exited(Ended::Code(3)))
+    );
+    let written = machine
+        .join("shell", tokio_stream::pending())
+        .await
+        .unwrap();
+    assert_eq!(all_within(written).await.last(), Some(&Written::Taken));
+}

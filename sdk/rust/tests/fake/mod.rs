@@ -52,6 +52,10 @@ pub struct State {
     pub streams: Mutex<HashMap<String, Vec<Vec<u8>>>>,
     /// The failure a streaming answer of this method ends with, after what it sends.
     pub ends: Mutex<HashMap<String, fn() -> Status>>,
+    /// The methods that answer at once and hold their answers open until the caller ends its side, as control 0.1.7 did.
+    pub held_open: Mutex<std::collections::HashSet<String>>,
+    /// The methods whose caller has ended its side.
+    pub closed: Mutex<Vec<String>>,
     at: AtomicU64,
     events: Mutex<Option<broadcast::Sender<c::Event>>>,
 }
@@ -831,6 +835,11 @@ impl i::inside_server::Inside for Fake {
         &self,
         request: Request<tonic::Streaming<i::ExecRequest>>,
     ) -> Result<Response<BoxStream<i::Written>>, Status> {
+        if lock(&self.state.held_open).contains("Inside.Exec") {
+            return Ok(Response::new(
+                self.held("Inside.Exec", request.into_inner()),
+            ));
+        }
         let mut incoming = request.into_inner();
         while let Some(message) = incoming.message().await? {
             self.state.asked("Inside.Exec", &message)?;
@@ -842,6 +851,11 @@ impl i::inside_server::Inside for Fake {
         &self,
         request: Request<tonic::Streaming<i::JoinRequest>>,
     ) -> Result<Response<BoxStream<i::Written>>, Status> {
+        if lock(&self.state.held_open).contains("Inside.Join") {
+            return Ok(Response::new(
+                self.held("Inside.Join", request.into_inner()),
+            ));
+        }
         let mut incoming = request.into_inner();
         while let Some(message) = incoming.message().await? {
             self.state.asked("Inside.Join", &message)?;
@@ -1344,6 +1358,38 @@ impl Fake {
             method.to_owned(),
             messages.iter().map(Message::encode_to_vec).collect(),
         );
+    }
+
+    /// This method answers at once and holds its answers open until the caller ends its side.
+    pub fn hold_open(&self, method: &str) {
+        lock(&self.state.held_open).insert(method.to_owned());
+    }
+
+    /// Whether the caller of this method has ended its side.
+    pub fn closed(&self, method: &str) -> bool {
+        lock(&self.state.closed)
+            .iter()
+            .any(|closed| closed == method)
+    }
+
+    fn held<A, T>(&self, method: &'static str, mut incoming: tonic::Streaming<A>) -> BoxStream<T>
+    where
+        A: Message + Default + 'static,
+        T: Message + Default + Send + 'static,
+    {
+        let (ended, open) = tokio::sync::mpsc::channel::<Result<T, Status>>(1);
+        let state = Arc::clone(&self.state);
+        tokio::spawn(async move {
+            while let Ok(Some(message)) = incoming.message().await {
+                let _ = state.asked(method, &message);
+            }
+            lock(&state.closed).push(method.to_owned());
+            drop(ended);
+        });
+        Box::pin(
+            self.streamed::<T>(method)
+                .chain(tokio_stream::wrappers::ReceiverStream::new(open)),
+        )
     }
 
     /// A streaming answer of this method ends with this failure, after what it sends.
