@@ -1685,6 +1685,7 @@ mod access;
 mod batch;
 mod bulk;
 mod bytes;
+mod compared;
 pub(crate) mod derived;
 mod disks;
 mod found_by;
