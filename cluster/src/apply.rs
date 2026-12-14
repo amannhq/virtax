@@ -6434,6 +6434,24 @@ mod tests {
     }
 
     #[test]
+    fn a_second_key_of_one_hash_is_refused() {
+        let mut state = State::default();
+        let key = |id: &str| {
+            change(Change::CreateKey(proto::CreateKey {
+                id: String::from(id),
+                of: String::from("ann"),
+                made: None,
+                expires: None,
+                described: named("ci"),
+                hash: vec![9],
+            }))
+        };
+        done::<proto::ApiKey>(apply(&mut state, key("k1")));
+        let _ = refused(apply(&mut state, key("k2")));
+        assert_eq!(state.table::<Keys>().len(), 1);
+    }
+
+    #[test]
     fn a_disk_from_an_image_is_made_then_ready_and_its_copies_keep_what_it_says() {
         let mut state = State::default();
         let disk: model::Disk = done(apply(

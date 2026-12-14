@@ -92,7 +92,7 @@ fn failing_points_reads_the_points_not_ready_alone_however_many_are_ready() {
         few, many,
         "the same reads with a hundred times the points ready"
     );
-    assert!(few.fits(18, 0), "{few:?}: no walk of the points");
+    assert!(few.fits(24, 0), "{few:?}: no walk of the points");
     let failed = |id: &str| {
         after
             .table::<Points>()

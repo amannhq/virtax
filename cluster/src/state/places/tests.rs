@@ -768,49 +768,112 @@ fn the_places_indexes_agree_with_a_scan_after_every_write_and_in_every_copy() {
     }
 }
 
+/// What a reader of the derived figures sees: the pool volumes where
+/// somebody has a place, with how many, and the places' uses and chunks.
+fn read_as_a_reader(derived: &crate::state::Derived) -> impl PartialEq + std::fmt::Debug {
+    let volumes: Vec<(String, u64)> = derived
+        .pool_volumes()
+        .filter(|on| derived.pool_taken_on(on) > 0)
+        .map(|on| (on.to_owned(), derived.pool_taken_on(on)))
+        .collect();
+    (
+        volumes,
+        derived.pool_uses.clone(),
+        derived.pool_chunks.clone(),
+    )
+}
+
+/// The proof that what the places feed is built again
+/// (`fed_is_built_again::<PoolPlaces>`), as a reader sees it: after every
+/// write, the state read back from its bytes gives every reader of the
+/// figures what the live state gives, and the live state's figures are what
+/// its rows make.
+///
+/// The raw figures are not the same today, and the second assertion says so:
+/// a live state counts every listing of a pool volume, a free one too, while
+/// the same state read back from its runs lists no free place, so its
+/// `pool_volumes` counts only the places somebody has. No answer differs,
+/// since every read filters by `pool_taken_on`; the day the two are made
+/// equal, that assertion fails and is to go.
 #[test]
-fn what_the_places_feed_is_what_their_rows_make_after_every_write() {
+fn what_a_reader_of_the_places_figures_sees_is_built_again_after_every_write() {
     use crate::state::derived::PlaceTaken;
-    use crate::state::tests::derived::listed_fed_is_built_again;
+    struct Roll(u64);
+    impl Roll {
+        fn roll(&mut self, sides: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % sides
+        }
+    }
     let layer = |n: u64| proto::StoredLayerName {
         name: Some(proto::stored_layer_name::Name::Disk(format!("d{n}"))),
     };
-    listed_fed_is_built_again::<PoolPlaces>(
-        2_000,
-        |state, dice| {
-            let on = format!("storage-{}", dice.roll(2));
-            let at = dice.roll(30) * GRID + if dice.roll(9) == 0 { 4096 } else { 0 };
-            let by = format!("w{}", dice.roll(2));
-            let named = layer(dice.roll(4));
-            match dice.roll(5) {
-                0 | 1 => state.hold(
-                    &on,
-                    at,
-                    &held(&by, &format!("d{}", dice.roll(4))).expect("held"),
-                ),
-                2 => state.give_back(&by, Some(&named), &[proto::SegmentAt { on, at }]),
-                3 => state.seal_layer(&named),
-                _ => state.free_layer(&named, dice.roll(2) == 0),
-            }
-        },
-        |state| {
-            let mut wanted = crate::state::Derived::default();
-            for place in state.segments().iter() {
-                wanted.pool_volumes.add(place.on.clone());
-                let taken = match place.r#use {
-                    Some(Use::Held(_)) => Some(PlaceTaken::Held),
-                    Some(Use::Sealed(_)) => Some(PlaceTaken::Sealed),
-                    Some(Use::Free(_)) | None => None,
-                };
-                if let Some(taken) = taken {
+    let mut state = State::from(proto::State {
+        rules: 5,
+        ..Default::default()
+    });
+    let mut dice = Roll(0x2545_f491_4f6c_dd1d);
+    let mut made_something = false;
+    let mut raw_differed = false;
+    for step in 0..2_000 {
+        let on = format!("storage-{}", dice.roll(2));
+        let at = dice.roll(30) * GRID + if dice.roll(9) == 0 { 4096 } else { 0 };
+        let by = format!("w{}", dice.roll(2));
+        let named = layer(dice.roll(4));
+        match dice.roll(5) {
+            0 | 1 => state.hold(
+                &on,
+                at,
+                &held(&by, &format!("d{}", dice.roll(4))).expect("held"),
+            ),
+            2 => state.give_back(&by, Some(&named), &[proto::SegmentAt { on, at }]),
+            3 => state.seal_layer(&named),
+            _ => state.free_layer(&named, dice.roll(2) == 0),
+        }
+        let taken_in = State::decode(&state.encode()).expect("read");
+        assert_eq!(
+            read_as_a_reader(taken_in.derived()),
+            read_as_a_reader(state.derived()),
+            "step {step}: a reader sees what the writes fed"
+        );
+        let mut listed = crate::state::Derived::default();
+        let mut somebody_has = crate::state::Derived::default();
+        for place in state.segments().iter() {
+            listed.pool_volumes.add(place.on.clone());
+            let taken = match place.r#use {
+                Some(Use::Held(_)) => Some(PlaceTaken::Held),
+                Some(Use::Sealed(_)) => Some(PlaceTaken::Sealed),
+                Some(Use::Free(_)) | None => None,
+            };
+            if let Some(taken) = taken {
+                somebody_has.pool_volumes.add(place.on.clone());
+                for wanted in [&mut listed, &mut somebody_has] {
                     wanted.pool_uses.add((place.on.clone(), taken));
                     wanted
                         .pool_chunks
                         .add((place.on.clone(), place.at / super::CHUNK));
                 }
             }
-            wanted
-        },
+        }
+        made_something |= listed != crate::state::Derived::default();
+        assert_eq!(
+            *state.derived(),
+            listed,
+            "step {step}: fed as its rows make"
+        );
+        assert_eq!(
+            *taken_in.derived(),
+            somebody_has,
+            "step {step}: read back, the volumes count only the places somebody has"
+        );
+        raw_differed |= taken_in.derived() != state.derived();
+    }
+    assert!(made_something, "the writes made something");
+    assert!(
+        raw_differed,
+        "a live state's pool_volumes and the one read back are the same now: this test's second assertion goes"
     );
 }
 
