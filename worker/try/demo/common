@@ -191,7 +191,7 @@ module_gated() {
     # together: the marker, the line it gave and the two runs' logs are kept
     # under both, and a pass for the same bytes from another source never
     # counts. A pass kept from before still writes its line.
-    local passed hooks_sha hooked hooks_ran hooks_out shipped_ran shipped_out logs
+    local passed hooks_sha package_source hooked hooks_ran hooks_out shipped_ran shipped_out logs
     passed="$cache/module-passed-$shipped_sha-$gated_source"
     logs="$cache/gate-logs/$shipped_sha-$gated_source"
     if [ ! -e "$passed" ] || [ ! -e "$passed.line" ]; then
@@ -203,6 +203,8 @@ module_gated() {
         gate_run "$cache/module-vm-hooks.out"
         hooks_sha=$(sed -n 's/^virtax-try: the module, built with its test hooks, is sha256 \([0-9a-f]*\).*/\1/p' "$cache/module-vm-hooks.out" | head -n 1)
         test -n "$hooks_sha" || { echo "the gate's run with the test hooks did not say its module" >&2; exit 1; }
+        package_source=$(sed -n 's/^virtax-try: the module.s source is sha256 \([0-9a-f]*\).*/\1/p' "$cache/module-vm-hooks.out" | head -n 1)
+        test -n "$package_source" || { echo "the gate's run with the test hooks did not say its module's source" >&2; exit 1; }
         read -r hooks_ran hooks_out < <(gate_counts "$cache/module-vm-hooks.out") || true
         if [ -z "${hooks_ran:-}" ] || [ "$hooks_out" -ne 0 ] || [ "$hooks_ran" -le "$hooked" ]; then
             # In the virtual machine the suite runs its tests that need root and
@@ -223,10 +225,10 @@ module_gated() {
         [ "$source_after" = "$source_before" ] || { echo "what the module is built from changed while the gate ran: its two runs may be of two sources" >&2; exit 1; }
         read_module_parts
         changed=$(git -C "$repository" status --porcelain -- "${module_parts[@]}")
-        printf 'shipped=%s\nhooks=%s\ncommit=%s%s\nsource=%s\nwith the hooks: %s tests ran, none left out\nas shipped: %s tests ran, %s that need the hooks left out\n' \
+        printf 'shipped=%s\nhooks=%s\ncommit=%s%s\nsource=%s\npackage_source=%s\nwith the hooks: %s tests ran, none left out\nas shipped: %s tests ran, %s that need the hooks left out\n' \
             "$shipped_sha" "$hooks_sha" "$(git -C "$repository" rev-parse HEAD)" \
             "$([ -z "$changed" ] || echo ' with changes to what the module is built from')" \
-            "$source_before" "$hooks_ran" "$shipped_ran" "$shipped_out" >"$passed.part"
+            "$source_before" "$package_source" "$hooks_ran" "$shipped_ran" "$shipped_out" >"$passed.part"
         [ "$("$repository/release/module-source" "$release")" = "$gated_source" ] ||
             { echo "what release/module-source digests changed while the gate ran: the run counts for nothing" >&2; exit 1; }
         mkdir -p "$logs"
