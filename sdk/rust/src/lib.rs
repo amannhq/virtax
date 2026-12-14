@@ -14,6 +14,7 @@ mod ids;
 mod inside;
 #[cfg(feature = "serde")]
 mod json;
+mod license;
 mod machine;
 mod machines;
 mod moving;
@@ -25,6 +26,7 @@ mod registry;
 mod secrets;
 mod services;
 mod units;
+mod usage_reports;
 mod wait;
 mod wire;
 mod words;
@@ -58,11 +60,12 @@ pub use hosts::{
     ListHosts, UpdateHost,
 };
 pub use ids::{
-    AttemptId, CertificateId, CredentialId, DiskId, GatewayId, HostId, IssuerName, KeyId,
-    MachineId, NetworkId, NodeName, PairingId, PersonId, PointId, PortId, RangeName, SshKeyId,
-    StoreId, ZoneId,
+    AttemptId, CertificateId, ClusterId, CredentialId, DiskId, GatewayId, HostId, IssuerName,
+    KeyId, LicenseId, MachineId, NetworkId, NodeName, PairingId, PersonId, PointId, PortId,
+    RangeName, SshKeyId, StoreId, ZoneId,
 };
 pub use inside::{Exec, Line, LineStream, Signal, Terminal, TunnelTo, Typed, Written};
+pub use license::{Feature, License, LicenseSeen, Licensed, Licenses, Rejection, Standing, Terms};
 pub use machine::{
     Action, Block, CalledOff, Device, Doing, Egress, Ended, EnvValue, Environment, Inside, Kind,
     Machine, Most, Net, Phase, Ports, Protocol, Rule, Run, SecretFile, SecretRef, Shape, Size,
@@ -95,6 +98,9 @@ pub use secrets::{
 };
 pub use services::{GuestService, GuestServices, Hook, HostService, HostServices};
 pub use units::Bytes;
+pub use usage_reports::{
+    Because, NodeKind, NodeSize, ReportLicense, Reporting, UsageReport, UsageReports,
+};
 pub use wait::{Arrival, Arriving, Watch};
 pub use words::UnknownWord;
 pub use zones::{

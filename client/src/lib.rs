@@ -79,6 +79,8 @@ services! {
     gateway: gateway::gateway_client::GatewayClient,
     host_service: host_service::host_service_client::HostServiceClient,
     guest_service: guest_service::guest_service_client::GuestServiceClient,
+    license: license::license_client::LicenseClient,
+    usage_reports: usage_reports::usage_reports_client::UsageReportsClient,
 }
 
 impl Services {

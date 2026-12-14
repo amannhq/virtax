@@ -442,6 +442,7 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
         Invalid::NothingToRun { disk } => out.field("disk", disk),
         Invalid::NotSmaller { size } => out.field("size", size),
         Invalid::NotASignal { signal } => out.field("signal", signal),
+        Invalid::NotTaken { why } => out.field("why", why),
         Invalid::OverLimit { what, .. } => out.field("what", what),
         Invalid::NotGiven { field } => out.field("field", field),
         Invalid::RuleNotRead { rule, what } => {
@@ -554,7 +555,7 @@ fn missing<M: SerializeMap>(failure: &Missing, out: &mut Object<M>) -> Result<()
         }
         Missing::NoSuchIssuer { issuer } => out.field("issuer", issuer),
         Missing::NoSuchCertificate { certificate } => out.field("certificate", certificate),
-        Missing::NothingListens => Ok(()),
+        Missing::NothingListens | Missing::NoLicense => Ok(()),
         Missing::NoSuchExec { exec } => out.field("exec", exec),
         Missing::NoSuchGuestService { service }
         | Missing::NoSuchHostService { service }
@@ -975,6 +976,121 @@ impl Serialize for RegistryCredential {
         out.field("username", &self.username)?;
         out.maybe("secret", self.secret.as_ref())?;
         described_fields!(out, self);
+        out.end()
+    }
+}
+
+macro_rules! named {
+    ($($kind:ty),*) => {$(
+        impl Serialize for $kind {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.name())
+            }
+        }
+    )*};
+}
+
+named!(
+    crate::license::Feature,
+    crate::license::Terms,
+    crate::license::Rejection,
+    crate::license::Standing,
+    crate::usage_reports::Because,
+    crate::usage_reports::NodeKind
+);
+
+impl Serialize for crate::license::License {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("id", &self.id)?;
+        out.field("licensee", &self.licensee)?;
+        out.maybe("issued", self.issued.map(Time))?;
+        out.maybe("expires", self.expires.map(Time))?;
+        out.field("grace", &self.grace)?;
+        out.maybe("cluster", self.cluster.as_ref())?;
+        out.field("features", &self.features)?;
+        out.maybe("terms", self.terms)?;
+        out.end()
+    }
+}
+
+impl Serialize for crate::license::LicenseSeen {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use crate::license::Licensed;
+        let mut out = object(serializer)?;
+        out.maybe("cluster", self.cluster.as_ref())?;
+        out.field("state", self.licensed.name())?;
+        match &self.licensed {
+            Licensed::None => {}
+            Licensed::Held { license, .. } => out.field("license", license)?,
+            Licensed::Rejected { why } => out.field("why", why)?,
+        }
+        out.end()
+    }
+}
+
+impl Serialize for crate::usage_reports::NodeSize {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("kind", &self.kind)?;
+        out.maybe("cpus", self.cpus)?;
+        out.maybe("memory", self.memory)?;
+        out.end()
+    }
+}
+
+impl Serialize for crate::usage_reports::ReportLicense {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use crate::usage_reports::ReportLicense;
+        let mut out = object(serializer)?;
+        out.field("state", self.name())?;
+        if let ReportLicense::Held {
+            id,
+            licensee,
+            features,
+            ..
+        } = self
+        {
+            out.field("id", id)?;
+            out.field("licensee", licensee)?;
+            out.field("features", features)?;
+        }
+        out.end()
+    }
+}
+
+impl Serialize for crate::usage_reports::UsageReport {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("format", &self.format)?;
+        out.field("cluster", &self.cluster)?;
+        out.field("release", &self.release)?;
+        out.field("commit", &self.commit)?;
+        out.maybe("sent", self.sent.map(Time))?;
+        out.field("license", &self.license)?;
+        out.field("nodes", &self.nodes)?;
+        out.field("controls", &self.controls)?;
+        out.field("workers", &self.workers)?;
+        out.field("ingress", &self.ingress)?;
+        out.field("workerCpus", &self.worker_cpus)?;
+        out.field("workerMemory", &self.worker_memory)?;
+        out.field("machines", &self.machines)?;
+        out.field("machineCpus", &self.machine_cpus)?;
+        out.field("machineMemory", &self.machine_memory)?;
+        out.field("disks", &self.disks)?;
+        out.field("networks", &self.networks)?;
+        out.field("points", &self.points)?;
+        out.end()
+    }
+}
+
+impl Serialize for crate::usage_reports::Reporting {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("sent", &self.sent)?;
+        out.field("because", &self.because)?;
+        out.maybe("last", self.last.map(Time))?;
+        out.maybe("next", self.next.as_ref())?;
         out.end()
     }
 }
