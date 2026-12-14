@@ -150,6 +150,10 @@ pub struct Ingress {
     pub applies: Option<Applies>,
     /// What holds it up while it is alive, in plain words, as it says itself.
     pub held: Option<String>,
+    /// How many processors its host has, once it has said.
+    pub cpus: Option<u32>,
+    /// How much memory its host has, once it has said.
+    pub memory_total: Option<Bytes>,
 }
 
 /// A member of the cluster: a node that learns every change and never votes.
@@ -188,6 +192,8 @@ impl Member {
                 build: member.build,
                 applies,
                 held: member.held,
+                cpus: member.cpus,
+                memory_total: bytes(member.memory_total),
             }),
             Some(cluster::learner::Kind::Worker(worker)) => Self::Worker(Box::new(Worker {
                 name: worker.name.into(),
