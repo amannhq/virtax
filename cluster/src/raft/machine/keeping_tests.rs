@@ -20,6 +20,7 @@ fn built(node: &str) -> proto::Change {
             node: String::from(node),
             build: String::from("b"),
             applies: Some(FIFTH),
+            size: None,
         })),
     }
 }

@@ -562,6 +562,7 @@ async fn a_raise_of_the_rules_is_in_both_copies() {
                 node: String::from("w1"),
                 build: String::from("b"),
                 applies: Some(proto::Applies { from: 5, to: 6 }),
+                size: None,
             }),
         ),
         entry(3, Kind::RaiseRules(proto::RaiseRules { to: 6 })),

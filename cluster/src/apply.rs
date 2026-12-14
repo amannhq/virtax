@@ -1927,9 +1927,8 @@ fn built(state: &mut State, built: proto::Built) -> Applied {
                 .get(&built.node)
                 .map(|known| (known.cpus, known.memory_total))
                 .unwrap_or_default();
-            let (cpus, memory_total) = size.map_or(said, |size| {
-                (Some(size.cpus), Some(size.memory_total))
-            });
+            let (cpus, memory_total) =
+                size.map_or(said, |size| (Some(size.cpus), Some(size.memory_total)));
             let mut row = ControlBuild::new(built.node, built.build);
             row.cpus = cpus;
             row.memory_total = memory_total;
@@ -2079,6 +2078,9 @@ mod second_tests;
 
 #[cfg(test)]
 mod built_tests;
+
+#[cfg(test)]
+mod sixth_tests;
 
 /// Whether `address` is held, in any range, by a node other than `node`:
 /// from the fifth rules an address has one holder, the node that held it

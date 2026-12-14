@@ -203,6 +203,7 @@ fn every_write_of_a_member_keeps_its_place_and_a_rejoin_goes_last() {
             node: node("w1"),
             build: String::from("b"),
             applies: Some(proto::Applies { from: 1, to: 4 }),
+            size: None,
         }),
         Change::Capacity(proto::Capacity {
             node: node("w2"),

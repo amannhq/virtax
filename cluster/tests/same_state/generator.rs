@@ -912,6 +912,7 @@ fn logged(
                 from: 1,
                 to: newest,
             }),
+            size: None,
         }));
         log.push(C::Capacity(proto::Capacity {
             node: String::from(*worker),
@@ -1091,6 +1092,7 @@ impl Log {
                         _ => self.newest(),
                     },
                 }),
+                size: None,
             })),
             8 => self.report(Reported::RoomWanted(proto::reported::RoomWanted { node })),
             9 => {
@@ -2206,6 +2208,7 @@ impl Log {
                     from: 1,
                     to: self.newest(),
                 }),
+                size: None,
             }));
         }
         self.raised = Some(self.changes.len());
@@ -3021,6 +3024,7 @@ impl Log {
             node: String::new(),
             build: String::from("build0"),
             applies: None,
+            size: None,
         }));
         self.push(C::HoldAddresses(proto::HoldAddresses {
             node: String::new(),
@@ -3126,6 +3130,7 @@ impl Log {
                 node: format!("ctl-{}", round % 2),
                 build,
                 applies,
+                size: None,
             }));
         }
         if round + 1 == ROUNDS {
@@ -3136,6 +3141,7 @@ impl Log {
                     from: 1,
                     to: self.newest(),
                 }),
+                size: None,
             }));
         }
         self.push(C::Leave(proto::LeaveNode { node: node("i9") }));

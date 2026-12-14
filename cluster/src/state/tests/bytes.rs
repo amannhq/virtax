@@ -137,6 +137,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
     let rest = proto::State {
         image_names: 3,
         rules: 5,
+        ..Default::default()
     };
     let entries = [
         (

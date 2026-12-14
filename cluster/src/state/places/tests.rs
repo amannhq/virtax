@@ -162,6 +162,7 @@ fn around() -> proto::State {
     proto::State {
         rules: 5,
         image_names: 3,
+        ..Default::default()
     }
 }
 

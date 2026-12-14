@@ -112,7 +112,7 @@ impl State {
     /// [`State::into_rest`], copied.
     #[cfg(any(test, feature = "from-rest"))]
     pub fn rest(&self) -> proto::State {
-        self.agreed
+        self.agreed.clone()
     }
 
     /// The agreed state written whole: the rest as prost writes it, with each
