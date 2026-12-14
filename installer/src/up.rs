@@ -55,6 +55,9 @@ pub(crate) const LARGEST_SEGMENT: &str = "ranges.largest_segment";
 /// The key that says how long the leader waits before it raises the rules.
 pub(crate) const RAISE_AFTER: &str = "common.raise_after";
 
+/// The key that says whether the cluster sends its usage reports.
+pub(crate) const USAGE_REPORTS: &str = "common.usage_reports";
+
 /// A key of the cluster file that a node of an older release refuses: how the
 /// manifest's `knows` names it, what the cluster file sets, and the key as a
 /// person leaves it out.
@@ -92,6 +95,13 @@ pub(crate) fn strict_keys(spec: &ClusterSpec) -> Vec<Strict> {
             knows: RAISE_AFTER,
             sets: "cluster sets raise_after",
             key: "raise_after",
+        });
+    }
+    if spec.cluster.usage_reports.is_some() {
+        keys.push(Strict {
+            knows: USAGE_REPORTS,
+            sets: "cluster sets usage_reports",
+            key: "usage_reports",
         });
     }
     keys
@@ -274,6 +284,7 @@ pub async fn run(
     state_dir: Option<&Path>,
     dry_run: bool,
     drain_timeout: Duration,
+    license: Option<&str>,
 ) -> Result<()> {
     let spec = ClusterSpec::load(cluster_path)?;
     let state_path = match state_dir {
@@ -284,6 +295,10 @@ pub async fn run(
     let need_default_ca = spec.cluster.issuers.is_empty();
     let mut state = ClusterState::load_or_init(&state_path, need_default_ca)?;
     let rendered = render_all(&spec, &state)?;
+    if let Some(text) = license {
+        virtax_license::read_for_any_cluster(text)
+            .map_err(|why| crate::failure::Failure::NotTaken { why })?;
+    }
 
     if dry_run {
         print_dry_run(&spec, &state, &rendered);
@@ -314,6 +329,17 @@ pub async fn run(
         session.leader_name()
     );
 
+    let mut ended = None;
+    if let Some(text) = license {
+        match session.install_license(text).await? {
+            Ok(installed) => println!(
+                "virtax-install: installed the license of {} ({})",
+                installed.licensee, installed.state
+            ),
+            Err(failure) => ended = Some(failure),
+        }
+    }
+
     let initial_nodes = session.nodes().await?;
     let plan = plan_reconcile(&spec, &initial_nodes.members);
 
@@ -341,7 +367,10 @@ pub async fn run(
     session.close().await;
 
     print_summary(&spec, &state, &manifest, nodes.members.len());
-    Ok(())
+    match ended {
+        Some(failure) => Err(failure.into()),
+        None => Ok(()),
+    }
 }
 
 fn default_state_dir(cluster_path: &Path) -> PathBuf {

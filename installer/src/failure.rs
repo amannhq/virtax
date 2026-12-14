@@ -23,8 +23,21 @@ impl Lack {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
-    StateNotWhole { state: PathBuf, lacks: Vec<Lack> },
-    NotThisCluster { nodes: Vec<String> },
+    StateNotWhole {
+        state: PathBuf,
+        lacks: Vec<Lack>,
+    },
+    NotThisCluster {
+        nodes: Vec<String>,
+    },
+    NotTaken {
+        why: virtax_license::Rejection,
+    },
+    RulesNotAgreed {
+        needs: u32,
+        agreed: u32,
+        waits_for: Vec<String>,
+    },
 }
 
 impl Failure {
@@ -34,6 +47,10 @@ impl Failure {
                 "the installer's state lacks something it made for this cluster"
             }
             Self::NotThisCluster { .. } => "the state is not the one this cluster was made with",
+            Self::NotTaken { .. } => "the text is not a license this cluster takes",
+            Self::RulesNotAgreed { .. } => {
+                "the cluster's nodes do not all run a build that can do this yet"
+            }
         }
     }
 
@@ -51,14 +68,27 @@ impl Failure {
                 ),
             ],
             Self::NotThisCluster { nodes } => vec![("nodes", nodes.join(", "))],
+            Self::NotTaken { why } => vec![("why", why.name().to_owned())],
+            Self::RulesNotAgreed {
+                needs,
+                agreed,
+                waits_for,
+            } => vec![
+                ("needs", needs.to_string()),
+                ("agreed", agreed.to_string()),
+                ("waitsFor", waits_for.join(", ")),
+            ],
         }
     }
 
-    /// The exit of the failure's class: missing 3, conflict 4.
+    /// The exit of the failure's class: invalid 2, missing 3, conflict 4,
+    /// unavailable 7.
     pub fn exit(&self) -> u8 {
         match self {
+            Self::NotTaken { .. } => 2,
             Self::StateNotWhole { .. } => 3,
             Self::NotThisCluster { .. } => 4,
+            Self::RulesNotAgreed { .. } => 7,
         }
     }
 

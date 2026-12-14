@@ -300,3 +300,28 @@ fn a_newer_format_is_newer_whatever_follows_it() {
         assert_eq!(read(&text), Err(Rejection::NewerFormat), "{text:?}");
     }
 }
+
+#[test]
+fn read_for_any_cluster_takes_a_bound_license_and_refuses_the_rest_as_before() {
+    let mut bound = payload();
+    bound.cluster = Some(cluster().to_string());
+    let license = Keys::DEBUG
+        .read_for_any_cluster(&text(&bound))
+        .expect("a license for some cluster");
+    assert_eq!(license.cluster, Some(cluster()));
+    bound.cluster = Some(String::from("not an id"));
+    assert_eq!(
+        Keys::DEBUG.read_for_any_cluster(&text(&bound)),
+        Err(Rejection::OtherCluster)
+    );
+    assert_eq!(
+        Keys::DEBUG.read_for_any_cluster("virtax-lic1_AAAA"),
+        Err(Rejection::NotALicense)
+    );
+    let mut undated = payload();
+    undated.expires = 0;
+    assert_eq!(
+        Keys::DEBUG.read_for_any_cluster(&text(&undated)),
+        Err(Rejection::BadDates)
+    );
+}

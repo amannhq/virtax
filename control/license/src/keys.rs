@@ -1,7 +1,7 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 
 use crate::standing::{At, Licensed};
-use crate::text::{self, Rejection};
+use crate::text::{self, Rejection, Taken};
 use crate::{ClusterId, License};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -54,6 +54,14 @@ impl Keys {
     }
 
     pub fn read(&self, text: &str, cluster: Option<&ClusterId>) -> Result<License, Rejection> {
+        self.taken(text, Taken::In(cluster))
+    }
+
+    pub fn read_for_any_cluster(&self, text: &str) -> Result<License, Rejection> {
+        self.taken(text, Taken::InAnyCluster)
+    }
+
+    fn taken(&self, text: &str, taken: Taken<'_>) -> Result<License, Rejection> {
         let signed = text::signed(text)?;
         let key = self.find(KeyId(signed.key)).ok_or(Rejection::UnknownKey)?;
         let signature = Signature::from_bytes(&signed.signature);
@@ -62,7 +70,7 @@ impl Keys {
         message.extend_from_slice(&signed.payload);
         key.verify_strict(&message, &signature)
             .map_err(|_| Rejection::BadSignature)?;
-        text::named(&signed.payload, cluster)
+        text::named(&signed.payload, taken)
     }
 
     pub fn licensed(&self, text: Option<&str>, cluster: Option<&ClusterId>, now: At) -> Licensed {

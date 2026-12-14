@@ -88,7 +88,13 @@ fn format_number(digits: &str) -> Result<u32, Rejection> {
     }
 }
 
-pub fn named(payload: &[u8], cluster: Option<&ClusterId>) -> Result<License, Rejection> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken<'a> {
+    In(Option<&'a ClusterId>),
+    InAnyCluster,
+}
+
+pub fn named(payload: &[u8], taken: Taken<'_>) -> Result<License, Rejection> {
     let payload = Payload::decode(payload).map_err(|_| Rejection::NotALicense)?;
     if payload.format != FORMAT {
         return Err(if payload.format > FORMAT {
@@ -104,7 +110,9 @@ pub fn named(payload: &[u8], cluster: Option<&ClusterId>) -> Result<License, Rej
             let named = named
                 .parse::<ClusterId>()
                 .map_err(|_| Rejection::OtherCluster)?;
-            if cluster != Some(&named) {
+            if let Taken::In(cluster) = taken
+                && cluster != Some(&named)
+            {
                 return Err(Rejection::OtherCluster);
             }
             Some(named)

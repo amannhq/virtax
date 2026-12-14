@@ -5470,6 +5470,7 @@ dependencies = [
  "anyhow",
  "clap",
  "getrandom 0.4.3",
+ "prost",
  "rcgen",
  "reqwest",
  "rustls",
@@ -5483,6 +5484,7 @@ dependencies = [
  "tracing",
  "virtax-cluster",
  "virtax-control-api",
+ "virtax-license",
  "virtax-program",
  "x509-parser",
 ]

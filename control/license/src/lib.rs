@@ -184,6 +184,10 @@ pub fn read(text: &str, cluster: Option<&ClusterId>) -> Result<License, Rejectio
     Keys::BUILT.read(text, cluster)
 }
 
+pub fn read_for_any_cluster(text: &str) -> Result<License, Rejection> {
+    Keys::BUILT.read_for_any_cluster(text)
+}
+
 pub fn licensed(text: Option<&str>, cluster: Option<&ClusterId>, now: At) -> Licensed {
     Keys::BUILT.licensed(text, cluster, now)
 }
