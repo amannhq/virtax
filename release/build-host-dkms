@@ -81,7 +81,7 @@ cat >"$deb/DEBIAN/control" <<CONTROL
 Package: $name-dkms
 Version: $package_version
 Architecture: all
-Maintainer: boxd <laur@boxd.sh>
+Maintainer: boxd <contact@boxd.sh>
 Homepage: https://github.com/boxd-sh/virtax
 Depends: dkms (>= 3.0.11)
 Section: kernel
@@ -112,7 +112,7 @@ Release: 1
 Summary: $summary
 License: GPL-2.0-only AND MIT
 URL: https://github.com/boxd-sh/virtax
-Packager: boxd <laur@boxd.sh>
+Packager: boxd <contact@boxd.sh>
 Vendor: boxd
 BuildArch: noarch
 Requires: dkms >= 3.0.11
