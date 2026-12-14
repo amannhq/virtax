@@ -495,6 +495,25 @@ pub struct Common {
     /// span of its own. One second when not given.
     pub move_still_at_most: Option<Span>,
     pub telemetry: Option<virtax_program::telemetry::TelemetryConfig>,
+    /// Whether the cluster sends boxd its usage reports; sent unless given
+    /// false, which holds only while a license allows it.
+    #[serde(default)]
+    pub usage_reports: UsageReports,
+}
+
+/// What the configuration says of the cluster's usage reports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "bool")]
+pub enum UsageReports {
+    #[default]
+    Sent,
+    TurnedOff,
+}
+
+impl From<bool> for UsageReports {
+    fn from(sent: bool) -> Self {
+        if sent { Self::Sent } else { Self::TurnedOff }
+    }
 }
 
 impl Common {
@@ -662,6 +681,10 @@ pub struct Own {
     /// start.
     #[serde(default)]
     pub move_connections: MoveConnections,
+    /// Where a control node sends the usage reports when it leads, for
+    /// tests: boxd's receiver unless given. The cluster file has no word for
+    /// it.
+    pub report_to: Option<url::Url>,
 }
 
 /// How a move's calls reach the worker the machine moves to.
@@ -1018,6 +1041,9 @@ impl RangeConfig {
 
 #[cfg(test)]
 mod only_tests;
+
+#[cfg(test)]
+mod usage_tests;
 
 #[cfg(test)]
 mod answers_tests;

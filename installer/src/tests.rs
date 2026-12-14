@@ -1,6 +1,7 @@
 use tempfile::TempDir;
 use virtax_cluster::configuration::{
     Account, Issuer, MoveConnections, MoveReader, MoveWay, PutAway, Seconds, Size, Span,
+    UsageReports,
 };
 use virtax_cluster::{Configuration, Overcommit};
 
@@ -1241,5 +1242,28 @@ fn the_starter_file_and_the_document_give_the_move_times_alike() {
             INSTALLING.lines().any(|shown| shown == line),
             "docs/installing.md does not show: {line}"
         );
+    }
+}
+
+#[test]
+fn the_cluster_file_turns_usage_reports_off_in_every_node_as_given() {
+    let file = |cluster: &str| {
+        format!(
+            "{cluster}\n[[control]]\nname = \"ctl-0\"\nssh = \"ubuntu@10.0.0.1\"\nat = \"10.0.0.1\"\n"
+        )
+    };
+    for (cluster, said) in [
+        ("", UsageReports::Sent),
+        ("[cluster]\nusage_reports = true", UsageReports::Sent),
+        ("[cluster]\nusage_reports = false", UsageReports::TurnedOff),
+    ] {
+        let spec = ClusterSpec::parse(&file(cluster)).expect("valid cluster config");
+        let temp = TempDir::new().expect("temp dir");
+        let state = ClusterState::load_or_init(temp.path(), spec.cluster.issuers.is_empty())
+            .expect("init state");
+        let rendered = render_all(&spec, &state).expect("render cluster");
+        let cfg: Configuration =
+            toml::from_str(&rendered.controls[0].control_toml).expect("valid control.toml");
+        assert_eq!(cfg.common.usage_reports, said, "{cluster}");
     }
 }

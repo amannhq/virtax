@@ -5051,6 +5051,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]
@@ -5213,6 +5214,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tracing",
+ "url",
  "virtax-cluster",
  "virtax-cluster-proto",
  "virtax-machine",

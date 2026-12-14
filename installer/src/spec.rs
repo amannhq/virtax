@@ -96,6 +96,9 @@ pub struct ClusterConfig {
     pub guest_services: Vec<toml::Value>,
     /// Optional OpenTelemetry configuration (`[cluster.telemetry]`)
     pub telemetry: Option<TelemetrySpec>,
+    /// Whether the cluster sends boxd its usage reports (`usage_reports = false` turns them off
+    /// while a license allows it); written into every node's configuration as given
+    pub usage_reports: Option<bool>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]

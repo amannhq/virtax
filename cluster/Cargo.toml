@@ -15,6 +15,7 @@ prost.workspace = true
 prost-types.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
+url = { workspace = true, features = ["serde"] }
 serde_json.workspace = true
 sha2.workspace = true
 rpds.workspace = true
