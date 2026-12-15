@@ -54,7 +54,10 @@ mod user {
 /// to the far endpoints whose way it keeps in the host's routes; the worker
 /// makes and pins it, empty, as it does [`LEARNED`].
 pub const ENDPOINTS: &str = "fabric_endpoints";
-// What the map holds at most, and BPF_F_NO_PREALLOC: whoever makes it first
-// makes it in this shape, and the other keeps it.
-pub const ENDPOINTS_ENTRIES: u32 = 4_096;
+/// What the map holds at most: one entry for every other host of the largest
+/// fabric, each of a few bytes. A full map refuses the next endpoint, which is
+/// then not taken from, and the speaker that is refused says so.
+// With BPF_F_NO_PREALLOC: whoever makes the map first makes it in this shape,
+// and the other keeps it.
+pub const ENDPOINTS_ENTRIES: u32 = 1 << 16;
 pub const ENDPOINTS_FLAGS: u32 = 1;
