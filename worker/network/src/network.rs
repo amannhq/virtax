@@ -31,7 +31,7 @@ pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
 pub const FABRIC_TUNNEL: &str = "virtax-net-fab";
 
-const MAPS: [&str; 31] = [
+const MAPS: [&str; 32] = [
     names::NETS,
     names::TAPS,
     names::SCOPED_NETS,
@@ -42,6 +42,7 @@ const MAPS: [&str; 31] = [
     names::RANGES,
     names::FABRIC,
     virtax_fabric_maps::LEARNED,
+    virtax_fabric_maps::ENDPOINTS,
     names::HOSTS,
     names::UNDERLAYS,
     names::SERVICES,
@@ -147,6 +148,9 @@ pub struct Network {
     /// The tunnel device to the fabric, when this host is an endpoint of one
     /// and the programs for it were taken.
     fabric: Option<u32>,
+    /// The indexes of the cards named as links to the fabric, as the rules
+    /// for the links were last written with.
+    fabric_links: Vec<u32>,
     /// The machine each address belonged to at the last apply.
     owners: HashMap<Ipv4Addr, String>,
     /// The nets here that let nothing out because their rules cannot be
@@ -275,6 +279,7 @@ impl Network {
             device,
             connected,
             fabric: None,
+            fabric_links: Vec::new(),
             settings,
             owners: HashMap::new(),
             shut: crate::shut::Shut::default(),
@@ -379,7 +384,10 @@ impl Network {
         if endpoint.links.is_empty() {
             return Err(Error::NoLinks);
         }
-        boundary::keep(endpoint.address, &endpoint.links)?;
+        let indexes = links_now(&endpoint.links);
+        boundary::keep(endpoint.address, &endpoint.links, &indexes)?;
+        boundary::look_at_the_hosts_rules();
+        self.fabric_links = indexes;
         let kind = Kind::Fabric { port: VXLAN_PORT };
         if let Some(index) = system::index(FABRIC_TUNNEL)
             && !self.netlink.is_made_as(index, kind)?
@@ -696,7 +704,33 @@ impl Network {
         }
     }
 
+    /// Writes the rules for the links again when the cards named as links
+    /// are not the ones they were written with: renamed, or made anew. A
+    /// card that was a link stays one by its index for as long as it is
+    /// there, whatever it is called now, so a renamed link never passes
+    /// anything on.
+    pub(crate) fn keep_the_links(&mut self) -> Result<(), Error> {
+        let (Some(_), Some(endpoint)) = (self.fabric, &self.settings.endpoint) else {
+            return Ok(());
+        };
+        let named = links_now(&endpoint.links);
+        let kept = self
+            .fabric_links
+            .iter()
+            .copied()
+            .filter(|index| system::name(*index).is_some() && !named.contains(index));
+        let mut now: Vec<u32> = named.iter().copied().chain(kept).collect();
+        now.sort_unstable();
+        if now != self.fabric_links {
+            boundary::keep(endpoint.address, &endpoint.links, &now)?;
+            info!(before = ?self.fabric_links, now = ?now, "the links to the fabric are other cards than they were: their rules are written again");
+            self.fabric_links = now;
+        }
+        Ok(())
+    }
+
     pub fn apply(&mut self, routes: &Routes) -> Result<(), Error> {
+        self.keep_the_links()?;
         if self.edge.is_none() && !routes.public.is_empty() {
             return Err(Error::NoEdge);
         }
@@ -1626,6 +1660,16 @@ where
         "brought up to date"
     );
     Ok(())
+}
+
+/// The indexes of the cards that have the links' names now, in order.
+fn links_now(links: &[CardName]) -> Vec<u32> {
+    let mut indexes: Vec<u32> = links
+        .iter()
+        .filter_map(|link| system::index(link.as_str()))
+        .collect();
+    indexes.sort_unstable();
+    indexes
 }
 
 fn forget<K: Pod, V: Pod>(ebpf: &mut Ebpf, name: &'static str, key: &K) -> Result<(), Error> {

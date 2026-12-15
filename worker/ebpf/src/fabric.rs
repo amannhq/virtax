@@ -102,14 +102,18 @@ pub fn from_the_fabric(ctx: &TcContext, config: &Config) -> i32 {
     if !for_this_endpoint {
         return Decision::Drop(Reason::UnknownSource).conclude(ctx, config);
     }
+    if !maps::is_far_endpoint(arrived.from) {
+        return Decision::Drop(Reason::NotAnEndpoint).conclude(ctx, config);
+    }
     decide(ctx, config, arrived.vni).conclude(ctx, config)
 }
 
-/// What a packet from the fabric arrived under: its number, and the
-/// endpoint it was sent to.
+/// What a packet from the fabric arrived under: its number, the endpoint it
+/// was sent to, and the one it came from.
 struct Arrived {
     vni: u32,
     endpoint: Address,
+    from: Address,
 }
 
 fn arrived(ctx: &TcContext, config: &Config) -> Option<Arrived> {
@@ -118,6 +122,7 @@ fn arrived(ctx: &TcContext, config: &Config) -> Option<Arrived> {
         return Some(Arrived {
             vni: traced[1],
             endpoint: traced[2].to_be_bytes(),
+            from: traced[0].to_be_bytes(),
         });
     }
     // SAFETY: bpf_tunnel_key is plain integers, for which zero is a valid value.
@@ -130,6 +135,8 @@ fn arrived(ctx: &TcContext, config: &Config) -> Option<Arrived> {
         vni: key.tunnel_id,
         // SAFETY: on the way in, the helper fills local_ipv4 with the outer destination of a tunnel over IPv4, the only kind virtax makes.
         endpoint: unsafe { key.__bindgen_anon_3.local_ipv4 }.to_be_bytes(),
+        // SAFETY: as above, remote_ipv4 with the outer source.
+        from: unsafe { key.__bindgen_anon_1.remote_ipv4 }.to_be_bytes(),
     })
 }
 

@@ -40,6 +40,10 @@ static FABRIC: Array<Fabric> = Array::pinned(1, 0);
 #[map(name = "fabric_learned")]
 static LEARNED: LpmTrie<Reached, Ways> = LpmTrie::pinned(most::LEARNED, 0);
 
+#[map(name = "fabric_endpoints")]
+static ENDPOINTS: HashMap<Address, u8> =
+    HashMap::pinned(virtax_fabric_maps::MOST_ENDPOINTS, BPF_F_NO_PREALLOC);
+
 #[map(name = "VIRTAX_RANGES")]
 static RANGES: LpmTrie<Range, u64> = LpmTrie::pinned(most::RANGES, 0);
 
@@ -217,6 +221,12 @@ pub fn fabric() -> Option<&'static Fabric> {
 /// the longest block that holds it, read where they lie.
 pub fn learned(vni: u32, address: Address) -> Option<&'static Ways> {
     LEARNED.get(&Key::new(64, Reached { vni, address }))
+}
+
+/// Whether `address` is a far endpoint of the fabric, one the fabric told
+/// this host the way to.
+pub fn is_far_endpoint(address: Address) -> bool {
+    ENDPOINTS.get_ptr(&address).is_some()
 }
 
 /// The network whose range holds `address` in the scope `vni`, when one

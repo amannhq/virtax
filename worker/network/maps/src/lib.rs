@@ -445,6 +445,9 @@ pub mod reason {
     /// Something arrived from the fabric under a number no connected network
     /// of the cluster has.
     pub const UNKNOWN_SCOPE: u32 = 25;
+    /// Something arrived wrapped the fabric's way from an address that is no
+    /// far endpoint the fabric told this host the way to.
+    pub const NOT_AN_ENDPOINT: u32 = 26;
     /// How many reasons the drops' counts have room for.
     pub const MOST: u32 = 32;
 
@@ -487,6 +490,7 @@ pub mod reason {
             NOT_REDIRECTED => "not-redirected",
             NOT_REACHED => "not-reached-in-the-fabric",
             UNKNOWN_SCOPE => "unknown-routed-network",
+            NOT_AN_ENDPOINT => "not-a-far-endpoint",
             _ => "other",
         }
     }
