@@ -19,6 +19,30 @@ echo "the kernel" >"$scratch/linux-1.0/Makefile"
 tar --sort=name --mtime=@0 --owner=0 --group=0 -C "$scratch" -cJf "$scratch/linux-1.0.tar.xz" linux-1.0
 printf '#!/bin/bash\nversion=1.0\nsha256=%s\n' "$(sha256sum <"$scratch/linux-1.0.tar.xz" | cut -d' ' -f1)" >"$repo/guest/linux/build"
 echo "CONFIG_ONE=y" >"$repo/guest/linux/config"
+# The open parts' license, and each part's LICENSE (the Rust SDK's is its parent's, sdk/LICENSE).
+echo "the apache text" >"$repo/LICENSES/Apache-2.0.txt"
+for part in sdk/typescript sdk client cluster/protocol control/api machine; do
+    mkdir -p "$repo/$part"
+    cp "$repo/LICENSES/Apache-2.0.txt" "$repo/$part/LICENSE"
+done
+# A made-up snapshot, served from a directory: a source package's two files, and a binary package with a library.
+snapshot="$scratch/snapshot"
+mkdir -p "$snapshot/pool/m/made" "$scratch/binary/DEBIAN" "$scratch/binary/usr/lib"
+echo "the source's description" >"$snapshot/pool/m/made/made_1.0.dsc"
+echo "the source" >"$snapshot/pool/m/made/made_1.0.orig.tar.xz"
+echo "the library" >"$scratch/binary/usr/lib/libmade.so.1"
+printf 'Package: libmade\nVersion: 1.0\nArchitecture: amd64\nMaintainer: test <test@example.invalid>\nDescription: made up\n' >"$scratch/binary/DEBIAN/control"
+dpkg-deb --root-owner-group --build "$scratch/binary" "$snapshot/pool/m/made/libmade_1.0_amd64.deb" >/dev/null
+mkdir -p "$repo/release"
+{
+    echo "# made up"
+    echo "snapshot file://$snapshot"
+    for file in made_1.0.dsc made_1.0.orig.tar.xz; do
+        echo "source $(sha256sum <"$snapshot/pool/m/made/$file" | cut -d' ' -f1) pool/m/made/$file"
+    done
+    echo "binary $(sha256sum <"$snapshot/pool/m/made/libmade_1.0_amd64.deb" | cut -d' ' -f1) pool/m/made/libmade_1.0_amd64.deb"
+    echo "library libmade.so.1 libmade_1.0_amd64.deb usr/lib/libmade.so.1"
+} >"$repo/release/guest-libraries"
 git -C "$repo" init -q
 git -C "$repo" add -A
 git -C "$repo" -c user.name=test -c user.email=test@example.invalid commit -q -m made-up
@@ -39,7 +63,23 @@ for archive in virtax-server-linux-x86_64 virtax-guest-x86_64 vx-linux-x86_64 vx
     mkdir -p "$stage"
     echo "a program" >"$stage/program"
     cp -R "$texts"/. "$stage/"
+    if [ "$archive" = virtax-guest-x86_64 ]; then
+        mkdir -p "$stage/assets/init/lib"
+        cp "$scratch/binary/usr/lib/libmade.so.1" "$stage/assets/init/lib/"
+    fi
     tar -C "$stage" -czf "$whole/$archive.tar.gz" .
+done
+
+# The open parts' packages: the TypeScript SDK's and the five crates, each with its part's LICENSE alone.
+mkdir -p "$scratch/npm/package"
+cp "$repo/sdk/typescript/LICENSE" "$scratch/npm/package/LICENSE"
+echo "{}" >"$scratch/npm/package/package.json"
+tar -C "$scratch/npm" -czf "$whole/virtax-1.0.tgz" package
+for crate in virtax:sdk virtax-client:client virtax-cluster-proto:cluster/protocol virtax-control-api:control/api virtax-machine:machine; do
+    name=${crate%%:*}
+    mkdir -p "$scratch/crates/$name-1.0"
+    cp "$repo/${crate#*:}/LICENSE" "$scratch/crates/$name-1.0/LICENSE"
+    tar -C "$scratch/crates" -czf "$whole/$name-1.0.crate" "$name-1.0"
 done
 
 deb="$scratch/deb"
@@ -89,6 +129,7 @@ mkdir -p "$scratch/source/guest/linux"
 cp "$scratch/linux-1.0.tar.xz" "$scratch/source/"
 cp "$repo/guest/linux/build" "$repo/guest/linux/config" "$scratch/source/guest/linux/"
 tar -C "$scratch/source" -cf "$whole/virtax-guest-linux-source.tar" linux-1.0.tar.xz guest
+tar -C "$snapshot/pool/m/made" -cf "$whole/virtax-guest-libraries-source.tar" made_1.0.dsc made_1.0.orig.tar.xz
 
 (cd "$whole" && sha256sum -- * >SHA256SUMS)
 
@@ -144,4 +185,31 @@ refused "a release whose SHA256SUMS does not list LICENSES.tar.gz" "SHA256SUMS d
 refused "a release without the kernel's source" "there is no virtax-guest-linux-source.tar" 'rm virtax-guest-linux-source.tar'
 refused "a kernel tarball that is not the pinned one" "linux-1.0.tar.xz is not the one guest/linux/build pins" \
     'dir=$(mktemp -d); tar -xf virtax-guest-linux-source.tar -C $dir; echo more >>$dir/linux-1.0.tar.xz; tar -C $dir -cf virtax-guest-linux-source.tar linux-1.0.tar.xz guest'
+
+# The open parts' packages.
+refused "a package of an open part without its LICENSE" "virtax-1.0.tgz has no package/LICENSE" \
+    'repack virtax-1.0.tgz "rm package/LICENSE"'
+refused "a crate whose LICENSE is not its part's" "virtax-client-1.0.crate has a virtax-client-1.0/LICENSE that is not the commit's client/LICENSE" \
+    'repack virtax-client-1.0.crate "echo the repository license >virtax-client-1.0/LICENSE"'
+refused "a package the check does not know" "virtax-other-1.0.crate is a package the check does not know the part of" \
+    'cp virtax-machine-1.0.crate virtax-other-1.0.crate'
+
+# Links: never taken for the file they point at, even one of the very content wanted.
+refused "an archive whose LICENSE is a link to the builder's file" "vx-linux-x86_64.tar.gz has LICENSE as a link" \
+    "repack vx-linux-x86_64.tar.gz 'rm LICENSE; ln -s $repo/LICENSE LICENSE'"
+refused "an archive whose LICENSES is a link to a directory outside it" "virtax-server-linux-x86_64.tar.gz has LICENSES/One.txt as a link" \
+    "repack virtax-server-linux-x86_64.tar.gz 'rm -r LICENSES; ln -s $repo/LICENSES LICENSES'"
+refused "a crate whose LICENSE is a link" "virtax-machine-1.0.crate has virtax-machine-1.0/LICENSE as a link" \
+    "repack virtax-machine-1.0.crate 'rm virtax-machine-1.0/LICENSE; ln -s $repo/machine/LICENSE virtax-machine-1.0/LICENSE'"
+refused "an archive with a link that points outside it" "virtax-guest-x86_64.tar.gz has a link escape to ../../../outside, outside it" \
+    "repack virtax-guest-x86_64.tar.gz 'ln -s ../../../outside escape'"
+
+# The guest's libraries and their source.
+refused "a release without the libraries' source" "there is no virtax-guest-libraries-source.tar" 'rm virtax-guest-libraries-source.tar'
+refused "a libraries' source without a pinned file" "virtax-guest-libraries-source.tar has no made_1.0.orig.tar.xz" \
+    "tar -C $snapshot/pool/m/made -cf virtax-guest-libraries-source.tar made_1.0.dsc"
+refused "a guest library that is not the pinned package's" "assets/init/lib/libmade.so.1 is not libmade_1.0_amd64.deb's usr/lib/libmade.so.1" \
+    'repack virtax-guest-x86_64.tar.gz "echo another build >assets/init/lib/libmade.so.1"'
+refused "a guest library nothing pins" "has assets/init/lib/libother.so.1, which release/guest-libraries does not pin" \
+    'repack virtax-guest-x86_64.tar.gz "echo another >assets/init/lib/libother.so.1"'
 exit "$failed"
