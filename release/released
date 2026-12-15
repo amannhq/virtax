@@ -15,6 +15,9 @@ cd "$1"
 # Each pattern names exactly one file: the packages' names carry the version as a .deb's and a .rpm's version is
 # written, which is not always the release's.
 for pattern in \
+    LICENSE \
+    LICENSES.tar.gz \
+    NOTICE \
     manifest.json \
     virtax-guest-linux-source.tar \
     virtax-guest-x86_64.tar.gz \

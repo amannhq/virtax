@@ -2,7 +2,9 @@
 # A release's own check of what it is about to publish: every archive and package holds the repository's LICENSE,
 # every file of its LICENSES/ and its NOTICE, the same in content as at the commit the release is built from; the host
 # module's packages hold, besides, the module's own (c/LICENSE, zig/LICENSE), in the package's place for them and beside
-# the source under /usr/src, and the .rpm marks the former as license files; and the guest kernel's source is there, its
+# the source under /usr/src, and the .rpm marks the former as license files; what the release publishes bare (a program
+# or a script that is no archive, as virtax-install-<os>-<arch>) has LICENSE, NOTICE and LICENSES.tar.gz beside it as
+# files of the release, the same as the commit's; and the guest kernel's source is there, its
 # tarball the one guest/linux/build pins, with the configuration and the script as at the commit. It fails, saying
 # each fault, on any release that lacks any of this. Read with dpkg-deb, rpm2cpio, cpio and rpm.
 #
@@ -67,7 +69,10 @@ unpack() {
     mktemp -d "$scratch/unpacked.XXXXXX"
 }
 
-archives=("$release"/*.tar.gz)
+archives=()
+for archive in "$release"/*.tar.gz; do
+    [ "$(basename "$archive")" = LICENSES.tar.gz ] || archives+=("$archive")
+done
 [ -e "$release/virtax-server-linux-x86_64.tar.gz" ] || fault "there is no virtax-server-linux-x86_64.tar.gz"
 [ -e "$release/virtax-guest-x86_64.tar.gz" ] || fault "there is no virtax-guest-x86_64.tar.gz"
 vx=("$release"/vx-*.tar.gz)
@@ -124,6 +129,25 @@ for package in "${rpms[@]}"; do
     fi
 done
 
+# Beside what is published bare: LICENSE and NOTICE as they are, and LICENSES.tar.gz holding LICENSES/ alone.
+bare=("$release"/virtax-install-*)
+beside=$(unpack)
+for file in LICENSE NOTICE; do
+    [ ! -f "$release/$file" ] || cp "$release/$file" "$beside/$file"
+done
+if [ -f "$release/LICENSES.tar.gz" ]; then
+    if ! tar -xzf "$release/LICENSES.tar.gz" -C "$beside" 2>"$scratch/err"; then
+        fault "LICENSES.tar.gz does not unpack: $(head -n 1 "$scratch/err")"
+    fi
+    while IFS= read -r file; do
+        case "$file" in
+        LICENSES | LICENSES/*) ;;
+        *) fault "LICENSES.tar.gz holds $file, which is not of LICENSES/" ;;
+        esac
+    done < <(tar -tzf "$release/LICENSES.tar.gz" 2>/dev/null | sed 's|^\./||; s|/$||')
+fi
+holds "the release's own files, beside ${#bare[@]} published bare," repository "$beside"
+
 # The guest kernel's source: the tarball guest/linux/build pins, by sha256, and the configuration and the script.
 source_file=virtax-guest-linux-source.tar
 build=$(git -C "$repo" show HEAD:guest/linux/build)
@@ -156,5 +180,5 @@ if [ "$faults" -ne 0 ]; then
     echo "release/carries-licenses: $release is not published: $faults faults" >&2
     exit 1
 fi
-printf 'release/carries-licenses: %s archives and %s packages hold the license texts; %s holds linux-%s.tar.xz (sha256 %s)\n' \
-    "${#archives[@]}" "$((${#debs[@]} + ${#rpms[@]}))" "$source_file" "$version" "$pinned"
+printf 'release/carries-licenses: %s archives and %s packages hold the license texts, and the release has them beside its %s bare files; %s holds linux-%s.tar.xz (sha256 %s)\n' \
+    "${#archives[@]}" "$((${#debs[@]} + ${#rpms[@]}))" "${#bare[@]}" "$source_file" "$version" "$pinned"

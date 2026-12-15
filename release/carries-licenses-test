@@ -79,6 +79,12 @@ SPEC
 marked=$(cd "$module" && find . -type f -printf '%%license /usr/share/licenses/virtax-host-dkms/%P\n' | LC_ALL=C sort)
 rpm_with "$marked" "$whole/virtax-host-dkms-1.0.noarch.rpm"
 
+for system in linux-x86_64 darwin-arm64; do
+    echo "an installer" >"$whole/virtax-install-$system"
+done
+cp "$repo/LICENSE" "$repo/NOTICE" "$whole/"
+tar -C "$repo" -czf "$whole/LICENSES.tar.gz" LICENSES
+
 mkdir -p "$scratch/source/guest/linux"
 cp "$scratch/linux-1.0.tar.xz" "$scratch/source/"
 cp "$repo/guest/linux/build" "$repo/guest/linux/config" "$scratch/source/guest/linux/"
@@ -128,6 +134,9 @@ refused "a .deb without the module's Zig license" "has no zig/LICENSE" \
     'dir=$(mktemp -d); dpkg-deb -R virtax-host-dkms_1.0_all.deb $dir; rm $dir/usr/src/virtax-host-1.0/zig/LICENSE; dpkg-deb --root-owner-group --build $dir virtax-host-dkms_1.0_all.deb >/dev/null'
 refused "a .rpm that does not mark its license files" "does not mark /usr/share/licenses/virtax-host-dkms/NOTICE" \
     'rpm_with /usr/share/licenses/virtax-host-dkms virtax-host-dkms-1.0.noarch.rpm'
+refused "a release without NOTICE beside its bare files" "beside 2 published bare, has no NOTICE" 'rm NOTICE'
+refused "a LICENSES.tar.gz without a file" "has no LICENSES/One.txt" \
+    'dir=$(mktemp -d); tar -xzf LICENSES.tar.gz -C $dir; rm $dir/LICENSES/One.txt; tar -C $dir -czf LICENSES.tar.gz LICENSES'
 refused "a release without the kernel's source" "there is no virtax-guest-linux-source.tar" 'rm virtax-guest-linux-source.tar'
 refused "a kernel tarball that is not the pinned one" "linux-1.0.tar.xz is not the one guest/linux/build pins" \
     'dir=$(mktemp -d); tar -xf virtax-guest-linux-source.tar -C $dir; echo more >>$dir/linux-1.0.tar.xz; tar -C $dir -cf virtax-guest-linux-source.tar linux-1.0.tar.xz guest'
