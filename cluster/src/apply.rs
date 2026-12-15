@@ -284,7 +284,7 @@ macro_rules! described_things {
 }
 
 described_things!(
-    model::Network,
+    proto::KeptNetwork,
     model::Disk,
     model::Point,
     model::SecretStore,
@@ -747,6 +747,7 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::BringBack(back) => bring_back(state, &back),
         Change::Identify(identify) => self::identify(state, &identify),
         Change::SetLicense(set) => set_license(state, set),
+        Change::EndpointSaid(_) => Err(unknown_below_seventh()),
         Change::Capacity(change) => place::capacity(state, change),
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),
@@ -794,7 +795,10 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::CreateNetwork(change) => create_network(state, change),
         Change::UpdateNetwork(change) => {
             match state.update::<Networks, Applied>(&change.network, |network| {
-                update(network, change.described)
+                let by = change.described.unwrap_or_default();
+                within_limits(&by)?;
+                described(network, by);
+                Ok(Answer::of(&crate::state::answered(network)))
             }) {
                 Some(Ok(applied)) => applied,
                 Some(Err(never)) => match never {},
@@ -1031,7 +1035,7 @@ fn no_such_network(id: &str) -> Refusal {
     .into()
 }
 
-fn network_of<'a>(state: &'a State, id: &str) -> Result<&'a model::Network, Refusal> {
+fn network_of<'a>(state: &'a State, id: &str) -> Result<&'a proto::KeptNetwork, Refusal> {
     state
         .table::<Networks>()
         .get(&String::from(id))
@@ -1312,15 +1316,16 @@ fn create_network(state: &mut State, change: proto::CreateNetwork) -> Applied {
     if let Some(range) = &change.range {
         range_free(state, range)?;
     }
-    let mut network = model::Network {
+    let mut network = proto::KeptNetwork {
         id: change.id,
         made: change.made,
         range: change.range,
         ..Default::default()
     };
     described(&mut network, by);
-    let Ok(_) = state.put::<Networks>(network.clone());
-    Ok(Answer::of(&network))
+    let answer = crate::state::answered(&network);
+    let Ok(_) = state.put::<Networks>(network);
+    Ok(Answer::of(&answer))
 }
 
 fn devices(shape: Option<&model::Shape>) -> impl Iterator<Item = &model::device::Kind> {
@@ -2003,6 +2008,12 @@ fn unknown_below_sixth() -> Refusal {
     malformed("the change is empty")
 }
 
+/// The same for a change of the seventh rules, which this build does not
+/// apply yet.
+fn unknown_below_seventh() -> Refusal {
+    malformed("the change is empty")
+}
+
 /// The cluster is given its id: the first that is agreed is its id for
 /// good, and one that comes after changes nothing. From the sixth rules.
 fn identify(state: &mut State, identify: &proto::Identify) -> Applied {
@@ -2658,6 +2669,7 @@ fn placed_device(
                     egress: Some(model::egress::Egress::Everything(true)),
                 })),
                 names: net.names,
+                scope: None,
             }))
         }
         None => Err(malformed("the device's kind")),
@@ -5132,6 +5144,8 @@ mod tests {
         done::<model::Network>(apply_to(
             &mut state,
             change(Change::CreateNetwork(proto::CreateNetwork {
+                extern_: None,
+                own: None,
                 id: String::from("n1"),
                 made: None,
                 described: named("lan"),
@@ -6396,6 +6410,8 @@ mod tests {
         let refusal = refused(apply(
             &mut state,
             change(Change::CreateNetwork(proto::CreateNetwork {
+                extern_: None,
+                own: None,
                 id: String::from("n1"),
                 made: None,
                 described: named(&"x".repeat(LIMITS.name + 1)),

@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 use virtax_cluster::NodeName;
 use virtax_network::{
     Block, CardName, Edge, Egress, HostKind, HostRoute, NetRoute, NetworkId, Place, Position,
-    PublicRoute, Routes, Settings, Target, Transport,
+    PublicRoute, Routes, Scope, Settings, Target, Transport,
 };
 
 use crate::state::{Learned, Protocol, RangeUse, View, Worker};
@@ -99,6 +99,7 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
             let worker = at(view.worker(machine.on.as_ref()?)?)?;
             Some(machine.nets.iter().filter_map(move |net| {
                 Some(NetRoute {
+                    scope: Scope::Cluster,
                     owner: String::new(),
                     name: String::new(),
                     address: v4(net.address?)?,
@@ -310,6 +311,7 @@ mod tests {
         assert_eq!(
             routes.nets,
             vec![NetRoute {
+                scope: Scope::Cluster,
                 owner: String::new(),
                 name: String::new(),
                 address: Ipv4Addr::new(10, 0, 0, 2),

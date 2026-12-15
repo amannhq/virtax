@@ -81,6 +81,8 @@ struct Question {
     chaddr: Hardware,
 }
 
+// Inlined into each program that answers, as with one such program: called, its frame on top of theirs goes over the verifier's 512 bytes.
+#[inline(always)]
 pub fn answer(ctx: &mut TcContext, config: &Config, ifindex: u32, address: Address) -> i32 {
     let Some((question, answer)) = ask(ctx, address) else {
         return TC_ACT_SHOT;
@@ -93,6 +95,7 @@ pub fn answer(ctx: &mut TcContext, config: &Config, ifindex: u32, address: Addre
     i32::try_from(action).unwrap_or(TC_ACT_SHOT)
 }
 
+#[inline(always)]
 fn ask(ctx: &TcContext, address: Address) -> Option<(Question, Answer)> {
     if (ctx.len() as usize) < OPTIONS || ctx.load::<u8>(IP).ok()? != IHL_5 {
         return None;
@@ -126,6 +129,7 @@ struct Walk {
     requested: Option<Address>,
 }
 
+#[inline(always)]
 fn options(ctx: &TcContext) -> (Option<u8>, Option<Address>) {
     let mut walk = Walk {
         at: OPTIONS,
@@ -140,6 +144,7 @@ fn options(ctx: &TcContext) -> (Option<u8>, Option<Address>) {
     (walk.kind, walk.requested)
 }
 
+#[inline(always)]
 fn step(ctx: &TcContext, walk: &mut Walk) -> Option<()> {
     let code = ctx.load::<u8>(walk.at).ok()?;
     match code {
@@ -160,6 +165,7 @@ fn step(ctx: &TcContext, walk: &mut Walk) -> Option<()> {
     Some(())
 }
 
+#[inline(always)]
 fn write(
     ctx: &TcContext,
     config: &Config,
@@ -224,6 +230,7 @@ fn write(
     ctx.store(COOKIE, &vendor, 0).ok()
 }
 
+#[inline(always)]
 fn vendor(config: &Config, answer: Answer) -> [u8; VENDOR] {
     let mut vendor = [0u8; VENDOR];
     vendor[..4].copy_from_slice(&MAGIC);
@@ -259,6 +266,7 @@ fn vendor(config: &Config, answer: Answer) -> [u8; VENDOR] {
     vendor
 }
 
+#[inline(always)]
 fn checksum(header: &[u8; 20]) -> [u8; 2] {
     let mut sum = 0u32;
     for pair in header.as_chunks::<2>().0 {

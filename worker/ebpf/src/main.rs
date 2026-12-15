@@ -12,6 +12,7 @@
 
 mod answer;
 mod arp;
+mod connected;
 mod decision;
 mod deliver;
 mod dhcp;
@@ -34,6 +35,21 @@ pub fn at_the_machine(ctx: TcContext) -> i32 {
     match maps::config() {
         Some(config) => machine::at_the_machine(ctx, config),
         None => not_configured(),
+    }
+}
+
+/// The program at the tap of a net of a connected network: one of its own,
+/// so that neither it nor the cluster's own runs out of the verifier's
+/// stack for the other's sake.
+#[classifier]
+pub fn at_the_connected_machine(ctx: TcContext) -> i32 {
+    let Some(config) = maps::config() else {
+        return not_configured();
+    };
+    let ifindex = packet::fields(&ctx).ifindex;
+    match maps::scoped_tap(ifindex) {
+        Some(tap) => connected::at_the_machine(ctx, config, ifindex, tap),
+        None => decision::Decision::Drop(decision::Reason::NoTap).conclude(&ctx, config),
     }
 }
 

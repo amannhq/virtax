@@ -5287,6 +5287,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-fabric"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "ipnet",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "toml",
+]
+
+[[package]]
+name = "virtax-fabric-maps"
+version = "0.0.0"
+dependencies = [
+ "aya",
+]
+
+[[package]]
 name = "virtax-guest-module"
 version = "0.0.0"
 

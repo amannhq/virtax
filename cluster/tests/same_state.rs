@@ -85,6 +85,9 @@ const NEVER_TAKEN_AT_FIVE: &[&str] = &[
     "virtax.cluster.Change.change=raise_rules",
     "virtax.cluster.Change.change=identify",
     "virtax.cluster.Change.change=set_license",
+    "virtax.cluster.Change.change=endpoint_said",
+    "virtax.machine.Extern.kind=evpn",
+    "virtax.machine.ExternChange.kind=evpn",
 ];
 
 /// Kinds of change a log at rules 5 makes but no run applies, with why.
@@ -1088,4 +1091,46 @@ fn from_the_fifth_rules_every_zone_s_records_stand_in_the_order_of_their_keys() 
         }
     }
     assert!(zoned > 0, "the logs make zones of several records");
+}
+
+/// What the cluster's hosts say of a connected network is never agreed: no
+/// message the state keeps or the log holds can carry it, however deep. The
+/// state keeps a network as a KeptNetwork, whose extern is the Extern a
+/// caller sent; only an answer is a virtax.machine.Network, whose extern is
+/// the read shape with the seen numbers.
+#[test]
+fn no_row_and_no_change_can_carry_what_was_seen_of_a_connected_network() {
+    let pool = canonical::descriptors();
+    let seen = [
+        "virtax.machine.ExternSeen",
+        "virtax.machine.EvpnSeen",
+        "virtax.machine.Routes",
+        "virtax.machine.Sessions",
+        "virtax.machine.Network",
+    ];
+    for root in ["virtax.cluster.State", "virtax.cluster.Change"] {
+        let mut stack = vec![pool.get_message_by_name(root).expect("the root")];
+        let mut met = std::collections::BTreeSet::new();
+        let mut reached_extern = false;
+        while let Some(message) = stack.pop() {
+            if !met.insert(message.full_name().to_owned()) {
+                continue;
+            }
+            assert!(
+                !seen.contains(&message.full_name()),
+                "{root} reaches {}",
+                message.full_name()
+            );
+            reached_extern |= message.full_name() == "virtax.machine.Extern";
+            for field in message.fields() {
+                if let prost_reflect::Kind::Message(inner) = field.kind() {
+                    stack.push(inner);
+                }
+            }
+        }
+        assert!(
+            reached_extern,
+            "{root} holds what a network is connected to"
+        );
+    }
 }

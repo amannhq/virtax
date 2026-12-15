@@ -4,7 +4,7 @@ use virtax_cluster::proto as cluster;
 use virtax_machine::proto as model;
 use virtax_network::{
     Action, Block, Egress, HostKind, HostRoute, NetRoute, NetworkId, Place, Ports, Position,
-    Protocol, ReplyRoute, Routes, Rule, Transport,
+    Protocol, ReplyRoute, Routes, Rule, Scope, Transport,
 };
 
 use crate::names::NodeName;
@@ -204,6 +204,7 @@ pub fn routes(
                     },
                 };
                 Some(NetRoute {
+                    scope: Scope::Cluster,
                     owner: machine.id.clone(),
                     name: net.name.clone(),
                     address: address(net.address.as_deref()?)?,
@@ -350,6 +351,7 @@ mod tests {
             shape: Some(model::Shape {
                 devices: vec![model::Device {
                     kind: Some(model::device::Kind::Net(model::NetDevice {
+                        scope: None,
                         name: "eth0".into(),
                         network: "net_a".into(),
                         address: Some(address.into()),

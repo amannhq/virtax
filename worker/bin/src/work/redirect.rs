@@ -297,10 +297,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             },
         };
         let at = virtax_network::Position(self.parts.cluster.position());
-        network
-            .lock()
-            .expect("the network is not poisoned")
-            .moved(address, &place, at)?;
+        network.lock().expect("the network is not poisoned").moved(
+            virtax_network::Scope::Cluster,
+            address,
+            &place,
+            at,
+        )?;
         tracing::debug!(%id, %address, "the net is pointed elsewhere");
         Ok(())
     }

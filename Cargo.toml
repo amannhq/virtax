@@ -10,6 +10,8 @@ members = [
     "control/api",
     "control/bin",
     "control/license",
+    "fabric",
+    "fabric/maps",
     "guest/init",
     "guest/init/proto",
     "guest/program",
@@ -87,6 +89,7 @@ hyper = "1"
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 include_dir = "0.7"
+ipnet = "2"
 jiff = "1"
 kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
 kvm-ioctls = "0.25"

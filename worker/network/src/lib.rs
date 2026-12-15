@@ -18,7 +18,7 @@ pub use error::Error;
 pub use model::{
     Action, Block, CardName, Connections, Edge, Egress, Flow, HostKind, HostRoute, NetRoute,
     NetworkId, Outside, OutsideFlow, Place, Ports, Position, Protocol, PublicFlow, PublicRoute,
-    ReplyRoute, Routes, Rule, Settings, TapName, Target, Transport,
+    ReplyRoute, Routes, Rule, Scope, Settings, TapName, Target, Transport, Vni,
 };
 pub use network::{Carried, Counted, DEVICE, Network, TUNNEL};
 pub use programs::programs;

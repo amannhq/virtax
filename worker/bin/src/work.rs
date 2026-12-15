@@ -5925,7 +5925,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 Some(network) => {
                     let mut network = network.lock().expect("the network is not poisoned");
                     let name = tap.parse()?;
-                    network.tap(&name, address)?;
+                    network.tap(&name, virtax_network::Scope::Cluster, address)?;
                     network.lengthen(&name, redirect::COMING_QUEUE)?;
                 }
                 None => self.parts.processes.make_tap(&tap)?,
@@ -6038,6 +6038,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         for (tap, address) in &nets {
             network.moved(
+                virtax_network::Scope::Cluster,
                 *address,
                 &virtax_network::Place::Here { tap: tap.parse()? },
                 at,
@@ -6155,9 +6156,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     let mut network = network.lock().expect("the network is not poisoned");
                     if let Some(worker) = back {
                         let at = virtax_network::Position(self.parts.cluster.position());
-                        if let Err(error) =
-                            network.moved(*address, &virtax_network::Place::On { worker }, at)
-                        {
+                        if let Err(error) = network.moved(
+                            virtax_network::Scope::Cluster,
+                            *address,
+                            &virtax_network::Place::On { worker },
+                            at,
+                        ) {
                             tracing::warn!(%id, %address, "the net is not sent back: {error:#}");
                         }
                     }
