@@ -5,7 +5,7 @@ use serde_json::Value;
 use virtax_cluster::proto::{self, Ingress, Learner, Member, Placed, Worker, learner};
 use virtax_cluster::state::{Disks, Members, Networks, Points, State};
 use virtax_license::{At, ClusterId, Keys, Licensed, Rejection};
-use virtax_machine::proto::{Disk, Inside, Network, Point, Run, Shape};
+use virtax_machine::proto::{Disk, Inside, Point, Run, Shape};
 
 use super::{Known, Made, Sized, next};
 
