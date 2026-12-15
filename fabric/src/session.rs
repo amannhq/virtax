@@ -15,9 +15,10 @@ use netgauze_bgp_pkt::capabilities::{
 use netgauze_bgp_pkt::codec::{BgpCodec, BgpCodecDecoderError};
 use netgauze_bgp_pkt::notification::{
     BgpNotificationMessage, CeaseError, FiniteStateMachineError, HoldTimerExpiredError,
-    MessageHeaderError, OpenMessageError,
+    MessageHeaderError, OpenMessageError, UpdateMessageError,
 };
 use netgauze_bgp_pkt::open::{BgpOpenMessage, BgpOpenMessageParameter};
+use netgauze_bgp_pkt::path_attribute::PathAttributeValue;
 use netgauze_bgp_pkt::wire::deserializer::BgpMessageParsingError;
 use netgauze_iana::address_family::{AddressFamily, AddressType};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -35,8 +36,8 @@ pub const RESTART_TIME: u16 = 120;
 const HOLD_BEFORE_OPEN: Duration = Duration::from_secs(240);
 const HEADER: usize = 19;
 const LONGEST: usize = 4096;
-const UPDATE: u8 = 2;
 const LAST_WORDS: Duration = Duration::from_secs(1);
+const MOST_WAITING: usize = 8 << 20;
 // RFC 5492 capability TLVs said back when missing: multiprotocol IPv4 unicast and
 // L2VPN EVPN (1), extended next hop for IPv4 over IPv6 (5), four-octet AS (65).
 const MULTIPROTOCOL_IPV4: [u8; 6] = [1, 4, 0, 1, 0, 1];
@@ -361,8 +362,27 @@ impl Session {
             (State::Established { .. }, BgpMessage::KeepAlive) => vec![],
             (State::Established { .. }, BgpMessage::RouteRefresh(_)) => vec![Step::Refresh],
             (State::Established { peer, .. }, BgpMessage::Update(update)) => {
-                let heard = hear(&update, self.settings.as_number, *peer);
-                self.heard(heard)
+                let count = |reach: bool| {
+                    update
+                        .path_attributes()
+                        .iter()
+                        .filter(|attribute| match attribute.value() {
+                            PathAttributeValue::MpReach(_) => reach,
+                            PathAttributeValue::MpUnreach(_) => !reach,
+                            _ => false,
+                        })
+                        .count()
+                };
+                if count(true) > 1 || count(false) > 1 {
+                    notify(BgpNotificationMessage::UpdateMessageError(
+                        UpdateMessageError::MalformedAttributeList {
+                            value: Box::default(),
+                        },
+                    ))
+                } else {
+                    let heard = hear(&update, self.settings.as_number, *peer);
+                    self.heard(heard)
+                }
             }
             (state, _) => notify(unexpected(state)),
         };
@@ -372,7 +392,12 @@ impl Session {
     pub fn unreadable(&mut self, frame: &[u8], error: BgpMessageParsingError) -> Vec<Step> {
         let steps = match &self.state {
             State::Ended => vec![],
-            State::Established { peer, .. } if frame.get(HEADER - 1) == Some(&UPDATE) => {
+            State::Established { peer, .. }
+                if matches!(
+                    error,
+                    BgpMessageParsingError::BgpUpdateMessageParsingError(_)
+                ) =>
+            {
                 match self.withdrawing(frame, *peer) {
                     Some(changes) => {
                         let mut steps = self.heard(Heard::Changes(changes));
@@ -484,6 +509,7 @@ impl Decoder for Frames {
 struct Outgoing {
     bytes: BytesMut,
     stalled_since: Option<Instant>,
+    progress: usize,
 }
 
 impl Outgoing {
@@ -497,7 +523,14 @@ impl Outgoing {
 
     fn wrote(&mut self, count: usize) {
         self.bytes.advance(count);
-        self.stalled_since = (!self.bytes.is_empty()).then(Instant::now);
+        self.progress += count;
+        if self.bytes.is_empty() {
+            self.stalled_since = None;
+            self.progress = 0;
+        } else if self.progress >= LONGEST {
+            self.stalled_since = Some(Instant::now());
+            self.progress = 0;
+        }
     }
 
     async fn finish<W: AsyncWrite + Unpin>(mut self, writer: &mut W) {
@@ -512,6 +545,20 @@ impl Outgoing {
         })
         .await;
     }
+}
+
+fn out_of_resources() -> BgpNotificationMessage {
+    BgpNotificationMessage::CeaseError(CeaseError::OutOfResources {
+        value: Box::default(),
+    })
+}
+
+async fn give_up<W: AsyncWrite + Unpin>(mut out: Outgoing, writer: &mut W) -> Ended {
+    let notification = out_of_resources();
+    out.bytes.clear();
+    let _ = out.push(BgpMessage::Notification(notification.clone()));
+    out.finish(writer).await;
+    Ended::WeNotified(notification)
 }
 
 fn read(session: &mut Session, read: Option<Result<Frame, Framing>>) -> Vec<Step> {
@@ -552,8 +599,10 @@ where
     let mut deadline = Instant::now() + hold;
     let mut keepalive_at: Option<Instant> = None;
     let mut waiting: VecDeque<Event> = VecDeque::new();
+    let mut waiting_since: Option<Instant> = None;
     loop {
         let reading = waiting.is_empty();
+        let taken_by = waiting_since.map(|since| since + hold);
         let write_deadline = out.stalled_since.map(|since| since + hold);
         let steps = tokio::select! {
             biased;
@@ -589,10 +638,14 @@ where
                 if let Some(event) = waiting.pop_front() {
                     permit.send(event);
                 }
+                waiting_since = (!waiting.is_empty()).then(Instant::now);
                 if waiting.is_empty() {
                     deadline = Instant::now() + hold;
                 }
                 vec![]
+            }
+            () = sleep_until(taken_by.unwrap_or(deadline)), if taken_by.is_some() => {
+                return give_up(out, &mut writer).await;
             }
             () = sleep_until(deadline), if reading => session.hold_expired(),
             () = sleep_until(write_deadline.unwrap_or(deadline)), if write_deadline.is_some() => session.hold_expired(),
@@ -618,6 +671,12 @@ where
                     return ended;
                 }
             }
+        }
+        if !waiting.is_empty() && waiting_since.is_none() {
+            waiting_since = Some(Instant::now());
+        }
+        if out.bytes.len() > MOST_WAITING {
+            return give_up(out, &mut writer).await;
         }
     }
 }

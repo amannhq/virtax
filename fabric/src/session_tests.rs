@@ -701,3 +701,125 @@ fn of_two_connections_the_one_opened_by_the_higher_identifier_stays() {
         Ipv4Addr::new(10, 255, 0, 12)
     ));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_reads_a_few_bytes_at_a_time_still_meets_the_hold_time() {
+    let (speaker, leaf) = start_with(settings(), 4096);
+    let (speaker, leaf, _) = establish_on(speaker, leaf).await;
+    let (mut reading, mut writing) = tokio::io::split(leaf.io);
+    let trickle = tokio::spawn(async move {
+        let mut few = [0u8; 16];
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if reading.read(&mut few).await.unwrap_or(0) == 0
+                || writing
+                    .write_all(&encoded(BgpMessage::KeepAlive))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+        }
+    });
+    let many: Vec<BgpMessage> = (0..2000).map(|_| end_of_rib(Family::Evpn)).collect();
+    speaker.commands.send(Command::Send(many)).expect("sent");
+    let ended = timeout(Duration::from_secs(60), speaker.ended)
+        .await
+        .expect("ended")
+        .expect("ended");
+    assert!(matches!(
+        ended,
+        Ended::WeNotified(BgpNotificationMessage::HoldTimerExpiredError(_))
+    ));
+    trickle.abort();
+}
+
+#[tokio::test]
+async fn more_waiting_to_be_sent_than_a_session_may_hold_ends_it() {
+    let (speaker, leaf) = start_with(settings(), 4096);
+    let (speaker, _leaf, _) = establish_on(speaker, leaf).await;
+    let flood: Vec<BgpMessage> = (0..300_000).map(|_| end_of_rib(Family::Evpn)).collect();
+    speaker.commands.send(Command::Send(flood)).expect("sent");
+    assert_eq!(
+        speaker.ended.await.expect("ended"),
+        Ended::WeNotified(BgpNotificationMessage::CeaseError(
+            CeaseError::OutOfResources {
+                value: Box::default()
+            }
+        ))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn events_nobody_takes_for_the_hold_time_end_the_session() {
+    let (speaker, mut leaf, _) = establish(settings()).await;
+    for _ in 0..40 {
+        leaf.send(BgpMessage::RouteRefresh(BgpRouteRefreshMessage::new(
+            AddressType::L2VpnBgpEvpn,
+            RouteRefreshSubcode::NormalRequest,
+        )))
+        .await;
+    }
+    let ended = timeout(Duration::from_secs(30), speaker.ended)
+        .await
+        .expect("ended")
+        .expect("ended");
+    assert_eq!(
+        ended,
+        Ended::WeNotified(BgpNotificationMessage::CeaseError(
+            CeaseError::OutOfResources {
+                value: Box::default()
+            }
+        ))
+    );
+}
+
+#[tokio::test]
+async fn a_header_fault_in_an_update_resets_the_session() {
+    let (speaker, mut leaf, _) = establish(settings()).await;
+    let mut bytes = encoded(end_of_rib(Family::Ipv4));
+    bytes[0] = 0;
+    leaf.send_bytes(&bytes).await;
+    assert!(matches!(
+        refused(&mut leaf, speaker).await,
+        BgpNotificationMessage::MessageHeaderError(_)
+    ));
+}
+
+#[tokio::test]
+async fn an_update_with_two_mp_reach_attributes_resets_the_session() {
+    let (speaker, mut leaf, _) = establish(settings()).await;
+    let bytes = encoded(announce_endpoint(leaf_own(1), next_hop()));
+    let attributes_at = 23;
+    let length = usize::from(u16::from_be_bytes([bytes[21], bytes[22]]));
+    let attributes = &bytes[attributes_at..attributes_at + length];
+    let mut at = 0;
+    let mut reach = None;
+    while at < attributes.len() {
+        let (flags, kind) = (attributes[at], attributes[at + 1]);
+        let (value, start) = if flags & 0x10 == 0 {
+            (usize::from(attributes[at + 2]), at + 3)
+        } else {
+            (
+                usize::from(u16::from_be_bytes([attributes[at + 2], attributes[at + 3]])),
+                at + 4,
+            )
+        };
+        if kind == 14 {
+            reach = Some(attributes[at..start + value].to_vec());
+        }
+        at = start + value;
+    }
+    let reach = reach.expect("an MP_REACH");
+    let mut twice = bytes[..attributes_at + length].to_vec();
+    twice.extend_from_slice(&reach);
+    let attributes_length = u16::try_from(length + reach.len()).expect("short");
+    twice[21..23].copy_from_slice(&attributes_length.to_be_bytes());
+    let total = u16::try_from(twice.len()).expect("short");
+    twice[16..18].copy_from_slice(&total.to_be_bytes());
+    leaf.send_bytes(&twice).await;
+    assert!(matches!(
+        refused(&mut leaf, speaker).await,
+        BgpNotificationMessage::UpdateMessageError(_)
+    ));
+}

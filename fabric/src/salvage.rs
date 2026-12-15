@@ -33,7 +33,8 @@ fn unreach(value: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The UPDATEs that withdraw every route an unreadable UPDATE names, for RFC 7606's
-/// treat-as-withdraw: `None` when the routes it names cannot be found in it.
+/// treat-as-withdraw: `None` when the routes it names cannot be found in it, or
+/// when it holds more than one MP_REACH or MP_UNREACH (RFC 7606 3(g)).
 #[must_use]
 pub fn as_withdrawn(frame: &[u8]) -> Option<Vec<Vec<u8>>> {
     let marker = frame.get(..16)?;
@@ -48,6 +49,7 @@ pub fn as_withdrawn(frame: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut withdrawing = withdrawn.to_vec();
     withdrawing.extend_from_slice(nlri);
     let mut updates = vec![update(marker, &withdrawing, &[])?];
+    let (mut reaches, mut unreaches) = (0, 0);
     let mut at = 0;
     while at < attributes.len() {
         let flags = *attributes.get(at)?;
@@ -60,6 +62,7 @@ pub fn as_withdrawn(frame: &[u8]) -> Option<Vec<Vec<u8>>> {
         let value = attributes.get(start..start + length)?;
         match kind {
             MP_REACH => {
+                reaches += 1;
                 let family = value.get(..3)?;
                 let next_hop = usize::from(*value.get(3)?);
                 let reached = value.get(4 + next_hop + 1..)?;
@@ -68,6 +71,7 @@ pub fn as_withdrawn(frame: &[u8]) -> Option<Vec<Vec<u8>>> {
                 updates.push(update(marker, &[], &unreach(&withdrawing)?)?);
             }
             MP_UNREACH => {
+                unreaches += 1;
                 value.get(..3)?;
                 updates.push(update(marker, &[], &unreach(value)?)?);
             }
@@ -75,5 +79,5 @@ pub fn as_withdrawn(frame: &[u8]) -> Option<Vec<Vec<u8>>> {
         }
         at = start + length;
     }
-    Some(updates)
+    (reaches <= 1 && unreaches <= 1).then_some(updates)
 }
