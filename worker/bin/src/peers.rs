@@ -304,7 +304,9 @@ impl Peers {
     }
 
     /// Refuses `machine` when this host cannot show it what `built` says it
-    /// is shown where it runs: no state of it could ever run here.
+    /// is shown where it runs: no state of it could ever run here. What it
+    /// is shown, when this build cannot read it, is not compared, and its
+    /// restore decides.
     fn runs_here(&self, machine: &str, built: Option<&virtax_vmm::AsBuilt>) -> Result<(), Status> {
         let (Some(here), Some(built)) = (&self.processors, built) else {
             return Ok(());
@@ -312,15 +314,19 @@ impl Peers {
         if built.shown.is_empty() {
             return Ok(());
         }
-        let why = match built.shown.parse::<Processors>() {
-            Ok(shown) => match shown.lacks(here) {
-                lacks if lacks.is_empty() => return Ok(()),
-                lacks => format!(
-                    "its processors cannot show the machine all it is shown where it runs; they lack {}",
-                    lacks.join(", ")
-                ),
-            },
-            Err(error) => error.to_string(),
+        let shown = match built.shown.parse::<Processors>() {
+            Ok(shown) => shown,
+            Err(error) => {
+                tracing::warn!(%machine, %error, "what a coming machine is shown is not compared with this worker's processors: its restore decides whether it can run here");
+                return Ok(());
+            }
+        };
+        let why = match shown.lacks(here) {
+            lacks if lacks.is_empty() => return Ok(()),
+            lacks => format!(
+                "its processors cannot show the machine all it is shown where it runs; they lack {}",
+                lacks.join(", ")
+            ),
         };
         tracing::warn!(%machine, "a coming machine is refused: {why}");
         Err(cannot_run_here(machine, why))

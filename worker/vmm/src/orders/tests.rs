@@ -677,19 +677,11 @@ fn a_host_that_shows_less_than_the_machine_was_shown_refuses_it_naming_what_it_l
     assert_eq!(detail.lacks, ["leaf 0x7.0 Ecx 0x80 (bit 7)"]);
 }
 
-#[tokio::test]
-async fn what_a_machine_is_shown_that_cannot_be_read_is_refused_before_it_is_taken() {
-    let two = two();
-    let cache = tempfile::tempdir().expect("a directory");
-    let orders = orders_in(cache.path());
-    let mut request = preparing(&two.second, None);
-    if let Some(built) = request.built.as_mut() {
-        built.shown = "leaf seven".into();
+/// A later build may write what a machine is shown in a form this one cannot
+/// read: it is not compared, and the restore decides.
+#[test]
+fn what_a_machine_is_shown_that_cannot_be_read_is_not_compared() {
+    for later in ["leaf seven", "leaf 0x7.0 Ecx 0x80 avx512f", "cpu model 85"] {
+        assert!(shows_here(later).is_ok(), "{later}");
     }
-    let refused = orders
-        .prepare(Request::new(request))
-        .await
-        .expect_err("it cannot be read");
-    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
-    assert!(spare(&orders).await, "nothing is taken for it");
 }

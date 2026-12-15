@@ -943,12 +943,6 @@ impl Prepared {
         &self.0.shape
     }
 
-    /// What the machine's processors will show it once it is restored: this
-    /// host's until then.
-    pub fn shown(&self) -> &arch::Shown {
-        &self.0.shown
-    }
-
     /// Sets the prepared machine from `state` and lets it run, or holds it
     /// paused; the machine is told as a resume tells it, and nothing is
     /// fetched, opened or allocated for it.
