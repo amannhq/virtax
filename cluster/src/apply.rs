@@ -3239,10 +3239,15 @@ fn settle_unplaced(state: &mut State) {
                 change_machine(state, id, |machine| placed(machine, placing))
             }
             Err(_) => {
-                let why = if named.is_empty() {
+                let room = if named.is_empty() {
                     String::from("no worker has room for it")
                 } else {
                     format!("{named} has no room for it")
+                };
+                let fabric = place::only_the_fabric_why(state, &named, need);
+                let why = match fabric {
+                    Some(fabric) => format!("{room}: {fabric}"),
+                    None => room,
                 };
                 if says(state, &why) {
                     Ok(())

@@ -52,23 +52,53 @@ impl Need {
     }
 }
 
-/// The answer when only the fabric keeps a machine off every worker that
-/// could take it: NoRoom, its why saying which: no session up, or, where
-/// one is up, no build that applies the seventh rules.
-fn no_session(state: &State, workers: &[&proto::Member], need: Need) -> Refusal {
+/// Why only the fabric keeps a machine of `need` off `workers` that could
+/// take it: no session up, or, where one is up, no build that applies the
+/// seventh rules.
+fn fabric_why(state: &State, workers: &[&proto::Member], need: Need) -> &'static str {
     let session = workers.iter().any(|member| {
         room(state, member, need.anywhere()).is_some() && super::fabric::session_up(member)
     });
-    let why = match session {
+    match session {
         false => "no worker's host has an endpoint in the fabric with a session up",
         true => {
             "no worker whose host has an endpoint in the fabric with a session up runs a build that applies rules 7"
         }
-    };
+    }
+}
+
+/// The answer when only the fabric keeps a machine off every worker that
+/// could take it: NoRoom, its why saying which.
+fn no_session(state: &State, workers: &[&proto::Member], need: Need) -> Refusal {
     model::NoRoom {
-        why: Some(String::from(why)),
+        why: Some(String::from(fabric_why(state, workers, need))),
     }
     .into()
+}
+
+/// The words a waiting machine of `need` is given beside its own when only
+/// the fabric keeps it waiting: for `named` alone when it names a worker,
+/// else over every worker that takes machines. None when room is missing
+/// anyway, or the machine needs no fabric.
+pub fn only_the_fabric_why(state: &State, named: &str, need: Need) -> Option<&'static str> {
+    if need.reach != Reach::Fabric {
+        return None;
+    }
+    let workers: Vec<&proto::Member> = if named.is_empty() {
+        let taking = state
+            .table::<Members>()
+            .by_in_order::<MemberTakingMachines>(true..=true);
+        state.in_taken_order::<Members>(taking)
+    } else {
+        worker_at(state, named).into_iter().collect()
+    };
+    let blocked = workers
+        .iter()
+        .all(|member| room(state, member, need).is_none())
+        && workers
+            .iter()
+            .any(|member| room(state, member, need.anywhere()).is_some());
+    blocked.then(|| fabric_why(state, &workers, need))
 }
 
 pub use crate::state::takes_machines;

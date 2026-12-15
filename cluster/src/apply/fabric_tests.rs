@@ -865,3 +865,76 @@ fn a_worker_whose_build_cannot_follow_the_seventh_rules_is_never_named_for_a_con
     );
     assert!(!fabric::follows_seventh(&state, &member));
 }
+
+#[test]
+fn a_machine_waiting_for_a_named_worker_says_the_session_and_is_settled_there_once_one_is_up() {
+    let mut state = at(7);
+    worker(&mut state, "w-1");
+    worker(&mut state, "w-2");
+    done::<proto::Noted>(&endpoint(&mut state, "w-1", true));
+    done::<model::Network>(&connected(&mut state, "a", Some("172.16.4.0/24"), 10042));
+    done::<proto::Placed>(&machine(&mut state, "m-1", vec![net("a", "")], ""));
+    let report = |state: &mut State, reported: proto::reported::Reported| {
+        let _ = apply_to(
+            state,
+            change(Change::Reported(proto::Reported {
+                reported: Some(reported),
+                ..Default::default()
+            })),
+        );
+    };
+    let to = |phase: Phase| {
+        proto::reported::Reported::Transition(proto::Transition {
+            machine: String::from("m-1"),
+            to: phase as i32,
+            on: String::from("w-1"),
+        })
+    };
+    report(&mut state, to(Phase::Running));
+    let _ = apply_to(
+        &mut state,
+        change(Change::StopMachine(proto::StopMachine {
+            machine: String::from("m-1"),
+            force: true,
+            grace: 0,
+        })),
+    );
+    report(&mut state, to(Phase::Stopped));
+    done::<proto::Noted>(&endpoint(&mut state, "w-2", true));
+    done::<proto::Wanted>(&apply_to(
+        &mut state,
+        change(Change::StartMachine(proto::StartMachine {
+            machine: String::from("m-1"),
+            on: String::from("w-2"),
+        })),
+    ));
+    done::<proto::Noted>(&endpoint(&mut state, "w-2", false));
+    report(
+        &mut state,
+        proto::reported::Reported::Dropped(proto::reported::Dropped {
+            node: String::from("w-1"),
+            volumes: vec![String::from("m-1-disk")],
+        }),
+    );
+    let machine = |state: &State| {
+        state
+            .table::<Machines>()
+            .get(&String::from("m-1"))
+            .cloned()
+            .expect("the machine")
+    };
+    assert_eq!(machine(&state).on, None);
+    assert_eq!(
+        machine(&state).waiting.as_deref(),
+        Some(
+            "w-2 has no room for it: no worker's host has an endpoint in the fabric with a session up"
+        ),
+        "its waiting words say the session"
+    );
+    done::<proto::Noted>(&endpoint(&mut state, "w-2", true));
+    assert_eq!(
+        machine(&state).on.as_deref(),
+        Some("w-2"),
+        "settled on the worker it named once its session is up"
+    );
+}

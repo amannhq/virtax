@@ -409,3 +409,74 @@ fn the_model_of_the_sixth_rules_reading_is_what_main_s_messages_read_of_these_by
         "each of the three is read: {seen:?}"
     );
 }
+
+/// A log at the sixth rules raised to the seventh in its middle: up to the
+/// raise a node of this build ends where a build of the sixth ends, change
+/// for change; the raise is agreed; and each side makes its own of the
+/// fabric. Printed for the record.
+#[test]
+fn up_to_a_raise_in_the_middle_of_a_log_a_node_ends_where_a_build_of_the_sixth_ends() {
+    let pool = canonical::descriptors();
+    let shape = canonical::Shape::of(&pool);
+    in_runs(|seed| {
+        let (changes, raised) = generator::generated_raising_to_seventh(seed, STEPS * 2);
+        let start = generator::start(6, seed);
+        let mut seventh = adapter::hold_whole(&start);
+        let mut sixth = adapter::hold_whole(&start);
+        let mut sides: [std::collections::BTreeMap<&str, (usize, usize)>; 2] = Default::default();
+        for (at, change) in changes.iter().enumerate() {
+            let kind = match &change.change {
+                Some(Change::CreateNetwork(create)) if create.extern_.is_some() => "connect",
+                Some(Change::UpdateNetwork(update)) if update.extern_.is_some() => "retarget",
+                Some(Change::EndpointSaid(_)) => "endpoint",
+                Some(Change::PlugDevice(_)) => "plug",
+                Some(Change::RaiseRules(_)) => "raise",
+                _ => "",
+            };
+            let ours = adapter::apply(&mut seventh, change.clone());
+            let done = matches!(ours, Outcome::Done(_));
+            if !kind.is_empty() {
+                let entry = sides[usize::from(at > raised)].entry(kind).or_default();
+                match done {
+                    true => entry.0 += 1,
+                    false => entry.1 += 1,
+                }
+            }
+            if at == raised {
+                assert!(done, "seed {seed}: the raise is agreed: {ours:?}");
+                continue;
+            }
+            if at > raised {
+                continue;
+            }
+            let theirs = adapter::apply(&mut sixth, as_the_sixth_reads(change));
+            assert_eq!(
+                said(&shape, ours),
+                said(&shape, theirs),
+                "seed {seed}: the outcome of change {at}"
+            );
+            assert_eq!(
+                canonical::canonical(&shape, &adapter::whole(&seventh)),
+                canonical::canonical(&shape, &adapter::whole(&sixth)),
+                "seed {seed}: the state after change {at}"
+            );
+        }
+        println!(
+            "virtax-try: seed {seed}, raised at change {raised} of {}: before {:?}; after {:?}",
+            changes.len(),
+            sides[0],
+            sides[1]
+        );
+        for (side, made) in sides.iter().enumerate() {
+            assert!(
+                made.get("connect").is_some_and(|(done, _)| *done > 0),
+                "seed {seed}: networks said connected on side {side}"
+            );
+            assert!(
+                made.get("endpoint")
+                    .is_some_and(|(done, refused)| *done + *refused > 0),
+                "seed {seed}: endpoints said on side {side}"
+            );
+        }
+    });
+}
