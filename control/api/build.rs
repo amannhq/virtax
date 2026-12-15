@@ -30,6 +30,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "virtax/control/guest_service.proto",
             "virtax/control/inside.proto",
             "virtax/control/fs.proto",
+            "virtax/control/license.proto",
+            "virtax/control/usage_reports.proto",
         ],
         &roots,
     )?;

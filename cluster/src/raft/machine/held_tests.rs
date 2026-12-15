@@ -55,6 +55,7 @@ fn told(index: u64, node: &str) -> EntryOf<Types> {
                 node: String::from(node),
                 build: String::from("b"),
                 applies: Some(proto::Applies { from: 5, to: 6 }),
+                size: None,
             })),
         }
         .encode_to_vec(),

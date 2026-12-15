@@ -10,6 +10,7 @@ fn built(node: &str, build: &str) -> proto::Change {
             node: String::from(node),
             build: String::from(build),
             applies: None,
+            size: None,
         })),
     }
 }
@@ -54,6 +55,7 @@ fn telling(node: &str, from: u32, to: u32) -> proto::Change {
             node: String::from(node),
             build: String::from("b"),
             applies: Some(proto::Applies { from, to }),
+            size: None,
         })),
     }
 }

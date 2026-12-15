@@ -39,6 +39,23 @@ pub fn fifth_number(rules: u32) -> bool {
     rules.max(1) >= fifth::RULES
 }
 
+/// The number of the sixth rules: the cluster's id, its license, and the
+/// size of every node.
+pub const SIXTH: u32 = 6;
+
+/// Whether `state` applies changes by the sixth rules or newer: the cluster
+/// keeps its id, its license and the sizes of its control and ingress nodes
+/// only from them on.
+pub fn sixth(state: &crate::state::State) -> bool {
+    sixth_number(crate::rules_of(state))
+}
+
+/// [`sixth`] for a number of rules that no state holds yet (a log made for
+/// those rules).
+pub fn sixth_number(rules: u32) -> bool {
+    rules >= SIXTH
+}
+
 fn can(applies: Option<Applies>, rules: u32) -> bool {
     applies.is_some_and(|applies| applies.from <= rules && rules <= applies.to)
 }

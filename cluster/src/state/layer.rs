@@ -69,7 +69,7 @@ type Wrote<K> = (
 impl Clone for State {
     fn clone(&self) -> Self {
         Self {
-            agreed: self.agreed,
+            agreed: self.agreed.clone(),
             tables: self.tables.clone(),
             derived: self.derived.clone(),
             touched: Touched::default(),
@@ -81,6 +81,19 @@ impl Clone for State {
 }
 
 impl State {
+    /// A copy that keeps what this state noted since it was last taken, its
+    /// touched rows and its runs written, where [`Clone`] starts with none:
+    /// what a change refused after it was applied puts back, so that the
+    /// marks a state taken in whole holds for the first change after it are
+    /// not lost when that change is the one refused.
+    pub(crate) fn copy_noting(&self) -> Self {
+        Self {
+            touched: self.touched.clone(),
+            ran: self.ran.clone(),
+            ..self.clone()
+        }
+    }
+
     /// A whole agreed state written out ([`State::encode`]), taken in: the
     /// kinds held as tables read into their tables by their field numbers,
     /// the rest by prost. Refused when the bytes do not read or a kind lists
@@ -112,7 +125,7 @@ impl State {
     /// [`State::into_rest`], copied.
     #[cfg(any(test, feature = "from-rest"))]
     pub fn rest(&self) -> proto::State {
-        self.agreed
+        self.agreed.clone()
     }
 
     /// The agreed state written whole: the rest as prost writes it, with each
@@ -461,6 +474,27 @@ impl State {
     pub fn with_rules(mut self, rules: u32) -> Self {
         self.agreed.rules = rules;
         self
+    }
+
+    /// The cluster's own id, once it has one: from the sixth rules on.
+    pub fn id(&self) -> Option<[u8; 16]> {
+        <[u8; 16]>::try_from(self.agreed.id.as_slice()).ok()
+    }
+
+    /// Gives the cluster its id: only the change that brings one does.
+    pub(crate) fn set_id(&mut self, id: [u8; 16]) {
+        self.agreed.id = id.to_vec();
+    }
+
+    /// The license installed in the cluster, as the text it was installed
+    /// from: from the sixth rules on.
+    pub fn license(&self) -> Option<&str> {
+        Some(self.agreed.license.as_str()).filter(|text| !text.is_empty())
+    }
+
+    /// Installs `text` as the cluster's license, or none.
+    pub(crate) fn set_license(&mut self, text: Option<String>) {
+        self.agreed.license = text.unwrap_or_default();
     }
 
     /// How many names the cluster has given images' layers so far.

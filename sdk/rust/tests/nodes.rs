@@ -68,6 +68,8 @@ fn control() -> cluster::Control {
         build: Some("b1".into()),
         held: None,
         applies: Some(cluster::Applies { from: 1, to: 5 }),
+        cpus: None,
+        memory_total: None,
     }
 }
 

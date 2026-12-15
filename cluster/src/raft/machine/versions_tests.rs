@@ -91,15 +91,15 @@ fn readers_against_the_writer(stop_after: u64) {
         rules: 5,
         ..Default::default()
     };
-    let mut model = vec![State::from(start).encode()];
-    let mut alone = State::from(start);
+    let mut model = vec![State::from(start.clone()).encode()];
+    let mut alone = State::from(start.clone());
     for n in 0..stop_after {
         let _ = apply_to(&mut alone, change(n));
         model.push(alone.encode());
     }
     let model = Arc::new(model);
     let last = stop_after as usize;
-    let shared = Arc::new(Shared::holding(start));
+    let shared = Arc::new(Shared::holding(start.clone()));
     shared.hand(0, start);
     let readers: Vec<_> = (0..4)
         .map(|_| {

@@ -89,9 +89,11 @@ async fn tells_the_control_nodes_what_its_configuration_says() {
             }),
             build: virtax_cluster::BUILD.to_owned(),
             applies: Some(virtax_cluster::APPLIES),
+            size: virtax_cluster::host_size(),
             ..Default::default()
         }
     );
+    assert!(report.size.is_some_and(|size| size.cpus > 0 && size.memory_total > 0));
     assert!(running.stop().await.success());
 }
 

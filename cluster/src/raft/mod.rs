@@ -66,12 +66,24 @@ impl From<TraceEnvelope> for virtax_program::TraceContext {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Proposal {
     pub from: String,
     pub change: Vec<u8>,
     #[serde(default)]
     pub trace: Option<TraceEnvelope>,
+}
+
+/// A change's bytes are never shown: a change may carry a license's text or
+/// a credential.
+impl fmt::Debug for Proposal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Proposal")
+            .field("from", &self.from)
+            .field("change", &format_args!("<{} bytes>", self.change.len()))
+            .field("trace", &self.trace)
+            .finish()
+    }
 }
 
 impl fmt::Display for Proposal {

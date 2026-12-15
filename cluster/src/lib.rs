@@ -1,7 +1,7 @@
 pub const BUILD: &str = env!("VIRTAX_CLUSTER_BUILD");
 
 /// The rules this build can apply changes by, oldest to newest.
-pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 5 };
+pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 6 };
 
 /// The rules `state` names; a state from before there were numbered rules
 /// names none, and is at the first.
@@ -92,6 +92,14 @@ pub type RaiseAnswer = Arc<std::sync::OnceLock<RaiseAnswering>>;
 /// See [`RaiseAnswer`].
 pub type RaiseAnswering = Box<dyn Fn() -> Option<(u32, std::time::SystemTime)> + Send + Sync>;
 
+/// How this control node, when it leads, answers another control node that
+/// asks how the cluster sends its usage reports: the control API's
+/// Reporting, encoded, as the control program gives it.
+pub type ReportsAnswer = Arc<std::sync::OnceLock<ReportsAnswering>>;
+
+/// See [`ReportsAnswer`].
+pub type ReportsAnswering = Box<dyn Fn() -> Vec<u8> + Send + Sync>;
+
 pub struct Cluster {
     node: Node,
     common: Common,
@@ -112,6 +120,7 @@ pub struct Cluster {
     leader: Option<tokio::sync::watch::Receiver<Option<u64>>>,
     raise_due: RaiseDue,
     raise_answer: RaiseAnswer,
+    reports_answer: ReportsAnswer,
     _raft_metrics: Option<raft::metrics::MetricsGuard>,
 }
 
@@ -193,6 +202,7 @@ impl Cluster {
             leader: None,
             raise_due: RaiseDue::default(),
             raise_answer: RaiseAnswer::default(),
+            reports_answer: ReportsAnswer::default(),
             _raft_metrics: None,
         })
     }
@@ -245,6 +255,7 @@ impl Cluster {
             leader: Some(leader),
             raise_due: RaiseDue::default(),
             raise_answer: RaiseAnswer::default(),
+            reports_answer: ReportsAnswer::default(),
             _raft_metrics: Some(raft_metrics),
         })
     }
@@ -266,6 +277,35 @@ impl Cluster {
     /// question when the raise is due with `answering`; given once.
     pub fn answer_raise_due_with(&self, answering: RaiseAnswering) {
         let _ = self.raise_answer.set(answering);
+    }
+
+    /// Has this control node, when it leads, answer another control node's
+    /// question how the cluster sends its usage reports with `answering`;
+    /// given once.
+    pub fn answer_usage_reports_with(&self, answering: ReportsAnswering) {
+        let _ = self.reports_answer.set(answering);
+    }
+
+    /// How the cluster sends its usage reports, asked of the leader: the
+    /// control API's Reporting, encoded; an error when no leader can be
+    /// asked or it does not answer.
+    pub async fn leader_usage_reports(&self) -> Result<Vec<u8>, tonic::Status> {
+        let leader = self
+            .leader()
+            .ok_or_else(|| tonic::Status::unavailable("no control node leads"))?;
+        let channel = virtax_program::tcp_channel(leader.at.as_str(), ports::NODES)
+            .map_err(|error| tonic::Status::unavailable(format!("{error:#}")))?;
+        let mut nodes =
+            proto::nodes_client::NodesClient::with_interceptor(channel, self.proof.carry());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            nodes.usage_reports(proto::UsageReportsRequest {}),
+        )
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("the leader does not answer"))??
+        .into_inner()
+        .reporting
+        .ok_or_else(|| tonic::Status::unavailable("the control node asked does not lead"))
     }
 
     /// When the leader raises the rules, asked of the leader: (to, due) as it
@@ -433,4 +473,23 @@ impl Cluster {
             self.proof.check(),
         )
     }
+}
+
+/// How large this node's host is, as a control node and an ingress node say
+/// it from the sixth rules: its processors, and the memory /proc/meminfo
+/// says it has; none when that cannot be read.
+pub fn host_size() -> Option<proto::Sized> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib: u64 = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    Some(proto::Sized {
+        cpus: u32::try_from(cpus).unwrap_or(u32::MAX),
+        memory_total: kib.saturating_mul(1024),
+    })
 }

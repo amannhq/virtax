@@ -26,6 +26,7 @@ tonic.workspace = true
 tracing.workspace = true
 virtax-cluster.workspace = true
 virtax-control-api.workspace = true
+virtax-license.workspace = true
 virtax-program.workspace = true
 
 [dev-dependencies]

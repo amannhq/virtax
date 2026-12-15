@@ -18,17 +18,22 @@ pub async fn tell(api: Api, stop: CancellationToken) {
             () = tokio::time::sleep(EVERY) => {}
         }
         let state = api.state();
-        let recorded = state
-            .table::<ControlBuilds>()
-            .get(&own)
-            .map(|row| row.build.clone());
+        let row = state.table::<ControlBuilds>().get(&own);
+        let recorded = row.map(|row| row.build.clone());
+        let said = row.map(|row| (row.cpus, row.memory_total));
+        let size = virtax_cluster::host_size().filter(|size| {
+            virtax_cluster::rules::sixth(&state)
+                && said != Some((Some(size.cpus), Some(size.memory_total)))
+        });
         let applies = state
             .table::<ControlApplies>()
             .get(&own)
             .map(|row| *row.applies());
         let told = virtax_cluster::rules::all_run(&state, virtax_cluster::BUILD)
             .then_some(virtax_cluster::APPLIES);
-        if recorded.as_deref() == Some(virtax_cluster::BUILD) && (told.is_none() || applies == told)
+        if recorded.as_deref() == Some(virtax_cluster::BUILD)
+            && (told.is_none() || applies == told)
+            && size.is_none()
         {
             continue;
         }
@@ -36,6 +41,7 @@ pub async fn tell(api: Api, stop: CancellationToken) {
             node: own.clone(),
             build: String::from(virtax_cluster::BUILD),
             applies: told,
+            size,
         });
         if let Err(status) = api.propose::<Noted>(change).await {
             tracing::debug!(%status, "this control node's build is not recorded yet");

@@ -33,8 +33,9 @@ commit=$(git rev-parse HEAD)
 releases=${VIRTAX_RELEASES_URL:-https://storage.googleapis.com/virtax-releases}
 
 say "building release binaries"
-# vx says the release and the commit it was built from (vx version); only the
-# cli crate reads these, so no other program's bytes change with them.
+# vx says the release and the commit it was built from (vx version), and the leading control node says them in its
+# usage reports; only the cli and the control crates read these, so no other program's bytes, and nothing a
+# machine carries, change with them.
 VIRTAX_RELEASE=$version VIRTAX_COMMIT=$commit cargo build --release \
     --package virtax-control \
     --package virtax-console \
@@ -71,6 +72,11 @@ applies=$("$bin_dir/virtax-control" applies 2>&1) ||
 python3 -c 'import json, sys; a = json.loads(sys.argv[1]); assert set(a) == {"from", "to"} and 1 <= a["from"] <= a["to"]' "$applies" ||
     { echo "release: virtax-control does not say which rules it applies: '$applies'" >&2; exit 1; }
 say "the build applies rules $applies"
+
+say "proving the programs take no license signed by the development key"
+"$here/takes-no-development-license" \
+    "$bin_dir/virtax-control" "$bin_dir/virtax-console" "$bin_dir/virtax-worker" "$bin_dir/virtax-vmm" \
+    "$bin_dir/virtax-ingress" "$bin_dir/vx" "$bin_dir/virtax-install"
 
 modinfo_bin=$(command -v modinfo || echo /sbin/modinfo)
 # shellcheck source=debian
@@ -321,7 +327,7 @@ manifest = {
     "guest_source": source,
     "guest_files": files,
     "guest_change": change,
-    "knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after"],
+    "knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after", "common.usage_reports"],
     "applies": json.loads(os.environ["VIRTAX_APPLIES"]),
 }
 with open(path, "w") as f:

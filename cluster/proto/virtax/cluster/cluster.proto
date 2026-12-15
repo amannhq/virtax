@@ -17,6 +17,9 @@ message Control {
   optional string held = 4;
   // The rules this control node's build can apply, once it has said.
   Applies applies = 5;
+  // How many processors and how much memory its host has, once it has said.
+  optional uint32 cpus = 6;
+  optional uint64 memory_total = 7;
 }
 
 message Ingress {
@@ -199,6 +202,8 @@ message Change {
     Proved proved = 95;
     RaiseRules raise_rules = 116;
     BringBack bring_back = 117;
+    Identify identify = 118;
+    SetLicense set_license = 119;
   }
 }
 
@@ -377,6 +382,12 @@ message State {
   // From rules 5, the number each of the disks was taken in under, kept
   // beside them and never in them.
   repeated TakenIn disks_taken = 49;
+  // From rules 6: the cluster's own id, 16 bytes, once it has one; empty
+  // until then.
+  bytes id = 66;
+  // From rules 6: the license installed in the cluster, as the text it was
+  // installed from; empty when no license is installed.
+  string license = 67;
 }
 
 // A thing of an ordered kind and the number it was taken in under, counted

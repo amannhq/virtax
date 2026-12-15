@@ -2,8 +2,8 @@ use std::process::Command;
 
 use crate::spec::ClusterSpec;
 use crate::up::{
-    ANSWERS, LARGEST_SEGMENT, RAISE_AFTER, ReleaseManifest, Strict, sets_answers, strict_check,
-    strict_keys, unknown_to,
+    ANSWERS, LARGEST_SEGMENT, RAISE_AFTER, ReleaseManifest, Strict, USAGE_REPORTS, sets_answers,
+    strict_check, strict_keys, unknown_to,
 };
 
 const EXAMPLE: &str = include_str!("../cluster.example.toml");
@@ -100,7 +100,7 @@ fn only_a_cluster_file_with_a_range_that_says_answers_sets_them() {
 fn the_release_build_says_its_nodes_know_answers() {
     let build = include_str!("../../release/build");
     assert!(build.contains(
-        r#""knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after"]"#
+        r#""knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after", "common.usage_reports"]"#
     ));
 }
 
@@ -163,5 +163,25 @@ fn a_cluster_file_that_caps_segments_needs_a_release_that_knows_the_key() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr).trim(),
         "this node runs release r1, and cluster.ranges sets largest_segment, which a node of an older release refuses: it reads its configuration strictly and does not start with a key it does not know. Install release r3 on every node without largest_segment first, then set largest_segment"
+    );
+}
+
+#[test]
+fn a_release_that_does_not_say_it_knows_usage_reports_is_refused_while_the_cluster_file_sets_it() {
+    let with = EXAMPLE.replacen("# usage_reports = true", "usage_reports = false\n#", 1);
+    let spec = ClusterSpec::parse(&with).expect("the cluster file may say usage_reports");
+    let keys = strict_keys(&spec);
+    assert_eq!(
+        keys.iter().map(|key| key.knows).collect::<Vec<_>>(),
+        [USAGE_REPORTS]
+    );
+    let older: ReleaseManifest = serde_json::from_str(
+        r#"{"version":"0.1.9","kernel_releases":["k"],"guest_library":"g","knows":["ranges.answers","common.raise_after"]}"#,
+    )
+    .expect("a manifest of the release before");
+    assert!(!older.knows(USAGE_REPORTS));
+    assert_eq!(
+        unknown_to(&keys[0], "0.1.9"),
+        "cluster sets usage_reports, and release 0.1.9 does not say it knows the key: a node reads its configuration strictly and does not start with a key it does not know; install a release that knows it, or leave usage_reports out"
     );
 }

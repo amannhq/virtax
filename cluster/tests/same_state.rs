@@ -83,6 +83,8 @@ const WHOLE: [(u64, Ruled); 0] = [];
 const NEVER_TAKEN_AT_FIVE: &[&str] = &[
     "virtax.cluster.Change.change=bring_back",
     "virtax.cluster.Change.change=raise_rules",
+    "virtax.cluster.Change.change=identify",
+    "virtax.cluster.Change.change=set_license",
 ];
 
 /// Kinds of change a log at rules 5 makes but no run applies, with why.

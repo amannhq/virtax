@@ -26,9 +26,11 @@ mod gateway;
 mod given;
 mod health;
 mod host;
+mod identity;
 mod inside;
 mod issue;
 mod issuer;
+mod license;
 mod limits;
 mod machine;
 #[cfg(test)]
@@ -41,10 +43,12 @@ mod port;
 mod range;
 mod reach;
 mod registry;
+mod reports;
 mod secret;
 mod services;
 mod signing;
 mod things;
+mod usage;
 mod world;
 mod zone;
 use virtax_control_api::access::access_server::AccessServer;
@@ -58,6 +62,7 @@ use virtax_control_api::host::host_server::HostServer;
 use virtax_control_api::host_service::host_service_server::HostServiceServer;
 use virtax_control_api::inside::inside_server::InsideServer;
 use virtax_control_api::issuer::issuer_server::IssuerServer;
+use virtax_control_api::license::license_server::LicenseServer;
 use virtax_control_api::machine::machine_server::MachineServer;
 use virtax_control_api::network::network_server::NetworkServer;
 use virtax_control_api::point::point_server::PointServer;
@@ -65,6 +70,7 @@ use virtax_control_api::port::port_server::PortServer;
 use virtax_control_api::range::range_server::RangeServer;
 use virtax_control_api::registry::registry_credential_server::RegistryCredentialServer;
 use virtax_control_api::secret::secret_server::SecretServer;
+use virtax_control_api::usage_reports::usage_reports_server::UsageReportsServer;
 use virtax_control_api::zone::zone_server::ZoneServer;
 
 #[derive(Parser)]
@@ -178,6 +184,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()> {
+    let report_to = reports::receiver(own.report_to.as_ref())?;
+    let report_every = own.report_every.map_or(reports::EVERY, |every| {
+        std::time::Duration::from_secs(every.0.max(1))
+    });
     let node = Node::Control(Control {
         name: own.name,
         at: own.at,
@@ -222,6 +232,14 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     tokio::spawn(world::watch(api.clone(), stop.clone()));
     tokio::spawn(own::keep(api.clone(), stop.clone()));
     tokio::spawn(build::tell(api.clone(), stop.clone()));
+    tokio::spawn(identity::give(api.clone(), stop.clone()));
+    reports::answer_others(&api);
+    tokio::spawn(reports::send(
+        api.clone(),
+        report_to,
+        report_every,
+        stop.clone(),
+    ));
     build::answer_raise_due(&api.cluster, &api.raise);
     tokio::spawn(build::raise(api.clone(), stop.clone()));
     let held: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
@@ -262,6 +280,8 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
                 .add_service(gate.layer(api_layer.layer(HostServiceServer::new(api.clone()))))
                 .add_service(gate.layer(api_layer.layer(GuestServiceServer::new(api.clone()))))
                 .add_service(gate.layer(api_layer.layer(InsideServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(LicenseServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(UsageReportsServer::new(api.clone()))))
                 .add_service(gate.layer(api_layer.layer(FsServer::new(api)))),
             SocketAddr::new(own.listen, virtax_control_api::PORT),
             stop.clone(),

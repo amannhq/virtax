@@ -4999,6 +4999,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]
@@ -5154,6 +5155,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tracing",
+ "url",
  "virtax-cluster",
  "virtax-cluster-proto",
  "virtax-machine",
@@ -5211,6 +5213,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "clap",
+ "flate2",
  "getrandom 0.4.3",
  "hickory-proto",
  "http",
@@ -5228,6 +5231,7 @@ dependencies = [
  "sha2 0.11.1",
  "ssh-key 0.6.7",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -5239,9 +5243,11 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "url",
+ "virtax-client",
  "virtax-cluster",
  "virtax-control-api",
  "virtax-init-proto",
+ "virtax-license",
  "virtax-machine",
  "virtax-program",
  "x509-parser",
@@ -5418,8 +5424,20 @@ dependencies = [
  "tracing",
  "virtax-cluster",
  "virtax-control-api",
+ "virtax-license",
  "virtax-program",
  "x509-parser",
+]
+
+[[package]]
+name = "virtax-license"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek 3.0.0",
+ "prost",
+ "sha2 0.11.1",
+ "thiserror",
 ]
 
 [[package]]

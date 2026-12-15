@@ -850,8 +850,8 @@ pub fn generated_scaled(seed: u64, steps: usize, rules: u32, scale: u64) -> Vec<
 /// control node's applies), for a test that needs rows of every kind in one
 /// state. The same_state logs never use it.
 #[allow(dead_code, reason = "only the snapshot test in agreeing.rs uses it")]
-pub fn generated_holding_every_kind(seed: u64, steps: usize) -> Vec<Change> {
-    logged(seed, steps, 5, true, 1, None).0
+pub fn generated_holding_every_kind(seed: u64, steps: usize, rules: u32) -> Vec<Change> {
+    logged(seed, steps, rules, true, 1, None).0
 }
 
 /// The log of `seed` at the fourth rules, as [`generated`] makes it, raised
@@ -912,6 +912,7 @@ fn logged(
                 from: 1,
                 to: newest,
             }),
+            size: None,
         }));
         log.push(C::Capacity(proto::Capacity {
             node: String::from(*worker),
@@ -1091,6 +1092,7 @@ impl Log {
                         _ => self.newest(),
                     },
                 }),
+                size: None,
             })),
             8 => self.report(Reported::RoomWanted(proto::reported::RoomWanted { node })),
             9 => {
@@ -2206,6 +2208,7 @@ impl Log {
                     from: 1,
                     to: self.newest(),
                 }),
+                size: None,
             }));
         }
         self.raised = Some(self.changes.len());
@@ -2497,14 +2500,23 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
     beside
 }
 
-/// The kinds of change the generator cannot make, each with why: none
-/// today. A kind listed here is left out of the test that every kind of
+/// The kinds of change the generator does not make, each with why. A kind
+/// listed here is left out of the test that every kind of
 /// change is made.
 #[allow(
     dead_code,
     reason = "read by same_state alone of the generator's users"
 )]
-pub const NOT_MADE: &[(&str, &str)] = &[];
+pub const NOT_MADE: &[(&str, &str)] = &[
+    (
+        "Identify",
+        "made only in a log at the sixth rules (covered_sixth), and the fixtures are logs at rules 5 the build before applied; agreeing.rs sends it to a learner at 6, sixth_rules.rs applies it at 5 against the fifth rules",
+    ),
+    (
+        "SetLicense",
+        "made only in a log at the sixth rules (covered_sixth), and the fixtures are logs at rules 5 the build before applied; agreeing.rs sends it to a learner at 6, sixth_rules.rs applies it at 5 against the fifth rules",
+    ),
+];
 
 /// The kinds of change no state can refuse, each with why. Every other kind
 /// is refused at least once over the fixtures' runs.
@@ -2968,6 +2980,20 @@ impl Log {
         self.report(Reported::Empty(String::from("vol-ez-live")));
     }
 
+    /// The changes only the sixth rules know, in a log made for them alone
+    /// (a log at 5 rolls and makes the same as before): the cluster is given
+    /// its id, given another that changes nothing, and refused one that is
+    /// not 16 bytes; its license is taken out, then set.
+    fn covered_sixth(&mut self) {
+        self.push(C::Identify(proto::Identify { id: vec![6; 16] }));
+        self.push(C::Identify(proto::Identify { id: vec![7; 16] }));
+        self.push(C::Identify(proto::Identify { id: vec![6; 8] }));
+        self.push(C::SetLicense(proto::SetLicense { text: None }));
+        self.push(C::SetLicense(proto::SetLicense {
+            text: Some(String::from("virtax-lic1_generated")),
+        }));
+    }
+
     fn covered_nodes(&mut self, round: u64) {
         let node = |name: &str| String::from(name);
         self.push(C::LeaderElected(proto::LeaderElected {
@@ -3002,6 +3028,9 @@ impl Log {
                 applies: Some(proto::Applies { from: 1, to: 4 }),
             }));
         }
+        if virtax_cluster::rules::sixth_number(self.rules) {
+            self.covered_sixth();
+        }
         for name in ["nobody", "i9"] {
             self.push(C::Exclude(proto::ExcludeNode { node: node(name) }));
             self.push(C::Include(proto::IncludeNode { node: node(name) }));
@@ -3021,6 +3050,7 @@ impl Log {
             node: String::new(),
             build: String::from("build0"),
             applies: None,
+            size: None,
         }));
         self.push(C::HoldAddresses(proto::HoldAddresses {
             node: String::new(),
@@ -3126,6 +3156,7 @@ impl Log {
                 node: format!("ctl-{}", round % 2),
                 build,
                 applies,
+                size: None,
             }));
         }
         if round + 1 == ROUNDS {
@@ -3136,6 +3167,7 @@ impl Log {
                     from: 1,
                     to: self.newest(),
                 }),
+                size: None,
             }));
         }
         self.push(C::Leave(proto::LeaveNode { node: node("i9") }));

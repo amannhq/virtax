@@ -73,7 +73,7 @@ const KEY_LENGTH: &str = "virtax-key-length";
 /// How long a change is, encoded, before the door looks at the keys of the
 /// rows it makes: a key is made of the change's strings, each at most twice
 /// as long in a key as in the change, and of short ones the state holds.
-const LOOKED_AT_FROM: usize = crate::state::LONGEST_KEY / 4;
+pub(crate) const LOOKED_AT_FROM: usize = crate::state::LONGEST_KEY / 4;
 
 /// Whether `change`, applied to `state`, makes a row whose key the store
 /// cannot keep. Only a change long enough to make one is applied, to a copy.
@@ -82,7 +82,7 @@ pub(crate) fn keys_fit(state: &crate::state::State, change: &Change) -> Result<(
         return Ok(());
     }
     let mut after = state.clone();
-    let noted = crate::apply::apply_noting(&mut after, change.clone());
+    let noted = crate::apply::applied_noting(&mut after, change.clone());
     match crate::state::unkeepable_key(&after, &noted.touched) {
         None => Ok(()),
         Some(crate::state::Unkeepable::LongKey { kind, length }) => Err(NotProposed::KeyTooLong {
@@ -502,6 +502,7 @@ pub struct Nodes {
     builds: Mutex<std::collections::HashSet<(String, String)>>,
     raise_due: crate::RaiseDue,
     raise_answer: crate::RaiseAnswer,
+    reports_answer: crate::ReportsAnswer,
 }
 
 fn parse_v4(text: &str) -> Option<(u32, u32)> {
@@ -838,19 +839,35 @@ pub(crate) fn capacity_told(
 mod capacity_tests;
 
 impl Nodes {
-    async fn record_build(&self, from: &str, build: &str, applies: Option<crate::proto::Applies>) {
+    async fn record_build(
+        &self,
+        from: &str,
+        build: &str,
+        applies: Option<crate::proto::Applies>,
+        size: Option<crate::proto::Sized>,
+    ) {
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let state = self.repository.agreed().1;
         let recorded = state
             .table::<crate::state::Members>()
             .get(&from.to_owned())
-            .map(|member| (member.build.as_deref(), member.applies));
-        let Some((recorded, recorded_applies)) = recorded else {
+            .map(|member| {
+                (
+                    member.build.as_deref(),
+                    member.applies,
+                    (member.cpus, member.memory_total),
+                )
+            });
+        let Some((recorded, recorded_applies, recorded_size)) = recorded else {
             return;
         };
         let applies = applies.filter(|_| crate::rules::all_run(&state, crate::BUILD));
         let applies_known = applies.is_none() || recorded_applies == applies;
-        if !leading || (recorded == Some(build) && applies_known) {
+        let size = size.filter(|size| {
+            crate::rules::sixth(&state)
+                && recorded_size != (Some(size.cpus), Some(size.memory_total))
+        });
+        if !leading || (recorded == Some(build) && applies_known && size.is_none()) {
             return;
         }
         let change = Change {
@@ -858,6 +875,7 @@ impl Nodes {
                 node: from.to_owned(),
                 build: build.to_owned(),
                 applies,
+                size,
             })),
         };
         if let Err(error) = self.proposer.propose(change).await {
@@ -1069,7 +1087,7 @@ impl nodes_server::Nodes for Nodes {
         self.told_applies(&request.from, request.applies);
         self.record_held(&request.from, request.held.as_ref());
         self.built(&request.from, &request.build);
-        self.record_build(&request.from, &request.build, request.applies)
+        self.record_build(&request.from, &request.build, request.applies, None)
             .await;
         let usage = request.usage.unwrap_or_default();
         if let Ok(mut known) = self.usage.lock() {
@@ -1141,6 +1159,21 @@ impl nodes_server::Nodes for Nodes {
                     .ok()
                     .and_then(|since| u64::try_from(since.as_nanos()).ok())
             }),
+        }))
+    }
+
+    async fn usage_reports(
+        &self,
+        _request: Request<crate::proto::UsageReportsRequest>,
+    ) -> Result<Response<crate::proto::UsageReportsAnswer>, Status> {
+        let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
+        let reporting = self
+            .reports_answer
+            .get()
+            .filter(|_| leading)
+            .map(|answering| answering());
+        Ok(Response::new(crate::proto::UsageReportsAnswer {
+            reporting,
         }))
     }
 
@@ -1221,7 +1254,7 @@ impl nodes_server::Nodes for Nodes {
         self.told_applies(&request.from, request.applies);
         self.record_held(&request.from, request.held.as_ref());
         self.built(&request.from, &request.build);
-        self.record_build(&request.from, &request.build, request.applies)
+        self.record_build(&request.from, &request.build, request.applies, request.size)
             .await;
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let config = request.config.unwrap_or_default();
@@ -1264,6 +1297,7 @@ pub(crate) fn nodes(cluster: &crate::Cluster) -> Nodes {
         builds: Mutex::default(),
         raise_due: Arc::clone(&cluster.raise_due),
         raise_answer: Arc::clone(&cluster.raise_answer),
+        reports_answer: Arc::clone(&cluster.reports_answer),
     }
 }
 

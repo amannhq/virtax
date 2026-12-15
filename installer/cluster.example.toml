@@ -52,6 +52,8 @@ name_servers = ["1.1.1.1", "8.8.8.8"]
 # raise_after = 3600               # how long every node must have been able to apply newer rules before the leader
 #                                  # raises the cluster's rules to them, after which no node can be given the build
 #                                  # before again; 0 raises at once (default: 3600).
+# usage_reports = true             # whether the cluster sends boxd its hourly usage report; false holds only while a
+#                                  # license with the usage-reports-opt-out feature is installed (default: true)
 
 # Public IP ranges that Virtax allocates when users expose VMs via the CLI (`vx`),
 # web console, or TypeScript SDK:

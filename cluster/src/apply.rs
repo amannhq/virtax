@@ -198,6 +198,7 @@ failures! {
     proto::NotWorker => "virtax.cluster.NotWorker", Invalid, "the node is not a worker";
     proto::PoolFull => "virtax.cluster.PoolFull", Exhausted, "the pool has no room left to hand out";
     proto::NotItsWorker => "virtax.cluster.NotItsWorker", Forbidden, "only the worker the machine is on, or is moving to, reports of it";
+    proto::KeyTooLong => "virtax.cluster.KeyTooLong", Invalid, "the change makes something whose key is longer than a node can keep";
     proto::NotItsVolume => "virtax.cluster.NotItsVolume", Forbidden, "only the worker that has a volume reports what is written to it";
     proto::NotSwitched => "virtax.cluster.NotSwitched", Conflict, "the cluster is not as the switch expects it: the machine stays where it is";
     proto::RunsThere => "virtax.cluster.RunsThere", Conflict, "the worker the machine moved to runs it";
@@ -405,6 +406,59 @@ pub struct Noted {
 
 /// Applies `change` as [`apply_to`] does, and says what it came to: see [`Noted`].
 pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
+    let before = keys_looked_at(state, &change).then(|| state.copy_noting());
+    let mut noted = applied_noting(state, change);
+    if let Some(before) = before
+        && let Some(refusal) = key_too_long(state, &noted.touched)
+    {
+        *state = before;
+        noted = Noted {
+            outcome: Outcome::Refused(refusal),
+            collected: Collected::Nothing,
+            touched: state.take_touched(),
+        };
+    }
+    noted
+}
+
+/// Whether the keys of the rows `change` makes are looked at as it is
+/// applied to `state`: from the sixth rules, and only for a change long
+/// enough to make one the store cannot keep, as the door looks. The length
+/// is that of `change` as this build encodes it again, not of the entry's
+/// bytes: every node of the sixth rules runs a build that knows the same
+/// fields of a change (a field only newer rules know is never proposed
+/// before they are agreed), so every node sizes the same entry alike; and
+/// the bound is a quarter of the longest key, far below any change that
+/// makes one, so a length near it decides nothing. A build
+/// that proposes without the door (0.1.9 and older) could still send one,
+/// and it would hold every node that keeps it.
+fn keys_looked_at(state: &State, change: &proto::Change) -> bool {
+    let long = change.encoded_len() >= crate::proposer::LOOKED_AT_FROM;
+    long && crate::rules::sixth(state)
+}
+
+/// The refusal of a change, `state` after it, that `touched` rows whose key
+/// the store cannot keep: the rows the door refuses before it proposes one.
+fn key_too_long(state: &State, touched: &crate::state::Touched) -> Option<Refusal> {
+    match crate::state::unkeepable_key(state, touched)? {
+        crate::state::Unkeepable::LongKey { kind, length } => {
+            Some(Refusal::from(proto::KeyTooLong {
+                kind,
+                length: u64::try_from(length).unwrap_or(u64::MAX),
+                most: crate::state::LONGEST_KEY as u64,
+            }))
+        }
+        crate::state::Unkeepable::EmptyKey { .. } | crate::state::Unkeepable::LongValue { .. } => {
+            None
+        }
+    }
+}
+
+/// Applies `change` as [`apply_noting`] does, but without looking at the
+/// keys of the rows it makes: what the door looks at those keys in, so that
+/// it refuses a change whose key the store cannot keep before it is
+/// proposed, at every rules, in its own words.
+pub(crate) fn applied_noting(state: &mut State, change: proto::Change) -> Noted {
     #[cfg(debug_assertions)]
     images::SETTLED_BEFORE.set(images::settled(state));
     #[cfg(debug_assertions)]
@@ -479,14 +533,16 @@ pub(crate) fn apply_own_noting(
 
 /// Applies `change` again to a copy that is where the state was when the
 /// change was first applied, `collected` being what the collection did that
-/// first time. A collection that changed nothing then is not run again, and
+/// first time. A change whose keys are looked at (see [`keys_looked_at`])
+/// is applied whole, as it was the first time, so that it is refused again
+/// if it was. A collection that changed nothing then is not run again, and
 /// that is exact: what a collection does is a function of the state it is
 /// handed alone, and the copy comes to the same state before it, since it
 /// starts from the same state and applies the same change with the same
 /// passes, each a function of the change and the state alone. A copy that
 /// still ended elsewhere is what the machine's compare of copies catches.
 pub fn apply_again(state: &mut State, change: proto::Change, collected: Collected) -> Outcome {
-    if collected == Collected::Something {
+    if collected == Collected::Something || keys_looked_at(state, &change) {
         return apply_to(state, change);
     }
     let applied = match change.change {
@@ -689,6 +745,8 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::Built(built) => self::built(state, built),
         Change::RaiseRules(raise) => raise_rules(state, &raise),
         Change::BringBack(back) => bring_back(state, &back),
+        Change::Identify(identify) => self::identify(state, &identify),
+        Change::SetLicense(set) => set_license(state, set),
         Change::Capacity(change) => place::capacity(state, change),
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),
@@ -1889,6 +1947,7 @@ fn empty(state: &mut State, layer: &str) -> Applied {
 
 fn built(state: &mut State, built: proto::Built) -> Applied {
     given(&built.node, "the node whose build is told")?;
+    let size = built.size.filter(|_| crate::rules::sixth(state));
     match member_at(state, &built.node) {
         Ok(_) => {
             in_place(state, &built.node, |member| {
@@ -1897,6 +1956,10 @@ fn built(state: &mut State, built: proto::Built) -> Applied {
                     member.applies = built.applies;
                 }
                 member.build = Some(built.build);
+                if let Some(size) = size {
+                    member.cpus = Some(size.cpus);
+                    member.memory_total = Some(size.memory_total);
+                }
             });
         }
         Err(_) => {
@@ -1915,10 +1978,54 @@ fn built(state: &mut State, built: proto::Built) -> Applied {
                 }
                 None => {}
             }
-            let Ok(_) = state.put::<ControlBuilds>(ControlBuild::new(built.node, built.build));
+            let said = state
+                .table::<ControlBuilds>()
+                .get(&built.node)
+                .map(|known| (known.cpus, known.memory_total))
+                .unwrap_or_default();
+            let (cpus, memory_total) =
+                size.map_or(said, |size| (Some(size.cpus), Some(size.memory_total)));
+            let mut row = ControlBuild::new(built.node, built.build);
+            row.cpus = cpus;
+            row.memory_total = memory_total;
+            let Ok(_) = state.put::<ControlBuilds>(row);
         }
     }
     Ok(Answer::of(&proto::Noted {}))
+}
+
+/// This build's refusal of a change of the sixth rules while the cluster
+/// applies older ones: such a change is never proposed before then, so it
+/// is refused and changes nothing. (A build of the fifth rules never comes
+/// this far with one: it reads its bytes as no change it knows, and holds
+/// the node, applying nothing more.)
+fn unknown_below_sixth() -> Refusal {
+    malformed("the change is empty")
+}
+
+/// The cluster is given its id: the first that is agreed is its id for
+/// good, and one that comes after changes nothing. From the sixth rules.
+fn identify(state: &mut State, identify: &proto::Identify) -> Applied {
+    if !crate::rules::sixth(state) {
+        return Err(unknown_below_sixth());
+    }
+    let id = <[u8; 16]>::try_from(identify.id.as_slice())
+        .map_err(|_| malformed("a cluster id of 16 bytes"))?;
+    if state.id().is_none() {
+        state.set_id(id);
+    }
+    noted()
+}
+
+/// The cluster's license is the text given, in place of the one it had, or
+/// none: kept as the text alone, never as anything worked out from it. From
+/// the sixth rules.
+fn set_license(state: &mut State, set: proto::SetLicense) -> Applied {
+    if !crate::rules::sixth(state) {
+        return Err(unknown_below_sixth());
+    }
+    state.set_license(set.text);
+    noted()
 }
 
 /// The cluster's rules are raised: from this change on every node applies
@@ -2029,7 +2136,13 @@ mod raise_tests;
 mod second_tests;
 
 #[cfg(test)]
+mod key_tests;
+
+#[cfg(test)]
 mod built_tests;
+
+#[cfg(test)]
+mod sixth_tests;
 
 /// Whether `address` is held, in any range, by a node other than `node`:
 /// from the fifth rules an address has one holder, the node that held it
