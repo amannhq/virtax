@@ -793,7 +793,6 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::Health(change) => health(state, change),
         Change::LeaderElected(_) => Ok(Answer::of(&proto::Noted {})),
         Change::CreateNetwork(change) => create_network(state, change),
-        Change::UpdateNetwork(change) if change.extern_.is_some() => Err(not_connected_yet()),
         Change::UpdateNetwork(change) => {
             match state.update::<Networks, Applied>(&change.network, |network| {
                 let by = change.described.unwrap_or_default();
@@ -1311,9 +1310,6 @@ fn fresh_id(state: &State, id: &str) -> Result<(), Refusal> {
 }
 
 fn create_network(state: &mut State, change: proto::CreateNetwork) -> Applied {
-    if change.extern_.is_some() || change.own.is_some() {
-        return Err(not_connected_yet());
-    }
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -2016,13 +2012,6 @@ fn unknown_below_sixth() -> Refusal {
 /// apply yet.
 fn unknown_below_seventh() -> Refusal {
     malformed("the change is empty")
-}
-
-/// The refusal of a network made or changed connected to a fabric while the
-/// cluster applies rules that do not know it: nothing changes. The control
-/// API never proposes one before then (RulesNotAgreed).
-fn not_connected_yet() -> Refusal {
-    malformed("a network connected to a fabric, which the cluster's rules do not know yet")
 }
 
 #[cfg(test)]

@@ -16,70 +16,85 @@ fn evpn() -> model::Extern {
     }
 }
 
-fn refused_as_not_known(outcome: &Outcome) {
-    let Outcome::Refused(refusal) = outcome else {
-        panic!("done: {outcome:?}");
+/// What applying `change` came to, and the state it left.
+fn applied(state: &State, change: proto::Change) -> (String, Vec<u8>) {
+    let mut state = state.clone();
+    let said = match apply_to(&mut state, change) {
+        Outcome::Done(answer) => format!("done {} {:?}", answer.type_name, answer.bytes),
+        Outcome::Refused(refusal) => format!("refused {refusal:?}"),
     };
-    assert_eq!(refusal.detail_type, "virtax.cluster.Malformed");
-    let detail: proto::Malformed = refusal.decode().expect("its detail");
-    assert_eq!(
-        detail.what,
-        "a network connected to a fabric, which the cluster's rules do not know yet"
-    );
+    (said, state.encode())
 }
 
+/// Below the rules that know a fabric, a change that says what a network is
+/// connected to is applied as a build of the sixth rules applies it: that
+/// build does not know the fields, drops them and applies the rest. So every
+/// node of a cluster ends with one state whatever its build, and nothing of
+/// a fabric is in any row. No such change is ever proposed below them: the
+/// control API refuses it first (RulesNotAgreed).
 #[test]
-fn a_network_is_not_made_connected_nor_changed_so_below_the_rules_that_know_it_and_nothing_changes()
-{
+fn below_the_rules_that_know_a_fabric_its_fields_are_dropped_as_a_build_of_the_sixth_drops_them() {
     for rules in [5, 6] {
         let mut state = State::from(proto::State {
             rules,
             ..Default::default()
         });
-        let before = state.encode();
-        refused_as_not_known(&apply_to(
-            &mut state,
-            change(Change::CreateNetwork(proto::CreateNetwork {
-                id: String::from("n-1"),
-                range: Some(String::from("172.16.4.0/24")),
-                extern_: Some(evpn()),
-                ..Default::default()
-            })),
-        ));
-        refused_as_not_known(&apply_to(
-            &mut state,
-            change(Change::CreateNetwork(proto::CreateNetwork {
-                id: String::from("n-1"),
-                own: Some(String::from("10.64.0.0/10")),
-                ..Default::default()
-            })),
-        ));
-        assert!(state.encode() == before, "rules {rules}: nothing was made");
-        let Outcome::Done(_) = apply_to(
-            &mut state,
-            change(Change::CreateNetwork(proto::CreateNetwork {
-                id: String::from("n-2"),
-                ..Default::default()
-            })),
-        ) else {
-            panic!("a network of the cluster's own is made as ever");
+        let plain = proto::CreateNetwork {
+            id: String::from("n-1"),
+            range: Some(String::from("10.70.4.0/24")),
+            ..Default::default()
         };
-        let made = state.encode();
-        refused_as_not_known(&apply_to(
-            &mut state,
-            change(Change::UpdateNetwork(proto::UpdateNetwork {
-                network: String::from("n-2"),
-                described: None,
-                extern_: Some(model::ExternChange {
-                    kind: Some(model::extern_change::Kind::Evpn(model::EvpnChange {
-                        import: Some(model::Targets {
-                            targets: vec![String::from("65000:9")],
-                        }),
-                        export: None,
-                    })),
-                }),
-            })),
-        ));
-        assert!(state.encode() == made, "rules {rules}: nothing was changed");
+        let connected = proto::CreateNetwork {
+            extern_: Some(evpn()),
+            own: Some(String::from("10.64.0.0/10")),
+            ..plain.clone()
+        };
+        let made = applied(&state, change(Change::CreateNetwork(connected.clone())));
+        assert_eq!(
+            made,
+            applied(&state, change(Change::CreateNetwork(plain))),
+            "rules {rules}: made plain, answered as ever"
+        );
+        assert!(made.0.starts_with("done"), "rules {rules}: {}", made.0);
+        let Outcome::Done(_) = apply_to(&mut state, change(Change::CreateNetwork(connected)))
+        else {
+            panic!("rules {rules}: made");
+        };
+        let row = state.table::<Networks>().get(&String::from("n-1")).cloned();
+        assert_eq!(
+            row.and_then(|row| row.extern_),
+            None,
+            "rules {rules}: nothing of a fabric in the row"
+        );
+        let update = proto::UpdateNetwork {
+            network: String::from("n-1"),
+            described: Some(model::Described {
+                name: Some(String::from("front")),
+                ..Default::default()
+            }),
+            extern_: None,
+        };
+        let reconnected = proto::UpdateNetwork {
+            extern_: Some(model::ExternChange {
+                kind: Some(model::extern_change::Kind::Evpn(model::EvpnChange {
+                    import: Some(model::Targets {
+                        targets: vec![String::from("65000:9")],
+                    }),
+                    export: None,
+                })),
+            }),
+            ..update.clone()
+        };
+        let updated = applied(&state, change(Change::UpdateNetwork(reconnected)));
+        assert_eq!(
+            updated,
+            applied(&state, change(Change::UpdateNetwork(update))),
+            "rules {rules}: the update done without it"
+        );
+        assert!(
+            updated.0.starts_with("done"),
+            "rules {rules}: {}",
+            updated.0
+        );
     }
 }
