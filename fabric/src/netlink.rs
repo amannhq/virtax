@@ -81,13 +81,13 @@ impl Netlink {
         }
     }
 
-    /// The link of that name in this network namespace: its index and hardware
-    /// address, or none when there is no such link.
+    /// The link of that name in this network namespace: its index, hardware address
+    /// and whether it has carrier, or none when there is no such link.
     ///
     /// # Errors
     ///
     /// When the links cannot be read.
-    pub fn link_named(&mut self, name: &str) -> io::Result<Option<(u32, [u8; 6])>> {
+    pub fn link_named(&mut self, name: &str) -> io::Result<Option<(u32, [u8; 6], bool)>> {
         let answers = self.call(
             RouteNetlinkMessage::GetLink(LinkMessage::default()),
             NLM_F_DUMP,
@@ -104,7 +104,7 @@ impl Netlink {
                         LinkAttribute::Address(bytes) => <[u8; 6]>::try_from(bytes.as_slice()).ok(),
                         _ => None,
                     })?;
-                named.then_some((link.header.index, hardware))
+                named.then_some((link.header.index, hardware, carrier_of(&link).up))
             }
             _ => None,
         }))

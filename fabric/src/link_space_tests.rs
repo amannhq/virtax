@@ -311,7 +311,7 @@ fn a_link_deleted_and_made_again_says_its_session_went_and_comes_back() {
 
 fn advertise_elsewhere(hops: u32, seconds: u64) -> bool {
     let mut netlink = Netlink::open().unwrap_or_else(|error| panic!("no netlink: {error}"));
-    let Ok(Some((index, hardware))) = netlink.link_named("right") else {
+    let Ok(Some((index, hardware, _))) = netlink.link_named("right") else {
         panic!("no right link")
     };
     let socket = Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::ICMPV6))
@@ -362,6 +362,41 @@ fn an_advertisement_from_beyond_the_link_finds_no_switch() {
         assert!(
             near,
             "an advertisement with a hop limit of 255 was not taken"
+        );
+    });
+}
+
+#[test]
+fn a_link_taken_down_and_up_says_its_carrier_again_when_it_begins_again() {
+    if !namespaced("a_link_taken_down_and_up_says_its_carrier_again_when_it_begins_again") {
+        return;
+    }
+    let (tid, go, _right) = speaker_elsewhere("right", settings(12, 90));
+    cabled(tid);
+    let _ = go.send(());
+    runtime().block_on(async {
+        let (mut left, _carried) = speaker("left", settings(11, 90));
+        assert!(
+            until(&mut left, Duration::from_secs(20), is_up).await,
+            "left up"
+        );
+        run_here("ip", &["link", "set", "left", "down"]);
+        assert!(
+            until(&mut left, Duration::from_secs(10), is_down).await,
+            "the link's task began again, its link-local address gone"
+        );
+        run_here("ip", &["link", "set", "left", "up"]);
+        assert!(
+            until(&mut left, Duration::from_secs(20), |event| matches!(
+                event,
+                LinkEvent::Carrier(true)
+            ))
+            .await,
+            "the link that began again says it has carrier"
+        );
+        assert!(
+            until(&mut left, Duration::from_secs(30), is_up).await,
+            "and its session comes up again"
         );
     });
 }

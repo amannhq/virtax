@@ -205,11 +205,12 @@ struct Where {
     index: u32,
     own: Ipv6Addr,
     hardware: [u8; 6],
+    carrier: bool,
 }
 
 fn where_is(link: &Link) -> io::Result<Where> {
     let mut netlink = Netlink::open()?;
-    let (index, hardware) = netlink
+    let (index, hardware, carrier) = netlink
         .link_named(link.as_str())?
         .ok_or_else(|| io::Error::other("no such link"))?;
     let own = netlink
@@ -219,6 +220,7 @@ fn where_is(link: &Link) -> io::Result<Where> {
         index,
         own,
         hardware,
+        carrier,
     })
 }
 
@@ -505,7 +507,8 @@ async fn speak_on(
     let mut connections = Connections::new(settings.router_id);
     let mut connecting: JoinSet<io::Result<tokio::net::TcpStream>> = JoinSet::new();
     let mut checking_now: Option<Checking> = None;
-    let mut carrier = true;
+    let mut carrier = at.carrier;
+    tell(LinkEvent::Carrier(carrier));
     let mut advertise_at = Instant::now();
     let mut try_at = Instant::now();
     let mut patience = TRY_EVERY;
@@ -653,7 +656,7 @@ async fn speak_on(
                 if let Some(checking) = checking_now.as_mut()
                     && let Some(change) = checking.bfd.expired(Instant::now())
                 {
-                    checked(change, &connections, &running, &tell);
+                    checked(link, change, &connections, &running, &tell);
                 }
             }
             () = sleep_until(bfd_send.unwrap_or_else(Instant::now)), if bfd_send.is_some() => {
@@ -687,7 +690,7 @@ async fn speak_on(
                         let _ = checking.send.send_to(&answer.write(), checking.to).await;
                     }
                     if let Some(change) = change {
-                        checked(change, &connections, &running, &tell);
+                        checked(link, change, &connections, &running, &tell);
                     }
                 }
             }
@@ -700,11 +703,13 @@ async fn speak_on(
 }
 
 fn checked(
+    link: &Link,
     change: bfd::Change,
     connections: &Connections,
     running: &Running,
     tell: &impl Fn(LinkEvent),
 ) {
+    tracing::info!(%link, ?change, "the link's check changed");
     tell(LinkEvent::Checked(change));
     if let bfd::Change::Down(why) = change
         && why.is_path_failure()
