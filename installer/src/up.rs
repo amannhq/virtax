@@ -44,6 +44,11 @@ pub(crate) struct ReleaseManifest {
     /// against, as its build named it; none before releases said it.
     #[serde(default)]
     kernel_compilers: BTreeMap<String, String>,
+    /// The rules the release's build applies, as its built program says
+    /// them; none before releases said it, taken as from the first rules to
+    /// rules not known.
+    #[serde(default)]
+    pub(crate) applies: Option<crate::failure::Applies>,
 }
 
 /// The key of a range that says how the answers to its public ports leave.
@@ -287,6 +292,9 @@ pub async fn run(
 
     if dry_run {
         print_dry_run(&spec, &state, &rendered);
+        println!(
+            "virtax-install: a dry run reaches no host: the hosts were not looked at, and the cluster's rules were not asked, so whether the release can follow them is not known"
+        );
         return Ok(());
     }
 
@@ -298,7 +306,8 @@ pub async fn run(
         manifest.kernels().join(", ")
     );
 
-    preflight(&spec, &manifest, &state).await?;
+    let changes_a_running_cluster = preflight(&spec, &manifest, &state).await?;
+    rules_followed(&spec, &manifest, &state, changes_a_running_cluster).await?;
 
     install_controls(&spec, &rendered, base_url, &manifest.version).await?;
     ensure_operator_key(&spec, &mut state).await?;
@@ -308,7 +317,9 @@ pub async fn run(
         .as_deref()
         .context("operator API key was not initialized")?;
 
-    let session = ControlSession::connect_leader(&spec.control, api_key).await?;
+    let session = ControlSession::connect_leader(&spec.control, api_key)
+        .await?
+        .applying(manifest.applies);
     println!(
         "virtax-install: connected to control plane leader {}",
         session.leader_name()
@@ -436,11 +447,14 @@ case "$installed" in ''|none|{wanted}) ;; *) echo "this node runs release $insta
     )
 }
 
+/// Looks at every host before any is changed; whether a host already runs
+/// the cluster with the keys of `state` and the run changes the release of
+/// a host: then the cluster's rules are asked before anything is installed.
 async fn preflight(
     spec: &ClusterSpec,
     manifest: &ReleaseManifest,
     state: &ClusterState,
-) -> Result<()> {
+) -> Result<bool> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
     let mut asked = asking(spec)?;
@@ -470,7 +484,7 @@ async fn preflight(
         let asked = ask(&name)?;
         checks.spawn(async move {
             preflight_host(&name, &target, None, &check).await?;
-            looked_at(name, &target, asked).await
+            looked_at(name, &target, asked.telling_release("control")).await
         });
     }
     for node in &spec.worker {
@@ -486,7 +500,7 @@ async fn preflight(
         let asked = ask(&name)?;
         checks.spawn(async move {
             preflight_host(&name, &target, Some(&kernel), &check).await?;
-            looked_at(name, &target, asked).await
+            looked_at(name, &target, asked.telling_release("worker")).await
         });
     }
     for node in &spec.ingress {
@@ -496,23 +510,135 @@ async fn preflight(
         let asked = ask(&name)?;
         checks.spawn(async move {
             preflight_host(&name, &target, None, &check).await?;
-            looked_at(name, &target, asked).await
+            looked_at(name, &target, asked.telling_release("ingress")).await
         });
     }
 
     let mut others = Vec::new();
+    let mut running = Vec::new();
     while let Some(joined) = checks.join_next().await {
         match joined.context("preflight task panicked")? {
-            Ok((name, said, asked)) => {
-                if judge(&said, &asked.salt, state, asked.authority) == Identity::Other {
-                    others.push(name);
-                }
-            }
+            Ok((name, said, asked)) => match judge(&said, &asked.salt, state, asked.authority) {
+                Identity::Other => others.push(name),
+                Identity::Same => running.push(installed_release(&said)),
+                Identity::Fresh => {}
+            },
             Err(error) => failed.push(format!("{error:#}")),
         }
     }
     preflight_refusal(failed)?;
-    not_this_cluster(others)
+    not_this_cluster(others)?;
+    Ok(changes_release(&running, &manifest.version))
+}
+
+/// Whether a run that installs `version` changes the release of a host
+/// that already runs the cluster, given the release each such host runs
+/// (none when it records none). A fresh host is given `version`, the
+/// release every running host runs when none changes, so it follows as
+/// they do. A run that changes no running host's release cannot make a
+/// node unable to follow the cluster's rules: it asks nothing and refuses
+/// nothing, so a cluster whose control is down is brought back on its own
+/// release.
+pub(crate) fn changes_release(installed: &[Option<String>], version: &str) -> bool {
+    installed
+        .iter()
+        .any(|release| release.as_deref() != Some(version))
+}
+
+/// Whether the host at `target` runs `version` as `role`, as its install
+/// recorded it: read after the install, so that a join claims the
+/// release's rules for a node only when its host runs that release. A host
+/// that cannot be read is taken not to.
+async fn runs_release(target: &str, role: &str, version: &str) -> bool {
+    ssh::run(
+        target,
+        &format!("head -n 1 /var/lib/virtax/installed-server-version-{role} 2>/dev/null || true"),
+    )
+    .await
+    .is_ok_and(|output| output.stdout.trim() == version)
+}
+
+/// What a look that told the release said of it: the server release the
+/// host runs, as its install recorded it; none when it records none.
+pub(crate) fn installed_release(said: &str) -> Option<String> {
+    said.lines()
+        .find_map(|line| line.strip_prefix("installed-release "))
+        .map(str::trim)
+        .filter(|release| !release.is_empty() && *release != "none")
+        .map(str::to_owned)
+}
+
+/// Refuses, before any host is changed, a release whose build cannot apply
+/// the rules a cluster the hosts already run has agreed to, when the run
+/// changes a host's release (see [`changes_release`]). The rules are
+/// asked of every control node, and the highest answer is taken; when none
+/// can be asked (control down, or no API key in the state), a release that
+/// still applies the first rules goes on, and any other is refused: the
+/// installer never takes a cluster's rules for granted.
+async fn rules_followed(
+    spec: &ClusterSpec,
+    manifest: &ReleaseManifest,
+    state: &ClusterState,
+    changes_a_running_cluster: bool,
+) -> Result<()> {
+    if !changes_a_running_cluster {
+        return Ok(());
+    }
+    let mut unasked = Vec::new();
+    let mut agreed = None;
+    match state.api_key.as_deref() {
+        None => {
+            for node in &spec.control {
+                unasked.push((
+                    node.name.clone(),
+                    String::from("the installer's state holds no API key"),
+                ));
+            }
+        }
+        Some(key) => {
+            for node in &spec.control {
+                match crate::control_api::agreed_rules(node, key).await {
+                    Ok(rules) => agreed = highest(agreed, rules),
+                    Err(error) => unasked.push((node.name.clone(), format!("{error:#}"))),
+                }
+            }
+        }
+    }
+    follows(manifest.applies, agreed, unasked)
+}
+
+/// The higher of the rules answered so far and `rules`: every control node
+/// is asked, and a node that lags (held on an old build) answers lower
+/// rules than the cluster agreed, which are never lowered.
+pub(crate) fn highest(agreed: Option<u32>, rules: u32) -> Option<u32> {
+    Some(agreed.map_or(rules, |agreed| agreed.max(rules)))
+}
+
+/// What [`rules_followed`] comes to, given what the release applies, the
+/// rules the cluster answered and why each control node could not be asked.
+pub(crate) fn follows(
+    applies: Option<crate::failure::Applies>,
+    agreed: Option<u32>,
+    unasked: Vec<(String, String)>,
+) -> Result<()> {
+    match (agreed, applies) {
+        (Some(agreed), Some(applies)) if agreed < applies.from || agreed > applies.to => {
+            Err(crate::failure::Failure::CannotFollow { applies, agreed }.into())
+        }
+        (Some(_), _) => Ok(()),
+        (None, None) => Ok(()),
+        (None, Some(applies)) if applies.from <= 1 => Ok(()),
+        (None, Some(_)) => preflight_refusal(
+            unasked
+                .into_iter()
+                .map(|(node, why)| {
+                    format!(
+                        "{node}: the cluster's rules cannot be asked of it ({why}); bring control up on its current release first"
+                    )
+                })
+                .collect(),
+        ),
+    }
 }
 
 /// What each host of the cluster file is asked of the keys it runs with: a
@@ -522,6 +648,17 @@ pub(crate) struct Asked {
     pub(crate) salt: String,
     pub(crate) authority: bool,
     pub(crate) script: String,
+}
+
+impl Asked {
+    /// The same look, which also says the server release the host runs as
+    /// `role`, in one line `installed-release VERSION` (empty when none).
+    fn telling_release(mut self, role: &str) -> Self {
+        self.script.push_str(&format!(
+            "echo \"installed-release $(head -n 1 /var/lib/virtax/installed-server-version-{role} 2>/dev/null || true)\"\n"
+        ));
+        self
+    }
 }
 
 pub(crate) fn asking(spec: &ClusterSpec) -> Result<BTreeMap<String, Asked>> {
@@ -841,7 +978,11 @@ async fn reconcile_workers(
         .await?;
 
         let joined = session
-            .join_worker(&node.name, &node.at.to_string())
+            .join_worker(
+                &node.name,
+                &node.at.to_string(),
+                runs_release(&node.ssh, "worker", version).await,
+            )
             .await?;
         if joined {
             println!("  joined worker '{}' to cluster", node.name);
@@ -1149,7 +1290,8 @@ async fn reconcile_ingress(
         let restarts = write_ingress_configs(&node.ssh, files).await?;
         run_node_installer(&node.ssh, "ingress", base_url, version, &restarts, None).await?;
 
-        let joined = session.join_ingress(&node.name, &node.at).await?;
+        let claims = runs_release(&node.ssh, "ingress", version).await;
+        let joined = session.join_ingress(&node.name, &node.at, claims).await?;
         if joined {
             println!("  joined ingress '{}' to cluster", node.name);
         } else {

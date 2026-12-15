@@ -12,6 +12,7 @@ use virtax_cluster::proto::{
 use virtax_control_api::cluster::cluster_client::ClusterClient;
 use virtax_control_api::cluster::{
     DrainRequest, JoinRequest, LeaveRequest, NodesAnswer, NodesRequest, UndrainRequest,
+    VersionRequest,
 };
 use virtax_control_api::machine::ListRequest;
 use virtax_control_api::machine::machine_client::MachineClient;
@@ -192,6 +193,10 @@ pub struct ControlSession {
     leader_name: String,
     tunnel: Tunnel,
     api_key: String,
+    /// The rules the release's build applies, as its manifest says them:
+    /// what a node joins as applying, so that the cluster need not wait to
+    /// hear it from the node.
+    applies: Option<crate::failure::Applies>,
 }
 
 impl ControlSession {
@@ -207,6 +212,7 @@ impl ControlSession {
                 leader_name,
                 tunnel,
                 api_key: api_key.to_owned(),
+                applies: None,
             });
         }
 
@@ -222,7 +228,14 @@ impl ControlSession {
             leader_name,
             tunnel: leader_tunnel,
             api_key: api_key.to_owned(),
+            applies: None,
         })
+    }
+
+    /// This session, joining nodes as applying `applies`, the release's.
+    pub fn applying(mut self, applies: Option<crate::failure::Applies>) -> Self {
+        self.applies = applies;
+        self
     }
 
     pub fn leader_name(&self) -> &str {
@@ -233,10 +246,11 @@ impl ControlSession {
         nodes_on_port(self.tunnel.local_port(), &self.api_key).await
     }
 
-    pub async fn join_worker(&self, name: &str, at: &str) -> Result<bool> {
+    pub async fn join_worker(&self, name: &str, at: &str, claims: bool) -> Result<bool> {
         self.join(
             name,
             MemberKind::Worker,
+            claims,
             Learner {
                 kind: Some(learner::Kind::Worker(Worker {
                     name: name.to_owned(),
@@ -247,10 +261,11 @@ impl ControlSession {
         .await
     }
 
-    pub async fn join_ingress(&self, name: &str, at: &str) -> Result<bool> {
+    pub async fn join_ingress(&self, name: &str, at: &str, claims: bool) -> Result<bool> {
         self.join(
             name,
             MemberKind::Ingress,
+            claims,
             Learner {
                 kind: Some(learner::Kind::Ingress(Ingress {
                     name: name.to_owned(),
@@ -261,7 +276,16 @@ impl ControlSession {
         .await
     }
 
-    async fn join(&self, name: &str, kind: MemberKind, learner: Learner) -> Result<bool> {
+    /// Joins `name`; it claims the release's rules for the node only when
+    /// `claims`, the release its host runs read as the manifest's, and
+    /// otherwise lets the node say them, asked again while it has not.
+    async fn join(
+        &self,
+        name: &str,
+        kind: MemberKind,
+        claims: bool,
+        learner: Learner,
+    ) -> Result<bool> {
         let current = self.nodes().await?;
         let already_joined = current.members.iter().any(|member| {
             member_name_and_kind(member).is_some_and(|(existing, _)| existing == name)
@@ -272,6 +296,13 @@ impl ControlSession {
 
         let port = self.tunnel.local_port();
         let api_key = self.api_key.as_str();
+        let applies =
+            self.applies
+                .filter(|_| claims)
+                .map(|applies| virtax_cluster::proto::Applies {
+                    from: applies.from,
+                    to: applies.to,
+                });
         joined_once_rules_said(name, kind, APPLIES_SAID, || {
             let learner = learner.clone();
             async move {
@@ -279,7 +310,7 @@ impl ControlSession {
                 let request = authorized_request(
                     JoinRequest {
                         node: Some(learner),
-                        applies: None,
+                        applies,
                     },
                     api_key,
                 )?;
@@ -475,6 +506,30 @@ impl ControlSession {
     pub async fn close(self) {
         self.tunnel.close().await;
     }
+}
+
+/// How long a control node is given to answer which rules the cluster has
+/// agreed.
+const RULES_PATIENCE: Duration = Duration::from_secs(15);
+
+/// The rules the cluster has agreed, as the control node `node` answers its
+/// version call; an error when it cannot be asked. Any control node will
+/// do: the rules are never lowered, so a node behind the others answers
+/// older rules, never newer ones.
+pub async fn agreed_rules(node: &ControlNode, api_key: &str) -> Result<u32> {
+    let tunnel = Tunnel::open(&node.ssh, &node.at, virtax_control_api::PORT).await?;
+    let asked = async {
+        let mut client = cluster_client_on_port(tunnel.local_port()).await?;
+        let request = authorized_request(VersionRequest {}, api_key)?;
+        let answer = tokio::time::timeout(RULES_PATIENCE, client.version(request))
+            .await
+            .context("no answer in time")?
+            .context("Cluster/Version RPC failed")?;
+        Ok::<u32, anyhow::Error>(answer.into_inner().rules)
+    }
+    .await;
+    tunnel.close().await;
+    asked
 }
 
 async fn wait_for_leader(local_port: u16, api_key: &str) -> Result<String> {
