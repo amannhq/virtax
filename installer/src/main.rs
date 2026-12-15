@@ -9,6 +9,8 @@ mod join_tests;
 #[cfg(test)]
 mod kernels_tests;
 #[cfg(test)]
+mod license_tests;
+#[cfg(test)]
 mod module_load_tests;
 #[cfg(test)]
 mod module_source_tests;
@@ -106,6 +108,9 @@ enum Command {
         /// Seconds to wait for each worker to finish draining before failing
         #[arg(long, default_value_t = 600)]
         drain_timeout: u64,
+        /// License to install in the cluster, as the text boxd sent (virtax-lic1_...)
+        #[arg(long)]
+        license: Option<String>,
     },
 }
 
@@ -146,12 +151,14 @@ async fn main() -> ExitCode {
             state,
             dry_run,
             drain_timeout,
+            license,
         } => {
             up::run(
                 &cluster,
                 state.as_deref(),
                 dry_run,
                 std::time::Duration::from_secs(drain_timeout),
+                license.as_deref(),
             )
             .await
         }

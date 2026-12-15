@@ -157,6 +157,12 @@ fn build_common_table(
             ),
         );
     }
+    if let Some(usage_reports) = spec.cluster.usage_reports {
+        common.insert(
+            "usage_reports".to_owned(),
+            toml::Value::Boolean(usage_reports),
+        );
+    }
     if let Some(raise_after) = spec.cluster.raise_after {
         common.insert(
             "raise_after".to_owned(),

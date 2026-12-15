@@ -13,9 +13,12 @@ use virtax_control_api::cluster::cluster_client::ClusterClient;
 use virtax_control_api::cluster::{
     DrainRequest, JoinRequest, LeaveRequest, NodesAnswer, NodesRequest, UndrainRequest,
 };
+use virtax_control_api::license::license_client::LicenseClient;
+use virtax_control_api::license::{InstallRequest, LicenseSeen, license_seen};
 use virtax_control_api::machine::ListRequest;
 use virtax_control_api::machine::machine_client::MachineClient;
 
+use crate::failure::Failure;
 use crate::spec::ControlNode;
 use crate::ssh::Tunnel;
 
@@ -472,6 +475,31 @@ impl ControlSession {
         }
     }
 
+    /// Installs the license `text` in place of the cluster's: whose it is and
+    /// how it stands, or the failure the cluster answered when it does not or
+    /// cannot take it. The text is in no error.
+    pub async fn install_license(&self, text: &str) -> Result<Result<Installed, Failure>> {
+        let channel = channel_on_port(self.tunnel.local_port()).await?;
+        let mut client = LicenseClient::new(channel);
+        let request = authorized_request(
+            InstallRequest {
+                text: text.to_owned(),
+            },
+            &self.api_key,
+        )?;
+        match client.install(request).await {
+            Ok(seen) => installed(&seen.into_inner()).map(Ok),
+            Err(status) => match refusal(&status) {
+                Some(failure) => Ok(Err(failure)),
+                None => bail!(
+                    "License/Install failed: {} ({:?})",
+                    status.message(),
+                    status.code()
+                ),
+            },
+        }
+    }
+
     pub async fn close(self) {
         self.tunnel.close().await;
     }
@@ -527,4 +555,91 @@ fn authorized_request<T>(message: T, api_key: &str) -> Result<Request<T>> {
         .context("invalid authorization header value for API key")?;
     request.metadata_mut().insert("authorization", value);
     Ok(request)
+}
+
+/// A license the cluster took: whom it was given to, and how it stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    pub licensee: String,
+    pub state: &'static str,
+}
+
+pub fn installed(seen: &LicenseSeen) -> Result<Installed> {
+    use license_seen::State;
+    let (held, state) = match seen.state.as_ref() {
+        Some(State::Valid(held)) => (held, "valid"),
+        Some(State::ExpiringSoon(held)) => (held, "expiring-soon"),
+        Some(State::Grace(held)) => (held, "grace"),
+        Some(State::Expired(held)) => (held, "expired"),
+        Some(State::None(_) | State::Rejected(_)) | None => {
+            bail!("the cluster answered the license it took with none that stands")
+        }
+    };
+    let licensee = held
+        .license
+        .as_ref()
+        .map(|license| license.licensee.clone())
+        .unwrap_or_default();
+    Ok(Installed { licensee, state })
+}
+
+/// The failure a refusal of a license names, read from its detail: the
+/// text not taken, or rules not agreed.
+pub fn refusal(status: &tonic::Status) -> Option<Failure> {
+    use prost::Message;
+    #[derive(Clone, PartialEq, Message)]
+    struct Any {
+        #[prost(string, tag = "1")]
+        type_url: String,
+        #[prost(bytes = "vec", tag = "2")]
+        value: Vec<u8>,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct RpcStatus {
+        #[prost(int32, tag = "1")]
+        code: i32,
+        #[prost(string, tag = "2")]
+        message: String,
+        #[prost(message, repeated, tag = "3")]
+        details: Vec<Any>,
+    }
+    let detail = RpcStatus::decode(status.details())
+        .ok()?
+        .details
+        .into_iter()
+        .next()?;
+    let name = detail.type_url.rsplit('/').next()?;
+    match name {
+        "virtax.control.license.NotTaken" => {
+            let not_taken =
+                virtax_control_api::license::NotTaken::decode(detail.value.as_slice()).ok()?;
+            Some(Failure::NotTaken {
+                why: rejection(not_taken.why()),
+            })
+        }
+        "virtax.control.machine.RulesNotAgreed" => {
+            let not_agreed =
+                virtax_control_api::machine::RulesNotAgreed::decode(detail.value.as_slice())
+                    .ok()?;
+            Some(Failure::RulesNotAgreed {
+                needs: not_agreed.needs,
+                agreed: not_agreed.agreed,
+                waits_for: not_agreed.waits_for,
+            })
+        }
+        _ => None,
+    }
+}
+
+const fn rejection(why: virtax_control_api::license::Rejection) -> virtax_license::Rejection {
+    use virtax_control_api::license::Rejection as Wire;
+    use virtax_license::Rejection;
+    match why {
+        Wire::NotALicense => Rejection::NotALicense,
+        Wire::NewerFormat => Rejection::NewerFormat,
+        Wire::UnknownKey => Rejection::UnknownKey,
+        Wire::BadSignature => Rejection::BadSignature,
+        Wire::OtherCluster => Rejection::OtherCluster,
+        Wire::BadDates => Rejection::BadDates,
+    }
 }

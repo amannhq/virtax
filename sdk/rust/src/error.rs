@@ -259,6 +259,11 @@ pub enum Invalid {
         /// What was given.
         signal: String,
     },
+    /// The text is not a license this cluster takes; the cluster's license is as it was.
+    NotTaken {
+        /// Why.
+        why: crate::license::Rejection,
+    },
     /// A name, a label or a tag is longer than it may be, or there are too many of something.
     OverLimit {
         /// What is too long or too many.
@@ -469,6 +474,7 @@ impl Invalid {
             }
             Self::NotSmaller { .. } => "a disk can be made larger, never smaller",
             Self::NotASignal { .. } => "this is not the name of a signal",
+            Self::NotTaken { .. } => "the text is not a license this cluster takes",
             Self::OverLimit { sentence, .. } => sentence,
             Self::RuleNotRead { .. } => "a part of a rule cannot be read",
             Self::NotGiven { .. } => "the request leaves out a field",
@@ -560,6 +566,7 @@ impl fmt::Display for Invalid {
             Self::NothingToRun { disk } => Said::new(self.reason()).field("disk", disk),
             Self::NotSmaller { size } => Said::new(self.reason()).field("size", size),
             Self::NotASignal { signal } => Said::new(self.reason()).field("signal", signal),
+            Self::NotTaken { why } => Said::new(self.reason()).field("why", why),
             Self::OverLimit { what, .. } => Said::new(self.reason()).field("what", what),
             Self::RuleNotRead { rule, what } => Said::new(self.reason())
                 .field("rule", rule)
@@ -690,6 +697,8 @@ pub enum Missing {
         /// The id given.
         credential: CredentialId,
     },
+    /// The cluster has no license.
+    NoLicense,
     /// No such node.
     NoSuchNode {
         /// The name given.
@@ -800,6 +809,7 @@ impl Missing {
             Self::NoSuchStore { .. } => "no such secret store",
             Self::NoSuchSecret { .. } => "no such secret",
             Self::NoSuchCredential { .. } => "no such registry credential",
+            Self::NoLicense => "the cluster has no license",
             Self::NoSuchNode { .. } => "no such node",
             Self::NoSuchRange { .. } => "no such range",
             Self::NoSuchPort { .. } => "no such public port",
@@ -841,6 +851,7 @@ impl fmt::Display for Missing {
             Self::NoSuchCredential { credential } => {
                 Said::new(self.reason()).field("credential", credential)
             }
+            Self::NoLicense => Said::new(self.reason()),
             Self::NoSuchNode { node } => Said::new(self.reason()).field("node", node),
             Self::NoSuchRange { range } => Said::new(self.reason()).field("range", range),
             Self::NoSuchPort { port } => Said::new(self.reason()).field("port", port),
@@ -1769,6 +1780,13 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
                 size: Bytes::new(it.size),
             })
         }
+        "virtax.control.license.NotTaken" => {
+            let it: api::license::NotTaken = decoded(bytes)?;
+            Error::Invalid(Invalid::NotTaken {
+                why: crate::license::Rejection::from_wire(it.why),
+            })
+        }
+        "virtax.control.license.NoLicense" => Error::Missing(Missing::NoLicense),
         "virtax.machine.NotASignal" => {
             let it: model::NotASignal = decoded(bytes)?;
             Error::Invalid(Invalid::NotASignal { signal: it.signal })

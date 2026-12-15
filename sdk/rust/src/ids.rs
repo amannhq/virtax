@@ -98,6 +98,10 @@ ids! {
     HostId;
     /// A zone's id: a domain the cluster answers DNS for.
     ZoneId;
+    /// The cluster's own id: 32 hex digits drawn at random, the same on every node and never changed.
+    ClusterId;
+    /// A license's own id, as boxd made it: 32 hex digits.
+    LicenseId;
     /// An issuer's name, as the cluster's configuration gives it, such as `zerossl`.
     IssuerName;
     /// A certificate's id.

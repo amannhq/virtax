@@ -9,6 +9,7 @@ members = [
     "console/bin",
     "control/api",
     "control/bin",
+    "control/license",
     "guest/init",
     "guest/init/proto",
     "guest/program",
@@ -48,6 +49,7 @@ virtax-control-api = { path = "control/api" }
 virtax-guest-program = { path = "guest/program" }
 virtax-host-module = { path = "worker/kernel" }
 virtax-images = { path = "worker/images" }
+virtax-license = { path = "control/license" }
 virtax-init-proto = { path = "guest/init/proto" }
 virtax-network = { path = "worker/network" }
 virtax-network-maps = { path = "worker/network/maps" }
@@ -69,6 +71,8 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = { version = "4", features = ["unstable-dynamic"] }
 crc32c = "0.6"
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
+flate2 = "1"
 fjall = "=3.1.13"
 getrandom = "0.4"
 hickory-proto = { version = "0.26", default-features = false, features = ["std"] }

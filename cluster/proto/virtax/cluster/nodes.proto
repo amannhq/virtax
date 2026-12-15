@@ -20,9 +20,19 @@ service Nodes {
   // When this control node, as the leader, raises the cluster's rules: asked
   // by a control node that does not lead, to say it in its version answer.
   rpc RaiseDue(RaiseDueRequest) returns (RaiseDueAnswer);
+  rpc UsageReports(UsageReportsRequest) returns (UsageReportsAnswer);
 }
 
 message RaiseDueRequest {}
+
+message UsageReportsRequest {}
+
+// How the cluster sends its usage reports, as the leader says it: the
+// control API's Reporting, encoded; none from a control node that does not
+// lead.
+message UsageReportsAnswer {
+  optional bytes reporting = 1;
+}
 
 message RaiseDueAnswer {
   // The rules it raises to, when it watches a raise.
