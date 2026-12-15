@@ -79,9 +79,7 @@ fn answer(holding: &Holding) -> proto::HoldingAnswer {
 fn busy(held: &Held) -> proto::Busy {
     let shape = match (&held.vm, &held.prepared) {
         (Some(vm), _) => Some((vm.shape(), vm.shown().to_string())),
-        (None, Some((prepared, _))) => {
-            Some((prepared.shape().clone(), prepared.shown().to_string()))
-        }
+        (None, Some((prepared, _))) => Some((prepared.shape().clone(), String::new())),
         (None, None) => None,
     };
     let built = shape.map(|(shape, shown)| {
