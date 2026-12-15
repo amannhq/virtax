@@ -203,6 +203,15 @@ chmod 0755 "$linux_stage/guest/linux/build"
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$linux_stage" \
     -cf "$out/virtax-guest-linux-source.tar" "linux-$guest_linux_version.tar.xz" guest
 
+# The guest's init is shipped with the C library (LGPL-2.1+) and the compiler's runtime library (GPL-3.0+ with the GCC
+# Runtime Library Exception) of the builder's Ubuntu: the source of the very packages they come from, pinned in
+# release/guest-libraries, goes beside every release too.
+say "packaging virtax-guest-libraries-source.tar, the source of the guest's C and runtime libraries"
+guest_libraries_cache="$target_dir/release-cache/guest-libraries"
+mapfile -t guest_libraries_source < <("$here/guest-libraries-fetch" "$here/guest-libraries" "$guest_libraries_cache" source)
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$guest_libraries_cache" \
+    -cf "$out/virtax-guest-libraries-source.tar" "${guest_libraries_source[@]##*/}"
+
 say "packaging vx and virtax-install for linux-x86_64"
 cli_stage="$scratch/cli"
 mkdir -p "$cli_stage"
@@ -256,7 +265,7 @@ PYTHON
 )
 
 say "proving every archive and package carries the license texts, and the guest kernel's source is beside them"
-"$here/carries-licenses" "$out"
+VIRTAX_GUEST_LIBRARIES_CACHE=$guest_libraries_cache "$here/carries-licenses" "$out"
 
 say "done: $out"
 ls -lh "$out"
