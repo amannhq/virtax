@@ -287,6 +287,26 @@ async fn from_rules_five_a_learner_is_sent_the_state_row_by_row_into_a_store_of_
         propose(
             &control.cluster,
             Change {
+                change: Some(change::Change::Identify(virtax_cluster::proto::Identify {
+                    id: vec![6; 16],
+                })),
+            },
+        )
+        .await;
+        propose(
+            &control.cluster,
+            Change {
+                change: Some(change::Change::SetLicense(
+                    virtax_cluster::proto::SetLicense {
+                        text: Some(String::from("virtax-lic1_rows")),
+                    },
+                )),
+            },
+        )
+        .await;
+        propose(
+            &control.cluster,
+            Change {
                 change: Some(change::Change::RaiseRules(
                     virtax_cluster::proto::RaiseRules { to: 5 },
                 )),
@@ -313,10 +333,19 @@ async fn from_rules_five_a_learner_is_sent_the_state_row_by_row_into_a_store_of_
         reached(&again.cluster, last).await;
         let (_, leader) = control.cluster.repository().agreed();
         let (_, learned) = again.cluster.repository().agreed();
-        assert_eq!(virtax_cluster::rules_of(&learned), 5);
+        assert_eq!(
+            virtax_cluster::rules_of(&learned),
+            virtax_cluster::APPLIES.to,
+            "founded at the newest rules this build applies"
+        );
         assert!(
             *learned == *leader,
             "the learner holds the leader's state whole"
+        );
+        assert_eq!(
+            (learned.id(), learned.license()),
+            (Some([6; 16]), Some("virtax-lic1_rows")),
+            "the rows sent carry the cluster's id and its license"
         );
         assert!(
             keep.path().join("worker-0").join("state.rows").is_dir(),
@@ -355,7 +384,7 @@ async fn a_learner_is_sent_a_state_whose_places_are_held_as_runs_and_holds_it_wh
         )
         .await;
         let mut last = Position(0);
-        for change in generator::generated(7, 300, 5) {
+        for change in generator::generated(7, 300, virtax_cluster::APPLIES.to) {
             last = propose(&control.cluster, change).await;
         }
         let (_, leader) = control.cluster.repository().agreed();
@@ -376,7 +405,11 @@ async fn a_learner_is_sent_a_state_whose_places_are_held_as_runs_and_holds_it_wh
         reached(&worker.cluster, last).await;
         let (_, leader) = control.cluster.repository().agreed();
         let (_, learned) = worker.cluster.repository().agreed();
-        assert_eq!(virtax_cluster::rules_of(&learned), 5);
+        assert_eq!(
+            virtax_cluster::rules_of(&learned),
+            virtax_cluster::APPLIES.to,
+            "founded at the newest rules this build applies"
+        );
         assert!(
             *learned == *leader,
             "the learner holds the leader's state whole, its places included"
@@ -1025,7 +1058,7 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         let control = up(&common, 0, keep.path()).await;
         let at = all[16];
         let worker = learner(&common, at, keep.path()).await;
-        for change in generator::generated_holding_every_kind(7, 300) {
+        for change in generator::generated_holding_every_kind(7, 300, virtax_cluster::APPLIES.to) {
             propose(&control.cluster, change).await;
         }
         let (_, made) = control.cluster.repository().agreed();
@@ -1183,6 +1216,13 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             issuers(&learned),
             issuers(&leader),
             "the snapshot carried every account"
+        );
+        assert_eq!(leader.id(), Some([6; 16]), "the log gave the cluster its id");
+        assert_eq!(leader.license(), Some("virtax-lic1_generated"));
+        assert_eq!(
+            (learned.id(), learned.license()),
+            (leader.id(), leader.license()),
+            "the snapshot carried the cluster's id and its license"
         );
         let places = |state: &virtax_cluster::state::State| -> Vec<virtax_cluster::proto::Segment> {
             state.segments().iter().cloned().collect()

@@ -20,6 +20,13 @@ fn member(name: &str, applies: Option<(u32, u32)>, alive: bool) -> proto::Member
     member
 }
 
+/// What a leader raises a cluster at rules 5 to when every node applies
+/// `newest`: those rules, never past what this build applies, and none
+/// when that is no newer than 5.
+fn capped(newest: u32) -> Option<u32> {
+    Some(newest.min(crate::APPLIES.to)).filter(|to| *to > 5)
+}
+
 fn cluster(control: (u32, u32), members: Vec<proto::Member>) -> State {
     let mut state = with_members(
         proto::State {
@@ -58,8 +65,8 @@ fn when_every_node_applies_newer_rules_they_can_be_raised_to_the_newest_all_appl
     );
     assert_eq!(
         raisable(&state, &[String::from("ctl-0")]),
-        None,
-        "never past the rules this build applies"
+        capped(6),
+        "to the newest rules every node applies, never past the rules this build applies"
     );
     assert!(all_can(&state, 6), "every node can apply rules 6");
     let raise = raise(&state, &[String::from("ctl-0")]).expect("a raise to 7 waits");
@@ -112,8 +119,8 @@ fn a_node_that_no_longer_applies_the_older_rules_still_counts_for_the_newer() {
     let state = cluster((6, 7), vec![member("w1", Some((5, 7)), true)]);
     assert_eq!(
         raisable(&state, &[String::from("ctl-0")]),
-        None,
-        "never past the rules this build applies"
+        capped(7),
+        "to the newest rules every node applies, never past the rules this build applies"
     );
     assert!(all_can(&state, 7), "every node can apply rules 7");
 }
@@ -176,8 +183,8 @@ fn the_leader_and_the_apply_judge_a_raise_by_the_same_nodes() {
     });
     assert_eq!(
         raisable(&state, &[String::from("ctl-0")]),
-        None,
-        "never past the rules this build applies"
+        capped(6),
+        "to the newest rules every node applies, never past the rules this build applies"
     );
     assert!(all_can(&state, 6), "every node can apply rules 6");
     assert!(all_can(&state, 6));

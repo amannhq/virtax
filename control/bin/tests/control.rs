@@ -246,7 +246,10 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         .await
         .unwrap();
 
-        let newer = virtax_cluster::proto::Applies { from: 5, to: 6 };
+        let newer = virtax_cluster::proto::Applies {
+            from: virtax_cluster::APPLIES.from,
+            to: virtax_cluster::APPLIES.to + 1,
+        };
         let raise = tokio::time::timeout(PATIENCE, async {
             loop {
                 up.usage(UsageRequest {
@@ -265,7 +268,11 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
                     .unwrap()
                     .into_inner();
                 if let Some(raise) = version.raise {
-                    assert_eq!(version.rules, 5, "the cluster is at the rules it was founded at");
+                    assert_eq!(
+                        version.rules,
+                        virtax_cluster::APPLIES.to,
+                        "the cluster is at the rules it was founded at"
+                    );
                     return raise;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -273,7 +280,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         })
         .await
         .expect("a raise to the worker's newer rules is shown in time");
-        assert_eq!(raise.to, 6, "the newest rules some node applies");
+        assert_eq!(raise.to, newer.to, "the newest rules some node applies");
         assert_eq!(
             raise
                 .waits_for
@@ -281,7 +288,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
                 .map(|one| one.node.as_str())
                 .collect::<Vec<_>>(),
             ["ctl-0"],
-            "the control node, whose build does not apply rules 6, holds it back"
+            "the control node, whose build does not apply the worker's newer rules, holds it back"
         );
         assert!(
             raise.waits_for[0]

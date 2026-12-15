@@ -433,7 +433,8 @@ pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
 /// that proposes without the door (0.1.9 and older) could still send one,
 /// and it would hold every node that keeps it.
 fn keys_looked_at(state: &State, change: &proto::Change) -> bool {
-    crate::rules::sixth(state) && change.encoded_len() >= crate::proposer::LOOKED_AT_FROM
+    let long = change.encoded_len() >= crate::proposer::LOOKED_AT_FROM;
+    long && crate::rules::sixth(state)
 }
 
 /// The refusal of a change, `state` after it, that `touched` rows whose key
@@ -453,7 +454,11 @@ fn key_too_long(state: &State, touched: &crate::state::Touched) -> Option<Refusa
     }
 }
 
-fn applied_noting(state: &mut State, change: proto::Change) -> Noted {
+/// Applies `change` as [`apply_noting`] does, but without looking at the
+/// keys of the rows it makes: what the door looks at those keys in, so that
+/// it refuses a change whose key the store cannot keep before it is
+/// proposed, at every rules, in its own words.
+pub(crate) fn applied_noting(state: &mut State, change: proto::Change) -> Noted {
     #[cfg(debug_assertions)]
     images::SETTLED_BEFORE.set(images::settled(state));
     #[cfg(debug_assertions)]

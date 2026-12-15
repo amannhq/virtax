@@ -82,7 +82,7 @@ pub(crate) fn keys_fit(state: &crate::state::State, change: &Change) -> Result<(
         return Ok(());
     }
     let mut after = state.clone();
-    let noted = crate::apply::apply_noting(&mut after, change.clone());
+    let noted = crate::apply::applied_noting(&mut after, change.clone());
     match crate::state::unkeepable_key(&after, &noted.touched) {
         None => Ok(()),
         Some(crate::state::Unkeepable::LongKey { kind, length }) => Err(NotProposed::KeyTooLong {
