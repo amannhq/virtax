@@ -36,7 +36,17 @@
 #    'program_restore virtax-control SHA keep' and the like)
 #
 #   --dry-run   print every command roll or back would run, on every host
-#   --module    roll a worker's host module too (only with nothing holding it)
+#   --module    roll a worker's host module too (only with nothing holding it):
+#               on a worker that runs boxd's tree kernel, the module built for
+#               it on the build machine (worker/try/tree-module); on one that
+#               runs a distribution's kernel, the release's package of the
+#               module's source (release/build-host-dkms), built there by DKMS
+#               once its kernel's headers, the compiler that built the kernel
+#               and dkms are there (what the archive must give is said in the
+#               dry run, and installed by the roll). Every build is rolled only
+#               from a source the module's gate passed (release/module-passed).
+#               status, verify and the dry run say which module each worker has
+#               loaded and from which source.
 #   --beside    roll while machines this tool did not make run on staging
 #   --one-by-one  roll (or back) with the cluster serving: each worker drained,
 #               proven to hold nothing (rollout drained), rolled with its host
@@ -246,12 +256,20 @@ full_sha() {
 
 # --- build ---------------------------------------------------------------------
 
-# The prepared tree of boxd's own kernel that the host module is built
-# against, keyed by the tree's commit in release/kernels.
+# The prepared tree of boxd's own kernel that the tree kernel's module is
+# built against, for a worker still on that kernel, keyed by the tree's
+# commit as worker/kernel/try/headers names it (release/kernels in a checkout
+# from before a release built no module).
 kernel_tree() {
     local line release commit
-    line=$(grep -E '^tree ' "$src/release/kernels" | head -n 1) || fail "release/kernels names no kernel tree"
-    read -r _ release _ _ commit <<<"$line"
+    if [ -f "$src/worker/kernel/try/headers" ] && [ ! -f "$src/release/kernels" ]; then
+        release=$(sed -n 's/^release=//p' "$src/worker/kernel/try/headers")
+        commit=$(sed -n 's/^commit=//p' "$src/worker/kernel/try/headers")
+        [ -n "$release" ] && [ -n "$commit" ] || fail "worker/kernel/try/headers names no kernel tree"
+    else
+        line=$(grep -E '^tree ' "$src/release/kernels" | head -n 1) || fail "release/kernels names no kernel tree"
+        read -r _ release _ _ commit <<<"$line"
+    fi
     local tree=$kernels/$commit
     mkdir -p "$kernels"
     exec 8>"$kernels/$commit.lock"
@@ -346,21 +364,16 @@ PYTHON
     { [ -z "$abi" ] && [ -z "$abis" ]; } || { [ -n "$abi" ] && [ -n "$abis" ]; } || fail "the build names its module's ABI ($abi) or its known ABIs ($abis), not both"
     read -r headers release < <(kernel_tree) || :
     [ -n "${headers:-}" ] && [ -n "${release:-}" ] || fail "no prepared kernel tree for the host module"
-    if [ -x "$src/release/tree-module" ] && [ -x "$src/release/gated" ]; then
-        # The tree kernel's module as a release builds it (release/tree-module: in the pinned debian:12, by the
-        # compiler that built the tree, with this machine's zig and rust toolchain mounted), and rolled only as the
-        # bytes the module's gate ran from this source (release/gated, as release/build checks).
-        command -v docker >/dev/null && docker info >/dev/null 2>&1 ||
-            fail "the host module is built in a container (release/tree-module), and docker cannot be run here as $(id -un)"
-        command -v zig >/dev/null || fail "release/tree-module mounts this machine's zig 0.17.1 into its container, and no zig is on PATH (./setup installs it)"
-        (cd "$src" && rustc --print sysroot >/dev/null) || fail "release/tree-module mounts this machine's rust toolchain into its container, and rustc gives none here (./setup installs it)"
-        local built gated
+    # The tree kernel's module, for a worker still on that kernel (the workers move to a distribution's kernel one at
+    # a time): built as the tree was, in the pinned debian:12 by the compiler that built the tree, with this machine's
+    # zig and rust toolchain mounted (worker/try/tree-module; release/tree-module in a checkout from before it moved).
+    local tree_module=$src/worker/try/tree-module
+    [ -x "$tree_module" ] || tree_module=$src/release/tree-module
+    if [ -x "$tree_module" ]; then
+        local built
         rm -rf "$home/tree-module"
-        built=$("$src/release/tree-module" "$headers" "$home/tree-module") ||
-            fail "release/tree-module did not build the host module for $release (above)"
-        gated=$("$src/release/gated" "$release" "$built") ||
-            fail "the host module built for $release is not the one the module's gate ran (above): it is not rolled"
-        say "$gated"
+        built=$("$tree_module" "$headers" "$home/tree-module") ||
+            fail "the host module for $release was not built (above)"
         install -m 0644 "$built" "$out.part/virtax_host.ko"
         # The module's look, which the container's build does not leave here.
         (cd "$src" && env -u VIRTAX_MODULE_TEST_HOOKS cargo build --release --package virtax-host-module --bin virtax-module-look)
@@ -369,6 +382,35 @@ PYTHON
         module_dir=$(cd "$src" && env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json |
             sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' | tail -n 1)
         install -m 0644 "$module_dir/module/virtax_host.ko" "$out.part/virtax_host.ko"
+    fi
+    # The release's package of the module's source, for a worker on a distribution's kernel: built here as a release
+    # builds it (release/build-host-dkms), and built on the worker by DKMS when a roll with --module reaches it. A
+    # checkout whose build-host-dkms takes host.c from a module's build gets the tree module's.
+    local package="" package_source="" package_version
+    package_version=0.0.0+r${sha:0:12}
+    if grep -q 'usage: release/build-host-dkms <version> <out directory>' "$src/release/build-host-dkms" 2>/dev/null; then
+        package_source=$("$src/release/build-host-dkms" "$package_version" "$out.part" | tail -n 1)
+    elif [ -x "$src/release/build-host-dkms" ] && [ -f "$home/tree-module/host.c" ]; then
+        package_source=$("$src/release/build-host-dkms" "$package_version" "$home/tree-module" "$out.part" | tail -n 1)
+    fi
+    if [ -n "$package_source" ]; then
+        rm -f "$out.part"/virtax-host-dkms-*.noarch.rpm
+        package=$(cd "$out.part" && ls virtax-host-dkms_*_all.deb)
+        say "the host module's package: $package, source sha256 $package_source"
+    fi
+    # Rolled only from a source the module's gate passed: release/module-passed names it (worker/kernel/try/gate); a
+    # checkout from before it gated the tree kernel's module's very bytes (release/gated).
+    if [ -f "$src/release/module-passed" ]; then
+        [ -n "$package_source" ] || fail "release/module-passed names the sources the gate passed, and no package was built here to tell this one's"
+        local passed
+        passed=$(awk -v source="source=$package_source" '{ for (i = 1; i <= NF; i++) if ($i == source) { print; exit } }' "$src/release/module-passed")
+        [ -n "$passed" ] || fail "the host module's source $package_source has no pass in release/module-passed: run its gate (worker/kernel/try/gate) and commit what it writes; it is not rolled"
+        say "the host module's source passed the gate: $passed"
+    elif [ -x "$src/release/gated" ]; then
+        local gated
+        gated=$("$src/release/gated" "$release" "$out.part/virtax_host.ko") ||
+            fail "the host module built for $release is not the one the module's gate ran (above): it is not rolled"
+        say "$gated"
     fi
     # The module's read-only look (held, regions), built with it.
     [ ! -x "$target/release/virtax-module-look" ] || install -m 0755 "$target/release/virtax-module-look" "$out.part/virtax-module-look"
@@ -410,6 +452,8 @@ PYTHON
         echo "at=$src"
         echo "kernel=$release"
         echo "srcversion=$(modinfo -F srcversion "$out.part/virtax_host.ko")"
+        [ -z "$package" ] || echo "package=$package"
+        [ -z "$package_source" ] || echo "package_source=$package_source"
         echo "library=$library"
         echo "cluster=$cluster"
         [ -z "$rules" ] || echo "rules=$rules"
@@ -858,7 +902,7 @@ on_worker_host() {
         vmm_sha=$(sha256sum "/proc/$pid/exe" | cut -c1-16)
     done
     printf '  vmm processes %s exe %s\n' "$vmms" "${vmm_sha:--}"
-    printf '  module srcversion %s, bin/virtax_host.ko %s\n' "$(cat /sys/module/virtax_host/srcversion 2>/dev/null || echo 'not loaded')" \
+    printf '  kernel %s; module %s; bin/virtax_host.ko %s\n' "$(uname -r)" "$(module_loaded_from "$node_dir/bin")" \
         "$(sha256sum "$node_dir/bin/virtax_host.ko" 2>/dev/null | cut -c1-16)"
     printf '  assets %s (one digest of every file under bin/assets)\n' "$(cd "$node_dir/bin/assets" && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-16)"
     local pointer
@@ -920,7 +964,7 @@ status() {
     local shown digests=()
     for host in "${workers[@]}"; do
         say "$host (staged: $(ssh "$host" 'ls -d /var/tmp/virtax-*/SHA256SUMS 2>/dev/null' | sed 's|/var/tmp/virtax-||; s|/SHA256SUMS||' | cut -c1-12 | tr '\n' ' '))"
-        shown=$(ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named on_worker_host); on_worker_host $host $node_dir '$sha'")
+        shown=$(ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named on_worker_host module_loaded_from); on_worker_host $host $node_dir '$sha'")
         printf '%s\n' "$shown"
         digests+=("$(grep -o 'assets [0-9a-f]*' <<<"$shown")")
     done
@@ -1360,13 +1404,23 @@ verify_worker() {
         echo "DIFFERS: virtax-vmm processes not ${sha:0:12}'s (started before the roll):$vmm_other; $vmm_same are"
     local name
     for name in virtax-worker virtax-vmm virtax_host.ko guest-bzImage firmware.fd; do
+        [ "$name" != virtax_host.ko ] || [ "$(module_way "$new")" = tree ] || continue
         cmp -s "$bin/$name" "$new/$name" && echo "ok: bin/$name is ${sha:0:12}'s" || echo "DIFFERS: bin/$name is not ${sha:0:12}'s ($(sha256sum "$bin/$name" 2>/dev/null | cut -c1-16))"
     done
     local loaded staged
     loaded=$(cat /sys/module/virtax_host/srcversion 2>/dev/null || echo "not loaded")
     staged=$(sed -n 's/^srcversion=//p' "$new/manifest")
-    [ "$loaded" = "$staged" ] && echo "ok: the host module loaded is ${sha:0:12}'s (srcversion $loaded, virtax_host.ko $(sha256sum "$new/virtax_host.ko" | cut -c1-16))" ||
-        echo "DIFFERS: the host module loaded has srcversion $loaded, ${sha:0:12}'s has $staged"
+    case "$(module_way "$new")" in
+    tree)
+        [ "$loaded" = "$staged" ] && echo "ok: the host module loaded is ${sha:0:12}'s (srcversion $loaded, virtax_host.ko $(sha256sum "$new/virtax_host.ko" | cut -c1-16))" ||
+            echo "DIFFERS: the host module loaded has srcversion $loaded, ${sha:0:12}'s has $staged"
+        ;;
+    package)
+        ! module_differs "$new" "$bin" && echo "ok: the host module loaded is built here from ${sha:0:12}'s package ($(module_loaded_from "$bin"))" ||
+            echo "DIFFERS: the host module loaded is not built from ${sha:0:12}'s package (source $(sed -n 's/^package_source=//p' "$new/manifest" | cut -c1-16)): $(module_loaded_from "$bin")"
+        ;;
+    *) echo "DIFFERS: ${sha:0:12} has no module for kernel $(uname -r) and no package of the module's source: $(module_loaded_from "$bin")" ;;
+    esac
     local library running
     library=$(sed -n 's/^library=//p' "$new/manifest")
     running=$(systemctl show -p ExecStart --value "virtax-worker-$host" | grep -o -- '--library [0-9a-f]*' | cut -d' ' -f2)
@@ -1440,7 +1494,7 @@ verify() {
     for host in "${workers[@]}"; do
         named "$host" || continue
         say "$host against ${sha:0:12}"
-        shown=$(ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named verify_worker node_holds); verify_worker $host $node_dir $sha") || shown="DIFFERS: $host could not be read"
+        shown=$(ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named verify_worker node_holds module_way module_differs module_loaded_from); verify_worker $host $node_dir $sha") || shown="DIFFERS: $host could not be read"
         # What control places here now, through its API (its kept state lags
         # what it has agreed by up to a keep).
         listed=$(machines "$sha" 2>/dev/null) || listed="?"
@@ -1510,7 +1564,7 @@ on() {
     if [ -n "$dry_run" ]; then
         printf '  on %-9s %s\n' "$host:" "$call"
     else
-        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down module_holds worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
+        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
     fi
 }
 
@@ -1561,6 +1615,139 @@ program_checked() {
     esac
 }
 
+# --- the host module on a worker -------------------------------------------------
+
+# On a worker, read only: how SHA's host module, staged at NEW, comes to it: "tree" when it runs the kernel the
+# build's own module is built for (bin/virtax_host.ko is that module), "package" when it runs another kernel and the
+# build has the release's package of the module's source (dpkg -i, DKMS builds the module here, and that is put in
+# bin/), "none" when the build has neither for it.
+module_way() {
+    local new=$1
+    if [ -f "$new/virtax_host.ko" ] && [ "$(uname -r)" = "$(sed -n 's/^kernel=//p' "$new/manifest")" ]; then
+        echo tree
+    elif [ -n "$(sed -n 's/^package=//p' "$new/manifest")" ]; then
+        echo package
+    else
+        echo none
+    fi
+}
+
+# On a worker, read only: whether a roll with --module changes the module in BIN for SHA's (staged at NEW): for the
+# tree kernel, when the file differs; for the package, when the loaded module is not bin/'s file or that file does not
+# say the package's source (a module built ahead of time says none, and counts as another).
+module_differs() {
+    local new=$1 bin=$2 sys=${VIRTAX_MODULE_SYS:-/sys/module/virtax_host}
+    case "$(module_way "$new")" in
+    tree) ! cmp -s "$new/virtax_host.ko" "$bin/virtax_host.ko" ;;
+    package)
+        [ "$(cat "$sys/srcversion" 2>/dev/null)" != "$(modinfo -F srcversion "$bin/virtax_host.ko" 2>/dev/null)" ] ||
+            [ "$(modinfo -F virtax_source "$bin/virtax_host.ko" 2>/dev/null)" != "$(sed -n 's/^package_source=//p' "$new/manifest")" ]
+        ;;
+    *) return 0 ;;
+    esac
+}
+
+# On a worker, read only: which module is loaded and from which source: the file it was loaded from (bin/'s, or the
+# one modprobe resolves, when its srcversion is the loaded one's) and the source that file says (modinfo -F
+# virtax_source), else the one the installer recorded for it (a module a release built ahead of time), else that it is
+# built ahead of time, source unknown.
+module_loaded_from() {
+    local bin=$1 sys=${VIRTAX_MODULE_SYS:-/sys/module/virtax_host} loaded file said sum
+    loaded=$(cat "$sys/srcversion" 2>/dev/null) || { echo "none loaded"; return 0; }
+    for file in "$bin/virtax_host.ko" "$(modinfo -n virtax_host 2>/dev/null)"; do
+        [ -n "$file" ] && [ -f "$file" ] || continue
+        [ "$(modinfo -F srcversion "$file" 2>/dev/null)" = "$loaded" ] || continue
+        said=$(modinfo -F virtax_source "$file" 2>/dev/null)
+        if [ -z "$said" ] && [ -f /var/lib/virtax/host-module-sources ]; then
+            sum=$(sha256sum <"$file" | cut -d' ' -f1)
+            said=$(awk -v sum="$sum" '$1 == sum { print $2; exit }' /var/lib/virtax/host-module-sources)
+            [ -z "$said" ] || said="$said, as the installer recorded it for a module built ahead of time"
+        fi
+        echo "srcversion $loaded, from $file, source ${said:-built ahead of time, source unknown}"
+        return 0
+    done
+    echo "srcversion $loaded, from no file here that has it (neither bin/virtax_host.ko nor the one modprobe resolves): source unknown"
+}
+
+# On a worker, read only: what building the release's package here needs from the distribution's archive, as package
+# names on one line (empty when nothing), or a refusal on standard error and exit 1: a kernel of 6.17 or later with its
+# configuration, its headers here or in apt, the compiler that built it (its kind and major version, never another)
+# here or in apt, and dkms 3.0.11 or later here or in apt, as the installer's preflight finds them (module_buildable).
+package_needs() {
+    local running headers config missing="" needs="" major own installed candidate
+    running=$(uname -r)
+    has() { [ -n "$(apt-cache policy "$1" 2>/dev/null | sed -n 's/^ *Candidate: //p' | grep -v '(none)')" ]; }
+    if [ "$(printf '%s\n' 6.17 "${running%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
+        echo "this host runs kernel $running, and the host module needs 6.17 or later" >&2
+        return 1
+    fi
+    headers=/lib/modules/$running/build/include/config/auto.conf
+    if [ -f "$headers" ]; then
+        config=$headers
+    elif [ -f "/boot/config-$running" ]; then
+        config=/boot/config-$running
+    else
+        echo "this host runs kernel $running, and the module cannot be built for it: its configuration is in neither /lib/modules/$running/build nor /boot/config-$running" >&2
+        return 1
+    fi
+    if [ ! -f "$headers" ]; then
+        if has "linux-headers-$running"; then needs="$needs linux-headers-$running"; else missing="$missing; the kernel's headers (linux-headers-$running, which apt does not have)"; fi
+    fi
+    if [ "$(sed -n 's/^CONFIG_CC_IS_CLANG=//p' "$config")" = y ]; then
+        missing="$missing; a kernel built by gcc (this one was built by clang, which the host module's package is not yet tried with)"
+    else
+        major=$(($(sed -n 's/^CONFIG_GCC_VERSION=//p' "$config") / 10000))
+        own=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$config" | sed 's/^"//' | cut -d' ' -f1)
+        if ! { command -v "$own" >/dev/null 2>&1 && [ "$("$own" -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ]; } &&
+            ! command -v "gcc-$major" >/dev/null 2>&1 && [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" != "$major" ]; then
+            if has "gcc-$major"; then needs="$needs gcc-$major"; else missing="$missing; gcc $major, which built the kernel (gcc-$major, which apt does not have)"; fi
+        fi
+    fi
+    installed=$(dpkg-query -W -f '${Version}' dkms 2>/dev/null) || installed=""
+    candidate=$(apt-cache policy dkms 2>/dev/null | sed -n 's/^ *Candidate: //p' | grep -v '(none)') || candidate=""
+    if ! { [ -n "$installed" ] && dpkg --compare-versions "$installed" ge 3.0.11; }; then
+        if [ -n "$candidate" ] && dpkg --compare-versions "$candidate" ge 3.0.11; then
+            needs="$needs dkms"
+        else
+            missing="$missing; dkms 3.0.11 or later (installed: ${installed:-none}; apt has: ${candidate:-none})"
+        fi
+    fi
+    if [ -n "$missing" ]; then
+        echo "this host runs kernel $running, and the host module cannot be built here from the release's package: it lacks ${missing#; }" >&2
+        return 1
+    fi
+    printf '%s\n' "${needs# }"
+}
+
+# On a worker, in a swap: the release's package installed (what package_needs names from the archive first), DKMS's
+# build of the module for the running kernel checked to say the package's source, and that module put beside bin/'s as
+# virtax_host.ko.new, not loaded. The module loaded before stays loaded throughout; a failure says why and returns 1.
+package_module_ready() {
+    local new=$1 bin=$2 package source needs built running
+    package=$(sed -n 's/^package=//p' "$new/manifest")
+    source=$(sed -n 's/^package_source=//p' "$new/manifest")
+    running=$(uname -r)
+    needs=$(package_needs) || return 1
+    if [ -n "$needs" ]; then
+        echo "installing from the distribution's archive: $needs"
+        # shellcheck disable=SC2086 # one package a word
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $needs >/dev/null || { echo "apt-get could not install $needs (above)" >&2; return 1; }
+    fi
+    echo "installing $package: DKMS builds virtax_host for kernel $running (and every other kernel here with its headers)"
+    DEBIAN_FRONTEND=noninteractive dpkg -i "$new/$package" || { echo "$package did not install, or DKMS did not build the module for kernel $running (above)" >&2; return 1; }
+    built=$(modinfo -k "$running" -n virtax_host 2>/dev/null) || built=""
+    [ -n "$built" ] && [ -f "$built" ] || { echo "after $package, kernel $running has no virtax_host modprobe resolves" >&2; return 1; }
+    [ "$(modinfo -F virtax_source "$built" 2>/dev/null)" = "$source" ] ||
+        { echo "$built, the module modprobe resolves for $running, says source $(modinfo -F virtax_source "$built" 2>/dev/null || echo none), not the package's $source" >&2; return 1; }
+    case "$built" in
+    *.zst) zstd -qdc "$built" >"$bin/virtax_host.ko.new" ;;
+    *.xz) xz -dc "$built" >"$bin/virtax_host.ko.new" ;;
+    *) cp "$built" "$bin/virtax_host.ko.new" ;;
+    esac || { echo "$built could not be copied into bin/" >&2; return 1; }
+    chmod 0644 "$bin/virtax_host.ko.new"
+    echo "the package's module for $running: $built (source $source), into bin/ as the module to load"
+}
+
 # On a worker, before anything changes: the staged build verifies, the staged
 # virtax-worker reads the files both units will start with (the worker's
 # --config with the --own keys set, its --pools, the storage server's
@@ -1593,7 +1780,11 @@ worker_preflight() {
     # A module change unloads the module: before anything is stopped or
     # replaced, it must hold nothing (the look on the host, else the
     # build's). Refused here, nothing has changed.
-    if [ -n "$module" ] && ! cmp -s "$new/virtax_host.ko" "$node_dir/bin/virtax_host.ko"; then
+    if [ -n "$module" ] && module_differs "$new" "$node_dir/bin"; then
+        case "$(module_way "$new")" in
+        none) { echo "REFUSED on $host: it runs kernel $(uname -r), ${sha:0:12}'s module is built for $(sed -n 's/^kernel=//p' "$new/manifest"), and the build has no package of the module's source; nothing is changed" >&2; exit 1; } ;;
+        package) package_needs >/dev/null || { echo "REFUSED on $host: the host module cannot be built here from ${sha:0:12}'s package (above); nothing is changed" >&2; exit 1; } ;;
+        esac
         local look=$node_dir/bin/virtax-module-look
         [ -x "$look" ] || look=$new/virtax-module-look
         module_holds "$look" || { echo "REFUSED on $host: its host module would be unloaded and holds what is above; nothing is changed" >&2; exit 1; }
@@ -1611,8 +1802,30 @@ worker_plan() {
     pid=$(systemctl show -p MainPID --value "virtax-worker-$host")
     printf '  %s: virtax-worker %s -> %s (storage server and worker), virtax-vmm %s -> %s\n' "$host" \
         "$([ "$pid" != 0 ] && short "/proc/$pid/exe" || short "$bin/virtax-worker")" "$(short "$new/virtax-worker")" "$(short "$bin/virtax-vmm")" "$(short "$new/virtax-vmm")"
-    printf '  %s: module %s srcversion %s -> %s srcversion %s%s\n' "$host" "$(short "$bin/virtax_host.ko")" "$(cat /sys/module/virtax_host/srcversion 2>/dev/null)" \
-        "$(short "$new/virtax_host.ko")" "$(sed -n 's/^srcversion=//p' "$new/manifest")" "$(if cmp -s "$new/virtax_host.ko" "$bin/virtax_host.ko"; then echo ' (the same: not touched)'; elif [ -n "$module" ]; then echo ' (swapped: only if it holds nothing, then rmmod, insmod)'; else echo ' (NOT swapped: no --module)'; fi)"
+    printf '  %s: module loaded: %s\n' "$host" "$(module_loaded_from "$bin")"
+    case "$(module_way "$new")" in
+    tree)
+        printf '  %s: module %s srcversion %s -> %s srcversion %s (the tree kernel %s'"'"'s, built on the build machine)%s\n' "$host" "$(short "$bin/virtax_host.ko")" "$(cat /sys/module/virtax_host/srcversion 2>/dev/null)" \
+            "$(short "$new/virtax_host.ko")" "$(sed -n 's/^srcversion=//p' "$new/manifest")" "$(uname -r)" "$(if cmp -s "$new/virtax_host.ko" "$bin/virtax_host.ko"; then echo ' (the same: not touched)'; elif [ -n "$module" ]; then echo ' (swapped: only if it holds nothing, then rmmod, insmod)'; else echo ' (NOT swapped: no --module)'; fi)"
+        ;;
+    package)
+        local needs
+        printf '  %s: kernel %s is not the build'"'"'s tree kernel: the module comes from the package %s (source %s), built here by DKMS%s\n' "$host" "$(uname -r)" \
+            "$(sed -n 's/^package=//p' "$new/manifest")" "$(sed -n 's/^package_source=//p' "$new/manifest" | cut -c1-16)" \
+            "$(if ! module_differs "$new" "$bin"; then echo ' (the loaded module says that source: not touched)'; elif [ -n "$module" ]; then echo ''; else echo ' (NOT swapped: no --module)'; fi)"
+        if [ -n "$module" ] && module_differs "$new" "$bin"; then
+            if needs=$(package_needs 2>&1); then
+                [ -n "$needs" ] || needs="nothing (the headers, the kernel's compiler and dkms are here)"
+                printf '  %s: installs from the distribution'"'"'s archive: %s\n' "$host" "$needs"
+                printf '  %s: then dpkg -i %s (DKMS builds virtax_host for every kernel here with its headers), the module DKMS built for %s copied into bin/, and only if the loaded one holds nothing: rmmod, insmod\n' "$host" \
+                    "$(sed -n 's/^package=//p' "$new/manifest")" "$(uname -r)"
+            else
+                printf '  %s: REFUSED: %s\n' "$host" "$needs"
+            fi
+        fi
+        ;;
+    *) printf '  %s: REFUSED for --module: it runs kernel %s, the build'"'"'s module is for %s, and the build has no package of the module'"'"'s source\n' "$host" "$(uname -r)" "$(sed -n 's/^kernel=//p' "$new/manifest")" ;;
+    esac
     printf '  %s: --library %s -> %s; worker unit stop timeout %s -> 1min\n' "$host" \
         "$(systemctl show -p ExecStart --value "virtax-worker-$host" | grep -o -- '--library [0-9a-f]*' | cut -d' ' -f2 | cut -c1-12)" \
         "$(sed -n 's/^library=//p' "$new/manifest" | cut -c1-12)" "$(systemctl show -p TimeoutStopUSec --value "virtax-worker-$host")"
@@ -1774,7 +1987,7 @@ worker_swap() {
     rm -rf "$bin/assets.new" && cp -a "$new/assets" "$bin/assets.new"
     (cd "$bin/assets/init" && find . -maxdepth 1 -name '[0-9a-f]*' -exec cp -a --update=none {} "$bin/assets.new/init/" \;)
     rm -rf "$bin/assets.old" && mv "$bin/assets" "$bin/assets.old" && mv "$bin/assets.new" "$bin/assets" && rm -rf "$bin/assets.old"
-    if [ -n "$module" ] && ! cmp -s "$new/virtax_host.ko" "$bin/virtax_host.ko"; then
+    if [ -n "$module" ] && module_differs "$new" "$bin"; then
         # Nothing held may be lost to the unload: a layer not yet in the pool
         # or a page put away. Anything held stops the change here: the old
         # programs run again (the module is not touched), and a drained
@@ -1797,8 +2010,16 @@ worker_swap() {
             put_back "REFUSED on $host: the host module is not unloaded (above)"
         fi
         local sys=${VIRTAX_MODULE_SYS:-/sys/module/virtax_host}
+        # The module to load, beside bin/'s: the tree kernel's from the build, or the one DKMS builds here from the
+        # release's package (which stays installed if the swap is put back).
+        rm -f "$bin/virtax_host.ko.new"
+        case "$(module_way "$new")" in
+        tree) install -m 0644 "$new/virtax_host.ko" "$bin/virtax_host.ko.new" || put_back "SWAP FAILED on $host: ${sha:0:12}'s module could not be copied into bin/ (above), so the module before stays loaded" ;;
+        package) package_module_ready "$new" "$bin" || put_back "SWAP FAILED on $host: the module was not built here from ${sha:0:12}'s package (above), so the module before stays loaded" ;;
+        *) put_back "REFUSED on $host: ${sha:0:12} has no module for kernel $(uname -r) and no package of the module's source" ;;
+        esac
         rmmod virtax_host || put_back "SWAP FAILED on $host: rmmod virtax_host failed (above), so the module before stays loaded"
-        install -m 0644 "$new/virtax_host.ko" "$bin/virtax_host.ko" || put_back "SWAP FAILED on $host: ${sha:0:12}'s module could not be installed in bin/ (above), and no host module is loaded"
+        mv -f "$bin/virtax_host.ko.new" "$bin/virtax_host.ko" || put_back "SWAP FAILED on $host: ${sha:0:12}'s module could not be put in bin/ (above), and no host module is loaded"
         insmod "$bin/virtax_host.ko" || put_back "SWAP FAILED on $host: insmod of ${sha:0:12}'s module failed (above), and no host module is loaded"
         local wanted described
         wanted=$(modinfo -F srcversion "$bin/virtax_host.ko") && described=$(modinfo -F parm "$bin/virtax_host.ko") ||
@@ -1820,7 +2041,7 @@ worker_swap() {
         echo "the host module's parameters on $host: $(ls "$sys/parameters" 2>/dev/null | tr '\n' ' ')"
         [ -z "$hooks" ] || put_back "REFUSED on $host: the module loaded has the module's test hooks:$hooks"
         [ -z "$unknown" ] || put_back "REFUSED on $host: the module loaded has parameters the module installed does not describe:$unknown"
-        echo "the host module on $host is now $(sha256sum "$bin/virtax_host.ko" | cut -c1-16) (srcversion $(cat "$sys/srcversion"))"
+        echo "the host module on $host is now $(sha256sum "$bin/virtax_host.ko" | cut -c1-16) (srcversion $(cat "$sys/srcversion")); $(module_loaded_from "$bin")"
     fi
     echo "programs on $host replaced; the old ones are kept in $kept"
 }
@@ -2040,7 +2261,7 @@ worker_now() {
         seen="$seen $was"
     done
     if [ -e "$sys/srcversion" ]; then
-        echo "host module: srcversion $(cat "$sys/srcversion")$([ "$(cat "$sys/srcversion")" = "$(sed -n 's/^srcversion=//p' "$new/manifest" 2>/dev/null)" ] && echo " (${sha:0:12}'s)")"
+        echo "host module: srcversion $(cat "$sys/srcversion")$([ "$(cat "$sys/srcversion")" = "$(sed -n 's/^srcversion=//p' "$new/manifest" 2>/dev/null)" ] && echo " (${sha:0:12}'s)"); $(module_loaded_from "$bin")"
     else
         echo "host module: none loaded"
     fi
@@ -2057,7 +2278,7 @@ worker_now() {
 after_failure() {
     local sha=$1 worker=$2 what=$3 stays=${4:-}
     local now
-    now=$(ssh "$worker" "sudo bash -s" <<<"$(declare -f worker_now); worker_now $worker $node_dir $sha" 2>&1) || now="now: unknown (the host could not be read: ${now:0:200})"
+    now=$(ssh "$worker" "sudo bash -s" <<<"$(declare -f worker_now module_loaded_from); worker_now $worker $node_dir $sha" 2>&1) || now="now: unknown (the host could not be read: ${now:0:200})"
     printf '%s\n' "$now" | sed 's/^/  /' >&2
     case "$(tail -n 1 <<<"$now")" in
     "now: before") fail "$worker: $what; it runs the programs it had before again (read from the host, above)${stays:+; $stays}" ;;
@@ -2784,13 +3005,13 @@ roll() {
     if [ -n "$dry_run" ]; then
         printf '\n----- what changes -----\n'
         for node in "${rolling[@]}"; do
-            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan); worker_plan $node $node_dir $sha '$module'$(own_args)"
+            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan module_way module_differs module_loaded_from package_needs package_module_ready); worker_plan $node $node_dir $sha '$module'$(own_args)"
         done
         if [ -n "$cluster_order" ]; then
             ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named); for name in virtax-control virtax-console virtax-ingress; do pid=\$(pids_named \$name | tail -n 1); printf '  ctl-0: %s %s -> %s, same command line, directory, user and environment\n' \$name \"\$(sha256sum /proc/\$pid/exe | cut -c1-12)\" \"\$(sha256sum /var/tmp/virtax-$sha/\$name | cut -c1-12)\"; done"
         fi
         printf '\n----- the host functions each call below runs, as root over ssh -----\n'
-        declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down module_holds worker_swap worker_up worker_restore worker_now program_roll program_down program_up program_restore ingress_preflight
+        declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready worker_swap worker_up worker_restore worker_now program_roll program_down program_up program_restore ingress_preflight
         printf '\n----- and on ctl-0, as its user, each first-check step -----\n'
         declare -f fc_remote
         printf '\n----- the calls, in order -----\n'
@@ -3208,7 +3429,7 @@ roll_one_by_one() {
     if [ -n "$dry_run" ]; then
         printf '\n----- what changes -----\n'
         for node in "${rolling[@]}"; do
-            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan); worker_plan $node $node_dir $sha module$(own_args)"
+            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan module_way module_differs module_loaded_from package_needs package_module_ready); worker_plan $node $node_dir $sha module$(own_args)"
         done
         printf '\n----- the calls, in order -----\n'
     fi

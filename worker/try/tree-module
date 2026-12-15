@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# The host module for boxd's own tree kernel, for a worker still on it while the workers move to a distribution's
+# kernel one at a time (worker/try/rollout, worker/try/demo): built the way the tree was, in debian:12 as the pin
+# worker/kernel/try/debian names it (by digest, its packages from a dated snapshot), by the compiler that built the tree
+# (worker/kernel/try/headers builds it there), never by one of this machine. The tree's build directory is seen at
+# /kernel, a fixed path the module's bytes carry, so that every builder gets the same bytes. The Zig and Rust are this
+# machine's own, as ./setup installed them. What is built is the checkout as it is on disk, changes and all. A release
+# builds no module: this is the tools' alone, and goes once no worker runs the tree kernel.
+#
+# usage: worker/try/tree-module TREE OUT
+#   TREE: the tree's linux/ directory, built; OUT: where virtax_host.ko is put, with the host.c it was built from beside
+#   it. Prints the module's path.
+set -euo pipefail
+shopt -s inherit_errexit
+
+if [ $# -ne 2 ]; then
+    echo "usage: worker/try/tree-module TREE OUT" >&2
+    exit 2
+fi
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+directory=$(cd "$1" && pwd)
+mkdir -p "$2"
+out=$(cd "$2" && pwd)
+# The pin: worker/kernel/try/debian, or release/debian in a checkout from before it moved.
+pin=$repo/worker/kernel/try/debian
+[ -f "$pin" ] || pin=$repo/release/debian
+[ -f "$pin" ] || { echo "worker/kernel/try/debian is missing: no container is pinned to build the tree's module in" >&2; exit 1; }
+# shellcheck source=/dev/null
+. "$pin"
+command -v docker >/dev/null && docker info >/dev/null 2>&1 ||
+    { echo "the tree's host module is built in a container, and docker cannot be run here as $(id -un)" >&2; exit 1; }
+command -v zig >/dev/null || { echo "the container uses this machine's zig 0.17.1, and no zig is on PATH (./setup installs it)" >&2; exit 1; }
+zig=$(dirname "$(readlink -f "$(command -v zig)")")
+rust=$(cd "$repo" && rustc --print sysroot) || { echo "the container uses this machine's rust toolchain, and rustc gives none here (./setup installs it)" >&2; exit 1; }
+
+docker run --rm -v "$repo:/src:ro" -v "$directory:/kernel:ro" -v "$out:/out" -v "$zig:/opt/zig:ro" -v "$rust:/opt/rust:ro" \
+    -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/builder-ca.crt:ro \
+    "$debian_image" bash -c "
+    set -euo pipefail
+    $debian_sources
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends build-essential bc bison flex libelf-dev libssl-dev kmod ca-certificates git >/dev/null
+    mkdir -p /build
+    export PATH=/opt/zig:/opt/rust/bin:\$PATH CARGO_HOME=/build/cargo CARGO_TARGET_DIR=/build/target
+    cd /src
+    env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS=/kernel \
+        cargo build --locked --release --package virtax-host-module --message-format=json </dev/null >/build/said.json
+    module=\$(sed -n 's/.*\"reason\":\"build-script-executed\".*\"package_id\":\"[^\"]*worker\/kernel[^\"]*\".*\"out_dir\":\"\([^\"]*\)\".*/\1/p' /build/said.json |
+        tail -n 1)/module
+    head -n 1 \"\$module/frames\" >&2
+    install -m 0644 \"\$module/virtax_host.ko\" \"\$module/host.c\" /out/
+    chown $(id -u):$(id -g) /out/virtax_host.ko /out/host.c
+" </dev/null >&2
+printf '%s\n' "$out/virtax_host.ko"
