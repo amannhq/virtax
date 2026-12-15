@@ -87,9 +87,10 @@ say "packaging the host module's source for DKMS (.deb and .rpm)"
 host_module_source=$("$here/build-host-dkms" "$version" "$out")
 say "the host module's source is sha256 $host_module_source"
 host_module_deb=$(cd "$out" && ls virtax-host-dkms_*_all.deb)
-passed=$(awk -v source="source=$host_module_source" '$1 == source' "$here/module-passed")
+package_digest=$("$here/package-digest" "$host_module_source")
+passed=$(awk -v package="package=$package_digest" '$1 == package' "$here/module-passed")
 if [ -z "$passed" ]; then
-    echo "release/module-passed holds no pass of the module's gate for source $host_module_source: run worker/kernel/try/gate and commit the line it writes there; a release publishes no package whose source the module's tests did not run against" >&2
+    echo "release/module-passed holds no pass of the module's gate for this package (source $host_module_source, package $package_digest: the source with the dkms.conf and the scripts the package runs as root): run worker/kernel/try/gate and commit the line it writes there; a release publishes no package the module's tests did not run against" >&2
     exit 1
 fi
 while read -r line; do

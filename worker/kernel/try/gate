@@ -6,8 +6,8 @@ set -euo pipefail
 # every test; then on the module the package's own build made from the very source the package carries (as DKMS
 # builds it on a host: make KERNELDIR=<the kernel's build directory>, by the compiler that built the kernel, no test
 # hooks), every test but those that need the hooks. When both pass, it writes the pass into release/module-passed, a
-# line of the source's sha256 and what it was built and tested on, in place of any line for the same kernel, and drops
-# the lines of any other source; the line is committed with the change it gates. release/build publishes the package
+# line of the package's digest (release/package-digest), the source's sha256 and what it was built and tested on, in
+# place of any line for the same kernel, and drops the lines of any other package; the line is committed with the change it gates. release/build publishes the package
 # only when its source has a line there. The two runs' logs are kept under the try cache, by source and kernel.
 #
 # usage: worker/kernel/try/gate [SERIES such as 6.17 | RELEASE such as 6.17.0-42-generic]
@@ -27,7 +27,7 @@ trap 'rm -rf "$scratch"' EXIT
 
 # What the module is built from, here: the commit, and whether the module's parts have changes on top of it.
 commit=$(git -C "$repository" rev-parse HEAD)
-parts=(worker/kernel release/build-host-dkms)
+parts=(worker/kernel release/build-host-dkms release/package-digest)
 # The module's parts as they stand: their trees at HEAD and any change on top, so that a commit elsewhere in the
 # repository while the gate runs does not void it.
 changes() {
@@ -55,7 +55,8 @@ if modinfo -F parm "$module" | grep -q ':for tests:'; then
     echo "$module, the package's build, has the module's test hooks: a package builds none" >&2
     exit 1
 fi
-echo "virtax-gate: the package's source is sha256 $source; its build for $release (by $compiler) is sha256 $(sha256sum "$module" | cut -d' ' -f1)"
+package=$("$repository/release/package-digest" "$source")
+echo "virtax-gate: the package's source is sha256 $source (package $package); its build for $release (by $compiler) is sha256 $(sha256sum "$module" | cut -d' ' -f1)"
 
 hooked=$(grep -cv -e '^$' -e '^#' "$hooked_list" || true)
 [ "$hooked" -gt 0 ] || { echo "$hooked_list names no test: the gate needs there the tests that need the test hooks" >&2; exit 1; }
@@ -95,22 +96,23 @@ fi
 
 [ "$(changes)" = "$changed_before" ] ||
     { echo "what the module is built from changed while the gate ran: the run counts for nothing" >&2; exit 1; }
-[ "$("$repository/release/build-host-dkms" 0.0.0 "$scratch/again")" = "$source" ] ||
-    { echo "the package's source changed while the gate ran: the run counts for nothing" >&2; exit 1; }
+[ "$("$repository/release/build-host-dkms" 0.0.0 "$scratch/again")" = "$source" ] &&
+    [ "$("$repository/release/package-digest" "$source")" = "$package" ] ||
+    { echo "the package changed while the gate ran: the run counts for nothing" >&2; exit 1; }
 
-logs=$cache/gate-logs/$source-$release
+logs=$cache/gate-logs/$package-$release
 mkdir -p "$logs"
 cp "$scratch/hooks.out" "$logs/hooks.out"
 cp "$scratch/shipped.out" "$logs/shipped.out"
-line=$(printf 'source=%s kernel=%s compiler=%s commit=%s%s hooks=%s shipped=%s left-out=%s hooks-log=%s shipped-log=%s' \
-    "$source" "$release" "$(tr ' ' _ <<<"$compiler")" "$commit" "$([ -z "$(git -C "$repository" status --porcelain -- "${parts[@]}")" ] || echo +changes)" \
+line=$(printf 'package=%s source=%s kernel=%s compiler=%s commit=%s%s hooks=%s shipped=%s left-out=%s hooks-log=%s shipped-log=%s' \
+    "$package" "$source" "$release" "$(tr ' ' _ <<<"$compiler")" "$commit" "$([ -z "$(git -C "$repository" status --porcelain -- "${parts[@]}")" ] || echo +changes)" \
     "$hooks_ran" "$shipped_ran" "$shipped_out" \
     "$(sha256sum <"$logs/hooks.out" | cut -d' ' -f1)" "$(sha256sum <"$logs/shipped.out" | cut -d' ' -f1)")
 {
     grep -e '^#' "$passes" 2>/dev/null || true
     {
-        grep -v -e '^#' "$passes" 2>/dev/null | awk -v source="source=$source" -v kernel="kernel=$release" \
-            '$1 == source && $2 != kernel' || true
+        grep -v -e '^#' "$passes" 2>/dev/null | awk -v package="package=$package" -v kernel="kernel=$release" \
+            '$1 == package && $3 != kernel' || true
         printf '%s\n' "$line"
     } | LC_ALL=C sort
 } >"$passes.part"
