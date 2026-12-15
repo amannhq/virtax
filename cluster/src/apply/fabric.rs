@@ -178,10 +178,10 @@ pub fn session_up(member: &proto::Member) -> bool {
 /// carry them across scopes. A member that has said nothing is no such
 /// build.
 pub fn follows_seventh(state: &State, member: &proto::Member) -> bool {
-    let agreed = crate::rules_of(state);
-    member.applies.as_ref().is_some_and(|applies| {
-        applies.to >= crate::rules::SEVENTH && applies.from <= agreed && agreed <= applies.to
-    })
+    member
+        .applies
+        .is_some_and(|applies| crate::rules::seventh_number(applies.to))
+        && crate::rules::can(member.applies, crate::rules_of(state))
 }
 
 /// Whether a member may have a machine of a connected network: its host's

@@ -70,7 +70,7 @@ pub fn seventh_number(rules: u32) -> bool {
     rules >= SEVENTH
 }
 
-fn can(applies: Option<Applies>, rules: u32) -> bool {
+pub(crate) fn can(applies: Option<Applies>, rules: u32) -> bool {
     applies.is_some_and(|applies| applies.from <= rules && rules <= applies.to)
 }
 
