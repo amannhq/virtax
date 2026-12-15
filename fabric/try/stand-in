@@ -96,9 +96,10 @@ for leaf in "${leaves[@]}"; do
 done
 cable() { # cable LEAF LEAF_SIDE NODE NODE_SIDE
     ip link add "$2" netns "$1" mtu 9216 type veth peer name "$4" netns "$3" mtu 9216
-    # As the installer sets a host's links: the switches' RAs give no default route, which would send the
-    # host's own IPv6 traffic into the fabric (the RAs are still read, for the switch's router flag).
-    ns "$3" sysctl -qw "net.ipv6.conf.$4.accept_ra_defrtr=0"
+    # As the installer sets a host's links, before they come up: the switches' RAs give no default route, no
+    # address and no route (begin refuses a link that would take one); they are still read, for the switch's
+    # router flag.
+    ns "$3" sysctl -qw "net.ipv6.conf.$4.accept_ra_defrtr=0" "net.ipv6.conf.$4.accept_ra_pinfo=0"
     ns "$1" ip link set "$2" up
     ns "$3" ip link set "$4" up
 }
@@ -195,6 +196,16 @@ done
 for link in bond0 eth0 eth1; do
     case_ "fits refuses $link of n1 as a link: link-in-use" 1 refused_as_link fab-n1 "$link"
 done
+refused_for_routes() { # refused_for_routes NODE LINK: begin refuses a link that would take routes an RA names
+    local node=$1 link=$2 refused
+    ns "$node" sysctl -qw "net.ipv6.conf.$link.accept_ra_rt_info_max_plen=64"
+    ! timeout 10 ip netns exec "$node" "$worker" speaker --config "$here/$node.toml" \
+        --at "$here/$node-refused.sock" --pins "$here/bpf/$node-refused" >"$here/$node-refused.log" 2>&1
+    refused=$?
+    ns "$node" sysctl -qw "net.ipv6.conf.$link.accept_ra_rt_info_max_plen=0"
+    [ "$refused" = 0 ] && grep -q "the link $link would take routes it names" "$here/$node-refused.log"
+}
+case_ "begin refuses n1-up while it would take routes from an RA" 1 refused_for_routes fab-n1 n1-up
 for node in "${nodes[@]}"; do node_up "$node"; done
 
 ask() { # ask NODE ARGS...
