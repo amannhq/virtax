@@ -198,6 +198,7 @@ failures! {
     proto::NotWorker => "virtax.cluster.NotWorker", Invalid, "the node is not a worker";
     proto::PoolFull => "virtax.cluster.PoolFull", Exhausted, "the pool has no room left to hand out";
     proto::NotItsWorker => "virtax.cluster.NotItsWorker", Forbidden, "only the worker the machine is on, or is moving to, reports of it";
+    proto::KeyTooLong => "virtax.cluster.KeyTooLong", Invalid, "the change makes something whose key is longer than a node can keep";
     proto::NotItsVolume => "virtax.cluster.NotItsVolume", Forbidden, "only the worker that has a volume reports what is written to it";
     proto::NotSwitched => "virtax.cluster.NotSwitched", Conflict, "the cluster is not as the switch expects it: the machine stays where it is";
     proto::RunsThere => "virtax.cluster.RunsThere", Conflict, "the worker the machine moved to runs it";
@@ -405,6 +406,48 @@ pub struct Noted {
 
 /// Applies `change` as [`apply_to`] does, and says what it came to: see [`Noted`].
 pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
+    let before = keys_looked_at(state, &change).then(|| state.clone());
+    let mut noted = applied_noting(state, change);
+    if let Some(before) = before
+        && let Some(refusal) = key_too_long(state, &noted.touched)
+    {
+        *state = before;
+        noted = Noted {
+            outcome: Outcome::Refused(refusal),
+            collected: Collected::Nothing,
+            touched: state.take_touched(),
+        };
+    }
+    noted
+}
+
+/// Whether the keys of the rows `change` makes are looked at as it is
+/// applied to `state`: from the sixth rules, and only for a change long
+/// enough to make one the store cannot keep, as the door looks. A build
+/// that proposes without the door (0.1.9 and older) could still send one,
+/// and it would hold every node that keeps it.
+fn keys_looked_at(state: &State, change: &proto::Change) -> bool {
+    crate::rules::sixth(state) && change.encoded_len() >= crate::proposer::LOOKED_AT_FROM
+}
+
+/// The refusal of a change, `state` after it, that `touched` rows whose key
+/// the store cannot keep: the rows the door refuses before it proposes one.
+fn key_too_long(state: &State, touched: &crate::state::Touched) -> Option<Refusal> {
+    match crate::state::unkeepable_key(state, touched)? {
+        crate::state::Unkeepable::LongKey { kind, length } => {
+            Some(Refusal::from(proto::KeyTooLong {
+                kind,
+                length: u64::try_from(length).unwrap_or(u64::MAX),
+                most: crate::state::LONGEST_KEY as u64,
+            }))
+        }
+        crate::state::Unkeepable::EmptyKey { .. } | crate::state::Unkeepable::LongValue { .. } => {
+            None
+        }
+    }
+}
+
+fn applied_noting(state: &mut State, change: proto::Change) -> Noted {
     #[cfg(debug_assertions)]
     images::SETTLED_BEFORE.set(images::settled(state));
     #[cfg(debug_assertions)]
@@ -479,14 +522,16 @@ pub(crate) fn apply_own_noting(
 
 /// Applies `change` again to a copy that is where the state was when the
 /// change was first applied, `collected` being what the collection did that
-/// first time. A collection that changed nothing then is not run again, and
+/// first time. A change whose keys are looked at (see [`keys_looked_at`])
+/// is applied whole, as it was the first time, so that it is refused again
+/// if it was. A collection that changed nothing then is not run again, and
 /// that is exact: what a collection does is a function of the state it is
 /// handed alone, and the copy comes to the same state before it, since it
 /// starts from the same state and applies the same change with the same
 /// passes, each a function of the change and the state alone. A copy that
 /// still ended elsewhere is what the machine's compare of copies catches.
 pub fn apply_again(state: &mut State, change: proto::Change, collected: Collected) -> Outcome {
-    if collected == Collected::Something {
+    if collected == Collected::Something || keys_looked_at(state, &change) {
         return apply_to(state, change);
     }
     let applied = match change.change {
@@ -2078,6 +2123,9 @@ mod raise_tests;
 
 #[cfg(test)]
 mod second_tests;
+
+#[cfg(test)]
+mod key_tests;
 
 #[cfg(test)]
 mod built_tests;

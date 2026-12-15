@@ -73,7 +73,7 @@ const KEY_LENGTH: &str = "virtax-key-length";
 /// How long a change is, encoded, before the door looks at the keys of the
 /// rows it makes: a key is made of the change's strings, each at most twice
 /// as long in a key as in the change, and of short ones the state holds.
-const LOOKED_AT_FROM: usize = crate::state::LONGEST_KEY / 4;
+pub(crate) const LOOKED_AT_FROM: usize = crate::state::LONGEST_KEY / 4;
 
 /// Whether `change`, applied to `state`, makes a row whose key the store
 /// cannot keep. Only a change long enough to make one is applied, to a copy.
