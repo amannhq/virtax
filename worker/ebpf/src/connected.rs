@@ -3,13 +3,15 @@ use aya_ebpf::programs::TcContext;
 use virtax_network_maps::{Config, Scoped, Trace, hardware, host, reason, scope, wrapped};
 
 use crate::decision::{Decision, Reason};
+use crate::egress::{self, Leaving};
 use crate::packet::{ARP, Frame, IPV4, Packet, same};
-use crate::{arp, deliver, dhcp, machine, maps, nodes};
+use crate::{arp, deliver, dhcp, fabric, machine, maps, nodes};
 
 /// What a machine sends through the net of a connected network that `tap`
 /// is: its questions of where an address is and for its settings answered
-/// as on any net, and the rest sent within its own network, to the gateway
-/// for names, and nowhere else of the cluster's.
+/// as on any net, the rest sent within its own network as any net's, and
+/// what is for neither its network nor anything of the cluster's into the
+/// fabric, after its rules for what it may send out.
 pub fn at_the_machine(mut ctx: TcContext, config: &Config, ifindex: u32, tap: Scoped) -> i32 {
     let Some(frame) = Frame::headers(&ctx) else {
         return Decision::Drop(Reason::Short).conclude(&ctx, config);
@@ -39,48 +41,81 @@ pub fn at_the_machine(mut ctx: TcContext, config: &Config, ifindex: u32, tap: Sc
             );
             return action;
         }
-        route(frame, config, tap)
+        match route(frame, config, tap) {
+            Toward::Decided(decision) => decision,
+            Toward::Fabric { destination } => {
+                return fabric::send(&ctx, frame, config, tap.vni, destination);
+            }
+        }
     } else {
         Decision::Drop(Reason::Short)
     };
     decision.conclude(&ctx, config)
 }
 
+enum Toward {
+    Decided(Decision),
+    Fabric { destination: [u8; 4] },
+}
+
+impl From<Decision> for Toward {
+    fn from(decision: Decision) -> Self {
+        Self::Decided(decision)
+    }
+}
+
 // More arguments than a BPF call passes in registers: inlined it takes none.
 #[inline(always)]
-fn route(frame: Frame, config: &Config, tap: Scoped) -> Decision {
+fn route(frame: Frame, config: &Config, tap: Scoped) -> Toward {
     let (Some(ethernet), Some(packet)) = (frame.ethernet(), frame.ipv4()) else {
-        return Decision::Drop(Reason::Short);
+        return Decision::Drop(Reason::Short).into();
     };
     let source = packet.ip.source;
     if !same(&source, &tap.address) || !same(&ethernet.source, &hardware(tap.address)) {
-        return Decision::Drop(Reason::Spoofed);
+        return Decision::Drop(Reason::Spoofed).into();
     }
     let destination = packet.ip.destination;
     if nodes::reaches_many(destination, config) {
-        return Decision::Drop(Reason::Node);
+        return Decision::Drop(Reason::Node).into();
     }
     maps::seen_in(tap.vni, source);
     if same(&destination, &config.gateway) {
-        return Decision::Drop(Reason::Node);
+        return Decision::Drop(Reason::Node).into();
     }
-    let Some(net) = maps::scoped_net(Scoped {
+    let Some(sender) = maps::scoped_net(tap) else {
+        return Decision::Drop(Reason::NoTap).into();
+    };
+    if let Some(net) = maps::scoped_net(Scoped {
         vni: tap.vni,
         address: destination,
-    }) else {
-        return Decision::Drop(Reason::NoRoute);
-    };
-    let one_network = maps::scoped_net(tap).is_some_and(|sender| sender.network == net.network);
-    if !one_network {
-        return Decision::Drop(Reason::OtherNetwork);
+    }) && net.network == sender.network
+    {
+        return deliver::to_net(frame, config, &net, tap.vni, destination, wrapped::NORMAL).into();
     }
-    deliver::to_net(frame, config, &net, tap.vni, destination, wrapped::NORMAL)
+    if maps::range_of(tap.vni, destination) == Some(sender.network) {
+        return Decision::Drop(Reason::NoRoute).into();
+    }
+    if maps::net(destination).is_some() {
+        return Decision::Drop(Reason::OtherNetwork).into();
+    }
+    if maps::is_service(destination)
+        || maps::node_kind(destination) != 0
+        || nodes::never_outside(destination)
+        || maps::in_a_wide_range_here(destination)
+    {
+        return Decision::Drop(Reason::Node).into();
+    }
+    if !egress::allows(maps::scoped_egress(tap), &Leaving::of(&packet)) {
+        return Decision::Drop(Reason::Egress).into();
+    }
+    Toward::Fabric { destination }
 }
 
 /// What another worker wrapped for a net of the connected scope `vni`: given
 /// to its machine when it is here and the sender is a net of the same
-/// network, sent on once when it moved, and dropped otherwise. Nothing of it
-/// reaches a net of another scope or the host.
+/// network, sent on once when it moved, and dropped otherwise; what another
+/// worker sent on from the fabric is given to the net here or dropped.
+/// Nothing of it reaches a net of another scope or the host.
 // More arguments than a BPF call passes in registers: inlined it takes none.
 #[inline(always)]
 pub fn from_other_hosts(
@@ -101,6 +136,12 @@ pub fn from_other_hosts(
     }) else {
         return Decision::Drop(Reason::NoRoute);
     };
+    if kind == wrapped::FABRIC {
+        return match deliver::here(&net) {
+            Some(_) => deliver::to_net(frame, config, &net, vni, destination, wrapped::NORMAL),
+            None => Decision::Drop(Reason::SentOnTwice),
+        };
+    }
     let Some(sender) = maps::scoped_net(Scoped {
         vni,
         address: packet.ip.source,

@@ -55,8 +55,11 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
     if nodes::reaches_many(destination, config) {
         return Decision::Drop(Reason::Node).into();
     }
-    // Kinds 5 and 6 are sent only under rules 7, which every node applies before any network is connected; a build before reads them as normal.
-    if matches!(wrapping.wrapped, wrapped::SCOPED | wrapped::SCOPED_SENT_ON) {
+    // Kinds 5 to 7 are sent only under rules 7, which every node applies before any network is connected; a build before reads them as normal.
+    if matches!(
+        wrapping.wrapped,
+        wrapped::SCOPED | wrapped::SCOPED_SENT_ON | wrapped::FABRIC
+    ) {
         return connected::from_other_hosts(
             frame,
             &packet,

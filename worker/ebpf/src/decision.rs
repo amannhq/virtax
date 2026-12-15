@@ -23,6 +23,8 @@ pub enum Reason {
     Rewriting = reason::REWRITING,
     Node = reason::NODE,
     Unlooked = reason::UNLOOKED,
+    NotReached = reason::NOT_REACHED,
+    UnknownScope = reason::UNKNOWN_SCOPE,
 }
 
 pub enum Decision {

@@ -60,6 +60,10 @@ pub enum Error {
     #[error("net {0} is not moved to another worker at this worker's own address")]
     MovedHere(Ipv4Addr),
     #[error(
+        "the tunnel to the fabric was not made: another VXLAN device on UDP 4789 may hold the port"
+    )]
+    FabricPort,
+    #[error(
         "net {address} of the routed network {vni} has no tap here: the kernel refused the program for nets of connected networks"
     )]
     NoConnectedScopes { vni: crate::Vni, address: Ipv4Addr },

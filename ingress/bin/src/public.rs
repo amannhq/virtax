@@ -87,6 +87,7 @@ pub fn settings(
         edges: cards.into_iter().map(|card| Edge { card }).collect(),
         answered_from: v4,
         largest_segments: segments,
+        endpoint: None,
     })
 }
 
@@ -190,6 +191,7 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
         nodes: Vec::new(),
         replies: Vec::new(),
         public,
+        connected: Vec::new(),
     }
 }
 

@@ -24,6 +24,7 @@ members = [
     "worker/kernel",
     "worker/network",
     "worker/network/maps",
+    "fabric/maps",
     "worker/network/try",
     "worker/storage",
     "worker/storage/pool",
@@ -57,6 +58,7 @@ virtax-license = { path = "control/license" }
 virtax-init-proto = { path = "guest/init/proto" }
 virtax-network = { path = "worker/network" }
 virtax-network-maps = { path = "worker/network/maps" }
+virtax-fabric-maps = { path = "fabric/maps" }
 virtax-machine = { path = "machine" }
 virtax-pool = { path = "worker/storage/pool" }
 virtax-program = { path = "program" }

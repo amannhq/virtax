@@ -2,6 +2,10 @@
 
 pub const GENEVE_PORT: u16 = 6082;
 
+/// Where a fabric's tunnel endpoints take what is wrapped for a routed
+/// network.
+pub const VXLAN_PORT: u16 = 4789;
+
 /// The largest IP packet a machine sends and a wrapped packet carries, on
 /// every node: the underlay's 1,500 bytes less the wrapping. Workers and
 /// ingress nodes judge by it whether a packet fits an option, so they must
@@ -71,6 +75,10 @@ pub mod wrapped {
     pub const SCOPED: u32 = 5;
     /// As [`SENT_ON`] in the scope the inner destination names.
     pub const SCOPED_SENT_ON: u32 = 6;
+    /// Sent on once from the fabric, by a worker that does not have the net,
+    /// to the one that has it, in the scope the inner destination names:
+    /// given to the net there or dropped.
+    pub const FABRIC: u32 = 7;
 
     /// The kind a packet for a net of the scope `vni` is wrapped as, for
     /// what it would be wrapped as in the cluster's own.
@@ -78,6 +86,7 @@ pub mod wrapped {
         match (vni, kind) {
             (super::scope::CLUSTER, kind) => kind,
             (_, SENT_ON) => SCOPED_SENT_ON,
+            (_, FABRIC) => FABRIC,
             (_, _) => SCOPED,
         }
     }
@@ -112,6 +121,28 @@ pub mod option {
     pub const fn public_fits(length: u16, mtu: u16) -> bool {
         length as u32 + PUBLIC_BYTES as u32 <= mtu as u32
     }
+}
+
+/// What this host is in the fabric, for the programs: the tunnel device to
+/// the fabric, its endpoint, and the hardware address it writes as the
+/// sender inside what it wraps. A device of 0 is no endpoint: nothing is
+/// sent into the fabric.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fabric {
+    pub device: u32,
+    pub endpoint: Address,
+    pub router: Hardware,
+    pub _pad: [u8; 2],
+}
+
+/// The range of a connected network, within its scope: what a net of it
+/// never seeks in the fabric.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Range {
+    pub vni: u32,
+    pub address: Address,
 }
 
 pub mod place {
@@ -306,6 +337,14 @@ pub mod names {
     /// address. A tap is in this map or in [`TAPS`], never in both.
     pub const SCOPED_TAPS: &str = "VIRTAX_STAPS";
     pub const SCOPED_SEEN: &str = "VIRTAX_SSEEN";
+    pub const SCOPED_EGRESS: &str = "VIRTAX_SEGRESS";
+    /// The routed networks the cluster's networks are connected to: what
+    /// arrives from the fabric under any other number is dropped.
+    pub const SCOPES: &str = "VIRTAX_SCOPES";
+    /// The ranges of connected networks, by [`Range`](super::Range): each
+    /// one's network.
+    pub const RANGES: &str = "VIRTAX_RANGES";
+    pub const FABRIC: &str = "VIRTAX_FABRIC";
     pub const FLOWS: &str = "VIRTAX_FLOWS";
     pub const PUBLIC: &str = "VIRTAX_PUBLIC";
     pub const ENTERED: &str = "VIRTAX_ENTERED";
@@ -349,6 +388,9 @@ pub mod most {
     pub const LEFT: u32 = 65_536;
     pub const BY_NODES: u32 = 1_048_576;
     pub const WIDE: u32 = 1_024;
+    pub const SCOPES: u32 = 4_096;
+    pub const RANGES: u32 = 4_096;
+    pub const LEARNED: u32 = 262_144;
 }
 
 pub mod reason {
@@ -397,6 +439,12 @@ pub mod reason {
     pub const NO_CONFIG: u32 = 22;
     /// A packet was to be sent on to a device and the kernel refused it.
     pub const NOT_REDIRECTED: u32 = 23;
+    /// A machine of a connected network sent to an address nothing the
+    /// fabric told this host reaches, or this host has no endpoint.
+    pub const NOT_REACHED: u32 = 24;
+    /// Something arrived from the fabric under a number no connected network
+    /// of the cluster has.
+    pub const UNKNOWN_SCOPE: u32 = 25;
     /// How many reasons the drops' counts have room for.
     pub const MOST: u32 = 32;
 
@@ -437,6 +485,8 @@ pub mod reason {
             EVICTED => "opened-by-a-node-evicted",
             NO_CONFIG => "no-config",
             NOT_REDIRECTED => "not-redirected",
+            NOT_REACHED => "not-reached-in-the-fabric",
+            UNKNOWN_SCOPE => "unknown-routed-network",
             _ => "other",
         }
     }
@@ -457,8 +507,8 @@ pub struct Trace {
 #[cfg(feature = "user")]
 mod user {
     use super::{
-        Back, Blocks, Config, Egress, FlowKey, Host, Left, Net, PortKey, Public, Scoped, Tap,
-        Through, Trace,
+        Back, Blocks, Config, Egress, Fabric, FlowKey, Host, Left, Net, PortKey, Public, Range,
+        Scoped, Tap, Through, Trace,
     };
 
     macro_rules! pod {
@@ -470,6 +520,6 @@ mod user {
 
     pod!(
         Net, Tap, Host, PortKey, FlowKey, Through, Left, Public, Back, Egress, Config, Trace,
-        Blocks, Scoped
+        Blocks, Scoped, Fabric, Range
     );
 }

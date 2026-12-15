@@ -7,13 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{Array, HashMap as Table, MapData, MapError};
 use aya::programs::links::{FdLink, LinkOrder, PinnedLink};
 use aya::programs::tc::{SchedClassifier, SchedClassifierLink, TcAttach, TcAttachType};
 use aya::{Ebpf, EbpfError, EbpfLoader, Pod};
 use tracing::{debug, error, info, warn};
 use virtax_network_maps::{
-    self as maps, Address, GENEVE_PORT, MOST_BLOCKS, MOST_NAME_SERVERS, names,
+    self as maps, Address, GENEVE_PORT, MOST_BLOCKS, MOST_NAME_SERVERS, VXLAN_PORT, names,
 };
 
 use crate::entries::{self, Located};
@@ -22,19 +23,25 @@ use crate::netlink::{AddressChanges, Change, Kind, Netlink};
 use crate::outside;
 use crate::system;
 use crate::{
-    CardName, Connections, Edge, Error, HostKind, NetRoute, OutsideFlow, Place, Position,
-    PublicFlow, Routes, Scope, Settings, TapName, Vni,
+    CardName, ConnectedRoute, Connections, Edge, Error, HostKind, NetRoute, OutsideFlow, Place,
+    Position, PublicFlow, Routes, Scope, Settings, TapName, Vni,
 };
 
 pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
+pub const FABRIC_TUNNEL: &str = "virtax-net-fab";
 
-const MAPS: [&str; 26] = [
+const MAPS: [&str; 31] = [
     names::NETS,
     names::TAPS,
     names::SCOPED_NETS,
     names::SCOPED_TAPS,
     names::SCOPED_SEEN,
+    names::SCOPED_EGRESS,
+    names::SCOPES,
+    names::RANGES,
+    names::FABRIC,
+    virtax_fabric_maps::LEARNED,
     names::HOSTS,
     names::UNDERLAYS,
     names::SERVICES,
@@ -65,6 +72,7 @@ pub(crate) const EDGES: &str = "edges";
 enum Program {
     AtTheMachine,
     AtTheConnectedMachine,
+    FromTheFabric,
     FromOtherHosts,
     FromThisHost,
     AtTheEdge,
@@ -74,7 +82,9 @@ enum Program {
 impl Program {
     const WORKER: [Self; 3] = [Self::AtTheMachine, Self::FromOtherHosts, Self::FromThisHost];
     const EDGE: [Self; 2] = [Self::AtTheEdge, Self::BackOut];
-    const PINNED: [Self; 4] = [
+    const CONNECTED: [Self; 2] = [Self::AtTheConnectedMachine, Self::FromTheFabric];
+    const PINNED: [Self; 5] = [
+        Self::FromTheFabric,
         Self::FromOtherHosts,
         Self::FromThisHost,
         Self::AtTheEdge,
@@ -93,6 +103,7 @@ impl Program {
         match self {
             Self::AtTheMachine => "at_the_machine",
             Self::AtTheConnectedMachine => "at_the_connected_machine",
+            Self::FromTheFabric => "from_the_fabric",
             Self::FromOtherHosts => "from_other_hosts",
             Self::FromThisHost => "from_this_host",
             Self::AtTheEdge => "at_the_edge",
@@ -130,9 +141,12 @@ pub struct Network {
     pub(crate) netlink: Netlink,
     tunnel: u32,
     device: u32,
-    /// Whether the kernel took the program for nets of connected networks:
-    /// without it this worker carries the cluster's own nets alone.
+    /// Whether the kernel took the programs for nets of connected networks:
+    /// without them this worker carries the cluster's own nets alone.
     connected: bool,
+    /// The tunnel device to the fabric, when this host is an endpoint of one
+    /// and the programs for it were taken.
+    fabric: Option<u32>,
     /// The machine each address belonged to at the last apply.
     owners: HashMap<Ipv4Addr, String>,
     /// The nets here that let nothing out because their rules cannot be
@@ -230,17 +244,17 @@ impl Network {
             return Err(Error::NotBpf(settings.pins));
         }
         let mut ebpf = load(&settings.pins, object, &Program::WORKER)?;
-        let connected = match classifier(&mut ebpf, Program::AtTheConnectedMachine).and_then(
-            |program| {
-                program.load().map_err(|source| Error::Program {
-                    name: Program::AtTheConnectedMachine.name(),
+        let connected = match Program::CONNECTED.iter().try_for_each(|program| {
+            classifier(&mut ebpf, *program)?
+                .load()
+                .map_err(|source| Error::Program {
+                    name: program.name(),
                     source,
                 })
-            },
-        ) {
+        }) {
             Ok(()) => true,
             Err(error) => {
-                error!(error = %error, "the kernel refused the program for nets of connected networks: this worker carries the cluster's own nets and no net of a connected network");
+                error!(error = %error, "the kernel refused a program for nets of connected networks: this worker carries the cluster's own nets and no net of a connected network");
                 false
             }
         };
@@ -260,6 +274,7 @@ impl Network {
             tunnel,
             device,
             connected,
+            fabric: None,
             settings,
             owners: HashMap::new(),
             shut: crate::shut::Shut::default(),
@@ -281,6 +296,7 @@ impl Network {
             Hook::new(device, TcAttachType::Egress, Order::Last),
             &network.settings.pins.join(Program::FromThisHost.name()),
         )?;
+        network.fabric = network.open_fabric()?;
         if let Some(outside) = &network.settings.outside {
             outside::keep(&outside.card)?;
         }
@@ -293,6 +309,92 @@ impl Network {
         };
         info!(pins = %network.settings.pins.display(), tunnel, device, "the network is open");
         Ok(network)
+    }
+
+    /// The tunnel device to the fabric, made and given its program when this
+    /// host is an endpoint and the programs for connected networks were
+    /// taken; taken away otherwise. One that cannot be made leaves the worker
+    /// carrying the cluster's own nets and none of a connected network. The
+    /// programs are told either way.
+    fn open_fabric(&mut self) -> Result<Option<u32>, Error> {
+        let pin = self.settings.pins.join(Program::FromTheFabric.name());
+        let made = match (self.settings.endpoint, self.connected) {
+            (Some(endpoint), true) => match self.make_fabric(&pin) {
+                Ok(device) => {
+                    info!(device, endpoint = %endpoint.address, "this host is an endpoint of the fabric");
+                    Some((device, endpoint))
+                }
+                Err(error) => {
+                    error!(error = %error, "the tunnel to the fabric could not be made: nothing is sent into the fabric or taken from it");
+                    None
+                }
+            },
+            (Some(_), false) => {
+                warn!(
+                    "this host is an endpoint of the fabric, but the kernel refused the programs for it: nothing is sent into the fabric or taken from it"
+                );
+                None
+            }
+            (None, _) => None,
+        };
+        if made.is_none() {
+            if let Some(index) = system::index(FABRIC_TUNNEL) {
+                self.netlink.remove(index)?;
+            }
+            unpin(&pin)?;
+        }
+        let fabric = match made {
+            Some((device, endpoint)) => maps::Fabric {
+                device,
+                endpoint: endpoint.address.octets(),
+                router: endpoint.router,
+                _pad: [0; 2],
+            },
+            None => maps::Fabric {
+                device: 0,
+                endpoint: [0; 4],
+                router: [0; 6],
+                _pad: [0; 2],
+            },
+        };
+        let failed = |source| Error::Map {
+            name: names::FABRIC,
+            source,
+        };
+        let map = self
+            .ebpf
+            .map_mut(names::FABRIC)
+            .ok_or(Error::NoMap(names::FABRIC))?;
+        let mut array: Array<&mut MapData, maps::Fabric> = Array::try_from(map).map_err(failed)?;
+        array.set(0, &fabric, 0).map_err(failed)?;
+        Ok(made.map(|(device, _)| device))
+    }
+
+    /// Makes the tunnel to the fabric, or keeps the one there when it is
+    /// made as asked, and attaches its program before it is brought up, so
+    /// that nothing from the fabric enters the host without it.
+    fn make_fabric(&mut self, pin: &Path) -> Result<u32, Error> {
+        let kind = Kind::Fabric { port: VXLAN_PORT };
+        if let Some(index) = system::index(FABRIC_TUNNEL)
+            && !self.netlink.is_made_as(index, kind)?
+        {
+            warn!(
+                index,
+                "the tunnel to the fabric is not made as asked: made anew"
+            );
+            self.netlink.remove(index)?;
+        }
+        self.netlink.make(FABRIC_TUNNEL, kind)?;
+        let index = system::index(FABRIC_TUNNEL).ok_or(Error::FabricPort)?;
+        quiet(&mut self.netlink, index);
+        attach(
+            &mut self.ebpf,
+            Program::FromTheFabric,
+            Hook::new(index, TcAttachType::Ingress, Order::Last),
+            pin,
+        )?;
+        self.netlink.set(index, Change::Up)?;
+        Ok(index)
     }
 
     pub fn settings(&self) -> &Settings {
@@ -496,6 +598,50 @@ impl Network {
         forget::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS, &index)
     }
 
+    /// Has the ranges of the connected networks be what `connected` says.
+    fn bring_ranges(&mut self, connected: &[ConnectedRoute]) -> Result<(), Error> {
+        let failed = |source| Error::Map {
+            name: names::RANGES,
+            source,
+        };
+        let map = self
+            .ebpf
+            .map_mut(names::RANGES)
+            .ok_or(Error::NoMap(names::RANGES))?;
+        let mut ranges: LpmTrie<&mut MapData, maps::Range, u64> =
+            LpmTrie::try_from(map).map_err(failed)?;
+        let wanted: HashMap<(u32, maps::Range), u64> = connected
+            .iter()
+            .map(|connected| {
+                let range = maps::Range {
+                    vni: connected.vni.get(),
+                    address: connected.range.address().octets(),
+                };
+                (
+                    (32 + u32::from(connected.range.prefix()), range),
+                    entries::number(&connected.network),
+                )
+            })
+            .collect();
+        let held: Vec<(u32, maps::Range)> = ranges
+            .keys()
+            .map(|key| key.map(|key| (key.prefix_len(), key.data())))
+            .collect::<Result<_, _>>()
+            .map_err(failed)?;
+        for ((length, range), network) in &wanted {
+            ranges
+                .insert(&Key::new(*length, *range), network, 0)
+                .map_err(failed)?;
+        }
+        for (length, range) in held.iter().filter(|key| !wanted.contains_key(key)) {
+            match ranges.remove(&Key::new(*length, *range)) {
+                Ok(()) | Err(MapError::KeyNotFound) => {}
+                Err(source) => return Err(failed(source)),
+            }
+        }
+        Ok(())
+    }
+
     /// Forgets when a net of a connected network was last seen, for every
     /// such net but those of `kept`.
     fn forget_seen_but(&mut self, kept: &HashMap<maps::Scoped, maps::Net>) -> Result<(), Error> {
@@ -551,6 +697,8 @@ impl Network {
         let public = entries::public_ports(&routes.public)?;
         let mut nets = HashMap::new();
         let mut scoped = HashMap::new();
+        let mut scoped_egresses = HashMap::new();
+        let mut scoped_closed = Vec::new();
         let mut located_nets = Vec::new();
         let mut untapped = None;
         for net in &routes.nets {
@@ -571,17 +719,21 @@ impl Network {
                     located_nets.push(net);
                 }
                 Scope::Evpn(vni) => {
-                    scoped.insert(
-                        maps::Scoped {
-                            vni: vni.get(),
-                            address,
-                        },
-                        entry,
-                    );
+                    let at = maps::Scoped {
+                        vni: vni.get(),
+                        address,
+                    };
+                    scoped.insert(at, entry);
+                    let egress = entries::egress(net.address, &net.egress).unwrap_or_else(|why| {
+                        scoped_closed.push(entries::Closed { net, why });
+                        entries::closed()
+                    });
+                    scoped_egresses.insert(at, egress);
                 }
             }
         }
-        let (egresses, closed) = entries::egresses(located_nets);
+        let (egresses, mut closed) = entries::egresses(located_nets);
+        closed.append(&mut scoped_closed);
         self.shut.say(&closed);
         let this = maps::Host {
             underlay: self.settings.underlay.octets(),
@@ -703,7 +855,20 @@ impl Network {
             &scoped,
             entries::replaces,
         )?;
+        bring(
+            &mut self.ebpf,
+            names::SCOPED_EGRESS,
+            &scoped_egresses,
+            entries::always,
+        )?;
         self.forget_seen_but(&scoped)?;
+        let scopes: HashMap<u32, u8> = routes
+            .connected
+            .iter()
+            .map(|connected| (connected.vni.get(), 1))
+            .collect();
+        bring(&mut self.ebpf, names::SCOPES, &scopes, entries::always)?;
+        self.bring_ranges(&routes.connected)?;
         match untapped {
             Some(tap) => Err(Error::NoTap(tap)),
             None => Ok(()),
@@ -1095,6 +1260,9 @@ impl Network {
             outside::remove()?;
         }
         self.netlink.remove(self.tunnel)?;
+        if let Some(fabric) = self.fabric {
+            self.netlink.remove(fabric)?;
+        }
         self.netlink.remove(self.device)?;
         detach_the_edge(&self.settings.pins)?;
         for program in Program::PINNED {
