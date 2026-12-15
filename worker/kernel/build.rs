@@ -18,20 +18,16 @@ const TEST_HOOKS: &str = "VIRTAX_MODULE_TEST_HOOKS";
 /// The Zig whose zig.h is in zig-kernel: the C it writes out needs that
 /// zig.h, so no other Zig writes it.
 const ZIG_VERSION: &str = "0.17.1";
-/// How the module's Zig is written out as C (`host.c`): the C a kernel's own
-/// build compiles with the C that touches the kernel. The same words in
-/// release/build give the same bytes.
-const ZIG_AS_C: [&str; 9] = [
-    "build-obj",
-    "-ofmt=c",
-    "-target",
-    "x86_64-linux-none",
-    "-mcpu=x86_64-sse-sse2-mmx-x87",
-    "-mno-red-zone",
-    "-fno-stack-check",
-    "-O",
-    "ReleaseSmall",
-];
+/// How the module's Zig is written out as C (`host.c`), as release/build-host-dkms
+/// writes it too: the words of zig-as-c.
+const ZIG_AS_C: &str = include_str!("zig-as-c");
+
+fn zig_as_c() -> impl Iterator<Item = &'static str> {
+    ZIG_AS_C
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .flat_map(str::split_whitespace)
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-env-changed={HEADERS}");
@@ -48,6 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed=src/frames.rs");
     println!("cargo::rerun-if-changed=src/externs.rs");
     println!("cargo::rerun-if-changed=zig");
+    println!("cargo::rerun-if-changed=zig-as-c");
     for source in SOURCES {
         println!("cargo::rerun-if-changed={source}");
         copy(Path::new(source), &out.join(source))?;
@@ -68,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     let written = Command::new("zig")
-        .args(ZIG_AS_C)
+        .args(zig_as_c())
         .arg(format!("-femit-bin={}", out.join("host.c").display()))
         .arg("zig/host.zig")
         .status()?;

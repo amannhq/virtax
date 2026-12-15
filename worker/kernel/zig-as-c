@@ -1,0 +1,12 @@
+# How the module's Zig is written out as C (host.c), one word a line after the input: the C a kernel's own build
+# compiles with the C that touches the kernel. The module's build (build.rs) and a release's package
+# (release/build-host-dkms) both read these words, so that both get the same bytes from the same Zig.
+build-obj
+-ofmt=c
+-target
+x86_64-linux-none
+-mcpu=x86_64-sse-sse2-mmx-x87
+-mno-red-zone
+-fno-stack-check
+-O
+ReleaseSmall

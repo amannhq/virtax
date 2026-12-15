@@ -9,14 +9,6 @@ fi
 
 version=$1
 
-# A read token for the trees' repositories may be given as a file: it is read and removed before anything is built,
-# kept in this shell alone (never exported, never in git's configuration) and given to each tree's fetch alone.
-tree_token=
-if [ -n "${VIRTAX_TREE_TOKEN_FILE:-}" ]; then
-    tree_token=$(cat "$VIRTAX_TREE_TOKEN_FILE")
-    rm -f "$VIRTAX_TREE_TOKEN_FILE"
-fi
-
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 out="$repo/dist/$version"
@@ -87,141 +79,23 @@ say "proving the programs take no license signed by the development key"
     "$bin_dir/virtax-control" "$bin_dir/virtax-console" "$bin_dir/virtax-worker" "$bin_dir/virtax-vmm" \
     "$bin_dir/virtax-ingress" "$bin_dir/vx" "$bin_dir/virtax-install"
 
-modinfo_bin=$(command -v modinfo || echo /sbin/modinfo)
-# shellcheck source=debian
-. "$here/debian"
-
-# A kernel tree at one commit, configured as release/config-<release> and built as far as a module build needs: with
-# CONFIG_MODVERSIONS the module carries the CRC of every kernel symbol it uses, which only a build of the kernel itself
-# gives (vmlinux.symvers). It is built as worker/kernel/try/headers builds it, with the compiler the workers' kernel
-# was built with, and kept under the target directory so that a later release of the same tree reuses it. The tree is
-# fetched over plain https with whatever credentials git is given for it.
-prepare_tree() {
-    local kernel_release=$1 repository=$2 branch=$3 commit=$4
-    local config="$here/config-$kernel_release"
-    local tree="$target_dir/release-cache/kernels/$kernel_release"
-    if [ ! -f "$config" ]; then
-        echo "release/kernels builds $kernel_release from a tree, and release/config-$kernel_release is missing" >&2
-        exit 1
-    fi
-    local stamp="$commit $(sha256sum <"$config" | cut -d' ' -f1) $debian_image $debian_snapshot"
-    if [ -f "$tree/prepared" ] && [ "$(cat "$tree/prepared")" = "$stamp" ]; then
-        printf '%s\n' "$tree/linux"
-        return 0
-    fi
-    rm -rf "$tree"
-    mkdir -p "$tree/linux"
-    say "fetching $repository at $commit ($branch) for kernel $kernel_release" >&2
-    local auth=()
-    if [ -n "$tree_token" ]; then
-        auth=(GIT_CONFIG_COUNT=1 "GIT_CONFIG_KEY_0=http.$repository.extraheader"
-            "GIT_CONFIG_VALUE_0=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$tree_token" | base64 -w0)")
-    fi
-    if ! {
-        git -C "$tree/linux" init --quiet &&
-            env "${auth[@]}" GIT_TERMINAL_PROMPT=0 git -C "$tree/linux" fetch --quiet --depth 1 "$repository" "$commit" &&
-            git -C "$tree/linux" checkout --quiet FETCH_HEAD
-    } </dev/null >&2; then
-        local named=${repository#https://github.com/}
-        echo "the release needs read access to ${named%.git} to build the host module for $kernel_release, and $commit could not be fetched from $repository" >&2
-        exit 1
-    fi
-    cp "$config" "$tree/config"
-    say "building kernel $kernel_release for its symbol versions" >&2
-    docker run --rm -v "$tree:/work" -w /work/linux "$debian_image" bash -c "
-        set -euo pipefail
-        $debian_sources
-        apt-get update -qq
-        apt-get install -y -qq --no-install-recommends build-essential bc bison flex libelf-dev libssl-dev cpio git kmod openssl python3 rsync zstd dwarves gawk >/dev/null
-        git config --global --add safe.directory /work/linux
-        cp /work/config .config
-        make olddefconfig >/dev/null
-        make -j\$(nproc) bzImage >/dev/null
-        make modules_prepare >/dev/null
-        cp vmlinux.symvers Module.symvers
-        test \"\$(cat include/config/kernel.release)\" = '$kernel_release'
-        chown -R $(id -u):$(id -g) /work
-    " </dev/null >&2
-    printf '%s\n' "$stamp" >"$tree/prepared"
-    printf '%s\n' "$tree/linux"
-}
-modules_stage="$scratch/modules"
-kernel_releases=()
-while read -r kind first second third fourth; do
-    case "$kind" in '' | '#'*) continue ;; esac
-    case "$kind" in
-    tree)
-        kernel_release=$first repository=$second branch=$third tree_commit=$fourth
-        package="the tree $repository at $tree_commit"
-        ;;
-    *)
-        echo "release/kernels: an entry is a tree (tree <kernel release> <repository> <branch> <commit>), not $kind: every other kernel gets the module through the release's package" >&2
-        exit 1
-        ;;
-    esac
-    if printf '%s\n' "${kernel_releases[@]}" | grep -qxF "$kernel_release"; then
-        echo "release/kernels names kernel $kernel_release twice: a release carries one module for each kernel release" >&2
-        exit 1
-    fi
-    if [ "$(printf '%s\n' 6.17 "${kernel_release%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
-        echo "$package is for kernel $kernel_release: this kernel cannot install a page in a fault with vmf_insert_page_mkwrite; the host module needs 6.17 or later" >&2
-        exit 1
-    fi
-    headers=$(prepare_tree "$kernel_release" "$repository" "$branch" "$tree_commit")
-
-    say "building virtax_host.ko for kernel $kernel_release"
-    host_module=$("$here/tree-module" "$headers" "$scratch/tree-modules/$kernel_release")
-    # A tree kernel's module ships only as the very bytes the module's gate ran, from the source it ran: both as
-    # release/gated-modules names them, the file the gate wrote and the change it gated committed.
-    gated=$("$here/gated" "$kernel_release" "$host_module")
-    say "$gated"
-    if [ ! -f "$host_module" ]; then
-        echo "virtax_host.ko was not found at $host_module" >&2
-        exit 1
-    fi
-    built_for=$("$modinfo_bin" -F vermagic "$host_module" | awk '{print $1}')
-    if [ "$built_for" != "$kernel_release" ]; then
-        echo "virtax_host.ko for $package was built for kernel ${built_for:-unknown}, not $kernel_release" >&2
-        exit 1
-    fi
-    # The module's test hooks (parameters "for tests:") are built only for the
-    # module's rigs (VIRTAX_MODULE_TEST_HOOKS); a release carries none.
-    parameters=$("$modinfo_bin" -F parm "$host_module")
-    hooks=$(grep ':for tests:' <<<"$parameters" | cut -d: -f1 | paste -sd, -) || true
-    if [ -n "$hooks" ]; then
-        echo "virtax_host.ko for $package has the test hooks $hooks: a release is built without them" >&2
-        exit 1
-    fi
-    # The C that Zig writes out is the same for every kernel (each tree's container leaves host.c beside the module):
-    # the packages carry it once.
-    host_c=$(sha256sum <"$(dirname "$host_module")/host.c" | cut -d' ' -f1)
-    if [ -n "${first_host_c:-}" ] && [ "$host_c" != "$first_host_c" ]; then
-        echo "the C that Zig wrote out for kernel $kernel_release differs from the one for kernel $first_host_c_kernel: the module's packages carry one" >&2
-        exit 1
-    fi
-    first_host_c=$host_c first_host_c_kernel=$kernel_release host_c_dir=$(dirname "$host_module")
-    mkdir -p "$modules_stage/$kernel_release"
-    install -m 0644 "$host_module" "$modules_stage/$kernel_release/virtax_host.ko"
-    # The compiler that built the kernel, as its build named it: a host's kernel of the same name built by another
-    # compiler is another kernel, which takes the package.
-    built_by=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$headers/include/config/auto.conf" | sed 's/^"//; s/"$//')
-    if [ -z "$built_by" ]; then
-        echo "the headers of kernel $kernel_release ($headers) do not say the compiler that built it (CONFIG_CC_VERSION_TEXT)" >&2
-        exit 1
-    fi
-    printf '%s\t%s\n' "$kernel_release" "$built_by" >>"$scratch/kernel-compilers"
-    kernel_releases+=("$kernel_release")
-done <"$here/kernels"
-if [ ${#kernel_releases[@]} -eq 0 ]; then
-    echo "release/kernels lists no kernel: the packages take the C that Zig writes out from a module built for one" >&2
-    exit 1
-fi
-say "virtax_host.ko built for kernels ${kernel_releases[*]}"
-
+# The host module goes only as its source, in the packages every host builds it from: a release builds no module and
+# fetches no kernel's tree. It publishes the packages only when their source is one the module's gate passed
+# (release/module-passed, written by worker/kernel/try/gate): the module's own tests ran against a module the
+# package's own build made from that very source.
 say "packaging the host module's source for DKMS (.deb and .rpm)"
-host_module_source=$("$here/build-host-dkms" "$version" "$host_c_dir" "$out")
+host_module_source=$("$here/build-host-dkms" "$version" "$out")
 say "the host module's source is sha256 $host_module_source"
 host_module_deb=$(cd "$out" && ls virtax-host-dkms_*_all.deb)
+package_digest=$("$here/package-digest" "$host_module_source")
+passed=$(awk -v package="package=$package_digest" '$1 == package' "$here/module-passed")
+if [ -z "$passed" ]; then
+    echo "release/module-passed holds no pass of the module's gate for this package (source $host_module_source, package $package_digest: the source with the dkms.conf and the scripts the package runs as root): run worker/kernel/try/gate and commit the line it writes there; a release publishes no package the module's tests did not run against" >&2
+    exit 1
+fi
+while read -r line; do
+    say "the module's gate passed this source: $line"
+done <<<"$passed"
 
 say "packaging virtax-server-linux-x86_64.tar.gz"
 server_stage="$scratch/server"
@@ -229,7 +103,6 @@ mkdir -p "$server_stage/bin" "$server_stage/systemd"
 for bin in virtax-control virtax-console virtax-worker virtax-vmm virtax-ingress; do
     install -m 0755 "$bin_dir/$bin" "$server_stage/bin/$bin"
 done
-cp -R "$modules_stage" "$server_stage/modules"
 install -m 0755 "$repo/installer/node/install-node.sh" "$server_stage/install-node.sh"
 for unit in "$repo"/installer/node/systemd/*.service; do
     install -m 0644 "$unit" "$server_stage/systemd/$(basename "$unit")"
@@ -323,18 +196,15 @@ say "packaging virtax, the Rust SDK"
 
 say "writing manifest.json and SHA256SUMS"
 VIRTAX_APPLIES=$applies python3 - "$out/manifest.json" "$version" "$commit" "$cluster" \
-    "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "$host_module_deb" "$scratch/kernel-compilers" "${kernel_releases[@]}" <<'PYTHON'
+    "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "$host_module_deb" <<'PYTHON'
 import json, os, sys
-path, version, commit, cluster, library, source, files, change, module_source, module_deb, compilers, *kernels = sys.argv[1:]
+path, version, commit, cluster, library, source, files, change, module_source, module_deb = sys.argv[1:]
 if not commit:
     sys.exit("release: the commit the release is built from is empty: manifest.json is not written")
 manifest = {
     "version": version,
     "commit": commit,
     "cluster": cluster,
-    "kernel_release": kernels[0],
-    "kernel_releases": kernels,
-    "kernel_compilers": dict(line.rstrip("\n").split("\t", 1) for line in open(compilers)),
     "host_module_source": module_source,
     "host_module_deb": module_deb,
     "guest_library": library,

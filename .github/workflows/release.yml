@@ -121,9 +121,9 @@ jobs:
     timeout-minutes: 150
     permissions:
       contents: read
-    # The two read tokens may be repository secrets or secrets of the
-    # environment release-build: a job in an environment reads that
-    # environment's secrets first and the repository's otherwise.
+    # The read token of boxd-sh's Go modules may be a repository secret or a
+    # secret of the environment release-build: a job in an environment reads
+    # that environment's secrets first and the repository's otherwise.
     environment: release-build
     steps:
       # release/build fetches the commit of the release before from origin,
@@ -163,22 +163,15 @@ jobs:
           echo "VIRTAX_MODULES_TOKEN_FILE=$RUNNER_TEMP/read/modules" >> "$GITHUB_ENV"
 
       - name: Fetch the Go modules
-        run: ./setup --go-modules
-
-      - name: Check the Go modules' token is gone
         run: |
-          set -euo pipefail
-          if [ -e "$VIRTAX_MODULES_TOKEN_FILE" ]; then
-            rm -f "$VIRTAX_MODULES_TOKEN_FILE"
-            echo "::error::./setup --go-modules left the read token's file behind" >&2
-            exit 1
-          fi
+          ./setup --go-modules
+          [ ! -e "$VIRTAX_MODULES_TOKEN_FILE" ] || { rm -f "$VIRTAX_MODULES_TOKEN_FILE"; echo "::error::./setup --go-modules left the read token's file behind" >&2; exit 1; }
 
       # Sticky disks keep the whole target directory between runs (the
-      # workspace's crates, and release/build's guest kernel, host kernel tree
-      # and firmware), and the cargo registry. Any run on a branch can write
-      # them, so only a dry run off main mounts them: a run on main, and a run
-      # asked to be fresh, builds from nothing.
+      # workspace's crates, and release/build's guest kernel and firmware), and
+      # the cargo registry. Any run on a branch can write them, so only a dry
+      # run off main mounts them: a run on main, and a run asked to be fresh,
+      # builds from nothing.
       - name: Sticky disk — cargo target
         if: github.ref != 'refs/heads/main' && !inputs.fresh
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
@@ -201,38 +194,12 @@ jobs:
           echo "CARGO_TARGET_DIR=/home/runner/cargo-target" >> "$GITHUB_ENV"
           du -sh /home/runner/cargo-target 2>/dev/null || echo "(empty on first run)"
 
-      # release/build reads it and removes it before it builds anything, and
-      # gives it to each fetch of a kernel tree alone.
-      - name: Keep the read token for the host kernel's tree
-        env:
-          TREE_TOKEN: ${{ secrets.HOST_LINUX_READ_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "$TREE_TOKEN" ]; then
-            echo "::error::the secret HOST_LINUX_READ_TOKEN is not set: the build fetches the host kernel's tree (release/kernels) with it" >&2
-            exit 1
-          fi
-          umask 077
-          mkdir -p "$RUNNER_TEMP/read"
-          printf '%s' "$TREE_TOKEN" >"$RUNNER_TEMP/read/tree"
-          echo "VIRTAX_TREE_TOKEN_FILE=$RUNNER_TEMP/read/tree" >> "$GITHUB_ENV"
-
       - name: Build Linux server, guest, and CLI release artifacts
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           ./release/build "$VERSION"
-
-      - name: Check the tree's token is gone
-        if: always()
-        run: |
-          set -euo pipefail
-          if [ -n "${VIRTAX_TREE_TOKEN_FILE:-}" ] && [ -e "$VIRTAX_TREE_TOKEN_FILE" ]; then
-            rm -f "$VIRTAX_TREE_TOKEN_FILE"
-            echo "::error::release/build left the read token's file behind" >&2
-            exit 1
-          fi
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

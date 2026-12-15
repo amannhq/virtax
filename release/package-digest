@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# The digest the module's gate keeps its pass by (release/module-passed, package=): the module's source, as
+# release/build-host-dkms prints its sha256, and what of the package beside that source runs on every host: the
+# dkms.conf template, whose MAKE line drives each host's build, the scripts DKMS's packages run as root (after-install,
+# before-remove, before-replace), and release/build-host-dkms, which puts them into the .deb's postinst and prerm and
+# the .rpm's %post and %preun, and worker/kernel/dkms/source, which says what the source's sha256 covers. A change to
+# any of them needs a new pass.
+#
+# usage: release/package-digest <source sha256>
+set -euo pipefail
+
+if [ $# -ne 1 ] || ! [[ "$1" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "usage: release/package-digest <source sha256>" >&2
+    exit 2
+fi
+repo=$(cd "$(dirname "$0")/.." && pwd)
+{
+    printf '%s source\n' "$1"
+    for file in worker/kernel/dkms/dkms.conf worker/kernel/dkms/after-install worker/kernel/dkms/before-remove \
+        worker/kernel/dkms/before-replace worker/kernel/dkms/source release/build-host-dkms; do
+        printf '%s %s\n' "$(sha256sum <"$repo/$file" | cut -d' ' -f1)" "$file"
+    done
+} | sha256sum | cut -d' ' -f1

@@ -12,9 +12,9 @@
 # no test hooks. The tests listed in tests/memory/hooked, which need them,
 # are skipped by name, and the run says how many; every other test runs.
 #
-# A module passes the gate (worker/try/demo/common) only once both ran: the
-# suite on a build with the hooks from the same source, and the suite on the
-# shipped bytes themselves.
+# A source passes the gate (gate) only once both ran: the suite on a build
+# with the hooks from that source, and the suite on the module the package's
+# own build made from it.
 
 hooked_list=$repository/worker/kernel/tests/memory/hooked
 
