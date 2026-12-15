@@ -15,6 +15,10 @@ fn a_router_advertisement_says_no_default_route_and_our_hardware_address() {
         "the source link-layer address option"
     );
     assert_eq!(&packet[18..], [0x76, 0x4d, 0xea, 0x24, 0x4d, 0x10]);
+    assert_eq!(
+        packet[4], 0,
+        "a current hop limit of 0, which hosts leave as it was (RFC 4861 6.3.4)"
+    );
 }
 
 #[test]
@@ -22,42 +26,45 @@ fn the_switch_is_found_by_its_advertisement_from_a_link_local_address_not_ours()
     let own: Ipv6Addr = "fe80::f051:afff:fee9:4128".parse().expect("an address");
     let switch: Ipv6Addr = "fe80::ac2c:9dff:fe45:d085".parse().expect("an address");
     let theirs = advertisement([2, 0, 0, 0, 0, 1]);
-    assert_eq!(advertised_by(&theirs, switch, own), Some(switch));
+    assert_eq!(advertised_by(&theirs, switch, own, LINK), Some(switch));
     assert_eq!(
-        advertised_by(&theirs, own, own),
+        advertised_by(&theirs, own, own, LINK),
         None,
         "our own advertisement"
     );
     assert_eq!(
-        advertised_by(&theirs, "2001:db8::1".parse().expect("an address"), own),
+        advertised_by(
+            &theirs,
+            "2001:db8::1".parse().expect("an address"),
+            own,
+            LINK
+        ),
         None,
         "not on the link"
     );
     let mut solicitation = theirs;
     solicitation[0] = 135;
     assert_eq!(
-        advertised_by(&solicitation, switch, own),
+        advertised_by(&solicitation, switch, own, LINK),
         None,
         "not an advertisement"
     );
+    assert_eq!(
+        advertised_by(&theirs, switch, own, Some(254)),
+        None,
+        "it came from beyond the link"
+    );
+    assert_eq!(advertised_by(&theirs, switch, own, None), None);
+    let mut coded = theirs;
+    coded[1] = 1;
+    assert_eq!(
+        advertised_by(&coded, switch, own, LINK),
+        None,
+        "a code other than 0"
+    );
 }
 
-#[test]
-fn the_link_local_address_is_read_from_the_kernel_s_list() {
-    let list = "00000000000000000000000000000001 01 80 10 80       lo
-fe80000000000000f051affffee94128 15 40 20 80    n2-up
-20010db8000000000000000000000001 15 40 00 80    n2-up
-fe8000000000000000000000000000aa 16 40 20 80   n2-up2";
-    assert_eq!(
-        link_local_in(list, &Link::new("n2-up")),
-        Some("fe80::f051:afff:fee9:4128".parse().expect("an address"))
-    );
-    assert_eq!(
-        link_local_in(list, &Link::new("n2-up2")),
-        Some("fe80::aa".parse().expect("an address"))
-    );
-    assert_eq!(link_local_in(list, &Link::new("eth9")), None);
-}
+const LINK: Option<i32> = Some(255);
 
 #[test]
 fn of_two_connections_the_rule_keeps_ours_when_our_identifier_is_higher() {
@@ -83,12 +90,30 @@ fn of_two_connections_the_rule_keeps_theirs_when_their_identifier_is_higher() {
 fn a_connection_agreed_beside_an_established_session_is_the_one_closed() {
     let mut connections = Connections::new(Ipv4Addr::new(10, 255, 0, 1));
     connections.add(1, Opened::ByUs);
-    assert!(connections.up(1).is_empty());
+    assert_eq!(connections.up(1), Some(vec![]));
     connections.add(2, Opened::ByThem);
     assert_eq!(connections.agreed(2, Ipv4Addr::new(10, 255, 1, 1)), [2]);
     assert!(!connections.ended(2), "not the session");
     assert!(connections.ended(1), "the session");
     assert_eq!(connections.session(), None);
+}
+
+#[test]
+fn a_connection_told_to_close_that_comes_up_all_the_same_is_never_the_session() {
+    let mut connections = Connections::new(Ipv4Addr::new(10, 255, 0, 1));
+    connections.add(1, Opened::ByUs);
+    connections.add(2, Opened::ByThem);
+    assert_eq!(connections.agreed(1, Ipv4Addr::new(10, 255, 1, 1)), [1]);
+    assert_eq!(
+        connections.up(1),
+        None,
+        "it lost the collision before it came up"
+    );
+    assert_eq!(connections.session(), None);
+    assert_eq!(connections.up(2), Some(vec![1]));
+    assert_eq!(connections.session(), Some(2));
+    connections.add(3, Opened::ByUs);
+    assert_eq!(connections.up(3), None, "another is the session");
 }
 
 #[tokio::test]
@@ -112,4 +137,24 @@ async fn a_check_is_heard_only_when_it_came_over_this_link() {
             "{hops}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_session_whose_task_panics_is_taken_as_closed_and_ended() {
+    let (events, _events_in) = mpsc::channel(1);
+    let mut running = Running {
+        commands: BTreeMap::new(),
+        tasks: JoinSet::new(),
+        ids: BTreeMap::new(),
+        events,
+        next: 0,
+    };
+    let mut connections = Connections::new(Ipv4Addr::new(10, 255, 0, 1));
+    connections.add(7, Opened::ByUs);
+    assert_eq!(connections.up(7), Some(vec![]));
+    running.spawn(7, async { panic!("a session's task fails") });
+    let joined = running.tasks.join_next_with_id().await.expect("joined");
+    assert_eq!(running.finished(joined), Some((7, Ended::Closed)));
+    assert!(connections.ended(7), "it was the session: Down is told");
+    assert_eq!(connections.session(), None, "no ghost is left");
 }

@@ -90,13 +90,31 @@ fn a_link_carries_only_while_it_is_up_with_its_carrier() {
     let mut link = LinkMessage::default();
     link.header.index = 4;
     link.header.flags = LinkFlags::Up | LinkFlags::LowerUp;
-    assert_eq!(carrier_of(&link), Carrier { index: 4, up: true });
+    assert_eq!(
+        carrier_of(&link),
+        Carrier {
+            index: 4,
+            name: None,
+            up: true
+        }
+    );
     link.header.flags = LinkFlags::Up;
     assert_eq!(
         carrier_of(&link),
         Carrier {
             index: 4,
+            name: None,
             up: false
         }
     );
+}
+
+#[test]
+fn a_router_that_failed_or_was_never_found_is_not_taken() {
+    for state in [NeighbourState::Failed, NeighbourState::Incomplete] {
+        let gone = neighbour(7, "fe80::1", NeighbourFlags::Router, state);
+        assert_eq!(router(&gone, 7), None, "{state:?}");
+    }
+    let stale = neighbour(7, "fe80::1", NeighbourFlags::Router, NeighbourState::Stale);
+    assert!(router(&stale, 7).is_some());
 }

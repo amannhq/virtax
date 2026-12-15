@@ -797,6 +797,44 @@ async fn events_nobody_takes_for_the_hold_time_end_the_session() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_slow_consumer_keeps_the_session_and_one_that_stops_ends_it_within_one_hold() {
+    let (mut speaker, leaf, _) = establish(settings()).await;
+    let (_reading, mut writing) = tokio::io::split(leaf.io);
+    let refresh = encoded(&Message::RouteRefresh(RouteRefresh {
+        family: AfiSafi::EVPN,
+        subtype: 0,
+    }));
+    let talking = tokio::spawn(async move {
+        loop {
+            if writing.write_all(&refresh).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let _ = speaker.events.try_recv();
+        assert!(!speaker.ended.is_finished(), "taken every 2 s: kept");
+    }
+    let stopped = Instant::now();
+    let ended = timeout(Duration::from_secs(30), &mut speaker.ended)
+        .await
+        .expect("ended")
+        .expect("ended");
+    assert_eq!(
+        ended,
+        Ended::WeNotified(Notification::of(Fault::Cease(Cease::OutOfResources)))
+    );
+    assert!(
+        stopped.elapsed() <= Duration::from_secs(4),
+        "within one hold of 3 s from the pause: {:?}",
+        stopped.elapsed()
+    );
+    talking.abort();
+}
+
 #[tokio::test]
 async fn a_header_fault_in_an_update_resets_the_session() {
     let (speaker, mut leaf, _) = establish(settings()).await;

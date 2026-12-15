@@ -524,7 +524,9 @@ where
                 if let Some(event) = waiting.pop_front() {
                     permit.send(event);
                 }
-                waiting_since = (!waiting.is_empty()).then(Instant::now);
+                if waiting.is_empty() {
+                    waiting_since = None;
+                }
                 if waiting.is_empty() {
                     deadline = Instant::now() + hold;
                 }

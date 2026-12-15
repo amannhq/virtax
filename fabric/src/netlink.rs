@@ -1,10 +1,11 @@
 use std::io;
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use netlink_packet_core::{
     NLM_F_DUMP, NLM_F_REQUEST, NetlinkHeader, NetlinkMessage, NetlinkPayload,
 };
-use netlink_packet_route::link::{LinkFlags, LinkMessage};
+use netlink_packet_route::address::{AddressAttribute, AddressFlags, AddressMessage, AddressScope};
+use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
 use netlink_packet_route::neighbour::{
     NeighbourAddress, NeighbourAttribute, NeighbourFlags, NeighbourMessage, NeighbourState,
 };
@@ -80,6 +81,65 @@ impl Netlink {
         }
     }
 
+    /// The link of that name in this network namespace: its index and hardware
+    /// address, or none when there is no such link.
+    ///
+    /// # Errors
+    ///
+    /// When the links cannot be read.
+    pub fn link_named(&mut self, name: &str) -> io::Result<Option<(u32, [u8; 6])>> {
+        let answers = self.call(
+            RouteNetlinkMessage::GetLink(LinkMessage::default()),
+            NLM_F_DUMP,
+        )?;
+        Ok(answers.into_iter().find_map(|answer| match answer {
+            RouteNetlinkMessage::NewLink(link) => {
+                let named = link.attributes.iter().any(
+                    |attribute| matches!(attribute, LinkAttribute::IfName(own) if own == name),
+                );
+                let hardware = link
+                    .attributes
+                    .iter()
+                    .find_map(|attribute| match attribute {
+                        LinkAttribute::Address(bytes) => <[u8; 6]>::try_from(bytes.as_slice()).ok(),
+                        _ => None,
+                    })?;
+                named.then_some((link.header.index, hardware))
+            }
+            _ => None,
+        }))
+    }
+
+    /// The link-local address of the link, once it is no longer tentative.
+    ///
+    /// # Errors
+    ///
+    /// When the addresses cannot be read.
+    pub fn link_local_on(&mut self, index: u32) -> io::Result<Option<Ipv6Addr>> {
+        let mut request = AddressMessage::default();
+        request.header.family = AddressFamily::Inet6;
+        let answers = self.call(RouteNetlinkMessage::GetAddress(request), NLM_F_DUMP)?;
+        Ok(answers.into_iter().find_map(|answer| match answer {
+            RouteNetlinkMessage::NewAddress(address)
+                if address.header.index == index
+                    && address.header.scope == AddressScope::Link =>
+            {
+                let tentative = address.attributes.iter().any(|attribute| {
+                    matches!(attribute, AddressAttribute::Flags(flags) if flags.contains(AddressFlags::Tentative))
+                });
+                address
+                    .attributes
+                    .iter()
+                    .find_map(|attribute| match attribute {
+                        AddressAttribute::Address(IpAddr::V6(found)) => Some(*found),
+                        _ => None,
+                    })
+                    .filter(|_| !tentative)
+            }
+            _ => None,
+        }))
+    }
+
     /// # Errors
     ///
     /// When the neighbour table cannot be read.
@@ -105,7 +165,13 @@ pub struct Router {
 }
 
 fn router(neighbour: &NeighbourMessage, index: u32) -> Option<Router> {
-    if neighbour.header.ifindex != index || !neighbour.header.flags.contains(NeighbourFlags::Router)
+    let unusable = matches!(
+        neighbour.header.state,
+        NeighbourState::Failed | NeighbourState::Incomplete
+    );
+    if neighbour.header.ifindex != index
+        || !neighbour.header.flags.contains(NeighbourFlags::Router)
+        || unusable
     {
         return None;
     }
@@ -131,9 +197,10 @@ pub fn switch_among(routers: &[Router], own: Ipv6Addr) -> Option<Ipv6Addr> {
     found.first().map(|router| router.address)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Carrier {
     pub index: u32,
+    pub name: Option<String>,
     pub up: bool,
 }
 
@@ -142,6 +209,13 @@ pub fn carrier_of(link: &LinkMessage) -> Carrier {
     let flags = link.header.flags;
     Carrier {
         index: link.header.index,
+        name: link
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                LinkAttribute::IfName(name) => Some(name.clone()),
+                _ => None,
+            }),
         up: flags.contains(LinkFlags::Up) && flags.contains(LinkFlags::LowerUp),
     }
 }
@@ -169,10 +243,17 @@ pub fn watch_links(
                 };
                 let length = usize::try_from(message.header.length).unwrap_or(received.len());
                 offset += length.max(1).next_multiple_of(4);
-                if let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link)) =
-                    message.payload
-                {
-                    send(carrier_of(&link));
+                match message.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link)) => {
+                        send(carrier_of(&link));
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(link)) => {
+                        send(Carrier {
+                            up: false,
+                            ..carrier_of(&link)
+                        });
+                    }
+                    _ => {}
                 }
             }
         }
