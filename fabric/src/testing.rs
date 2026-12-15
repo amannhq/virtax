@@ -15,6 +15,7 @@ pub enum Renew {
     #[default]
     Same,
     Other,
+    OtherUnreadable,
     OfAnotherShape,
 }
 
@@ -23,6 +24,7 @@ pub struct Fake<K: Ord + Clone, V: Clone> {
     pub held: Rc<RefCell<BTreeMap<K, V>>>,
     pub refused: Rc<RefCell<BTreeSet<K>>>,
     pub renew: Rc<Cell<Renew>>,
+    pub unreadable: Rc<Cell<bool>>,
 }
 
 impl<K: Ord + Clone, V: Clone> Default for Fake<K, V> {
@@ -31,6 +33,7 @@ impl<K: Ord + Clone, V: Clone> Default for Fake<K, V> {
             held: Rc::default(),
             refused: Rc::default(),
             renew: Rc::default(),
+            unreadable: Rc::default(),
         }
     }
 }
@@ -54,6 +57,9 @@ impl Table for Fake<Ipv4Net, Hops> {
 
 impl Learned for Fake<(Vni, Ipv4Net), BTreeSet<Reaching>> {
     fn read(&mut self) -> io::Result<BTreeMap<(Vni, Ipv4Net), BTreeSet<Reaching>>> {
+        if self.unreadable.take() {
+            return Err(io::Error::other("cannot be read"));
+        }
         Ok(self.held.borrow().clone())
     }
     fn put(&mut self, key: (Vni, Ipv4Net), ways: &BTreeSet<Reaching>) -> io::Result<()> {
@@ -71,6 +77,10 @@ impl Learned for Fake<(Vni, Ipv4Net), BTreeSet<Reaching>> {
         match self.renew.take() {
             Renew::Same => Ok(false),
             Renew::Other => Ok(true),
+            Renew::OtherUnreadable => {
+                self.unreadable.set(true);
+                Ok(true)
+            }
             Renew::OfAnotherShape => {
                 self.renew.set(Renew::OfAnotherShape);
                 Err(io::Error::other("not of this build's shape"))

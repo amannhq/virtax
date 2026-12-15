@@ -131,6 +131,17 @@ fn read_back(bytes: &[u8]) -> Option<BTreeMap<NetworkId, (Mark, Connected)>> {
     kept.networks.into_iter().map(kept_network).collect()
 }
 
+fn set_aside_path(path: &std::path::Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or(0);
+    (0u32..)
+        .map(|again| path.with_extension(format!("set-aside-{nanos}-{again}")))
+        .find(|aside| !aside.exists())
+        .unwrap_or_else(|| path.with_extension(format!("set-aside-{nanos}")))
+}
+
 impl Record {
     /// What the speaker announced before it began this time. A record that cannot
     /// be read is set aside beside it, never taken as empty.
@@ -154,13 +165,7 @@ impl Record {
                 found: Found::Read,
             },
             Err(why) => {
-                let aside = path.with_extension(format!(
-                    "set-aside-{}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|since| since.as_secs())
-                        .unwrap_or(0)
-                ));
+                let aside = set_aside_path(&path);
                 let moved = std::fs::rename(&path, &aside);
                 tracing::error!(
                     path = %path.display(),
@@ -274,6 +279,17 @@ impl Record {
     }
 }
 
+/// Whether the EVPN End-of-RIB is held until the worker's know: when the record
+/// was set aside, or is missing while the host holds routes of the speaker's own,
+/// so that a switch never drops what it kept on an End-of-RIB that announced nothing.
+const fn withholds(found: Found, found_from_before: bool) -> bool {
+    match found {
+        Found::SetAside => true,
+        Found::Missing => found_from_before,
+        Found::Read => false,
+    }
+}
+
 pub struct Pending {
     pub sent: Vec<oneshot::Receiver<()>>,
     pub answer: Box<dyn FnOnce() + Send>,
@@ -316,6 +332,8 @@ impl<T: Table, L: Learned> Core<T, L> {
                 (link.clone(), index, carrier)
             }),
         );
+        let withheld = withholds(record.found(), reconciler.found_from_before())
+            .then(|| Instant::now() + std::time::Duration::from_secs(u64::from(RESTART_TIME)));
         Self {
             own,
             links: config.links().to_vec(),
@@ -324,8 +342,7 @@ impl<T: Table, L: Learned> Core<T, L> {
             indexes,
             rib,
             reconciler,
-            withheld: (record.found() == Found::SetAside)
-                .then(|| Instant::now() + std::time::Duration::from_secs(u64::from(RESTART_TIME))),
+            withheld,
             record,
             gate,
             read_at: None,

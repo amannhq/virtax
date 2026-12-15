@@ -49,6 +49,8 @@ pub trait Learned {
     fn renewed(&mut self) -> io::Result<bool>;
 }
 
+const SAY_AGAIN: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Place {
     Table,
@@ -114,6 +116,8 @@ pub struct Reconciler<T, L> {
     learned: L,
     holds: Wanted,
     said: BTreeSet<(Place, String)>,
+    map_said_at: Option<Instant>,
+    map_said: u32,
 }
 
 impl<T: Table, L: Learned> Reconciler<T, L> {
@@ -130,6 +134,8 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
             learned,
             holds,
             said: BTreeSet::new(),
+            map_said_at: None,
+            map_said: 0,
         })
     }
 
@@ -150,14 +156,23 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
             Ok(false) => {}
             Ok(true) => match self.learned.read() {
                 Ok(learned) => self.holds.learned = learned,
-                Err(error) => self.fault(Place::Map, &error),
+                Err(error) => {
+                    self.holds.learned.clear();
+                    self.fault(Place::Map, &error);
+                }
             },
             Err(error) => {
-                if self.said.insert((Place::Map, error.to_string())) {
+                let now = Instant::now();
+                let again = self.map_said_at.is_none_or(|said| now >= said + SAY_AGAIN);
+                if again {
+                    self.map_said_at = Some(now);
+                    self.map_said += 1;
                     tracing::error!(%error, "the learned map cannot be written: packets into the fabric go nowhere until it can");
                 }
+                return;
             }
         }
+        self.map_said_at = None;
     }
 
     /// Reads the kernel's table and the map again, for what was lost behind the

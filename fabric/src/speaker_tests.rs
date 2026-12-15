@@ -850,3 +850,42 @@ async fn a_switch_that_agreed_to_restart_support_is_waited_for_from_its_up() {
         "neither agreed: nothing is waited for"
     );
 }
+
+#[tokio::test]
+async fn a_missing_record_with_routes_on_the_host_holds_the_evpn_end_until_know() {
+    let table = Fake::default();
+    table.held.borrow_mut().insert(far(), way_on(4));
+    let mut bench = table_bench(Gate::Open, &table);
+    assert_eq!(bench.core.record.found(), Found::Missing);
+    up(&mut bench);
+    assert!(
+        !sent_evpn_end(&drain(&mut bench.up1)),
+        "routes of ours on the host and no record: held as for one set aside"
+    );
+    let (answer, _) = oneshot::channel();
+    bench.core.request(Request::Know(vec![], answer));
+    assert!(sent_evpn_end(&drain(&mut bench.up1)));
+}
+
+#[tokio::test]
+async fn a_missing_record_on_a_fresh_host_holds_nothing() {
+    let mut bench = bench();
+    up(&mut bench);
+    assert!(sent_evpn_end(&drain(&mut bench.up1)));
+}
+
+#[test]
+fn two_records_set_aside_at_once_never_share_a_name() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let record = dir.path().join("speaker.json");
+    for _ in 0..2 {
+        std::fs::write(&record, b"{").expect("written");
+        let _ = Record::load(record.clone());
+    }
+    let aside = std::fs::read_dir(dir.path())
+        .expect("listed")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().contains("set-aside"))
+        .count();
+    assert_eq!(aside, 2);
+}

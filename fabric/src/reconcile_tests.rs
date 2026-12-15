@@ -320,18 +320,36 @@ fn a_learned_map_found_anew_is_written_whole_again() {
     );
 }
 
-#[test]
-fn a_learned_map_of_another_shape_is_said_and_not_written() {
+#[tokio::test(start_paused = true)]
+async fn a_learned_map_of_another_shape_is_said_again_each_minute_while_it_lasts() {
     let learned = Fake::<(Vni, Ipv4Net), BTreeSet<Reaching>>::default();
     let mut reconciler =
         Reconciler::new(Fake::<Ipv4Net, Hops>::default(), learned.clone()).expect("read back");
     learned.renew.set(crate::testing::Renew::OfAnotherShape);
     reconciler.renew();
     reconciler.renew();
+    assert_eq!(reconciler.map_said, 1, "said once within the minute");
+    tokio::time::advance(Duration::from_secs(61)).await;
+    reconciler.renew();
     assert_eq!(
-        learned.renew.get(),
-        crate::testing::Renew::OfAnotherShape,
-        "looked at again on every pass while it lasts"
+        reconciler.map_said, 2,
+        "and again a minute on, while it lasts"
     );
-    assert_eq!(reconciler.said.len(), 1, "said once for the cause");
+}
+
+#[test]
+fn a_learned_map_found_anew_that_cannot_be_read_is_written_whole() {
+    let learned = Fake::<(Vni, Ipv4Net), BTreeSet<Reaching>>::default();
+    let mut reconciler =
+        Reconciler::new(Fake::<Ipv4Net, Hops>::default(), learned.clone()).expect("read back");
+    let key = (vni(), block("10.60.1.0/24"));
+    let wanted = Wanted {
+        endpoints: BTreeMap::new(),
+        learned: BTreeMap::from([(key, ways(1))]),
+    };
+    reconciler.apply(&wanted, Removing::Allowed, &both());
+    learned.held.borrow_mut().clear();
+    learned.renew.set(crate::testing::Renew::OtherUnreadable);
+    reconciler.renew();
+    assert_eq!(reconciler.apply(&wanted, Removing::Allowed, &both()).put, 1);
 }
