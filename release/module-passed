@@ -8,3 +8,4 @@
 # line here. Nothing but review keeps this file honest: a reviewer checks that commit= is the change's own base and
 # asks for the two logs (target/virtax-try/gate-logs/<source>-<kernel>/), whose sha256 must be hooks-log= and
 # shipped-log=.
+source=5b7bd35a4814320595fe3b185d9e370b0499db61b681d5a56c6b6036241926d8 kernel=6.17.0-42-generic compiler=x86_64-linux-gnu-gcc-13_(Ubuntu_13.3.0-6ubuntu2~24.04.1)_13.3.0 commit=b4d2f2d0795a848d23cb62661e2af8e1d3b33f02 hooks=92 shipped=84 left-out=8 hooks-log=3330f630507f90adcf40d8c587f4dbdcfb0f0443b1db49f957e56c7c63b3bbc0 shipped-log=449a863bc40bf3872755ecaa72c85e9a37e4f9b101ab2425c402878533cd3e95
