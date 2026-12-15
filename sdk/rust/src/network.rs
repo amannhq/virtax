@@ -170,6 +170,7 @@ sends!(CreateNetwork => Network, |this| {
     let request = api::CreateRequest {
         described: this.described.wire(),
         range: this.range,
+        extern_: None,
     };
     let network = this.client.services.network.clone().create(request).await?;
     Ok(Network::from_wire(network.into_inner()))
@@ -192,6 +193,7 @@ sends!(UpdateNetwork => Network, |this| {
     let request = api::UpdateRequest {
         network: this.id.into(),
         described: this.described.wire(),
+        extern_: None,
     };
     let network = this.client.services.network.clone().update(request).await?;
     Ok(Network::from_wire(network.into_inner()))

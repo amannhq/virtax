@@ -3443,3 +3443,37 @@ fn a_machine_of_a_connected_network_is_offered_no_name_server_it_cannot_reach() 
     assert!(options.contains(&ROUTER), "{options:?}");
     assert!(!options.contains(&DOMAIN_NAME_SERVER), "{options:?}");
 }
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn from_the_fabric_a_broadcast_reaches_nobody_and_a_fragment_reaches_its_net_as_it_came() {
+    let mut kernel = Kernel::endpoint();
+    let broadcast = frame(
+        ROUTER,
+        FAR_ROUTER,
+        ETHERNET_IPV4,
+        &ipv4(BEYOND, [255; 4], protocol::UDP, &udp(5353, 9999, &[0; 8])),
+    );
+    dropped(&kernel.sent_by_the_fabric(&broadcast, VNI), reason::NODE);
+    let group = frame(
+        ROUTER,
+        FAR_ROUTER,
+        ETHERNET_IPV4,
+        &ipv4(
+            BEYOND,
+            [224, 0, 0, 251],
+            protocol::UDP,
+            &udp(5353, 5353, &[0; 8]),
+        ),
+    );
+    dropped(&kernel.sent_by_the_fabric(&group, VNI), reason::NODE);
+    let later = frame(
+        ROUTER,
+        FAR_ROUTER,
+        ETHERNET_IPV4,
+        &ipv4_fragment(BEYOND, NEIGHBOUR, protocol::UDP, &[0x5a; 64], 0x0010),
+    );
+    let run = kernel.sent_by_the_fabric(&later, VNI);
+    redirected(&run, SCOPED_NEIGHBOUR_TAP);
+    delivered_as_from_the_gateway(&run, &later, NEIGHBOUR);
+}

@@ -63,6 +63,8 @@ pub enum Error {
         "the tunnel to the fabric was not made: another VXLAN device on UDP 4789 may hold the port"
     )]
     FabricPort,
+    #[error("this host is an endpoint of the fabric with no link to it")]
+    NoLinks,
     #[error(
         "net {address} of the routed network {vni} has no tap here: the kernel refused the program for nets of connected networks"
     )]

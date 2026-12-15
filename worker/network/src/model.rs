@@ -31,12 +31,13 @@ pub struct Settings {
 }
 
 /// This host as one of a fabric's tunnel endpoints: the address the fabric
-/// carries for it, and the hardware address written as the sender inside
-/// what it wraps for the fabric.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// carries for it, the hardware address written as the sender inside what it
+/// wraps for the fabric, and the cards cabled to the fabric's switches.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {
     pub address: Ipv4Addr,
     pub router: [u8; 6],
+    pub links: Vec<CardName>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

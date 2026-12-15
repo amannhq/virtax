@@ -1,3 +1,4 @@
+mod boundary;
 mod edge;
 mod entries;
 mod error;
