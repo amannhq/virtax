@@ -1664,6 +1664,7 @@ fn limited(value: i32) -> Option<Limited> {
         model::over_limit::What::Rules => Limited::Rules,
         model::over_limit::What::From => Limited::From,
         model::over_limit::What::Names => Limited::Names,
+        model::over_limit::What::Targets => return None,
     })
 }
 

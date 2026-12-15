@@ -1,10 +1,13 @@
 #![no_std]
 
 pub const LEARNED: &str = "fabric_learned";
-// A route reached by more endpoints keeps the first eight: a map's value has a
-// fixed size.
+/// A route reached by more endpoints keeps eight: a map's value has a fixed size.
+/// They are the first eight by endpoint address and then router address, so that
+/// every host keeps the same eight.
 pub const MOST_WAYS: usize = 8;
 
+/// A block is found only as an LPM key whose prefix length is 32 plus the block's
+/// own length, over `vni` and then `address`: this holds no length of its own.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Reached {

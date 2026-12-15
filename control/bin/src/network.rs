@@ -10,6 +10,11 @@ use crate::api::{Api, Kind, new_id, now};
 use crate::failure;
 use crate::things::matches;
 
+/// The rules that know networks connected to a fabric: until the cluster
+/// agrees them, a network is never made or changed connected, and this
+/// build does not apply them yet.
+const CONNECTED: u32 = 7;
+
 pub fn no_such_network(network: &str) -> Status {
     failure::failure(
         tonic::Code::NotFound,
@@ -52,6 +57,9 @@ impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Network>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        if request.extern_.is_some() {
+            return Err(self.rules_not_agreed(&self.state(), CONNECTED));
+        }
         if let Some(range) = &request.range {
             let addresses = self.cluster.common().addresses.as_str();
             if !within_addresses(range, addresses) {
@@ -67,6 +75,8 @@ impl Service for Api {
             }
         }
         self.propose(Change::CreateNetwork(CreateNetwork {
+            extern_: None,
+            own: None,
             id: new_id(Kind::Network)?,
             made: Some(now()),
             described: request.described,
@@ -82,7 +92,7 @@ impl Service for Api {
         self.state()
             .table::<virtax_cluster::state::Networks>()
             .get(&request.network)
-            .cloned()
+            .map(virtax_cluster::state::answered)
             .map(Response::new)
             .ok_or_else(|| no_such_network(&request.network))
     }
@@ -97,7 +107,11 @@ impl Service for Api {
     async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Network>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        if request.extern_.is_some() {
+            return Err(self.rules_not_agreed(&self.state(), CONNECTED));
+        }
         self.propose(Change::UpdateNetwork(UpdateNetwork {
+            extern_: None,
             network: request.network,
             described: request.described,
         }))
@@ -130,8 +144,8 @@ mod range_tests;
 fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Network> {
     state
         .taken_order::<virtax_cluster::state::Networks>()
-        .filter(|network| matches(*network, request.matching.as_ref()))
-        .cloned()
+        .map(virtax_cluster::state::answered)
+        .filter(|network| matches(network, request.matching.as_ref()))
         .collect()
 }
 
