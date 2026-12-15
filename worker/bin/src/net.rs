@@ -231,6 +231,7 @@ pub fn routes(
         nodes: workers.iter().map(|(_, at, _)| *at).collect(),
         replies: replies(state, &workers),
         public: Vec::new(),
+        connected: Vec::new(),
     }
 }
 

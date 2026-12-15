@@ -582,6 +582,7 @@ fn network(
         edges: Vec::new(),
         answered_from: answered_from_worker(answered_from)?,
         largest_segments: Vec::new(),
+        endpoint: None,
     })?)
 }
 

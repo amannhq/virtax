@@ -1,6 +1,10 @@
 #![no_std]
 
 pub const LEARNED: &str = "fabric_learned";
+// What the map holds at most, and BPF_F_NO_PREALLOC, which an LPM trie requires:
+// the speaker makes the map in this shape when the loader has not.
+pub const LEARNED_ENTRIES: u32 = 1 << 18;
+pub const LEARNED_FLAGS: u32 = 1;
 /// A route reached by more endpoints keeps eight: a map's value has a fixed size.
 /// They are the first eight by endpoint address and then router address, so that
 /// every host keeps the same eight.
@@ -43,3 +47,17 @@ mod user {
     // SAFETY: as above.
     unsafe impl aya::Pod for super::Ways {}
 }
+
+/// The far endpoints of the fabric: each IPv4 address the fabric told this
+/// host the way to, as a key, with 1 as its value. What arrives wrapped the
+/// fabric's way is taken only from one of them. The speaker keeps it equal
+/// to the far endpoints whose way it keeps in the host's routes; the worker
+/// makes and pins it, empty, as it does [`LEARNED`].
+pub const ENDPOINTS: &str = "fabric_endpoints";
+/// What the map holds at most: one entry for every other host of the largest
+/// fabric, each of a few bytes. A full map refuses the next endpoint, which is
+/// then not taken from, and the speaker that is refused says so.
+// With BPF_F_NO_PREALLOC: whoever makes the map first makes it in this shape,
+// and the other keeps it.
+pub const ENDPOINTS_ENTRIES: u32 = 1 << 16;
+pub const ENDPOINTS_FLAGS: u32 = 1;

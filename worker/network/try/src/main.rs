@@ -170,6 +170,7 @@ fn settings(host: &Host) -> anyhow::Result<Settings> {
             .collect(),
         answered_from: Vec::new(),
         largest_segments: Vec::new(),
+        endpoint: None,
     })
 }
 
@@ -284,6 +285,7 @@ fn routes(host: &Host) -> anyhow::Result<Routes> {
                 })
             })
             .collect::<anyhow::Result<_>>()?,
+        connected: Vec::new(),
     })
 }
 
