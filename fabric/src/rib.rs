@@ -47,6 +47,29 @@ struct LinkRoutes {
     endpoints: BTreeMap<Ipv4Net, Way>,
     evpn: BTreeMap<EvpnKey, Reach>,
     said_all: BTreeSet<Family>,
+    restarts: bool,
+}
+
+impl LinkRoutes {
+    fn new(index: u32, carrier: bool) -> Self {
+        Self {
+            index,
+            alive: Alive {
+                session: false,
+                carrier,
+                checked: true,
+            },
+            endpoints: BTreeMap::new(),
+            evpn: BTreeMap::new(),
+            said_all: BTreeSet::new(),
+            restarts: false,
+        }
+    }
+
+    fn has_said_all(&self) -> bool {
+        let both = self.said_all.contains(&Family::Ipv4) && self.said_all.contains(&Family::Evpn);
+        both || (self.alive.session && !self.restarts)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -56,28 +79,27 @@ pub struct Rib {
 }
 
 impl Rib {
+    /// The links as configured, each with its index and whether it has carrier now.
+    /// A link's check counts as passed until BFD says otherwise, so that a switch
+    /// without BFD is spoken to on its session alone.
     #[must_use]
-    pub const fn new(own: EndpointAddress) -> Self {
+    pub fn new(own: EndpointAddress, links: impl IntoIterator<Item = (Link, u32, bool)>) -> Self {
         Self {
             own,
-            links: BTreeMap::new(),
+            links: links
+                .into_iter()
+                .map(|(link, index, carrier)| (link, LinkRoutes::new(index, carrier)))
+                .collect(),
         }
     }
 
     fn link(&mut self, link: &Link, index: u32) -> &mut LinkRoutes {
-        self.links
+        let routes = self
+            .links
             .entry(link.clone())
-            .or_insert_with(|| LinkRoutes {
-                index,
-                alive: Alive {
-                    session: false,
-                    carrier: true,
-                    checked: true,
-                },
-                endpoints: BTreeMap::new(),
-                evpn: BTreeMap::new(),
-                said_all: BTreeSet::new(),
-            })
+            .or_insert_with(|| LinkRoutes::new(index, true));
+        routes.index = index;
+        routes
     }
 
     pub fn session(&mut self, link: &Link, index: u32, up: bool) {
@@ -88,7 +110,12 @@ impl Rib {
             heard.endpoints.clear();
             heard.evpn.clear();
             heard.said_all.clear();
+            heard.restarts = false;
         }
+    }
+
+    pub fn restarts(&mut self, link: &Link, index: u32, agreed: bool) {
+        self.link(link, index).restarts = agreed;
     }
 
     pub fn carrier(&mut self, link: &Link, index: u32, up: bool) {
@@ -100,6 +127,7 @@ impl Rib {
     }
 
     pub fn heard(&mut self, link: &Link, index: u32, heard: Heard) {
+        let own = Ipv4Net::from(self.own.get());
         let routes = self.link(link, index);
         let changes = match heard {
             Heard::EndOfRib(family) => {
@@ -115,7 +143,11 @@ impl Rib {
                     block,
                     way: Some(way),
                 } => {
-                    heard.endpoints.insert(block, way);
+                    if block.prefix_len() == 32 && block != own {
+                        heard.endpoints.insert(block, way);
+                    } else {
+                        tracing::debug!(%link, %block, "passed over: only another endpoint's own address is a way to an endpoint");
+                    }
                 }
                 Change::Endpoint { block, way: None } => {
                     heard.endpoints.remove(&block);
@@ -133,13 +165,12 @@ impl Rib {
         }
     }
 
+    /// Every configured link's switch has said all it holds, in both families; a
+    /// switch that did not agree to restart support is not waited for once its
+    /// session is up.
     #[must_use]
-    pub fn all_said(&self, links: &[Link]) -> bool {
-        links.iter().all(|link| {
-            self.links.get(link).is_some_and(|heard| {
-                heard.said_all.contains(&Family::Ipv4) && heard.said_all.contains(&Family::Evpn)
-            })
-        })
+    pub fn all_said(&self) -> bool {
+        !self.links.is_empty() && self.links.values().all(LinkRoutes::has_said_all)
     }
 
     #[must_use]
@@ -161,13 +192,9 @@ impl Rib {
         let mut ways: BTreeMap<Ipv4Net, Vec<(usize, u32, Ipv6Addr)>> = BTreeMap::new();
         for heard in &carrying {
             for (block, way) in &heard.endpoints {
-                if !block.contains(&own) {
-                    ways.entry(*block).or_default().push((
-                        way.path_length,
-                        heard.index,
-                        way.next_hop,
-                    ));
-                }
+                ways.entry(*block)
+                    .or_default()
+                    .push((way.path_length, heard.index, way.next_hop));
             }
         }
         let endpoints = ways
@@ -193,7 +220,7 @@ impl Rib {
                     .iter()
                     .any(|target| network.import.contains(target));
                 let ours = network.range.contains(&reach.block);
-                if imported && !ours {
+                if imported && !ours && reach.vni == network.vni {
                     learned
                         .entry((network.vni, reach.block))
                         .or_default()

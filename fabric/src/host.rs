@@ -21,6 +21,9 @@ use crate::rib::{Hops, Reaching};
 use crate::wire::{RouterAddress, Vni};
 
 pub const PROTOCOL: u8 = 158;
+// A replace matches destination, TOS and metric but not protocol: a metric of our
+// own keeps an operator's route to the same block from being overwritten.
+pub const METRIC: u32 = 1580;
 const MAIN: u8 = 254;
 
 pub struct KernelTable {
@@ -52,8 +55,18 @@ impl KernelTable {
             .push(RouteAttribute::Destination(RouteAddress::Inet(
                 block.network(),
             )));
+        message.attributes.push(RouteAttribute::Priority(METRIC));
         message
     }
+}
+
+fn is_ours(route: &RouteMessage) -> bool {
+    route.header.protocol == RouteProtocol::Other(PROTOCOL)
+        && route.header.table == MAIN
+        && route
+            .attributes
+            .iter()
+            .any(|attribute| matches!(attribute, RouteAttribute::Priority(METRIC)))
 }
 
 fn hops_of(route: &RouteMessage) -> Hops {
@@ -109,10 +122,7 @@ impl Table for KernelTable {
         Ok(answers
             .into_iter()
             .filter_map(|answer| match answer {
-                RouteNetlinkMessage::NewRoute(route)
-                    if route.header.protocol == RouteProtocol::Other(PROTOCOL)
-                        && route.header.table == MAIN =>
-                {
+                RouteNetlinkMessage::NewRoute(route) if is_ours(&route) => {
                     Some((destination(&route)?, hops_of(&route)))
                 }
                 _ => None,
@@ -245,3 +255,7 @@ impl Learned for LearnedMap {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "host_tests.rs"]
+mod tests;

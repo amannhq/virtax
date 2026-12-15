@@ -6,6 +6,13 @@ pub const LEARNED: &str = "fabric_learned";
 /// every host keeps the same eight.
 pub const MOST_WAYS: usize = 8;
 
+/// The key of the learned map: a routed network's VNI and a block, longest prefix
+/// first. It holds what any of the cluster's networks of that VNI imports, less
+/// each network's own range for that network alone, and only routes the fabric
+/// gave under that same VNI. So it does not keep one network of a VNI from finding
+/// another's range or machines: a packet program must never look an address of
+/// the net's own range up here, where a miss would drop it.
+///
 /// A block is found only as an LPM key whose prefix length is 32 plus the block's
 /// own length, over `vni` and then `address`: this holds no length of its own.
 #[repr(C)]
@@ -31,6 +38,7 @@ pub struct Ways {
 }
 
 const _: () = assert!(core::mem::size_of::<Reached>() == 8);
+const _: () = assert!(core::mem::size_of::<Way>() == 12);
 const _: () = assert!(core::mem::size_of::<Ways>() == 100);
 
 #[cfg(feature = "user")]

@@ -5,6 +5,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use ipnet::Ipv4Net;
+use virtax_fabric_maps::MOST_WAYS;
 
 use crate::rib::{Hops, Reaching, Wanted};
 use crate::wire::Vni;
@@ -81,6 +82,7 @@ pub struct Applied {
     pub put: usize,
     pub taken: usize,
     pub failed: usize,
+    pub crowded: usize,
 }
 
 pub struct Reconciler<T, L> {
@@ -105,6 +107,20 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
         })
     }
 
+    /// Reads the kernel's table and the map again, for what was lost behind the
+    /// reconciler's back: the kernel deletes a route when every next hop's device
+    /// goes down.
+    ///
+    /// # Errors
+    ///
+    /// When either cannot be read; what was held is then kept.
+    pub fn refresh(&mut self) -> io::Result<()> {
+        let endpoints = self.table.read()?;
+        let learned = self.learned.read()?;
+        self.holds = Wanted { endpoints, learned };
+        Ok(())
+    }
+
     #[must_use]
     pub fn found_from_before(&self) -> bool {
         !self.holds.endpoints.is_empty() || !self.holds.learned.is_empty()
@@ -117,13 +133,18 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
 
     pub fn apply(&mut self, wanted: &Wanted, removing: Removing) -> Applied {
         let mut applied = Applied::default();
+        let held = removing == Removing::Held;
         for (block, hops) in &wanted.endpoints {
-            if self.holds.endpoints.get(block) == Some(hops) {
+            let hops = match self.holds.endpoints.get(block) {
+                Some(kept) if held => kept.union(hops).copied().collect(),
+                _ => hops.clone(),
+            };
+            if self.holds.endpoints.get(block) == Some(&hops) {
                 continue;
             }
-            match self.table.put(*block, hops) {
+            match self.table.put(*block, &hops) {
                 Ok(()) => {
-                    self.holds.endpoints.insert(*block, hops.clone());
+                    self.holds.endpoints.insert(*block, hops);
                     applied.put += 1;
                 }
                 Err(error) => {
@@ -133,12 +154,27 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
             }
         }
         for (key, ways) in &wanted.learned {
-            if self.holds.learned.get(key) == Some(ways) {
+            let mut ways = match self.holds.learned.get(key) {
+                Some(kept) if held => kept.union(ways).copied().collect(),
+                _ => ways.clone(),
+            };
+            if ways.len() > MOST_WAYS {
+                ways = ways.into_iter().take(MOST_WAYS).collect();
+            }
+            if self.holds.learned.get(key) == Some(&ways) {
                 continue;
             }
-            match self.learned.put(*key, ways) {
+            if wanted
+                .learned
+                .get(key)
+                .is_some_and(|all| all.len() > MOST_WAYS)
+            {
+                tracing::warn!(vni = %key.0, block = %key.1, most = MOST_WAYS, "a learned route is reached by more endpoints than its map holds: the first are kept");
+                applied.crowded += 1;
+            }
+            match self.learned.put(*key, &ways) {
                 Ok(()) => {
-                    self.holds.learned.insert(*key, ways.clone());
+                    self.holds.learned.insert(*key, ways);
                     applied.put += 1;
                 }
                 Err(error) => {
