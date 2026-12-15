@@ -121,11 +121,23 @@ fn virtax_log() -> String {
     std::env::var("VIRTAX_LOG").unwrap_or_default()
 }
 
+// netlink_packet_route warns on every link dump when the kernel's IPv6 settings of
+// a link are longer than it knows, which newer kernels' are: silenced here, not
+// warned on every look at a link, unless the directives name it themselves.
+const NETLINK_QUIET: &str = "netlink_packet_route=error";
+
 fn log_filter(directives: &str) -> EnvFilter {
-    EnvFilter::try_new(directives)
+    let filter = EnvFilter::try_new(directives)
         .ok()
         .filter(|_| !directives.trim().is_empty())
-        .unwrap_or_else(|| EnvFilter::new("info"))
+        .unwrap_or_else(|| EnvFilter::new("info"));
+    if directives.contains("netlink_packet_route") {
+        return filter;
+    }
+    match NETLINK_QUIET.parse() {
+        Ok(quiet) => filter.add_directive(quiet),
+        Err(_) => filter,
+    }
 }
 
 fn virtax_log_filter() -> EnvFilter {
