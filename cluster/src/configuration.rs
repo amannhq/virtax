@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::apply::public::Block;
+
+mod endpoint;
 use crate::node::{Control, NodeAddress, NodeName};
+pub use endpoint::{AsNumber, EvpnConfig, EvpnSaid, Link, NotAnEndpoint};
 
 macro_rules! name {
     ($($name:ident),* $(,)?) => {$(
@@ -655,6 +658,8 @@ pub struct Own {
     pub overcommit: Overcommit,
     #[serde(default)]
     pub put_away: Option<PutAway>,
+    /// The endpoint of this worker's host in a fabric: see [`Own::evpn`].
+    evpn: Option<EvpnSaid>,
     /// How many layers a region of a machine's memory may have before the
     /// worker merges some of them into one; 8 unless given.
     pub longest: Option<u32>,
@@ -872,6 +877,12 @@ pub enum Unreadable {
         #[source]
         source: OnlyMissing,
     },
+    #[error("{} does not describe an endpoint in a fabric", path.display())]
+    NotAnEndpoint {
+        path: PathBuf,
+        #[source]
+        source: NotAnEndpoint,
+    },
     #[error("invalid telemetry configuration in {}", path.display())]
     Telemetry {
         path: PathBuf,
@@ -991,7 +1002,23 @@ impl Configuration {
                 path: path.to_owned(),
                 source,
             })?;
+        configuration
+            .evpn()
+            .map_err(|source| Unreadable::NotAnEndpoint {
+                path: path.to_owned(),
+                source,
+            })?;
         Ok(configuration)
+    }
+
+    /// The endpoint of this node's host in a fabric, when its configuration
+    /// gives one, judged by everything the configuration alone tells.
+    pub fn evpn(&self) -> Result<Option<EvpnConfig>, NotAnEndpoint> {
+        self.own
+            .evpn
+            .as_ref()
+            .map(|said| said.endpoint(self.own.at.as_str(), self.common.addresses.as_str()))
+            .transpose()
     }
 
     pub fn check(&self) -> Result<(), OnlyMissing> {
