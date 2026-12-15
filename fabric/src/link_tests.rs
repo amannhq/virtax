@@ -90,3 +90,26 @@ fn a_connection_agreed_beside_an_established_session_is_the_one_closed() {
     assert!(connections.ended(1), "the session");
     assert_eq!(connections.session(), None);
 }
+
+#[tokio::test]
+async fn a_check_is_heard_only_when_it_came_over_this_link() {
+    let receiving = UdpSocket::bind("[::1]:0").await.expect("bound");
+    hearing_hops(&receiving).expect("hop limits heard");
+    let at = receiving.local_addr().expect("an address");
+    let mut buffer = [0u8; 64];
+    for (hops, came_over_this_link) in [(255, true), (254, false), (64, false)] {
+        let sending = UdpSocket::bind("[::1]:0").await.expect("bound");
+        socket2::SockRef::from(&sending)
+            .set_unicast_hops_v6(hops)
+            .expect("hops set");
+        sending.send_to(&[1, 2, 3], at).await.expect("sent");
+        let received = receive(&receiving, &mut buffer).await.expect("received");
+        assert_eq!(received.length, 3);
+        assert_eq!(received.hops, Some(i32::try_from(hops).expect("small")));
+        assert_eq!(
+            received.came_over_this_link(),
+            came_over_this_link,
+            "{hops}"
+        );
+    }
+}

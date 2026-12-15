@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
 use std::num::NonZeroU32;
+use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use crate::codec::Message;
+use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrIn6, recvmsg, setsockopt, sockopt};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 use tokio::sync::mpsc;
@@ -23,6 +26,7 @@ use crate::wire::Heard;
 
 const BGP_PORT: u16 = 179;
 const DISCRIMINATOR: u32 = 0x5600_0000;
+const ONLY_THIS_LINK: i32 = 255;
 const EVENTS_WAITING: usize = 64;
 const ADVERTISE_EVERY: Duration = Duration::from_secs(5);
 const TRY_EVERY: Duration = Duration::from_secs(1);
@@ -250,8 +254,60 @@ struct Checking {
     next_send: Option<Instant>,
 }
 
+fn hearing_hops(socket: &UdpSocket) -> io::Result<()> {
+    setsockopt(socket, sockopt::Ipv6RecvHopLimit, &true).map_err(io::Error::from)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Received {
+    length: usize,
+    from: Option<SocketAddrV6>,
+    hops: Option<i32>,
+}
+
+impl Received {
+    fn came_over_this_link(&self) -> bool {
+        self.hops == Some(ONLY_THIS_LINK)
+    }
+}
+
+async fn receive(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<Received> {
+    loop {
+        socket.readable().await?;
+        let read = socket.try_io(Interest::READABLE, || {
+            let mut space = nix::cmsg_space!(nix::libc::c_int);
+            let mut parts = [IoSliceMut::new(buffer)];
+            let message = recvmsg::<SockaddrIn6>(
+                socket.as_raw_fd(),
+                &mut parts,
+                Some(&mut space),
+                MsgFlags::MSG_DONTWAIT,
+            )
+            .map_err(io::Error::from)?;
+            let hops =
+                message
+                    .cmsgs()
+                    .map_err(io::Error::from)?
+                    .find_map(|control| match control {
+                        ControlMessageOwned::Ipv6HopLimit(hops) => Some(hops),
+                        _ => None,
+                    });
+            Ok(Received {
+                length: message.bytes,
+                from: message.address.map(SocketAddrV6::from),
+                hops,
+            })
+        });
+        match read {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            read => return read,
+        }
+    }
+}
+
 async fn checking(at: &Where, switch: Ipv6Addr) -> io::Result<Checking> {
     let receive = UdpSocket::bind(SocketAddrV6::new(at.own, bfd::PORT, 0, at.index)).await?;
+    hearing_hops(&receive)?;
     let source = 49152 + u16::try_from(at.index % 16384).unwrap_or(0);
     let send = UdpSocket::bind(SocketAddrV6::new(at.own, source, 0, at.index)).await?;
     socket2::SockRef::from(&send).set_unicast_hops_v6(255)?;
@@ -494,14 +550,15 @@ async fn speak_on(
             }
             received = async {
                 match checking_now.as_ref() {
-                    Some(checking) => checking.receive.recv_from(&mut bfd_buffer).await,
+                    Some(checking) => receive(&checking.receive, &mut bfd_buffer).await,
                     None => std::future::pending().await,
                 }
             } => {
-                let (length, from) = received?;
-                if let (Some(checking), std::net::SocketAddr::V6(from)) = (checking_now.as_mut(), from)
+                let received = received?;
+                if let (Some(checking), Some(from)) = (checking_now.as_mut(), received.from)
+                    && received.came_over_this_link()
                     && *from.ip() == *checking.to.ip()
-                    && let Some(packet) = bfd::Packet::read(&bfd_buffer[..length])
+                    && let Some(packet) = bfd::Packet::read(&bfd_buffer[..received.length])
                 {
                     let change = checking.bfd.received(&packet, Instant::now());
                     if checking.next_send.is_none() && checking.bfd.interval().is_some() {
