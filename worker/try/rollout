@@ -402,15 +402,24 @@ PYTHON
     # checkout from before it gated the tree kernel's module's very bytes (release/gated).
     if [ -f "$src/release/module-passed" ]; then
         [ -n "$package_source" ] || fail "release/module-passed names the sources the gate passed, and no package was built here to tell this one's"
-        local passed
-        passed=$(awk -v source="source=$package_source" '{ for (i = 1; i <= NF; i++) if ($i == source) { print; exit } }' "$src/release/module-passed")
-        [ -n "$passed" ] || fail "the host module's source $package_source has no pass in release/module-passed: run its gate (worker/kernel/try/gate) and commit what it writes; it is not rolled"
-        say "the host module's source passed the gate: $passed"
+        # A pass is kept by the package's digest (release/package-digest: the source and what packages and builds it),
+        # or, in a checkout from before that, by the source's alone.
+        local passed kept_by
+        if [ -x "$src/release/package-digest" ]; then
+            kept_by="package=$("$src/release/package-digest" "$package_source")" || fail "release/package-digest did not give the package's digest (above)"
+        else
+            kept_by="source=$package_source"
+        fi
+        passed=$(awk -v kept="$kept_by" '{ for (i = 1; i <= NF; i++) if ($i == kept) { print; exit } }' "$src/release/module-passed")
+        [ -n "$passed" ] || fail "the host module's package ($kept_by) has no pass in release/module-passed: run its gate (worker/kernel/try/gate) and commit what it writes; it is not rolled"
+        say "the host module's package passed the gate: $passed"
     elif [ -x "$src/release/gated" ]; then
         local gated
         gated=$("$src/release/gated" "$release" "$out.part/virtax_host.ko") ||
             fail "the host module built for $release is not the one the module's gate ran (above): it is not rolled"
         say "$gated"
+    else
+        fail "the checkout has neither release/module-passed nor release/gated: nothing says its host module passed a gate, and it is not rolled"
     fi
     # The module's read-only look (held, regions), built with it.
     [ ! -x "$target/release/virtax-module-look" ] || install -m 0755 "$target/release/virtax-module-look" "$out.part/virtax-module-look"
@@ -920,6 +929,14 @@ on_worker_host() {
     if [ -n "$sha" ] && [ -f "/var/tmp/virtax-$sha/SHA256SUMS" ]; then
         local name
         for name in virtax-worker virtax-vmm virtax_host.ko guest-bzImage firmware.fd; do
+            if [ "$name" = virtax_host.ko ] && [ "$(module_way "/var/tmp/virtax-$sha")" != tree ]; then
+                if ! module_differs "/var/tmp/virtax-$sha" "$node_dir/bin"; then
+                    printf '  the module is built here from %s'"'"'s package\n' "${sha:0:12}"
+                else
+                    printf '  the module is NOT built from %s'"'"'s package\n' "${sha:0:12}"
+                fi
+                continue
+            fi
             if cmp -s "$node_dir/bin/$name" "/var/tmp/virtax-$sha/$name"; then
                 printf '  bin/%s is %s\n' "$name" "${sha:0:12}"
             else
@@ -964,7 +981,7 @@ status() {
     local shown digests=()
     for host in "${workers[@]}"; do
         say "$host (staged: $(ssh "$host" 'ls -d /var/tmp/virtax-*/SHA256SUMS 2>/dev/null' | sed 's|/var/tmp/virtax-||; s|/SHA256SUMS||' | cut -c1-12 | tr '\n' ' '))"
-        shown=$(ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named on_worker_host module_loaded_from); on_worker_host $host $node_dir '$sha'")
+        shown=$(ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named on_worker_host module_loaded_from module_way module_differs); on_worker_host $host $node_dir '$sha'")
         printf '%s\n' "$shown"
         digests+=("$(grep -o 'assets [0-9a-f]*' <<<"$shown")")
     done
@@ -1637,6 +1654,7 @@ module_way() {
 # say the package's source (a module built ahead of time says none, and counts as another).
 module_differs() {
     local new=$1 bin=$2 sys=${VIRTAX_MODULE_SYS:-/sys/module/virtax_host}
+    grep -q '^virtax_host ' "${VIRTAX_PROC_MODULES:-/proc/modules}" || return 0
     case "$(module_way "$new")" in
     tree) ! cmp -s "$new/virtax_host.ko" "$bin/virtax_host.ko" ;;
     package)
@@ -1734,7 +1752,10 @@ package_module_ready() {
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $needs >/dev/null || { echo "apt-get could not install $needs (above)" >&2; return 1; }
     fi
     echo "installing $package: DKMS builds virtax_host for kernel $running (and every other kernel here with its headers)"
-    DEBIAN_FRONTEND=noninteractive dpkg -i "$new/$package" || { echo "$package did not install, or DKMS did not build the module for kernel $running (above)" >&2; return 1; }
+    if ! DEBIAN_FRONTEND=noninteractive dpkg -i "$new/$package"; then
+        echo "$package did not install, or DKMS did not build the module for kernel $running (above): dpkg leaves it half-configured, the module loaded and any module DKMS installed before stay as they were, and the next roll's dpkg -i of a package configures it anew (by hand, once the cause is put right: dpkg --configure -a)" >&2
+        return 1
+    fi
     built=$(modinfo -k "$running" -n virtax_host 2>/dev/null) || built=""
     [ -n "$built" ] && [ -f "$built" ] || { echo "after $package, kernel $running has no virtax_host modprobe resolves" >&2; return 1; }
     [ "$(modinfo -F virtax_source "$built" 2>/dev/null)" = "$source" ] ||
@@ -1788,6 +1809,12 @@ worker_preflight() {
         local look=$node_dir/bin/virtax-module-look
         [ -x "$look" ] || look=$new/virtax-module-look
         module_holds "$look" || { echo "REFUSED on $host: its host module would be unloaded and holds what is above; nothing is changed" >&2; exit 1; }
+        # The package's module is built here now, with the worker up and its module loaded and untouched (the
+        # archive's packages, then dpkg -i, DKMS's build put beside bin/'s as virtax_host.ko.new): a build that fails
+        # refuses the roll before the worker goes down, and the swap holds no compile.
+        if [ "$(module_way "$new")" = package ]; then
+            package_module_ready "$new" "$node_dir/bin" || { echo "REFUSED on $host: the host module was not built here from ${sha:0:12}'s package (above); the worker is not changed" >&2; exit 1; }
+        fi
     fi
     echo "preflight on $host: $new verifies; libraries kept: $(cd "$node_dir/bin/assets/init" && ls -d [0-9a-f]* | cut -c1-12 | tr '\n' ' ')"
 }
@@ -1815,6 +1842,9 @@ worker_plan() {
             "$(if ! module_differs "$new" "$bin"; then echo ' (the loaded module says that source: not touched)'; elif [ -n "$module" ]; then echo ''; else echo ' (NOT swapped: no --module)'; fi)"
         if [ -n "$module" ] && module_differs "$new" "$bin"; then
             if needs=$(package_needs 2>&1); then
+                # apt's whole set, what it would install with them, not only the names asked for.
+                # shellcheck disable=SC2086 # one package a word
+                [ -z "$needs" ] || needs=$(apt-get -s install --no-install-recommends $needs 2>&1 | sed -n 's/^Inst \([^ ]*\).*/\1/p' | tr '\n' ' ')
                 [ -n "$needs" ] || needs="nothing (the headers, the kernel's compiler and dkms are here)"
                 printf '  %s: installs from the distribution'"'"'s archive: %s\n' "$host" "$needs"
                 printf '  %s: then dpkg -i %s (DKMS builds virtax_host for every kernel here with its headers), the module DKMS built for %s copied into bin/, and only if the loaded one holds nothing: rmmod, insmod\n' "$host" \
@@ -1939,6 +1969,12 @@ print(struct.unpack("<5Q", buf)[4])' 2>/dev/null || echo 0)
 # build tells any loaded module's.
 module_holds() {
     local look=$1 held
+    # A worker restarted into another kernel (one at a time, onto a distribution's) has no module loaded: nothing is
+    # held, and nothing is unloaded.
+    if ! grep -q '^virtax_host ' "${VIRTAX_PROC_MODULES:-/proc/modules}"; then
+        echo "no host module is loaded: nothing is held"
+        return 0
+    fi
     if [ -x "$look" ]; then
         held=$("$look" held 2>&1) || { echo "$look held failed: ${held:0:300}"; return 2; }
     else
@@ -2012,13 +2048,19 @@ worker_swap() {
         local sys=${VIRTAX_MODULE_SYS:-/sys/module/virtax_host}
         # The module to load, beside bin/'s: the tree kernel's from the build, or the one DKMS builds here from the
         # release's package (which stays installed if the swap is put back).
-        rm -f "$bin/virtax_host.ko.new"
         case "$(module_way "$new")" in
         tree) install -m 0644 "$new/virtax_host.ko" "$bin/virtax_host.ko.new" || put_back "SWAP FAILED on $host: ${sha:0:12}'s module could not be copied into bin/ (above), so the module before stays loaded" ;;
-        package) package_module_ready "$new" "$bin" || put_back "SWAP FAILED on $host: the module was not built here from ${sha:0:12}'s package (above), so the module before stays loaded" ;;
+        package)
+            # Built in the preflight; built now when the preflight was run before this build was staged.
+            if ! { [ -f "$bin/virtax_host.ko.new" ] && [ "$(modinfo -F virtax_source "$bin/virtax_host.ko.new" 2>/dev/null)" = "$(sed -n 's/^package_source=//p' "$new/manifest")" ]; }; then
+                package_module_ready "$new" "$bin" || put_back "SWAP FAILED on $host: the module was not built here from ${sha:0:12}'s package (above), so the module before stays loaded"
+            fi
+            ;;
         *) put_back "REFUSED on $host: ${sha:0:12} has no module for kernel $(uname -r) and no package of the module's source" ;;
         esac
-        rmmod virtax_host || put_back "SWAP FAILED on $host: rmmod virtax_host failed (above), so the module before stays loaded"
+        if grep -q '^virtax_host ' "${VIRTAX_PROC_MODULES:-/proc/modules}"; then
+            rmmod virtax_host || put_back "SWAP FAILED on $host: rmmod virtax_host failed (above), so the module before stays loaded"
+        fi
         mv -f "$bin/virtax_host.ko.new" "$bin/virtax_host.ko" || put_back "SWAP FAILED on $host: ${sha:0:12}'s module could not be put in bin/ (above), and no host module is loaded"
         insmod "$bin/virtax_host.ko" || put_back "SWAP FAILED on $host: insmod of ${sha:0:12}'s module failed (above), and no host module is loaded"
         local wanted described
@@ -2214,9 +2256,16 @@ worker_restore() {
     # is loaded (an insmod that failed): a put-back is never refused, what
     # the module holds is only said. Called after a failed swap, this runs
     # where errexit does not hold, so every step says its own failure.
-    local loaded=""
+    local loaded="" kept_for
     grep -q '^virtax_host ' "${VIRTAX_PROC_MODULES:-/proc/modules}" && loaded=1
     if ! cmp -s "$kept/virtax_host.ko" "$bin/virtax_host.ko" || [ -z "$loaded" ]; then
+        # A module kept from before for another kernel (a worker restarted into a distribution's kernel since) never
+        # loads here: it is refused, and what is loaded now stays. One modinfo cannot read is tried as before.
+        kept_for=$(modinfo -F vermagic "$kept/virtax_host.ko" 2>/dev/null | cut -d' ' -f1)
+        if [ -n "$kept_for" ] && [ "$kept_for" != "$(uname -r)" ]; then
+            echo "the module kept from before on $host is built for kernel ${kept_for:-unknown}, and $host runs $(uname -r): it is not put back, and the module loaded now ($(cat "${VIRTAX_MODULE_SYS:-/sys/module/virtax_host}/srcversion" 2>/dev/null || echo none)) stays; roll it onto a build whose module is for this kernel (its package)" >&2
+            return 1
+        fi
         if [ -n "$loaded" ]; then
             module_holds "$bin/virtax-module-look" || echo "putting $host's module back with that held (above)"
             rmmod virtax_host || { echo "rmmod virtax_host failed while putting $host's module back" >&2; return 1; }
