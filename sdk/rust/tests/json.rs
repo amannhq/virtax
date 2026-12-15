@@ -254,7 +254,6 @@ async fn a_disk_a_network_and_a_point_are_the_same_json_as_the_apis() {
 
     let network = model::Network {
         extern_: None,
-        seen: None,
         id: "net_1".into(),
         name: "n".into(),
         labels: Default::default(),

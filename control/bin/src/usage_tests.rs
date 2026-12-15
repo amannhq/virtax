@@ -143,7 +143,7 @@ fn full() -> State {
             ..Default::default()
         });
     }
-    let Ok(_) = state.put::<Networks>(Network {
+    let Ok(_) = state.put::<Networks>(virtax_cluster::proto::KeptNetwork {
         id: String::from("net-1"),
         name: String::from("planted-network-name"),
         tags: vec![String::from("planted-network-tag")],

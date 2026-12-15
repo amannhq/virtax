@@ -84,7 +84,7 @@ impl Service for Api {
         self.state()
             .table::<virtax_cluster::state::Networks>()
             .get(&request.network)
-            .cloned()
+            .map(virtax_cluster::state::answered)
             .map(Response::new)
             .ok_or_else(|| no_such_network(&request.network))
     }
@@ -133,8 +133,8 @@ mod range_tests;
 fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Network> {
     state
         .taken_order::<virtax_cluster::state::Networks>()
-        .filter(|network| matches(*network, request.matching.as_ref()))
-        .cloned()
+        .map(virtax_cluster::state::answered)
+        .filter(|network| matches(network, request.matching.as_ref()))
         .collect()
 }
 

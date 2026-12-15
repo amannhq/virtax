@@ -284,7 +284,7 @@ macro_rules! described_things {
 }
 
 described_things!(
-    model::Network,
+    proto::KeptNetwork,
     model::Disk,
     model::Point,
     model::SecretStore,
@@ -795,7 +795,10 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::CreateNetwork(change) => create_network(state, change),
         Change::UpdateNetwork(change) => {
             match state.update::<Networks, Applied>(&change.network, |network| {
-                update(network, change.described)
+                let by = change.described.unwrap_or_default();
+                within_limits(&by)?;
+                described(network, by);
+                Ok(Answer::of(&crate::state::answered(network)))
             }) {
                 Some(Ok(applied)) => applied,
                 Some(Err(never)) => match never {},
@@ -1032,7 +1035,7 @@ fn no_such_network(id: &str) -> Refusal {
     .into()
 }
 
-fn network_of<'a>(state: &'a State, id: &str) -> Result<&'a model::Network, Refusal> {
+fn network_of<'a>(state: &'a State, id: &str) -> Result<&'a proto::KeptNetwork, Refusal> {
     state
         .table::<Networks>()
         .get(&String::from(id))
@@ -1313,15 +1316,16 @@ fn create_network(state: &mut State, change: proto::CreateNetwork) -> Applied {
     if let Some(range) = &change.range {
         range_free(state, range)?;
     }
-    let mut network = model::Network {
+    let mut network = proto::KeptNetwork {
         id: change.id,
         made: change.made,
         range: change.range,
         ..Default::default()
     };
     described(&mut network, by);
-    let Ok(_) = state.put::<Networks>(network.clone());
-    Ok(Answer::of(&network))
+    let answer = crate::state::answered(&network);
+    let Ok(_) = state.put::<Networks>(network);
+    Ok(Answer::of(&answer))
 }
 
 fn devices(shape: Option<&model::Shape>) -> impl Iterator<Item = &model::device::Kind> {

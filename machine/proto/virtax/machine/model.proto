@@ -73,13 +73,12 @@ message Network {
   // The addresses the nets on this network are given, as an IPv4 block, when
   // the network was made with a range of its own.
   optional string range = 6;
-  // From rules 7: what the network is connected to outside the cluster, as
-  // it was made and as its targets were last changed; none on a network of
-  // the cluster's own.
-  optional Extern extern = 7;
-  // What the cluster's hosts last said of a connected network. Never part
-  // of the cluster's state: only a control node's answer fills it.
-  optional ExternSeen seen = 8;
+  // What the network is connected to outside the cluster, with what the
+  // cluster's hosts last said of it; none on a network of the cluster's
+  // own. Only an answer has it: the cluster's state keeps a network as a
+  // KeptNetwork, whose field 7 is the Extern a caller sent, so that the
+  // seen numbers never reach a row or the log.
+  optional ExternSeen extern = 7;
 }
 
 // What a network is connected to outside the cluster.
@@ -113,8 +112,9 @@ message Targets {
   repeated string targets = 1;
 }
 
-// What the cluster's hosts last said of a connected network, beside what
-// it is connected to.
+// A connected network as it is read back: what the caller said of the
+// fabric, and what the cluster's hosts last said of it. Its fields 1 to 3
+// are Evpn's, so an Extern's bytes read as an ExternSeen with nothing seen.
 message ExternSeen {
   oneof kind {
     EvpnSeen evpn = 1;
@@ -122,15 +122,27 @@ message ExternSeen {
 }
 
 message EvpnSeen {
+  uint32 vni = 1;
+  repeated string import = 2;
+  repeated string export = 3;
+  Routes routes = 4;
+  Sessions sessions = 5;
+  // When a host last said any of this; none until one has.
+  google.protobuf.Timestamp said = 6;
+}
+
+message Routes {
   // Routes of the fabric taken in, on the host that holds the most.
   uint64 learned = 1;
   // Routes the cluster's hosts announce, added up.
   uint64 announced = 2;
-  // The sessions with the fabric over every host that has an endpoint.
-  uint32 sessions_up = 3;
-  uint32 sessions_of = 4;
-  // When a host last said any of this; none until one has.
-  google.protobuf.Timestamp said = 5;
+}
+
+message Sessions {
+  // The sessions with the fabric up, over every host that has an endpoint,
+  // and how many the hosts' configurations name.
+  uint32 up = 1;
+  uint32 of = 2;
 }
 
 message NotAVni {

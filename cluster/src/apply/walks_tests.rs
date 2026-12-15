@@ -160,7 +160,7 @@ fn state(dice: &mut Dice) -> State {
         .enumerate()
     {
         if dice.roll(3) != 0 {
-            let Ok(_) = state.put::<Networks>(model::Network {
+            let Ok(_) = state.put::<Networks>(crate::proto::KeptNetwork {
                 id: format!("n{n}"),
                 range: Some(String::from(*range)),
                 ..Default::default()
