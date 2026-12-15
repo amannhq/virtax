@@ -171,7 +171,7 @@ fn a_kernel_whose_headers_or_compiler_cannot_be_had_is_refused_in_words_that_nam
     assert!(!ok);
     assert_eq!(
         said,
-        "this host runs kernel 7.0.0-44-generic-other, and the host module cannot be built for it here: it lacks the kernel's headers (linux-headers-7.0.0-44-generic-other, which apt does not have)"
+        "this host runs kernel 7.0.0-44-generic-other, and the host module cannot be built for it here: it lacks the kernel's headers (linux-headers-7.0.0-44-generic-other, which apt does not have: the build needs the kernel's build directory at /lib/modules/7.0.0-44-generic-other/build, as the kernel's own build made it, with the compiler that built the kernel)"
     );
     let (ok, said) = preflight_package(
         "7.0.0-44-generic-other",

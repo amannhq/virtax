@@ -235,11 +235,18 @@ module_swap_holds() {
 # Whether loading the module of source $1 must be refused, saying $2 of what the run has changed already (nothing,
 # when not given): the loaded module is of another source, it would be unloaded for it, and it holds something
 # unloading destroys, or cannot say. Nothing is changed when it is.
+# Why the loaded module is replaced when it names no source: said before a refusal to replace it.
+module_swap_why() {
+    grep -q '^virtax_host ' /proc/modules || return 0
+    [ -z "$(loaded_module_source)" ] || return 0
+    printf '%s' "the loaded host module names no source: an earlier release installed it built ahead of time, and the release's package's module replaces it whatever its source, for which the worker must be drained; "
+}
+
 module_swap_refused() {
     local held
     held=$(module_swap_holds "${1:-}")
     [ -n "$held" ] || return 1
-    echo "the host module would be replaced, and the loaded one holds what unloading it destroys or cannot say (put-away pages, memory layers, regions: $held); ${2:-nothing on the worker is changed}" >&2
+    echo "$(module_swap_why)the host module would be replaced, and the loaded one holds what unloading it destroys or cannot say (put-away pages, memory layers, regions: $held); ${2:-nothing on the worker is changed}" >&2
     return 0
 }
 
@@ -253,7 +260,7 @@ module_swap_waited() {
         held=$(module_swap_holds "$source")
         [ -n "$held" ] || return 0
         if [ "$SECONDS" -ge "$deadline" ]; then
-            echo "the worker did not drain within ${seconds}s: the host module would be replaced, and the loaded one still holds what unloading it destroys or cannot say (put-away pages, memory layers, regions: $held); nothing on the worker is changed, and it stays draining" >&2
+            echo "the worker did not drain within ${seconds}s: $(module_swap_why)the host module would be replaced, and the loaded one still holds what unloading it destroys or cannot say (put-away pages, memory layers, regions: $held); nothing on the worker is changed, and it stays draining" >&2
             return 1
         fi
         if [ "$held" != "$said" ]; then
@@ -648,7 +655,7 @@ module_buildable() {
     fi
     missing=""
     if [ ! -f "$headers" ] && ! apt_has "linux-headers-$running"; then
-        missing="$missing; the kernel's headers (linux-headers-$running, which apt does not have)"
+        missing="$missing; the kernel's headers (linux-headers-$running, which apt does not have: the build needs the kernel's build directory at /lib/modules/$running/build, as the kernel's own build made it, with the compiler that built the kernel)"
     fi
     if [ "$(sed -n 's/^CONFIG_CC_IS_CLANG=//p' "$config")" = y ]; then
         # A clang kernel's build needs lld and llvm's tools of the same version too, and the package has not been

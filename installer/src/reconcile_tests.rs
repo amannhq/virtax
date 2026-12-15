@@ -1073,6 +1073,17 @@ fn a_failure_after_the_worker_is_stopped_to_reload_kvm_starts_it_again() {
 /// loaded or not and `module_holds` answering `holds` in turn (the last one
 /// from then on); answers whether the swap may go on, and what it said.
 fn swap_waited(loaded: bool, holds: &[&str], seconds: u64) -> (bool, String, String) {
+    swap_waited_from(loaded, "5ce5", holds, seconds)
+}
+
+/// As `swap_waited`, with the source the loaded module names (none for a
+/// module an earlier release installed built ahead of time).
+fn swap_waited_from(
+    loaded: bool,
+    source: &str,
+    holds: &[&str],
+    seconds: u64,
+) -> (bool, String, String) {
     let dir = TempDir::new().expect("temp dir");
     let modules = dir.path().join("modules");
     std::fs::write(
@@ -1087,8 +1098,9 @@ fn swap_waited(loaded: bool, holds: &[&str], seconds: u64) -> (bool, String, Str
     let answers = dir.path().join("answers");
     std::fs::write(&answers, holds.join("\n") + "\n").expect("what module_holds says");
     let functions = format!(
-        "{}\n{}",
+        "{}\n{}\n{}",
         install_node_function("module_swap_holds"),
+        install_node_function("module_swap_why"),
         install_node_function("module_swap_waited")
     )
     .replace("/proc/modules", &modules.display().to_string())
@@ -1096,7 +1108,7 @@ fn swap_waited(loaded: bool, holds: &[&str], seconds: u64) -> (bool, String, Str
     let output = Command::new("bash")
         .arg("-c")
         .arg(format!(
-            "set -euo pipefail\nsay() {{ echo \"$*\"; }}\nmodule_kept_for_source() {{ return 1; }}\nmodule_holds() {{ if [ \"$(wc -l < {answers})\" -gt 1 ]; then head -n 1 {answers}; sed -i 1d {answers}; else cat {answers}; fi; }}\n{functions}\nif module_swap_waited {seconds} 5ce5; then echo SWAPS; else echo REFUSED; fi\n",
+            "set -euo pipefail\nsay() {{ echo \"$*\"; }}\nmodule_kept_for_source() {{ return 1; }}\nloaded_module_source() {{ echo '{source}'; }}\nmodule_holds() {{ if [ \"$(wc -l < {answers})\" -gt 1 ]; then head -n 1 {answers}; sed -i 1d {answers}; else cat {answers}; fi; }}\n{functions}\nif module_swap_waited {seconds} 5ce5; then echo SWAPS; else echo REFUSED; fi\n",
             answers = answers.display()
         ))
         .output()
@@ -1108,6 +1120,18 @@ fn swap_waited(loaded: bool, holds: &[&str], seconds: u64) -> (bool, String, Str
         said,
         String::from_utf8_lossy(&output.stderr).into_owned(),
     )
+}
+
+#[test]
+fn a_module_built_ahead_of_time_that_still_holds_something_is_refused_with_why_it_is_replaced() {
+    let (swaps, said, refused) = swap_waited_from(true, "", &["2 0 0"], 0);
+    assert!(!swaps, "{said}");
+    assert!(
+        refused.contains("did not drain within 0s: the loaded host module names no source: an earlier release installed it built ahead of time, and the release's package's module replaces it whatever its source, for which the worker must be drained; the host module would be replaced"),
+        "{refused}"
+    );
+    let (_, _, refused) = swap_waited(true, &["2 0 0"], 0);
+    assert!(!refused.contains("names no source"), "{refused}");
 }
 
 #[test]
