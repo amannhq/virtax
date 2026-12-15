@@ -160,10 +160,14 @@ async fn establish_on<S: AsyncRead + AsyncWrite + Unpin>(
     leaf.send(leaf_open(65201, 3)).await;
     assert_eq!(leaf.next().await, Some(Message::KeepAlive));
     leaf.send(Message::KeepAlive).await;
-    let Some(Event::Up(agreed)) = speaker.events.recv().await else {
-        panic!("up")
+    let Some(Event::Agreed(agreed)) = speaker.events.recv().await else {
+        panic!("agreed first, for collisions")
     };
     assert_eq!(agreed.peer_id, LEAF_ID);
+    let Some(Event::Up(up)) = speaker.events.recv().await else {
+        panic!("up")
+    };
+    assert_eq!(up, agreed);
     (speaker, leaf, agreed)
 }
 
@@ -303,6 +307,9 @@ async fn the_peers_restart_is_said_with_what_it_kept() {
     leaf.send(Message::Open(theirs)).await;
     leaf.send(Message::KeepAlive).await;
     let mut speaker = speaker;
+    let Some(Event::Agreed(_)) = speaker.events.recv().await else {
+        panic!("agreed")
+    };
     let Some(Event::Up(agreed)) = speaker.events.recv().await else {
         panic!("up")
     };
@@ -440,6 +447,9 @@ async fn a_peer_with_a_four_octet_number_says_as_trans_in_the_two_octet_field() 
         .await;
     assert_eq!(leaf.next().await, Some(Message::KeepAlive));
     leaf.send(Message::KeepAlive).await;
+    let Some(Event::Agreed(_)) = speaker.events.recv().await else {
+        panic!("agreed")
+    };
     let Some(Event::Up(agreed)) = speaker.events.recv().await else {
         panic!("up")
     };
