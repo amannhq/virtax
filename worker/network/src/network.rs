@@ -20,12 +20,12 @@ use virtax_network_maps::{
 use crate::entries::{self, Located};
 use crate::here::{self, Nodes, Watch};
 use crate::netlink::{AddressChanges, Change, Kind, Netlink};
-use crate::outside;
 use crate::system;
 use crate::{
-    CardName, ConnectedRoute, Connections, Edge, Error, HostKind, NetRoute, OutsideFlow, Place,
-    Position, PublicFlow, Routes, Scope, Settings, TapName, Vni,
+    CardName, ConnectedRoute, Connections, Edge, Endpoint, Error, HostKind, NetRoute, OutsideFlow,
+    Place, Position, PublicFlow, Routes, Scope, Settings, TapName, Vni,
 };
+use crate::{boundary, outside};
 
 pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
@@ -318,10 +318,10 @@ impl Network {
     /// programs are told either way.
     fn open_fabric(&mut self) -> Result<Option<u32>, Error> {
         let pin = self.settings.pins.join(Program::FromTheFabric.name());
-        let made = match (self.settings.endpoint, self.connected) {
-            (Some(endpoint), true) => match self.make_fabric(&pin) {
+        let made = match (self.settings.endpoint.clone(), self.connected) {
+            (Some(endpoint), true) => match self.make_fabric(&pin, &endpoint) {
                 Ok(device) => {
-                    info!(device, endpoint = %endpoint.address, "this host is an endpoint of the fabric");
+                    info!(device, endpoint = %endpoint.address, links = ?endpoint.links, "this host is an endpoint of the fabric");
                     Some((device, endpoint))
                 }
                 Err(error) => {
@@ -342,10 +342,11 @@ impl Network {
                 self.netlink.remove(index)?;
             }
             unpin(&pin)?;
+            boundary::remove()?;
         }
-        let fabric = match made {
+        let fabric = match &made {
             Some((device, endpoint)) => maps::Fabric {
-                device,
+                device: *device,
                 endpoint: endpoint.address.octets(),
                 router: endpoint.router,
                 _pad: [0; 2],
@@ -371,9 +372,14 @@ impl Network {
     }
 
     /// Makes the tunnel to the fabric, or keeps the one there when it is
-    /// made as asked, and attaches its program before it is brought up, so
-    /// that nothing from the fabric enters the host without it.
-    fn make_fabric(&mut self, pin: &Path) -> Result<u32, Error> {
+    /// made as asked: the host's links kept for the fabric's own first, and
+    /// its program attached before it is brought up, so that nothing from the
+    /// fabric enters the host without either.
+    fn make_fabric(&mut self, pin: &Path, endpoint: &Endpoint) -> Result<u32, Error> {
+        if endpoint.links.is_empty() {
+            return Err(Error::NoLinks);
+        }
+        boundary::keep(endpoint.address, &endpoint.links)?;
         let kind = Kind::Fabric { port: VXLAN_PORT };
         if let Some(index) = system::index(FABRIC_TUNNEL)
             && !self.netlink.is_made_as(index, kind)?
@@ -1262,6 +1268,7 @@ impl Network {
         self.netlink.remove(self.tunnel)?;
         if let Some(fabric) = self.fabric {
             self.netlink.remove(fabric)?;
+            boundary::remove()?;
         }
         self.netlink.remove(self.device)?;
         detach_the_edge(&self.settings.pins)?;

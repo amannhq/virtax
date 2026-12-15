@@ -1,3 +1,4 @@
+mod boundary;
 mod edge;
 mod flows_cost;
 mod geneve;
@@ -2840,6 +2841,7 @@ fn endpoint() -> crate::Endpoint {
     crate::Endpoint {
         address: Ipv4Addr::new(192, 0, 2, 50),
         router: [2, 0, 0, 0, 0, 0xaa],
+        links: vec!["vx-link0".parse().expect("a card's name")],
     }
 }
 
@@ -3035,6 +3037,81 @@ fn a_pinned_map_of_learned_routes_of_another_shape_is_made_anew_with_the_crates(
                 u32::try_from(4 + size_of::<virtax_fabric_maps::Reached>()).expect("a size"),
                 u32::try_from(size_of::<virtax_fabric_maps::Ways>()).expect("a size"),
             )
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_tunnel_to_the_fabric_over_a_taken_port_leaves_the_clusters_own_carried() {
+    isolated("fabric-taken", |mut settings| {
+        let status = std::process::Command::new("ip")
+            .args([
+                "link",
+                "add",
+                "other-vxlan",
+                "type",
+                "vxlan",
+                "external",
+                "dstport",
+                "4789",
+            ])
+            .status()
+            .expect("ip runs");
+        assert!(status.success(), "another external VXLAN device on 4789");
+        settings.endpoint = Some(endpoint());
+        let mut network = Network::open(settings).expect("the network opens all the same");
+        assert_eq!(system::index(crate::FABRIC_TUNNEL), None);
+        let fabric: maps::Fabric = Array::<_, maps::Fabric>::try_from(
+            network.ebpf.map_mut(names::FABRIC).expect("the map"),
+        )
+        .expect("an array")
+        .get(&0, 0)
+        .expect("the fabric");
+        assert_eq!(fabric.device, 0);
+        let first = tap("vx-taken");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap of the cluster's own");
+        network.apply(&routes(&first)).expect("apply");
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_device_of_the_tunnels_name_and_another_kind_is_made_anew_as_the_tunnel() {
+    isolated("fabric-other-kind", |mut settings| {
+        let status = std::process::Command::new("ip")
+            .args([
+                "link",
+                "add",
+                crate::FABRIC_TUNNEL,
+                "type",
+                "veth",
+                "peer",
+                "name",
+                "vx-fab-peer",
+            ])
+            .status()
+            .expect("ip runs");
+        assert!(status.success(), "a pair of cards of the tunnel's name");
+        settings.endpoint = Some(endpoint());
+        let mut network = Network::open(settings).expect("the network opens");
+        let index = system::index(crate::FABRIC_TUNNEL).expect("the tunnel to the fabric");
+        assert!(
+            network
+                .netlink
+                .is_made_as(
+                    index,
+                    crate::netlink::Kind::Fabric {
+                        port: maps::VXLAN_PORT
+                    }
+                )
+                .expect("its link")
+        );
+        assert_eq!(
+            attached(index, TcAttachType::Ingress),
+            vec![kernel_name("from_the_fabric")]
         );
     });
 }
