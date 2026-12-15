@@ -38,11 +38,16 @@ static SCOPES: HashMap<u32, u8> = HashMap::pinned(most::SCOPES, BPF_F_NO_PREALLO
 static FABRIC: Array<Fabric> = Array::pinned(1, 0);
 
 #[map(name = "fabric_learned")]
-static LEARNED: LpmTrie<Reached, Ways> = LpmTrie::pinned(most::LEARNED, 0);
+static LEARNED: LpmTrie<Reached, Ways> = LpmTrie::pinned(
+    virtax_fabric_maps::LEARNED_ENTRIES,
+    virtax_fabric_maps::LEARNED_FLAGS,
+);
 
 #[map(name = "fabric_endpoints")]
-static ENDPOINTS: HashMap<Address, u8> =
-    HashMap::pinned(virtax_fabric_maps::MOST_ENDPOINTS, BPF_F_NO_PREALLOC);
+static ENDPOINTS: HashMap<Address, u8> = HashMap::pinned(
+    virtax_fabric_maps::ENDPOINTS_ENTRIES,
+    virtax_fabric_maps::ENDPOINTS_FLAGS,
+);
 
 #[map(name = "VIRTAX_RANGES")]
 static RANGES: LpmTrie<Range, u64> = LpmTrie::pinned(most::RANGES, 0);

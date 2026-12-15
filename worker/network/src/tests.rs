@@ -3115,3 +3115,144 @@ fn a_device_of_the_tunnels_name_and_another_kind_is_made_anew_as_the_tunnel() {
         );
     });
 }
+
+/// Pins at `path` a map of `kind` with the sizes, count and flags given, as
+/// a program other than the worker's makes one.
+fn pin_a_map_of(path: &Path, kind: u32, sizes: (u32, u32), entries: u32, flags: u32) {
+    const MAP_CREATE: libc::c_long = 0;
+    const OBJ_PIN: libc::c_long = 6;
+    let mut create = [0u32; 32];
+    create[..5].copy_from_slice(&[kind, sizes.0, sizes.1, entries, flags]);
+    // SAFETY: create is a BPF_MAP_CREATE request of the size given, all zero but its type, sizes, count and flags.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            MAP_CREATE,
+            create.as_mut_ptr(),
+            size_of_val(&create),
+        )
+    };
+    assert!(fd >= 0, "a map: {}", io::Error::last_os_error());
+    let name = CString::new(path.as_os_str().as_encoded_bytes()).expect("no NUL");
+    let mut pin = [0u64; 4];
+    pin[0] = name.as_ptr() as u64;
+    pin[1] = u64::try_from(fd).expect("a descriptor");
+    // SAFETY: pin is a BPF_OBJ_PIN request naming a live path and the map's descriptor.
+    let pinned =
+        unsafe { libc::syscall(libc::SYS_bpf, OBJ_PIN, pin.as_mut_ptr(), size_of_val(&pin)) };
+    assert_eq!(pinned, 0, "pinning: {}", io::Error::last_os_error());
+    // SAFETY: fd is the map's descriptor, owned here; the pin keeps the map.
+    unsafe { libc::close(i32::try_from(fd).expect("a descriptor")) };
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_fabrics_maps_the_speaker_makes_are_kept_and_those_the_worker_makes_are_the_crates() {
+    const HASH: u32 = 1;
+    const LPM_TRIE: u32 = 11;
+    let learned_sizes = (
+        u32::try_from(4 + size_of::<virtax_fabric_maps::Reached>()).expect("a size"),
+        u32::try_from(size_of::<virtax_fabric_maps::Ways>()).expect("a size"),
+    );
+    let endpoints_sizes = (4, 1);
+    isolated("fabric-maps", |settings| {
+        let pins = settings.pins.clone();
+        std::fs::create_dir_all(&pins).expect("the pin directory");
+        let learned = pins.join(virtax_fabric_maps::LEARNED);
+        let endpoints = pins.join(virtax_fabric_maps::ENDPOINTS);
+        pin_a_map_of(
+            &learned,
+            LPM_TRIE,
+            learned_sizes,
+            virtax_fabric_maps::LEARNED_ENTRIES,
+            virtax_fabric_maps::LEARNED_FLAGS,
+        );
+        pin_a_map_of(
+            &endpoints,
+            HASH,
+            endpoints_sizes,
+            virtax_fabric_maps::ENDPOINTS_ENTRIES,
+            virtax_fabric_maps::ENDPOINTS_FLAGS,
+        );
+        let key = aya::maps::lpm_trie::Key::new(
+            32 + 16,
+            virtax_fabric_maps::Reached {
+                vni: 10042,
+                address: [172, 16, 0, 0],
+            },
+        );
+        LpmTrie::<_, virtax_fabric_maps::Reached, virtax_fabric_maps::Ways>::try_from(
+            aya::maps::Map::LpmTrie(aya::maps::MapData::from_pin(&learned).expect("pinned")),
+        )
+        .expect("a trie")
+        .insert(&key, &virtax_fabric_maps::Ways::default(), 0)
+        .expect("a route the speaker learned");
+        aya::maps::HashMap::<_, [u8; 4], u8>::try_from(aya::maps::Map::HashMap(
+            aya::maps::MapData::from_pin(&endpoints).expect("pinned"),
+        ))
+        .expect("a hash")
+        .insert(&[192, 0, 2, 61], &1, 0)
+        .expect("a far endpoint the speaker knows");
+
+        let mut network = Network::open(settings.clone()).expect("the network opens over them");
+        let kept = LpmTrie::<_, virtax_fabric_maps::Reached, virtax_fabric_maps::Ways>::try_from(
+            network
+                .ebpf
+                .map_mut(virtax_fabric_maps::LEARNED)
+                .expect("the map"),
+        )
+        .expect("a trie")
+        .get(&key, 0)
+        .is_ok();
+        assert!(kept, "the loader keeps the learned routes the speaker made");
+        let kept = aya::maps::HashMap::<_, [u8; 4], u8>::try_from(
+            network
+                .ebpf
+                .map_mut(virtax_fabric_maps::ENDPOINTS)
+                .expect("the map"),
+        )
+        .expect("a hash")
+        .get(&[192, 0, 2, 61], 0)
+        .is_ok();
+        assert!(kept, "the loader keeps the far endpoints the speaker made");
+        drop(network);
+
+        for path in [&learned, &endpoints] {
+            std::fs::remove_file(path).expect("the speaker's map unpinned");
+        }
+        let _network = Network::open(settings).expect("the network makes them");
+        for (path, kind, sizes, entries, flags) in [
+            (
+                &learned,
+                LPM_TRIE,
+                learned_sizes,
+                virtax_fabric_maps::LEARNED_ENTRIES,
+                virtax_fabric_maps::LEARNED_FLAGS,
+            ),
+            (
+                &endpoints,
+                HASH,
+                endpoints_sizes,
+                virtax_fabric_maps::ENDPOINTS_ENTRIES,
+                virtax_fabric_maps::ENDPOINTS_FLAGS,
+            ),
+        ] {
+            let info = aya::maps::MapData::from_pin(path)
+                .expect("pinned by the loader")
+                .info()
+                .expect("its shape");
+            assert_eq!(
+                (
+                    info.map_type().expect("a kind of map") as u32,
+                    info.key_size(),
+                    info.value_size(),
+                    info.max_entries(),
+                    info.map_flags()
+                ),
+                (kind, sizes.0, sizes.1, entries, flags),
+                "{} is the shape the speaker keeps",
+                path.display()
+            );
+        }
+    });
+}
