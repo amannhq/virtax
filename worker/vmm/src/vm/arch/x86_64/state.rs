@@ -396,6 +396,132 @@ mod tests {
         );
     }
 
+    /// On a real vcpu: a machine saved with one processor present, on a set
+    /// older than this host's and at another clock rate, is restored with a
+    /// room of two; processor 1, which the state does not hold, is given
+    /// processor 0's set and rate, and its own place.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_a_processor_the_state_does_not_hold_is_given_processor_0_s_set_and_rate() {
+        let kvm = Kvm::new().expect("KVM");
+        let made = || {
+            let vm = kvm.create_vm().expect("a VM");
+            super::super::create(&vm).expect("its interrupt controllers");
+            vm
+        };
+        let leaf = |cpuid: &CpuId, function: u32| {
+            cpuid
+                .as_slice()
+                .iter()
+                .find(|entry| entry.function == function && entry.index == 0)
+                .copied()
+                .unwrap_or_else(|| panic!("leaf {function:#x} is there"))
+        };
+
+        let saving = made();
+        let first = saving.create_vcpu(0).expect("processor 0");
+        let mut older = cpu::cpuid(&kvm, 0, 2).expect("this host's CPUID, for a room of two");
+        let dropped = {
+            let used = cpu::FEATURES
+                .iter()
+                .find(|feature| feature.function == 7 && feature.index == 0)
+                .and_then(|feature| {
+                    feature
+                        .registers
+                        .iter()
+                        .find(|(register, _)| *register == cpu::Register::Ebx)
+                })
+                .map(|(_, mask)| *mask)
+                .expect("leaf 7 is a feature leaf");
+            let entry = older
+                .as_mut_slice()
+                .iter_mut()
+                .find(|entry| entry.function == 7 && entry.index == 0)
+                .expect("leaf 7");
+            let given = entry.ebx & used;
+            assert_ne!(given, 0, "this host shows something of leaf 7 Ebx");
+            let bit = given.isolate_lowest_one();
+            entry.ebx &= !bit;
+            bit
+        };
+        first.set_cpuid2(&older).expect("KVM takes the older set");
+        cpu::msrs(&first).expect("its MSRs");
+        let here_khz = first.get_tsc_khz().expect("this host's rate");
+        let scales =
+            kvm.check_extension(Cap::TscControl) && first.set_tsc_khz(here_khz / 10 * 9).is_ok();
+        let host = Host::new(&kvm).expect("the host");
+        let saved = save_processor(&first, &host).expect("processor 0 is saved");
+
+        let restoring = made();
+        let zero = restoring.create_vcpu(0).expect("processor 0");
+        let one = restoring.create_vcpu(1).expect("processor 1");
+        restore_processor(&zero, &saved, &host).expect("processor 0 is restored");
+        processor_as(&one, &saved, 1, 2).expect("KVM takes processor 0's set for processor 1");
+
+        let given = one
+            .get_cpuid2(KVM_MAX_CPUID_ENTRIES)
+            .expect("processor 1's CPUID reads back");
+        let kept =
+            CpuId::from_entries(&entries(&saved).expect("its CPUID reads")).expect("a CPUID fits");
+        assert_eq!(
+            leaf(&given, 7),
+            leaf(&kept, 7),
+            "processor 1 shows leaf 7 as processor 0 was saved with it"
+        );
+        assert_eq!(leaf(&given, 7).ebx & dropped, 0, "not this host's leaf 7");
+        let here = shown_here(&kvm, 2).expect("this host's set");
+        let older = shown_saved([&saved]).expect("its CPUID reads");
+        assert!(
+            older.lacks(&here).is_empty() && !here.lacks(&older).is_empty(),
+            "the saved set has fewer bits than this host's: {older} against {here}"
+        );
+        assert_eq!(
+            Shown::of_machine(given.as_slice()),
+            older,
+            "processor 1 keeps the older set"
+        );
+        let (one_leaf, kept_leaf) = (leaf(&given, 1), leaf(&kept, 1));
+        assert_eq!(
+            (
+                one_leaf.eax,
+                one_leaf.ecx,
+                one_leaf.edx,
+                one_leaf.ebx & 0x00ff_ffff
+            ),
+            (
+                kept_leaf.eax,
+                kept_leaf.ecx,
+                kept_leaf.edx,
+                kept_leaf.ebx & 0x00ff_ffff
+            ),
+            "processor 1 shows leaf 1 as processor 0 was saved with it"
+        );
+        assert_eq!(one_leaf.ebx >> 24, 1, "its APIC id is its own");
+        assert_eq!(leaf(&given, 0xb).edx, 1, "its topology id is its own");
+        assert_eq!(
+            Shown::of_machine(given.as_slice()),
+            shown_saved([&saved]).expect("its CPUID reads")
+        );
+        assert_ne!(
+            Shown::of_machine(given.as_slice()),
+            shown_here(&kvm, 2).expect("this host's set"),
+            "it is not this host's set"
+        );
+
+        if scales {
+            assert_eq!(
+                one.get_tsc_khz().expect("its rate reads"),
+                saved.tsc_khz,
+                "processor 1 counts at processor 0's saved rate"
+            );
+            assert_ne!(saved.tsc_khz, here_khz, "not this host's rate");
+        } else {
+            eprintln!(
+                "this host cannot scale the TSC from {here_khz} kHz: the rate given to processor 1 is not checked here"
+            );
+        }
+    }
+
     #[test]
     fn a_machine_is_shown_what_any_of_its_saved_processors_shows_it() {
         let processor = |ecx| saved::Processor {
