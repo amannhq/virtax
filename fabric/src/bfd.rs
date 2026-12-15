@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -8,6 +9,11 @@ const LENGTH: u8 = 24;
 const FAST: Duration = Duration::from_millis(300);
 const SLOW: Duration = Duration::from_secs(1);
 const MULTIPLIER: u8 = 3;
+const POLL: u8 = 0x20;
+const FINAL: u8 = 0x10;
+// RFC 5880 4.1: C (0x08) is read and needs nothing; A (0x04, no authentication is
+// used), D (0x02, demand mode is not offered) and M (0x01) make a packet discarded.
+const DISCARDED: u8 = 0x04 | 0x02 | 0x01;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -76,8 +82,9 @@ impl Packet {
     pub fn write(&self) -> [u8; 24] {
         let mut bytes = [0u8; 24];
         bytes[0] = (VERSION << 5) | (self.diagnostic & 0x1f);
-        bytes[1] =
-            (self.state.bits() << 6) | (u8::from(self.poll) << 5) | (u8::from(self.fin) << 4);
+        bytes[1] = (self.state.bits() << 6)
+            | if self.poll { POLL } else { 0 }
+            | if self.fin { FINAL } else { 0 };
         bytes[2] = self.multiplier;
         bytes[3] = LENGTH;
         bytes[4..8].copy_from_slice(&self.mine.to_be_bytes());
@@ -102,13 +109,13 @@ impl Packet {
             && multiplier != 0
             && usize::from(length) <= bytes.len()
             && length >= LENGTH
-            && flags & 0x08 == 0;
+            && flags & DISCARDED == 0;
         let mine = word(4).filter(|mine| *mine != 0)?;
         usable.then_some(Self {
             diagnostic: first & 0x1f,
             state: State::from_bits(flags >> 6),
-            poll: flags & 0x20 != 0,
-            fin: flags & 0x10 != 0,
+            poll: flags & POLL != 0,
+            fin: flags & FINAL != 0,
             multiplier,
             mine,
             yours: word(8)?,
@@ -119,9 +126,33 @@ impl Packet {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    DetectionTimeExpired,
+    NeighborSignaledDown,
+    PeerAdminDown,
+}
+
+impl Why {
+    #[must_use]
+    pub const fn is_path_failure(self) -> bool {
+        match self {
+            Self::DetectionTimeExpired | Self::NeighborSignaledDown => true,
+            Self::PeerAdminDown => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entered {
+    Init,
+    Up,
+    Down(Why),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
     Up,
-    Down,
+    Down(Why),
 }
 
 #[derive(Debug)]
@@ -140,9 +171,9 @@ pub struct Bfd {
 
 impl Bfd {
     #[must_use]
-    pub const fn new(mine: u32) -> Self {
+    pub const fn new(mine: NonZeroU32) -> Self {
         Self {
-            mine,
+            mine: mine.get(),
             yours: 0,
             state: State::Down,
             diagnostic: Diagnostic::None,
@@ -168,8 +199,8 @@ impl Bfd {
     }
 
     #[must_use]
-    pub fn interval(&self) -> Duration {
-        self.desired_tx().max(self.their_min_rx)
+    pub fn interval(&self) -> Option<Duration> {
+        (!self.their_min_rx.is_zero()).then(|| self.desired_tx().max(self.their_min_rx))
     }
 
     #[must_use]
@@ -185,18 +216,28 @@ impl Bfd {
         }
     }
 
-    fn enter(&mut self, state: State, diagnostic: Diagnostic) -> Option<Change> {
+    fn enter(&mut self, entered: Entered) -> Option<Change> {
         let was = self.state;
+        let (state, diagnostic) = match entered {
+            Entered::Init => (State::Init, Diagnostic::None),
+            Entered::Up => (State::Up, Diagnostic::None),
+            Entered::Down(Why::DetectionTimeExpired) => {
+                (State::Down, Diagnostic::DetectionTimeExpired)
+            }
+            Entered::Down(Why::NeighborSignaledDown | Why::PeerAdminDown) => {
+                (State::Down, Diagnostic::NeighborSignaledDown)
+            }
+        };
         self.state = state;
         self.diagnostic = diagnostic;
-        match (was == State::Up, state == State::Up) {
-            (false, true) => {
+        match (was == State::Up, entered) {
+            (false, Entered::Up) => {
                 self.polling = true;
                 Some(Change::Up)
             }
-            (true, false) => {
+            (true, Entered::Down(why)) => {
                 self.polling = false;
-                Some(Change::Down)
+                Some(Change::Down(why))
             }
             _ => None,
         }
@@ -220,13 +261,13 @@ impl Bfd {
         }
         match (self.state, packet.state) {
             (_, State::AdminDown) if self.state != State::Down => {
-                self.enter(State::Down, Diagnostic::NeighborSignaledDown)
+                self.enter(Entered::Down(Why::PeerAdminDown))
             }
-            (State::Down, State::Down) => self.enter(State::Init, Diagnostic::None),
+            (State::Down, State::Down) => self.enter(Entered::Init),
             (State::Down, State::Init) | (State::Init, State::Init | State::Up) => {
-                self.enter(State::Up, Diagnostic::None)
+                self.enter(Entered::Up)
             }
-            (State::Up, State::Down) => self.enter(State::Down, Diagnostic::NeighborSignaledDown),
+            (State::Up, State::Down) => self.enter(Entered::Down(Why::NeighborSignaledDown)),
             _ => None,
         }
     }
@@ -238,7 +279,7 @@ impl Bfd {
         }
         self.yours = 0;
         self.heard_at = None;
-        self.enter(State::Down, Diagnostic::DetectionTimeExpired)
+        self.enter(Entered::Down(Why::DetectionTimeExpired))
     }
 
     pub fn packet(&mut self) -> Packet {
