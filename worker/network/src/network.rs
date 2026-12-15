@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::io::ErrorKind;
 use std::iter;
@@ -25,13 +25,15 @@ use crate::{
     CardName, ConnectedRoute, Connections, Edge, Endpoint, Error, HostKind, NetRoute, OutsideFlow,
     Place, Position, PublicFlow, Routes, Scope, Settings, TapName, Vni,
 };
-use crate::{boundary, outside};
+use crate::{boundary, naming, outside};
 
 pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
 pub const FABRIC_TUNNEL: &str = "virtax-net-fab";
 
-const MAPS: [&str; 32] = [
+const MAPS: [&str; 34] = [
+    names::NAMES_DEVICES,
+    names::NAMES_SCOPES,
     names::NETS,
     names::TAPS,
     names::SCOPED_NETS,
@@ -67,6 +69,9 @@ const MAPS: [&str; 32] = [
 ];
 const GONE: [&str; 2] = ["VIRTAX_REPLIES", "VIRTAX_BACK"];
 pub(crate) const TAPS: &str = "taps";
+/// Where the links of the devices for names are pinned, each by its device's
+/// name.
+pub(crate) const NAMES: &str = "names";
 pub(crate) const EDGES: &str = "edges";
 
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +79,7 @@ enum Program {
     AtTheMachine,
     AtTheConnectedMachine,
     FromTheFabric,
+    FromTheNames,
     FromOtherHosts,
     FromThisHost,
     AtTheEdge,
@@ -83,7 +89,11 @@ enum Program {
 impl Program {
     const WORKER: [Self; 3] = [Self::AtTheMachine, Self::FromOtherHosts, Self::FromThisHost];
     const EDGE: [Self; 2] = [Self::AtTheEdge, Self::BackOut];
-    const CONNECTED: [Self; 2] = [Self::AtTheConnectedMachine, Self::FromTheFabric];
+    const CONNECTED: [Self; 3] = [
+        Self::AtTheConnectedMachine,
+        Self::FromTheFabric,
+        Self::FromTheNames,
+    ];
     const PINNED: [Self; 5] = [
         Self::FromTheFabric,
         Self::FromOtherHosts,
@@ -105,6 +115,7 @@ impl Program {
             Self::AtTheMachine => "at_the_machine",
             Self::AtTheConnectedMachine => "at_the_connected_machine",
             Self::FromTheFabric => "from_the_fabric",
+            Self::FromTheNames => "from_the_names",
             Self::FromOtherHosts => "from_other_hosts",
             Self::FromThisHost => "from_this_host",
             Self::AtTheEdge => "at_the_edge",
@@ -154,6 +165,9 @@ pub struct Network {
     /// Whether the last try to write the links' rules again failed: the
     /// routes are then to be applied again even when they did not change.
     links_unwritten: bool,
+    /// The devices for names this program has made or taken and given its
+    /// program, by their routed networks.
+    names_made: BTreeMap<Vni, u32>,
     /// The machine each address belonged to at the last apply.
     owners: HashMap<Ipv4Addr, String>,
     /// The nets here that let nothing out because their rules cannot be
@@ -241,12 +255,14 @@ impl Network {
         )?;
         netlink.add_address(device, settings.gateway)?;
 
-        let taps = settings.pins.join(TAPS);
-        std::fs::create_dir_all(&taps).map_err(|source| Error::File {
-            action: "making",
-            path: taps,
-            source,
-        })?;
+        for directory in [TAPS, NAMES] {
+            let path = settings.pins.join(directory);
+            std::fs::create_dir_all(&path).map_err(|source| Error::File {
+                action: "making",
+                path,
+                source,
+            })?;
+        }
         if !system::is_bpf(&settings.pins)? {
             return Err(Error::NotBpf(settings.pins));
         }
@@ -284,6 +300,7 @@ impl Network {
             fabric: None,
             fabric_links: Vec::new(),
             links_unwritten: false,
+            names_made: BTreeMap::new(),
             settings,
             owners: HashMap::new(),
             shut: crate::shut::Shut::default(),
@@ -622,6 +639,77 @@ impl Network {
         forget::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS, &index)
     }
 
+    /// Has a device for names for each routed network of `here`, those with a
+    /// net on this worker, and for no other: made with the first net, taken
+    /// away after the last. The maps say which device is which routed
+    /// network's, for those that are the worker's own and have its program.
+    fn bring_names(&mut self, here: &BTreeSet<Vni>) -> Result<(), Error> {
+        if !self.connected {
+            return Ok(());
+        }
+        let there = naming::there(&mut self.netlink)?;
+        let (_, stale) = naming::changes(here, &there);
+        for (vni, index) in stale {
+            naming::remove(
+                &mut self.netlink,
+                vni,
+                index,
+                &self.settings.pins.join(NAMES),
+            )?;
+            self.names_made.remove(&vni);
+        }
+        self.names_made
+            .retain(|vni, index| there.get(vni) == Some(index) && here.contains(vni));
+        for vni in here {
+            if self.names_made.contains_key(vni) {
+                continue;
+            }
+            let pin = self.settings.pins.join(NAMES).join(naming::device(*vni));
+            let ebpf = &mut self.ebpf;
+            let made = naming::make(
+                &mut self.netlink,
+                *vni,
+                maps::hardware(self.settings.gateway.octets()),
+                self.settings.mtu,
+                |index| {
+                    attach(
+                        ebpf,
+                        Program::FromTheNames,
+                        Hook::new(index, TcAttachType::Egress, Order::Last),
+                        &pin,
+                    )
+                },
+            );
+            match made {
+                Ok(naming::Made::Ready(index)) => {
+                    self.names_made.insert(*vni, index);
+                }
+                Ok(naming::Made::NotOurs) => {}
+                Err(error) => {
+                    error!(%vni, error = %error, "the device for names of a routed network with a net here could not be made: its names are not answered here");
+                }
+            }
+        }
+        let devices: HashMap<u32, u32> = self
+            .names_made
+            .iter()
+            .map(|(vni, index)| (vni.get(), *index))
+            .collect();
+        let scopes: HashMap<u32, u32> = devices.iter().map(|(vni, index)| (*index, *vni)).collect();
+        bring(
+            &mut self.ebpf,
+            names::NAMES_DEVICES,
+            &devices,
+            entries::always,
+        )?;
+        bring(
+            &mut self.ebpf,
+            names::NAMES_SCOPES,
+            &scopes,
+            entries::always,
+        )
+    }
+
     /// Has the ranges of the connected networks be what `connected` says.
     fn bring_ranges(&mut self, connected: &[ConnectedRoute]) -> Result<(), Error> {
         let failed = |source| Error::Map {
@@ -918,6 +1006,16 @@ impl Network {
             entries::always,
         )?;
         self.forget_seen_but(&scoped)?;
+        let here: BTreeSet<Vni> = routes
+            .nets
+            .iter()
+            .filter(|net| matches!(net.place, Place::Here { .. }))
+            .filter_map(|net| match net.scope {
+                Scope::Evpn(vni) => Some(vni),
+                Scope::Cluster => None,
+            })
+            .collect();
+        self.bring_names(&here)?;
         let scopes: HashMap<u32, u8> = routes
             .connected
             .iter()
@@ -1295,6 +1393,10 @@ impl Network {
     }
 
     pub fn remove(mut self) -> Result<(), Error> {
+        let names_pins = self.settings.pins.join(NAMES);
+        for (vni, index) in naming::there(&mut self.netlink)? {
+            naming::remove(&mut self.netlink, vni, index, &names_pins)?;
+        }
         let taps = self.settings.pins.join(TAPS);
         let pinned = std::fs::read_dir(&taps).map_err(|source| Error::File {
             action: "reading",
@@ -1328,7 +1430,7 @@ impl Network {
         for name in MAPS.iter().chain(&GONE) {
             unpin(&self.settings.pins.join(name))?;
         }
-        for directory in [&taps, &self.settings.pins] {
+        for directory in [&taps, &names_pins, &self.settings.pins] {
             std::fs::remove_dir(directory).map_err(|source| Error::File {
                 action: "removing",
                 path: directory.clone(),

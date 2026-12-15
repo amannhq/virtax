@@ -22,6 +22,7 @@ pub(crate) fn keep(endpoint: Ipv4Addr, links: &[CardName], indexes: &[u32]) -> R
         let separator = if names.is_empty() { "" } else { ", " };
         write!(names, "{separator}\"{link}\"").map_err(|_| Error::Nft(String::new()))?;
     }
+    let names_devices = crate::naming::ANY;
     let mut by_index = String::new();
     if !indexes.is_empty() {
         let list = indexes
@@ -48,6 +49,8 @@ pub(crate) fn keep(endpoint: Ipv4Addr, links: &[CardName], indexes: &[u32]) -> R
          \t\ttype filter hook forward priority filter - 10; policy accept;\n\
          \t\tiifname {{ {names} }} drop\n\
          \t\toifname {{ {names} }} drop\n\
+         \t\tiifname \"{names_devices}\" drop\n\
+         \t\toifname \"{names_devices}\" drop\n\
          {by_index}\
          \t}}\n\
          \tchain sent {{\n\

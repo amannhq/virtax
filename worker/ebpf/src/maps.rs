@@ -49,6 +49,12 @@ static ENDPOINTS: HashMap<Address, u8> = HashMap::pinned(
     virtax_fabric_maps::ENDPOINTS_FLAGS,
 );
 
+#[map(name = "VIRTAX_NDEVS")]
+static NAMES_DEVICES: HashMap<u32, u32> = HashMap::pinned(most::NAMES_DEVICES, BPF_F_NO_PREALLOC);
+
+#[map(name = "VIRTAX_NSCOPE")]
+static NAMES_SCOPES: HashMap<u32, u32> = HashMap::pinned(most::NAMES_DEVICES, BPF_F_NO_PREALLOC);
+
 #[map(name = "VIRTAX_RANGES")]
 static RANGES: LpmTrie<Range, u64> = LpmTrie::pinned(most::RANGES, 0);
 
@@ -226,6 +232,19 @@ pub fn fabric() -> Option<&'static Fabric> {
 /// the longest block that holds it, read where they lie.
 pub fn learned(vni: u32, address: Address) -> Option<&'static Ways> {
     LEARNED.get(&Key::new(64, Reached { vni, address }))
+}
+
+/// The device the questions for names of the routed network `vni` are
+/// handed to, when it has one here.
+pub fn names_device(vni: u32) -> Option<u32> {
+    // SAFETY: as in net.
+    unsafe { NAMES_DEVICES.get(&vni).copied() }
+}
+
+/// The routed network whose names' answers leave by the device `ifindex`.
+pub fn names_scope(ifindex: u32) -> Option<u32> {
+    // SAFETY: as in net.
+    unsafe { NAMES_SCOPES.get(&ifindex).copied() }
 }
 
 /// Whether `address` is a far endpoint of the fabric, one the fabric told
