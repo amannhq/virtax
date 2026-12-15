@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io;
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -476,6 +477,94 @@ impl Learned for LazyLearned {
                 )))
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Advertised {
+    DefaultRoute,
+    Address,
+    OnLinkRoutes,
+    Routes,
+}
+
+impl fmt::Display for Advertised {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::DefaultRoute => "a default route (accept_ra_defrtr)",
+            Self::Address => "an address (autoconf)",
+            Self::OnLinkRoutes => "routes to its prefixes (accept_ra_pinfo)",
+            Self::Routes => "routes it names (accept_ra_rt_info_max_plen)",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Advertisements {
+    pub accept: u8,
+    pub forwarding: bool,
+    pub default_router: bool,
+    pub prefixes: bool,
+    pub autoconf: bool,
+    pub route_length: u8,
+}
+
+impl Advertisements {
+    /// # Errors
+    ///
+    /// When the link's IPv6 settings cannot be read.
+    pub fn of(link: &Link) -> io::Result<Self> {
+        let directory = Path::new("/proc/sys/net/ipv6/conf").join(link.as_str());
+        let read = |name: &str| -> io::Result<i64> {
+            let path = directory.join(name);
+            let text = std::fs::read_to_string(&path)?;
+            text.trim().parse().map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: {error}", path.display()),
+                )
+            })
+        };
+        let route_length = match read("accept_ra_rt_info_max_plen") {
+            Ok(length) => u8::try_from(length).unwrap_or(u8::MAX),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            accept: u8::try_from(read("accept_ra")?).unwrap_or(0),
+            forwarding: read("forwarding")? != 0,
+            default_router: read("accept_ra_defrtr")? != 0,
+            prefixes: read("accept_ra_pinfo")? != 0,
+            autoconf: read("autoconf")? != 0,
+            route_length,
+        })
+    }
+
+    // As the kernel's ipv6_accept_ra: a forwarding link reads RAs only at accept_ra 2.
+    #[must_use]
+    pub fn taken(&self) -> BTreeSet<Advertised> {
+        let read = if self.forwarding {
+            self.accept == 2
+        } else {
+            self.accept != 0
+        };
+        let mut taken = BTreeSet::new();
+        if !read {
+            return taken;
+        }
+        if self.default_router {
+            taken.insert(Advertised::DefaultRoute);
+        }
+        if self.prefixes {
+            taken.insert(Advertised::OnLinkRoutes);
+            if self.autoconf {
+                taken.insert(Advertised::Address);
+            }
+        }
+        if self.route_length > 0 {
+            taken.insert(Advertised::Routes);
+        }
+        taken
     }
 }
 

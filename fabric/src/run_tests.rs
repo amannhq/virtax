@@ -48,6 +48,29 @@ fn the_speaker_begins_in_a_namespace_speaks_to_a_switch_and_serves_only_its_user
     .expect("written");
     let socket = dir.path().join("speaker").join("speaker.sock");
     let pins = dir.path().join("pins");
+    let refused = runtime().block_on(run(
+        &configuration,
+        &socket,
+        &pins,
+        CancellationToken::new(),
+    ));
+    assert!(
+        matches!(
+            &refused,
+            Err(Begin::TakesAdvertised { link, taken })
+                if link.as_str() == "left"
+                    && taken == &[Advertised::DefaultRoute, Advertised::Address, Advertised::OnLinkRoutes]
+        ),
+        "a fresh link takes from its switch's advertisements: {refused:?}"
+    );
+    run_here(
+        "sysctl",
+        &[
+            "-qw",
+            "net.ipv6.conf.left.accept_ra_defrtr=0",
+            "net.ipv6.conf.left.accept_ra_pinfo=0",
+        ],
+    );
     runtime().block_on(async {
         let stop = CancellationToken::new();
         let speaking = tokio::spawn({
