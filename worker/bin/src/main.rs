@@ -758,6 +758,16 @@ async fn serve<C: cluster::Cluster>(
     let landing = work::Landing::default();
     let runs = work::runs::Runs::default();
     let (peers, asked) = peers::peers();
+    let peers = match virtax_vmm::vm::arch::Shown::here() {
+        Ok(here) => peers.processors(here),
+        Err(error) => {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "what this host's processors can show a machine is not known: a machine moving here is only found unable to run here when it is restored"
+            );
+            peers
+        }
+    };
     let showing = peers.showing();
     let workers = {
         let peers_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(

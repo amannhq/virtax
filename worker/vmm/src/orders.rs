@@ -78,13 +78,16 @@ fn answer(holding: &Holding) -> proto::HoldingAnswer {
 
 fn busy(held: &Held) -> proto::Busy {
     let shape = match (&held.vm, &held.prepared) {
-        (Some(vm), _) => Some(vm.shape()),
-        (None, Some((prepared, _))) => Some(prepared.shape().clone()),
+        (Some(vm), _) => Some((vm.shape(), vm.shown().to_string())),
+        (None, Some((prepared, _))) => {
+            Some((prepared.shape().clone(), prepared.shown().to_string()))
+        }
         (None, None) => None,
     };
-    let built = shape.map(|shape| {
+    let built = shape.map(|(shape, shown)| {
         Box::new(proto::AsBuilt {
             assets: held.assets.as_ref().map(|shown| shown.name().to_string()),
+            shown,
             ..as_built(&shape)
         })
     });
@@ -122,6 +125,7 @@ fn as_built(shape: &Shape) -> proto::AsBuilt {
             })
             .collect(),
         assets: None,
+        shown: String::new(),
     }
 }
 
@@ -277,6 +281,49 @@ fn other_assets(taken: &SeenName, handed: Option<&SeenName>) -> Status {
             handed: handed.map(ToString::to_string),
         },
     )
+}
+
+fn cannot_show(lacks: Vec<String>) -> Status {
+    failure(
+        Code::Unavailable,
+        format!(
+            "this host's processors lack what the machine's processors show it: {}",
+            lacks.join(", ")
+        ),
+        "virtax.vmm.CannotShow",
+        &proto::CannotShow { lacks },
+    )
+}
+
+fn read_shown(shown: &str) -> Result<crate::vm::arch::Shown, Status> {
+    shown
+        .parse()
+        .map_err(|error: crate::vm::arch::NotShown| Status::invalid_argument(error.to_string()))
+}
+
+/// Whether a host that can show a machine `host` can show it `shown`, the
+/// machine's own from where it started.
+fn shows(shown: &crate::vm::arch::Shown, host: &crate::vm::arch::Shown) -> Result<(), Status> {
+    match shown.lacks(host) {
+        lacks if lacks.is_empty() => Ok(()),
+        lacks => Err(cannot_show(lacks)),
+    }
+}
+
+/// [`shows`] on this host; a host whose KVM cannot be asked is left to fail
+/// building the machine, in its own words.
+fn shows_here(shown: &str) -> Result<(), Status> {
+    let shown = read_shown(shown)?;
+    match crate::vm::arch::Shown::here() {
+        Ok(host) => shows(&shown, &host),
+        Err(error) => {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "what this host can show a machine is not known: the machine is not compared with it before it is built"
+            );
+            Ok(())
+        }
+    }
 }
 
 fn unseen(error: Unseen) -> Status {
@@ -1058,6 +1105,12 @@ impl vmm_server::Vmm for Orders {
         let request = request.into_inner();
         let built = request.built.unwrap_or_default();
         let shape = shape_of(&built)?;
+        if !built.shown.is_empty() {
+            let shown = built.shown.clone();
+            tokio::task::spawn_blocking(move || shows_here(&shown))
+                .await
+                .map_err(|error| Status::internal(format!("an order failed: {error}")))??;
+        }
         let assets = match &built.assets {
             Some(named) => {
                 let taken: SeenName = named.parse().map_err(|error| {

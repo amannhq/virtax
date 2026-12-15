@@ -374,6 +374,7 @@ mod refused;
 mod regions;
 mod runs;
 mod services;
+mod shown;
 mod signed;
 mod slowed;
 mod stocking;
@@ -807,6 +808,8 @@ struct Held {
     throttles: Vec<f64>,
     /// Whether it refuses to let its machine's processors run freely again.
     refuses_freeing: bool,
+    /// How many times it was ordered to pause its machine.
+    pauses: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1298,6 +1301,7 @@ impl Vmm for FakeVmm {
     }
 
     async fn pause(&self, _: Request<vmm::PauseRequest>) -> Result<Response<vmm::Busy>, Status> {
+        self.0.lock().unwrap().pauses += 1;
         let paused = self.to(machine::Phase::Paused);
         let lost = self
             .0

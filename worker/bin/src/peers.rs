@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
+use virtax_vmm::vm::arch::Shown as Processors;
 
 use crate::names::{MachineId, NodeName};
 use crate::proto::{self as wire, workers_server::Workers};
@@ -136,6 +137,10 @@ pub struct Asking {
 pub struct Peers {
     asking: mpsc::Sender<Asking>,
     showing: Showing,
+    /// What this host's processors can show a machine; when it is not known,
+    /// a coming machine is taken without asking, and only its restore says
+    /// whether it can run here.
+    processors: Option<Arc<Processors>>,
 }
 
 pub fn peers() -> (Peers, mpsc::Receiver<Asking>) {
@@ -144,6 +149,7 @@ pub fn peers() -> (Peers, mpsc::Receiver<Asking>) {
         Peers {
             asking,
             showing: Showing::default(),
+            processors: None,
         },
         asked,
     )
@@ -200,6 +206,22 @@ impl Drop for Shows {
 
 const PAGE: usize = 4096;
 const PIECE: usize = 1 << 20;
+
+/// The name under which a refusal from [`Peers::runs_here`] carries its
+/// machine and why.
+pub const CANNOT_RUN_HERE: &str = "virtax.worker.CannotRunHere";
+
+fn cannot_run_here(machine: &str, why: String) -> Status {
+    virtax_program::failure(
+        tonic::Code::Unavailable,
+        "the machine cannot be run on this worker",
+        CANNOT_RUN_HERE,
+        &wire::CannotRunHere {
+            machine: machine.to_owned(),
+            why,
+        },
+    )
+}
 
 fn no_such_assets(seen: &str) -> Status {
     virtax_program::failure(
@@ -272,6 +294,38 @@ impl Peers {
         self.showing.clone()
     }
 
+    /// These peers, who refuse a coming machine shown more than `here`.
+    #[must_use]
+    pub fn processors(self, here: Processors) -> Self {
+        Self {
+            processors: Some(Arc::new(here)),
+            ..self
+        }
+    }
+
+    /// Refuses `machine` when this host cannot show it what `built` says it
+    /// is shown where it runs: no state of it could ever run here.
+    fn runs_here(&self, machine: &str, built: Option<&virtax_vmm::AsBuilt>) -> Result<(), Status> {
+        let (Some(here), Some(built)) = (&self.processors, built) else {
+            return Ok(());
+        };
+        if built.shown.is_empty() {
+            return Ok(());
+        }
+        let why = match built.shown.parse::<Processors>() {
+            Ok(shown) => match shown.lacks(here) {
+                lacks if lacks.is_empty() => return Ok(()),
+                lacks => format!(
+                    "this worker's processors cannot show the machine all its processors show it where it runs; they lack {}",
+                    lacks.join(", ")
+                ),
+            },
+            Err(error) => error.to_string(),
+        };
+        tracing::warn!(%machine, "a coming machine is refused: {why}");
+        Err(cannot_run_here(machine, why))
+    }
+
     async fn ask(&self, asked: Asked) -> Result<(), Status> {
         let (answer, answered) = oneshot::channel();
         self.asking
@@ -321,6 +375,7 @@ impl Workers for Peers {
             attempt,
             assets,
         } = request.into_inner();
+        self.runs_here(&machine, built.as_ref())?;
         self.ask(Asked::Expect {
             machine: machine.as_str().into(),
             from: from.as_str().into(),

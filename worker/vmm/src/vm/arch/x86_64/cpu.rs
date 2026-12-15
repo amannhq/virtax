@@ -14,7 +14,7 @@ const OSXSAVE: u32 = 1 << 27;
 const APIC: u32 = 1 << 9;
 const OSPKE: u32 = 1 << 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Register {
     Eax,
     Ebx,

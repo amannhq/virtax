@@ -93,6 +93,7 @@ pub struct Vm {
     vm: Arc<VmFd>,
     _assets: Option<memory::Shown>,
     host: arch::Host,
+    shown: arch::Shown,
     size: u64,
     room: Room,
     connector: virtio::vsock::Connector,
@@ -493,6 +494,7 @@ struct Built {
     fittings: Fittings,
     kvm: Kvm,
     host: arch::Host,
+    shown: arch::Shown,
     vm: Arc<VmFd>,
     guest: vm_memory::GuestMemoryMmap,
     routes: Arc<Routes>,
@@ -536,6 +538,7 @@ impl Built {
         let mut steps = Steps::new();
         let kvm = Kvm::new().context("cannot open KVM")?;
         let host = arch::Host::new(&kvm)?;
+        let shown = arch::shown_here(&kvm, room.cpus)?;
         let vm = Arc::new(kvm.create_vm().context("cannot create a virtual machine")?);
         arch::create(&vm)?;
         let memory::Made {
@@ -710,6 +713,7 @@ impl Built {
             fittings: fittings.clone(),
             kvm,
             host,
+            shown,
             vm,
             guest,
             routes,
@@ -769,6 +773,9 @@ impl Built {
             .into_iter()
             .zip(&state.processors)
             .collect();
+        if let Some((_, first)) = saved.first() {
+            self.shown = arch::shown_saved(first)?;
+        }
         for (id, vcpu) in self.vcpus.iter().enumerate() {
             match saved.iter().find(|(at, _)| *at == id) {
                 Some((_, saved)) => arch::restore_processor(vcpu, saved, &self.host)
@@ -796,6 +803,7 @@ impl Built {
             fittings,
             kvm: _,
             host,
+            shown,
             vm,
             guest,
             routes,
@@ -897,6 +905,7 @@ impl Built {
             vm,
             _assets: assets,
             host,
+            shown,
             size,
             room,
             connector,
@@ -926,6 +935,12 @@ pub enum NotRestored {
 impl Prepared {
     pub fn shape(&self) -> &Shape {
         &self.0.shape
+    }
+
+    /// What the machine's processors will show it once it is restored: this
+    /// host's until then.
+    pub fn shown(&self) -> &arch::Shown {
+        &self.0.shown
     }
 
     /// Sets the prepared machine from `state` and lets it run, or holds it
@@ -1018,6 +1033,11 @@ impl Vm {
 
     /// What this machine is built as: what a machine prepared to be restored
     /// from its state must be built as.
+    /// What the machine's processors show it, kept from where it started.
+    pub fn shown(&self) -> &arch::Shown {
+        &self.shown
+    }
+
     pub fn shape(&self) -> Shape {
         Shape {
             size: self.size,
