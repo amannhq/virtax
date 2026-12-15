@@ -126,6 +126,10 @@ fn a_host_may_have(address: Ipv4Addr) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Node {
+    /// The address the node is reached at. The configuration may give a host name
+    /// instead; read alone it then has none, and endpoint-is-the-node and the
+    /// address half of link-in-use are not checked. On the host the speaker
+    /// resolves the name and always gives one.
     pub address: Option<Ipv4Addr>,
     pub machines: Ipv4Net,
 }

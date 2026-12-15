@@ -435,10 +435,12 @@ impl From<RouteDistinguisher> for Distinguisher {
 pub enum EvpnKey {
     Prefix {
         distinguisher: Distinguisher,
+        tag: u32,
         block: Ipv4Net,
     },
     Host {
         distinguisher: Distinguisher,
+        tag: u32,
         router: RouterAddress,
         address: Ipv4Addr,
     },
@@ -592,6 +594,7 @@ fn evpn_key(route: &L2EvpnRoute) -> Option<(EvpnKey, Option<(Ipv4Net, Vni)>)> {
             Some((
                 EvpnKey::Prefix {
                     distinguisher: prefix.rd().into(),
+                    tag: prefix.tag().value(),
                     block: prefix.prefix(),
                 },
                 Vni::from_label(prefix.label())
@@ -603,6 +606,7 @@ fn evpn_key(route: &L2EvpnRoute) -> Option<(EvpnKey, Option<(Ipv4Net, Vni)>)> {
             Some(IpAddr::V4(address)) => Some((
                 EvpnKey::Host {
                     distinguisher: host.rd().into(),
+                    tag: host.tag().value(),
                     router: RouterAddress(*host.mac().value()),
                     address,
                 },

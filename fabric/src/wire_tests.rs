@@ -191,6 +191,7 @@ fn a_host_route_with_one_number_is_passed_over() {
                     address: Ipv4Addr::new(10, 255, 0, 1),
                     number: 3
                 },
+                tag: 0,
                 router: RouterAddress([0x02, 0xb5, 0x3a, 0xe7, 0xd1, 0xc7]),
                 address: Ipv4Addr::new(10, 60, 1, 10),
             },
@@ -295,6 +296,7 @@ fn a_withdrawn_prefix_route_is_heard_as_gone() {
                     address: Ipv4Addr::new(10, 255, 0, 12),
                     number: 1
                 },
+                tag: 0,
                 block: "10.50.8.20/32".parse().expect("a block"),
             },
             reach: None,
@@ -822,4 +824,36 @@ fn a_route_whose_path_does_not_begin_with_the_peer_is_taken_as_withdrawn() {
         changes.as_slice(),
         [Change::Evpn { reach: None, .. }]
     ));
+}
+
+#[test]
+fn two_prefix_routes_that_differ_only_in_their_tag_are_two_routes() {
+    let tagged = |tag: u32| {
+        L2EvpnAddress::new(
+            None,
+            L2EvpnRoute::IpPrefixRoute(L2EvpnIpPrefixRoute::V4(L2EvpnIpv4PrefixRoute::new(
+                RouteDistinguisher::Ipv4Administrator {
+                    ip: Ipv4Addr::new(10, 255, 0, 1),
+                    number: 2,
+                },
+                EthernetSegmentIdentifier::new([0; 10]),
+                EthernetTag::new(tag),
+                "10.60.1.0/24".parse().expect("a block"),
+                Ipv4Addr::UNSPECIFIED,
+                Vni::new(1001).expect("a VNI").label(),
+            ))),
+        )
+    };
+    let message = reaching(MpReach::L2Evpn {
+        next_hop: IpAddr::V4(Ipv4Addr::new(10, 255, 0, 1)),
+        nlri: vec![tagged(0), tagged(7)].into(),
+    });
+    let keys: BTreeSet<EvpnKey> = changes_from(&bytes(message))
+        .into_iter()
+        .filter_map(|change| match change {
+            Change::Evpn { key, .. } => Some(key),
+            Change::Endpoint { .. } => None,
+        })
+        .collect();
+    assert_eq!(keys.len(), 2);
 }
