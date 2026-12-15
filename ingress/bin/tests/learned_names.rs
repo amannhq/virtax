@@ -149,7 +149,7 @@ fn names(kek: &virtax_cluster::configuration::SecretKey) -> Vec<change::Change> 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_ingress_node_serves_every_host_zone_and_certificate_in_the_order_they_were_made() {
+async fn an_ingress_node_serves_every_host_zone_and_certificate_in_the_order_of_their_ids() {
     tokio::time::timeout(Duration::from_secs(120), async {
         let [_, b, c, _] = virtax_program::testing::loopback().octets();
         let (control_at, ingress_at) = (Ipv4Addr::new(127, b, c, 51), Ipv4Addr::new(127, b, c, 52));
@@ -196,9 +196,9 @@ async fn an_ingress_node_serves_every_host_zone_and_certificate_in_the_order_the
         .expect("the ingress node serves what it learned");
         let view = learned.borrow().clone();
         let hosts: Vec<&str> = view.hosts.iter().map(|host| host.id.as_str()).collect();
-        assert_eq!(hosts, ["hst-b", "hst-a"], "every host, in the order made");
+        assert_eq!(hosts, ["hst-a", "hst-b"], "every host, in the order of their ids, as rules 5 holds them");
         let zones: Vec<&str> = view.zones.iter().map(|zone| zone.id.as_str()).collect();
-        assert_eq!(zones, ["zon-b", "zon-a"], "every zone, in the order made");
+        assert_eq!(zones, ["zon-a", "zon-b"], "every zone, in the order of their ids");
         let certificates: Vec<&str> = view
             .certificates
             .iter()
@@ -206,14 +206,14 @@ async fn an_ingress_node_serves_every_host_zone_and_certificate_in_the_order_the
             .collect();
         assert_eq!(
             certificates,
-            ["crt-b", "crt-a"],
-            "every certificate, in the order made"
+            ["crt-a", "crt-b"],
+            "every certificate, in the order of their ids"
         );
         assert!(
             view.certificates
                 .iter()
                 .map(|certificate| (certificate.chain.as_str(), certificate.key.as_str()))
-                .eq([("CHAIN B", "KEY B"), ("CHAIN A", "KEY A")]),
+                .eq([("CHAIN A", "KEY A"), ("CHAIN B", "KEY B")]),
             "each certificate's chain and key opened from the store's secrets"
         );
         stop.cancel();
