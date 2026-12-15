@@ -133,6 +133,7 @@ async fn machine(
         .expect("the machine is made");
     let network = NetworkClient::with_interceptor(api.clone(), proof.clone())
         .create(network::CreateRequest {
+            extern_: None,
             described: named("front"),
             range: None,
         })
@@ -192,6 +193,7 @@ async fn machine(
             described: named("app"),
             devices: vec![Device {
                 kind: Some(device::Kind::Net(NetDevice {
+                    scope: None,
                     name: "eth0".to_owned(),
                     network: network.id,
                     address: None,
@@ -522,6 +524,7 @@ fn spanned(from: u32, to: u32) -> NotAPort {
 async fn agreed(api: &Channel, proof: &virtax_control_api::proof::Proof) -> u64 {
     let made = NetworkClient::with_interceptor(api.clone(), proof.clone())
         .create(network::CreateRequest {
+            extern_: None,
             described: None,
             range: None,
         })
@@ -752,6 +755,7 @@ async fn every_operation_that_takes_a_name_or_blocks_of_addresses_refuses_what_i
         let mut networks = NetworkClient::with_interceptor(api.clone(), proof.clone());
         let network = networks
             .create(network::CreateRequest {
+                extern_: None,
                 described: named("ok"),
                 range: None,
             })
@@ -761,6 +765,7 @@ async fn every_operation_that_takes_a_name_or_blocks_of_addresses_refuses_what_i
         over(
             networks
                 .create(network::CreateRequest {
+                    extern_: None,
                     described: long(),
                     range: None,
                 })
@@ -771,6 +776,7 @@ async fn every_operation_that_takes_a_name_or_blocks_of_addresses_refuses_what_i
         over(
             networks
                 .update(network::UpdateRequest {
+                    extern_: None,
                     network: network.id.clone(),
                     described: long(),
                 })
@@ -2323,6 +2329,7 @@ async fn a_nets_rules_and_names_are_answered_as_the_typescript_fake_answers_them
         let net =
             |name: String, rules: Vec<virtax_machine::proto::Rule>, names: Vec<String>| Device {
                 kind: Some(device::Kind::Net(NetDevice {
+                    scope: None,
                     name,
                     network: network.clone(),
                     address: None,
@@ -2525,6 +2532,7 @@ async fn networks_ranges_ports_and_gateways_are_answered_from_the_state_held() {
         for name in ["first", "second", "third"] {
             let network = networks
                 .create(network::CreateRequest {
+                    extern_: None,
                     described: named(name),
                     range: None,
                 })
@@ -2694,4 +2702,82 @@ async fn networks_ranges_ports_and_gateways_are_answered_from_the_state_held() {
     })
     .await
     .expect("the test finishes within two minutes");
+}
+
+/// Until the cluster agrees the rules that know networks connected to a
+/// fabric, a create or an update that says what a network is connected to
+/// is refused as rules not agreed, and nothing is proposed for it.
+#[tokio::test]
+async fn a_network_is_not_made_or_changed_connected_before_the_rules_know_it() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let mut running = Running::start(
+            env!("CARGO_BIN_EXE_virtax-control"),
+            &["--config", config.to_str().unwrap()],
+        );
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+        let mut networks = NetworkClient::with_interceptor(api.clone(), proof.clone());
+        let evpn = virtax_machine::proto::Extern {
+            kind: Some(virtax_machine::proto::extern_::Kind::Evpn(
+                virtax_machine::proto::Evpn {
+                    vni: 10042,
+                    import: vec!["65000:10042".to_owned()],
+                    export: vec!["65000:10042".to_owned()],
+                },
+            )),
+        };
+        let not_agreed = |status: tonic::Status| {
+            assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+            virtax_program::failure_detail::<virtax_control_api::machine::RulesNotAgreed>(
+                &status,
+                "virtax.control.machine.RulesNotAgreed",
+            )
+            .expect("the rules not agreed, in its detail")
+        };
+        let refused = networks
+            .create(network::CreateRequest {
+                described: None,
+                range: Some("172.16.4.0/24".to_owned()),
+                extern_: Some(evpn),
+            })
+            .await
+            .expect_err("refused");
+        assert_eq!(not_agreed(refused).needs, 7);
+        let listed = networks
+            .list(network::ListRequest::default())
+            .await
+            .expect("the networks")
+            .into_inner();
+        assert!(listed.networks.is_empty(), "nothing was made");
+        let own = networks
+            .create(network::CreateRequest::default())
+            .await
+            .expect("a network of the cluster's own")
+            .into_inner();
+        let refused = networks
+            .update(network::UpdateRequest {
+                network: own.id.clone(),
+                described: None,
+                extern_: Some(virtax_machine::proto::ExternChange {
+                    kind: Some(virtax_machine::proto::extern_change::Kind::Evpn(
+                        virtax_machine::proto::EvpnChange {
+                            import: Some(virtax_machine::proto::Targets {
+                                targets: vec!["65000:1".to_owned()],
+                            }),
+                            export: None,
+                        },
+                    )),
+                }),
+            })
+            .await
+            .expect_err("refused");
+        assert_eq!(not_agreed(refused).needs, 7);
+        drop(running);
+    })
+    .await
+    .expect("within two minutes");
 }
