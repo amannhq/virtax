@@ -31,7 +31,13 @@ pub fn at_the_machine(mut ctx: TcContext, config: &Config) -> i32 {
         Decision::Drop(Reason::NotIpv4)
     } else if let Some(packet) = frame.ipv4() {
         if asks_settings(&packet) {
-            let action = dhcp::answer(&mut ctx, config, ifindex, tap.address, dhcp::Names::Offered);
+            let action = dhcp::answer(
+                &mut ctx,
+                config,
+                ifindex,
+                tap.address,
+                dhcp::Asking::OfTheCluster,
+            );
             maps::trace(
                 config,
                 Trace {
