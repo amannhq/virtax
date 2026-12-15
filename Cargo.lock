@@ -5347,10 +5347,18 @@ dependencies = [
  "ipnet",
  "netgauze-bgp-pkt",
  "netgauze-iana",
+ "netgauze-parse-utils",
  "serde",
  "thiserror",
  "tokio-util",
  "toml",
+]
+
+[[package]]
+name = "virtax-fabric-maps"
+version = "0.0.0"
+dependencies = [
+ "aya",
 ]
 
 [[package]]

@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use ipnet::Ipv4Net;
 use netgauze_bgp_pkt::BgpMessage;
+use netgauze_bgp_pkt::codec::BgpCodec;
 use netgauze_bgp_pkt::community::{
     EvpnExtendedCommunity, ExtendedCommunity, TransitiveFourOctetExtendedCommunity,
     TransitiveOpaqueExtendedCommunity, TransitiveTwoOctetExtendedCommunity,
@@ -19,10 +20,14 @@ use netgauze_bgp_pkt::path_attribute::{
     PathAttribute, PathAttributeValue,
 };
 use netgauze_bgp_pkt::update::BgpUpdateMessage;
+use netgauze_bgp_pkt::wire::deserializer::BgpParsingContext;
+use netgauze_parse_utils::WritablePdu;
 
 use crate::config::{AsNumber, EndpointAddress};
 
-const MOST_IN_ONE_UPDATE: usize = 100;
+pub const LONGEST: usize = 4096;
+pub const MOST_TARGETS: usize = 400;
+const SHORT_HEADER: usize = 3;
 const VXLAN: u8 = 8;
 const ENCAPSULATION: u8 = 0x0c;
 
@@ -124,6 +129,30 @@ impl RouteTarget {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Targets(BTreeSet<RouteTarget>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a network has at most 400 route targets, so that one of its routes fits in one message")]
+pub struct TooManyTargets;
+
+impl Targets {
+    /// # Errors
+    ///
+    /// When there are more than [`MOST_TARGETS`].
+    pub fn new(targets: BTreeSet<RouteTarget>) -> Result<Self, TooManyTargets> {
+        if targets.len() > MOST_TARGETS {
+            return Err(TooManyTargets);
+        }
+        Ok(Self(targets))
+    }
+
+    #[must_use]
+    pub const fn get(&self) -> &BTreeSet<RouteTarget> {
+        &self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RouterAddress([u8; 6]);
 
@@ -173,7 +202,7 @@ pub struct Prefix {
     pub mark: Mark,
     pub vni: Vni,
     pub block: Ipv4Net,
-    pub targets: BTreeSet<RouteTarget>,
+    pub targets: Targets,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -182,13 +211,55 @@ pub enum Family {
     Evpn,
 }
 
+/// How the speaker reads messages: an attribute it cannot read refuses the whole
+/// message, so that nothing of a route is taken without it.
+#[must_use]
+pub fn codec() -> BgpCodec {
+    BgpCodec::new_from_ctx(
+        true,
+        BgpParsingContext::new(
+            true,
+            HashMap::new(),
+            HashMap::new(),
+            false,
+            false,
+            false,
+            true,
+        ),
+    )
+}
+
 fn attribute(optional: bool, transitive: bool, value: PathAttributeValue) -> PathAttribute {
-    let built = PathAttribute::from(optional, transitive, false, false, value);
-    built.unwrap_or_else(|(value, _)| {
-        PathAttribute::from(optional, transitive, false, true, value).unwrap_or_else(
+    let built = |extended: bool, value: PathAttributeValue| {
+        PathAttribute::from(optional, transitive, false, extended, value).unwrap_or_else(
             |(value, why)| unreachable!("{value:?} is an attribute we build: {why:?}"),
         )
-    })
+    };
+    let short = built(false, value);
+    if short.len() - SHORT_HEADER <= usize::from(u8::MAX) {
+        return short;
+    }
+    built(true, short.value().clone())
+}
+
+fn packed<T>(items: &[T], build: impl Fn(&[T]) -> BgpMessage) -> Vec<BgpMessage> {
+    let mut messages = Vec::new();
+    let mut rest = items;
+    while let Some(first) = rest.get(..1) {
+        let one = WritablePdu::len(&build(first));
+        let each = rest.get(..2).map_or(1, |two| {
+            WritablePdu::len(&build(two)).saturating_sub(one).max(1)
+        });
+        let mut count = (LONGEST.saturating_sub(one) / each + 1).clamp(1, rest.len());
+        let mut message = build(&rest[..count]);
+        while count > 1 && WritablePdu::len(&message) > LONGEST {
+            count -= 1;
+            message = build(&rest[..count]);
+        }
+        messages.push(message);
+        rest = &rest[count..];
+    }
+    messages
 }
 
 fn origin_and_path(as_number: AsNumber) -> [PathAttribute; 2] {
@@ -215,7 +286,7 @@ fn update(attributes: Vec<PathAttribute>) -> BgpMessage {
 fn endpoint_nlri(endpoint: EndpointAddress) -> Ipv4UnicastAddress {
     let block = Ipv4Net::from(endpoint.get());
     let unicast = Ipv4Unicast::from_net(block)
-        .unwrap_or_else(|_| unreachable!("an endpoint is a unicast address: {endpoint}"));
+        .unwrap_or_else(|_| unreachable!("an endpoint is an address a host may have: {endpoint}"));
     Ipv4UnicastAddress::new(None, unicast)
 }
 
@@ -248,81 +319,76 @@ pub fn announce_endpoint(own: Own, next_hop: Ipv6Addr) -> BgpMessage {
         false,
         PathAttributeValue::MpReach(MpReach::Ipv4Unicast {
             next_hop: IpAddr::V6(next_hop),
-            next_hop_local: None,
+            next_hop_local: Some(next_hop),
             nlri: vec![endpoint_nlri(own.endpoint)].into(),
         }),
     ));
     update(attributes)
 }
 
+fn announcing(own: Own, targets: &Targets, chunk: &[&Prefix]) -> BgpMessage {
+    let mut communities: Vec<ExtendedCommunity> = targets
+        .get()
+        .iter()
+        .map(|target| target.community())
+        .collect();
+    communities.push(ExtendedCommunity::TransitiveOpaque(
+        TransitiveOpaqueExtendedCommunity::Unassigned {
+            sub_type: ENCAPSULATION,
+            value: [0, 0, 0, 0, 0, VXLAN],
+        },
+    ));
+    communities.push(ExtendedCommunity::Evpn(
+        EvpnExtendedCommunity::EvpnRoutersMac {
+            mac: MacAddress::new(own.router.octets()),
+        },
+    ));
+    let mut attributes = Vec::from(origin_and_path(own.as_number));
+    attributes.push(attribute(
+        true,
+        false,
+        PathAttributeValue::MpReach(MpReach::L2Evpn {
+            next_hop: IpAddr::V4(own.endpoint.get()),
+            nlri: chunk
+                .iter()
+                .map(|prefix| prefix_nlri(own.endpoint, prefix))
+                .collect(),
+        }),
+    ));
+    attributes.push(attribute(
+        true,
+        true,
+        PathAttributeValue::ExtendedCommunities(ExtendedCommunities::new(communities)),
+    ));
+    update(attributes)
+}
+
 #[must_use]
 pub fn announce(own: Own, prefixes: &[Prefix]) -> Vec<BgpMessage> {
-    let mut by_targets: BTreeMap<&BTreeSet<RouteTarget>, Vec<&Prefix>> = BTreeMap::new();
+    let mut by_targets: BTreeMap<&Targets, Vec<&Prefix>> = BTreeMap::new();
     for prefix in prefixes {
         by_targets.entry(&prefix.targets).or_default().push(prefix);
     }
     by_targets
         .into_iter()
-        .flat_map(|(targets, prefixes)| {
-            prefixes
-                .chunks(MOST_IN_ONE_UPDATE)
-                .map(|chunk| {
-                    let mut communities: Vec<ExtendedCommunity> =
-                        targets.iter().map(|target| target.community()).collect();
-                    communities.push(ExtendedCommunity::TransitiveOpaque(
-                        TransitiveOpaqueExtendedCommunity::Unassigned {
-                            sub_type: ENCAPSULATION,
-                            value: [0, 0, 0, 0, 0, VXLAN],
-                        },
-                    ));
-                    communities.push(ExtendedCommunity::Evpn(
-                        EvpnExtendedCommunity::EvpnRoutersMac {
-                            mac: MacAddress::new(own.router.octets()),
-                        },
-                    ));
-                    let mut attributes = Vec::from(origin_and_path(own.as_number));
-                    attributes.push(attribute(
-                        true,
-                        false,
-                        PathAttributeValue::MpReach(MpReach::L2Evpn {
-                            next_hop: IpAddr::V4(own.endpoint.get()),
-                            nlri: chunk
-                                .iter()
-                                .map(|prefix| prefix_nlri(own.endpoint, prefix))
-                                .collect(),
-                        }),
-                    ));
-                    attributes.push(attribute(
-                        true,
-                        true,
-                        PathAttributeValue::ExtendedCommunities(ExtendedCommunities::new(
-                            communities,
-                        )),
-                    ));
-                    update(attributes)
-                })
-                .collect::<Vec<_>>()
-        })
+        .flat_map(|(targets, prefixes)| packed(&prefixes, |chunk| announcing(own, targets, chunk)))
         .collect()
 }
 
 #[must_use]
 pub fn withdraw(endpoint: EndpointAddress, prefixes: &[Prefix]) -> Vec<BgpMessage> {
-    prefixes
-        .chunks(MOST_IN_ONE_UPDATE)
-        .map(|chunk| {
-            update(vec![attribute(
-                true,
-                false,
-                PathAttributeValue::MpUnreach(MpUnreach::L2Evpn {
-                    nlri: chunk
-                        .iter()
-                        .map(|prefix| prefix_nlri(endpoint, prefix))
-                        .collect(),
-                }),
-            )])
-        })
-        .collect()
+    packed(prefixes, |chunk| {
+        update(vec![attribute(
+            true,
+            false,
+            PathAttributeValue::MpUnreach(MpUnreach::L2Evpn {
+                nlri: chunk
+                    .iter()
+                    .map(|prefix| prefix_nlri(endpoint, prefix))
+                    .collect(),
+            }),
+        )])
+    })
 }
 
 #[must_use]
@@ -408,32 +474,64 @@ pub enum Heard {
 struct Attributes {
     path_length: usize,
     loops: bool,
+    origin: bool,
+    as_path: bool,
     targets: BTreeSet<RouteTarget>,
     router: Option<RouterAddress>,
 }
 
+impl Attributes {
+    const fn usable(&self) -> bool {
+        self.origin && self.as_path && !self.loops
+    }
+}
+
+const fn segment_length(kind: AsPathSegmentType, count: usize) -> usize {
+    match kind {
+        AsPathSegmentType::AsSequence => count,
+        AsPathSegmentType::AsSet => {
+            if count == 0 {
+                0
+            } else {
+                1
+            }
+        }
+    }
+}
+
+// AS4_PATH is never read: a peer must offer four-octet numbers (the session refuses
+// one that does not), so its AS_PATH carries every number whole.
 fn attributes_of(update: &BgpUpdateMessage, own: AsNumber) -> Attributes {
     let mut read = Attributes {
         path_length: 0,
         loops: false,
+        origin: false,
+        as_path: false,
         targets: BTreeSet::new(),
         router: None,
     };
     for attribute in update.path_attributes() {
         match attribute.value() {
+            PathAttributeValue::Origin(_) => read.origin = true,
             PathAttributeValue::AsPath(AsPath::As4PathSegments(segments)) => {
+                read.as_path = true;
                 read.path_length = segments
                     .iter()
-                    .map(|segment| segment.as_numbers().len())
+                    .map(|segment| {
+                        segment_length(segment.segment_type(), segment.as_numbers().len())
+                    })
                     .sum();
                 read.loops = segments
                     .iter()
                     .any(|segment| segment.as_numbers().contains(&own.get()));
             }
             PathAttributeValue::AsPath(AsPath::As2PathSegments(segments)) => {
+                read.as_path = true;
                 read.path_length = segments
                     .iter()
-                    .map(|segment| segment.as_numbers().len())
+                    .map(|segment| {
+                        segment_length(segment.segment_type(), segment.as_numbers().len())
+                    })
                     .sum();
                 read.loops = segments.iter().any(|segment| {
                     segment
@@ -482,13 +580,19 @@ fn attributes_of(update: &BgpUpdateMessage, own: AsNumber) -> Attributes {
 
 fn evpn_key(route: &L2EvpnRoute) -> Option<(EvpnKey, Option<(Ipv4Net, Vni)>)> {
     match route {
-        L2EvpnRoute::IpPrefixRoute(L2EvpnIpPrefixRoute::V4(prefix)) => Some((
-            EvpnKey::Prefix {
-                distinguisher: prefix.rd().into(),
-                block: prefix.prefix(),
-            },
-            Vni::from_label(prefix.label()).map(|vni| (prefix.prefix(), vni)),
-        )),
+        L2EvpnRoute::IpPrefixRoute(L2EvpnIpPrefixRoute::V4(prefix)) => {
+            let interfaceless =
+                prefix.gateway().is_unspecified() && prefix.segment_id().value() == &[0; 10];
+            Some((
+                EvpnKey::Prefix {
+                    distinguisher: prefix.rd().into(),
+                    block: prefix.prefix(),
+                },
+                Vni::from_label(prefix.label())
+                    .filter(|_| interfaceless)
+                    .map(|vni| (prefix.prefix(), vni)),
+            ))
+        }
         L2EvpnRoute::MacIpAdvertisement(host) => match host.ip() {
             Some(IpAddr::V4(address)) => Some((
                 EvpnKey::Host {
@@ -506,6 +610,24 @@ fn evpn_key(route: &L2EvpnRoute) -> Option<(EvpnKey, Option<(Ipv4Net, Vni)>)> {
     }
 }
 
+fn is_evpn_end_of_rib(update: &BgpUpdateMessage) -> bool {
+    match update.path_attributes() {
+        [only] => {
+            update.withdraw_routes().is_empty()
+                && update.nlri().is_empty()
+                && matches!(only.value(), PathAttributeValue::MpUnreach(MpUnreach::L2Evpn { nlri }) if nlri.is_empty())
+        }
+        _ => false,
+    }
+}
+
+fn endpoint_change(address: &Ipv4UnicastAddress, way: Option<Way>) -> Change {
+    Change::Endpoint {
+        block: address.network().address(),
+        way,
+    }
+}
+
 #[must_use]
 pub fn hear(update: &BgpUpdateMessage, own: AsNumber) -> Heard {
     if update.path_attributes().is_empty()
@@ -514,59 +636,64 @@ pub fn hear(update: &BgpUpdateMessage, own: AsNumber) -> Heard {
     {
         return Heard::EndOfRib(Family::Ipv4);
     }
+    if is_evpn_end_of_rib(update) {
+        return Heard::EndOfRib(Family::Evpn);
+    }
     let read = attributes_of(update, own);
-    let mut changes = Vec::new();
+    let usable = read.usable();
+    let mut changes: Vec<Change> = update
+        .withdraw_routes()
+        .iter()
+        .chain(update.nlri())
+        .map(|address| endpoint_change(address, None))
+        .collect();
     for attribute in update.path_attributes() {
         match attribute.value() {
             PathAttributeValue::MpReach(MpReach::Ipv4Unicast {
-                next_hop: IpAddr::V6(next_hop),
+                next_hop,
+                next_hop_local,
                 nlri,
-                ..
             }) => {
+                let hop = next_hop_local.or(match next_hop {
+                    IpAddr::V6(hop) => Some(*hop),
+                    IpAddr::V4(_) => None,
+                });
                 for address in nlri.iter() {
-                    let way = (!read.loops).then_some(Way {
-                        next_hop: *next_hop,
+                    let way = hop.filter(|_| usable).map(|next_hop| Way {
+                        next_hop,
                         path_length: read.path_length,
                     });
-                    changes.push(Change::Endpoint {
-                        block: address.network().address(),
-                        way,
-                    });
+                    changes.push(endpoint_change(address, way));
                 }
             }
             PathAttributeValue::MpUnreach(MpUnreach::Ipv4Unicast { nlri }) => {
-                for address in nlri.iter() {
-                    changes.push(Change::Endpoint {
-                        block: address.network().address(),
-                        way: None,
-                    });
-                }
+                changes.extend(nlri.iter().map(|address| endpoint_change(address, None)));
             }
-            PathAttributeValue::MpReach(MpReach::L2Evpn {
-                next_hop: IpAddr::V4(endpoint),
-                nlri,
-            }) => {
+            PathAttributeValue::MpReach(MpReach::L2Evpn { next_hop, nlri }) => {
+                let endpoint = match next_hop {
+                    IpAddr::V4(endpoint) => Some(*endpoint),
+                    IpAddr::V6(_) => None,
+                };
                 for address in nlri.iter() {
                     let Some((key, reached)) = evpn_key(address.route()) else {
                         continue;
                     };
-                    let reach = match (reached, read.router, read.loops) {
-                        (Some((block, vni)), Some(router), false) => Some(Reach {
-                            block,
-                            vni,
-                            endpoint: *endpoint,
-                            router,
-                            targets: read.targets.clone(),
-                        }),
+                    let reach = match (reached, read.router, endpoint) {
+                        (Some((block, vni)), Some(router), Some(endpoint)) if usable => {
+                            Some(Reach {
+                                block,
+                                vni,
+                                endpoint,
+                                router,
+                                targets: read.targets.clone(),
+                            })
+                        }
                         _ => None,
                     };
                     changes.push(Change::Evpn { key, reach });
                 }
             }
             PathAttributeValue::MpUnreach(MpUnreach::L2Evpn { nlri }) => {
-                if nlri.is_empty() {
-                    return Heard::EndOfRib(Family::Evpn);
-                }
                 for address in nlri.iter() {
                     if let Some((key, _)) = evpn_key(address.route()) {
                         changes.push(Change::Evpn { key, reach: None });

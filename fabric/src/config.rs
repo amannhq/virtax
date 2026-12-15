@@ -31,8 +31,8 @@ pub struct EndpointAddress(Ipv4Addr);
 
 impl EndpointAddress {
     #[must_use]
-    pub const fn new(address: Ipv4Addr) -> Self {
-        Self(address)
+    pub fn new(address: Ipv4Addr) -> Option<Self> {
+        a_host_may_have(address).then_some(Self(address))
     }
 
     #[must_use]
@@ -110,9 +110,23 @@ pub enum Value {
     Other(serde::de::IgnoredAny),
 }
 
+const AS_TRANS: u32 = 23456;
+const LAST_TWO_OCTET: u32 = 65535;
+
+fn a_host_may_have(address: Ipv4Addr) -> bool {
+    let [first, ..] = address.octets();
+    !(address.is_unspecified()
+        || address.is_broadcast()
+        || address.is_loopback()
+        || address.is_multicast()
+        || address.is_link_local()
+        || first == 0
+        || first >= 240)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Node {
-    pub address: Ipv4Addr,
+    pub address: Option<Ipv4Addr>,
     pub machines: Ipv4Net,
 }
 
@@ -201,6 +215,7 @@ impl Written {
             None => return Err(Why::AsMissing.into()),
             Some(Value::Number(number)) => u32::try_from(*number)
                 .ok()
+                .filter(|number| !matches!(*number, AS_TRANS | LAST_TWO_OCTET | u32::MAX))
                 .and_then(NonZeroU32::new)
                 .map(AsNumber)
                 .ok_or(Why::AsNotANumber)?,
@@ -210,13 +225,14 @@ impl Written {
             None => return Err(Why::EndpointMissing.into()),
             Some(Value::Text(text)) => text
                 .parse::<Ipv4Addr>()
-                .map(EndpointAddress)
-                .map_err(|_| Why::EndpointNotAnAddress)?,
+                .ok()
+                .and_then(EndpointAddress::new)
+                .ok_or(Why::EndpointNotAnAddress)?,
             Some(Value::Number(_) | Value::Other(_)) => {
                 return Err(Why::EndpointNotAnAddress.into());
             }
         };
-        if endpoint.0 == node.address {
+        if node.address == Some(endpoint.0) {
             return Err(Why::EndpointIsTheNode.into());
         }
         if node.machines.contains(&endpoint.0) {
@@ -251,12 +267,21 @@ pub fn fits(
     cards: &impl Cards,
 ) -> Result<EvpnConfig, NotAnEndpoint> {
     let config = written.read(node)?;
-    for link in &config.links {
-        let card = cards
-            .card(link)
-            .ok_or_else(|| Why::LinkNotThere(link.clone()))?;
+    let found: Vec<(&Link, Card)> = config
+        .links
+        .iter()
+        .map(|link| {
+            cards
+                .card(link)
+                .map(|card| (link, card))
+                .ok_or_else(|| Why::LinkNotThere(link.clone()))
+        })
+        .collect::<Result<_, _>>()?;
+    for (link, card) in found {
         let in_use = matches!(card.master, Some(Master::Bond | Master::Bridge))
-            || card.addresses.contains(&node.address);
+            || node
+                .address
+                .is_some_and(|address| card.addresses.contains(&address));
         if in_use {
             return Err(Why::LinkInUse(link.clone()).into());
         }

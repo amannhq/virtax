@@ -12,7 +12,7 @@ impl Cards for Host {
 
 fn node() -> Node {
     Node {
-        address: Ipv4Addr::new(192, 0, 2, 10),
+        address: Some(Ipv4Addr::new(192, 0, 2, 10)),
         machines: "10.64.0.0/10".parse().expect("a block"),
     }
 }
@@ -167,6 +167,33 @@ links = ["eno1"]"#,
             Why::LinkInUse(Link::new("eno1")),
         ),
     ];
+    let more = [
+        ("as = 23456", Why::AsNotANumber),
+        ("as = 65535", Why::AsNotANumber),
+        ("as = 4294967295", Why::AsNotANumber),
+    ];
+    for (as_line, expected) in more {
+        let text = format!("{as_line}\nendpoint = \"10.255.0.21\"\nlinks = [\"ens6f0\"]");
+        assert_eq!(why(&text), expected, "{text}");
+    }
+    for endpoint in [
+        "0.0.0.0",
+        "255.255.255.255",
+        "127.0.0.1",
+        "224.0.0.5",
+        "169.254.1.1",
+        "240.0.0.1",
+        "0.1.2.3",
+    ] {
+        let text = format!("as = 65000\nendpoint = \"{endpoint}\"\nlinks = [\"ens6f0\"]");
+        assert_eq!(why(&text), Why::EndpointNotAnAddress, "{text}");
+    }
+    let text = "as = 65000\nendpoint = \"10.255.0.21\"\nlinks = [\"eno1\", \"ens9\"]";
+    assert_eq!(
+        why(text),
+        Why::LinkNotThere(Link::new("ens9")),
+        "a link not there is said before a link in use, whichever comes first"
+    );
     for (text, expected) in cases {
         assert_eq!(why(text), expected, "{text}");
     }
@@ -190,5 +217,29 @@ fn a_refusal_says_its_name_and_its_link() {
     assert_eq!(
         refused.to_string(),
         "the configuration does not describe an endpoint in a fabric: link-in-use (eno1)"
+    );
+}
+
+#[test]
+fn of_several_faults_the_first_in_the_specs_order_is_said() {
+    assert_eq!(
+        why("endpoint = \"224.0.0.5\"\nlinks = [\"no-such-card\", \"eno1\"]"),
+        Why::AsMissing
+    );
+    assert_eq!(
+        why("as = 23456\nendpoint = \"224.0.0.5\"\nlinks = []"),
+        Why::AsNotANumber
+    );
+    assert_eq!(
+        why("as = 65000\nendpoint = \"10.64.0.9\"\nlinks = [\"eno1\", \"eno1\"]"),
+        Why::EndpointInAddresses
+    );
+}
+
+#[test]
+fn links_written_as_one_word_are_no_configuration_at_all() {
+    assert!(
+        toml::from_str::<Written>("as = 65000\nendpoint = \"10.255.0.21\"\nlinks = \"ens6f0\"")
+            .is_err()
     );
 }
