@@ -1,0 +1,113 @@
+#!/bin/bash
+set -euo pipefail
+
+# The host module's gate: the module's memory suite, in a VM booted from a stock distribution kernel (stock-kernel),
+# run twice on the source a release's package carries. First on a build of that source with the module's test hooks,
+# every test; then on the module the package's own build made from the very source the package carries (as DKMS
+# builds it on a host: make KERNELDIR=<the kernel's build directory>, by the compiler that built the kernel, no test
+# hooks), every test but those that need the hooks. When both pass, it writes the pass into release/module-passed, a
+# line of the source's sha256 and what it was built and tested on, in place of any line for the same kernel, and drops
+# the lines of any other source; the line is committed with the change it gates. release/build publishes the package
+# only when its source has a line there. The two runs' logs are kept under the try cache, by source and kernel.
+#
+# usage: worker/kernel/try/gate [SERIES such as 6.17 | RELEASE such as 6.17.0-42-generic]
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+passes=$repository/release/module-passed
+hooked_list=$repository/worker/kernel/tests/memory/hooked
+
+tree=$("$here/stock-kernel" "${1:-6.17}")
+release=$(cat "$tree/linux/include/config/kernel.release")
+compiler=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$tree/linux/include/config/auto.conf" | sed 's/^"//; s/"$//')
+test -n "$compiler" || { echo "the headers of $release do not say the compiler that built it" >&2; exit 1; }
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+# What the module is built from, here: the commit, and whether the module's parts have changes on top of it.
+commit=$(git -C "$repository" rev-parse HEAD)
+parts=(worker/kernel release/build-host-dkms)
+changes() {
+    git -C "$repository" status --porcelain -- "${parts[@]}"
+}
+changed_before=$(changes)
+
+# The package's source, as a release makes it, and the package's own build of it for this kernel.
+source=$("$repository/release/build-host-dkms" 0.0.0 "$scratch/package")
+dpkg-deb -x "$scratch"/package/virtax-host-dkms_0.0.0_all.deb "$scratch/root"
+built=$scratch/root/usr/src/virtax-host-0.0.0
+[ "$("$repository/worker/kernel/dkms/source" "$built" | sha256sum | cut -d' ' -f1)" = "$source" ] ||
+    { echo "the package's source does not digest to the sha256 its build printed ($source)" >&2; exit 1; }
+make -C "$built" KERNELDIR="$tree/linux" >"$scratch/make.out" 2>&1 || { tail -n 30 "$scratch/make.out" >&2; exit 1; }
+module=$cache/gate/$source-$release/virtax_host.ko
+install -D -m 0644 "$built/virtax_host.ko" "$module"
+[ "$(modinfo -F vermagic "$module" | cut -d' ' -f1)" = "$release" ] || { echo "$module was not built for $release" >&2; exit 1; }
+[ "$(modinfo -F virtax_source "$module")" = "$source" ] ||
+    { echo "$module does not say the source it was built from ($source)" >&2; exit 1; }
+if modinfo -F parm "$module" | grep -q ':for tests:'; then
+    echo "$module, the package's build, has the module's test hooks: a package builds none" >&2
+    exit 1
+fi
+echo "virtax-gate: the package's source is sha256 $source; its build for $release (by $compiler) is sha256 $(sha256sum "$module" | cut -d' ' -f1)"
+
+hooked=$(grep -cv -e '^$' -e '^#' "$hooked_list" || true)
+[ "$hooked" -gt 0 ] || { echo "$hooked_list names no test: the gate needs there the tests that need the test hooks" >&2; exit 1; }
+
+# The tests a run's log ran, passed and left out: the suite's own summary, its last.
+counts() {
+    grep '^test result: ' "$1" | tail -n 1 |
+        sed -n 's/^test result: ok\. \([0-9]*\) passed; 0 failed; 0 ignored; 0 measured; \([0-9]*\) filtered out;.*/\1 \2/p'
+}
+# The whole suite once, whatever filter, other test binary, rounds or module the caller's environment holds.
+run() {
+    local log=$1
+    shift
+    env -u VIRTAX_TRY_FILTER -u VIRTAX_TRY_TEST -u VIRTAX_TRY_ROUNDS -u VIRTAX_TRY_MODULE \
+        VIRTAX_TRY_ROUNDS=1 VIRTAX_TRY_FREEZE_MIB="${VIRTAX_TRY_FREEZE_MIB:-512}" "$@" \
+        "$here/in-vm" "$tree" >"$log" 2>&1 || { tail -n 30 "$log" >&2; exit 1; }
+}
+
+echo "virtax-gate: the suite on $release with the module's test hooks"
+run "$scratch/hooks.out"
+hooks_source=$(sed -n 's/^virtax-try: the module.s source is sha256 \([0-9a-f]*\).*/\1/p' "$scratch/hooks.out" | head -n 1)
+[ "$hooks_source" = "$source" ] ||
+    { echo "the run with the test hooks built the module from source ${hooks_source:-unknown}, not the package's $source" >&2; exit 1; }
+read -r hooks_ran hooks_out < <(counts "$scratch/hooks.out") || true
+if [ -z "${hooks_ran:-}" ] || [ "$hooks_out" -ne 0 ] || [ "$hooks_ran" -le "$hooked" ]; then
+    echo "the run with the test hooks did not run the whole suite (${hooks_ran:-no} passed, ${hooks_out:-?} left out)" >&2
+    exit 1
+fi
+
+echo "virtax-gate: the suite on $release with the package's build of the module"
+run "$scratch/shipped.out" VIRTAX_TRY_MODULE="$module"
+read -r shipped_ran shipped_out < <(counts "$scratch/shipped.out") || true
+if [ "${shipped_ran:-}" != $((hooks_ran - hooked)) ] || [ "${shipped_out:-}" != "$hooked" ]; then
+    echo "the run on the package's build ran ${shipped_ran:-no} tests and left out ${shipped_out:-?}, not $((hooks_ran - hooked)) and the $hooked that need the test hooks" >&2
+    exit 1
+fi
+
+[ "$(changes)" = "$changed_before" ] && [ "$(git -C "$repository" rev-parse HEAD)" = "$commit" ] ||
+    { echo "what the module is built from changed while the gate ran: the run counts for nothing" >&2; exit 1; }
+[ "$("$repository/release/build-host-dkms" 0.0.0 "$scratch/again")" = "$source" ] ||
+    { echo "the package's source changed while the gate ran: the run counts for nothing" >&2; exit 1; }
+
+logs=$cache/gate-logs/$source-$release
+mkdir -p "$logs"
+cp "$scratch/hooks.out" "$logs/hooks.out"
+cp "$scratch/shipped.out" "$logs/shipped.out"
+line=$(printf 'source=%s kernel=%s compiler=%s commit=%s%s hooks=%s shipped=%s left-out=%s hooks-log=%s shipped-log=%s' \
+    "$source" "$release" "$(tr ' ' _ <<<"$compiler")" "$commit" "$([ -z "$changed_before" ] || echo +changes)" \
+    "$hooks_ran" "$shipped_ran" "$shipped_out" \
+    "$(sha256sum <"$logs/hooks.out" | cut -d' ' -f1)" "$(sha256sum <"$logs/shipped.out" | cut -d' ' -f1)")
+{
+    grep -e '^#' "$passes" 2>/dev/null || true
+    {
+        grep -v -e '^#' "$passes" 2>/dev/null | awk -v source="source=$source" -v kernel="kernel=$release" \
+            '$1 == source && $2 != kernel' || true
+        printf '%s\n' "$line"
+    } | LC_ALL=C sort
+} >"$passes.part"
+mv "$passes.part" "$passes"
+echo "virtax-gate: passed: with the test hooks $hooks_ran tests, the package's build $shipped_ran ($shipped_out that need the hooks left out)"
+echo "virtax-gate: release/module-passed has the line; commit it with the change it gates. The two logs are in $logs"

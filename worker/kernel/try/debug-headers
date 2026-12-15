@@ -19,8 +19,8 @@ if [ "$(git -C "$out/linux" rev-parse HEAD)" != "$commit" ]; then
 fi
 scp -q "$host:/boot/config-$release" "$out/config"
 
-# shellcheck source=../../../release/debian
-. "$(dirname "$0")/../../../release/debian"
+# shellcheck source=debian
+. "$(dirname "$0")/debian"
 docker run --rm -v "$out:/work" -w /work/linux "$debian_image" bash -c "
     set -euo pipefail
     $debian_sources

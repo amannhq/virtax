@@ -1,21 +1,22 @@
 #!/usr/bin/env bash
-# The host module's source as DKMS packages, a .deb and a .rpm, for hosts whose
-# kernel the release carries no module for: the source a kernel's own build
-# takes, under /usr/src/virtax-host-<version>, built and installed by DKMS for
-# every kernel a host has and gets. The C that Zig wrote out, host.c, is the
-# one a release's module was built from ($2, the directory holding it beside
-# that module); the rest is worker/kernel's at this commit, the files the
-# module's build takes (worker/kernel/build.rs).
-#   release/build-host-dkms <version> <directory holding host.c> <out directory>
-# It prints the sha256 of the source the packages carry (source.sha256 in it).
+# The host module's source as DKMS packages, a .deb and a .rpm: the only form a
+# release carries the module in. Every host builds it, by DKMS with the
+# compiler that built each kernel, from the source under
+# /usr/src/virtax-host-<version>: the C of worker/kernel at this commit, the
+# files the module's build takes (worker/kernel/build.rs), and host.c, the C
+# that Zig writes out of the module's Zig, written here with the words of
+# worker/kernel/zig-as-c, as the module's build writes it. No kernel is needed.
+#   release/build-host-dkms <version> <out directory>
+# It prints the sha256 of the source the packages carry (source.sha256 in it),
+# which release/module-passed must hold a pass of the module's gate for.
 set -euo pipefail
 shopt -s inherit_errexit
 
-if [ $# -ne 3 ]; then
-    echo "usage: release/build-host-dkms <version> <directory holding host.c> <out directory>" >&2
+if [ $# -ne 2 ]; then
+    echo "usage: release/build-host-dkms <version> <out directory>" >&2
     exit 2
 fi
-version=$1 written=$2 out=$3
+version=$1 out=$2
 here=$(cd "$(dirname "$0")" && pwd)
 dkms="$here/../worker/kernel/dkms"
 
@@ -36,7 +37,7 @@ esac
 # take ~ for it, and the files are named by that version.
 package_version=${version//-/\~}
 
-for tool in dpkg-deb rpmbuild; do
+for tool in dpkg-deb rpmbuild zig; do
     command -v "$tool" >/dev/null || {
         echo "release/build-host-dkms: $tool is not here (./setup installs it)" >&2
         exit 1
@@ -52,12 +53,16 @@ name=virtax-host
 source_dir="usr/src/$name-$version"
 stage="$scratch/stage"
 mkdir -p "$stage/$source_dir"
-kernel="$here/../worker/kernel"
-if [ ! -f "$written/host.c" ]; then
-    echo "release/build-host-dkms: $written holds no host.c" >&2
+kernel=$(cd "$here/../worker/kernel" && pwd)
+# zig-kernel/zig.h is the one of the Zig build.rs names, and only that Zig writes C that takes it.
+zig_wanted=$(sed -n 's/^const ZIG_VERSION: &str = "\(.*\)";$/\1/p' "$kernel/build.rs")
+if [ -z "$zig_wanted" ] || [ "$(zig version)" != "$zig_wanted" ]; then
+    echo "release/build-host-dkms: zig-kernel/zig.h is the one of zig ${zig_wanted:-unknown}, and the zig here is $(zig version): the module's Zig is written out as C only by zig ${zig_wanted:-unknown}" >&2
     exit 1
 fi
-cp -R "$kernel/Kbuild" "$kernel/zig.c" "$written/host.c" "$kernel/zig-kernel" "$stage/$source_dir/"
+mapfile -t zig_as_c < <(grep -v '^#' "$kernel/zig-as-c" | tr -s ' \t' '\n' | sed '/^$/d')
+(cd "$kernel" && zig "${zig_as_c[@]}" "-femit-bin=$scratch/host.c" zig/host.zig)
+cp -R "$kernel/Kbuild" "$kernel/zig.c" "$scratch/host.c" "$kernel/zig-kernel" "$stage/$source_dir/"
 mkdir "$stage/$source_dir/c"
 cp "$kernel"/c/*.[ch] "$stage/$source_dir/c/"
 install -m 0644 "$kernel/Makefile" "$stage/$source_dir/Makefile"
