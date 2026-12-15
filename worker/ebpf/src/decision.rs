@@ -25,6 +25,7 @@ pub enum Reason {
     Unlooked = reason::UNLOOKED,
     NotReached = reason::NOT_REACHED,
     UnknownScope = reason::UNKNOWN_SCOPE,
+    NotAnEndpoint = reason::NOT_AN_ENDPOINT,
 }
 
 pub enum Decision {

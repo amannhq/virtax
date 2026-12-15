@@ -43,3 +43,11 @@ mod user {
     // SAFETY: as above.
     unsafe impl aya::Pod for super::Ways {}
 }
+
+/// The far endpoints of the fabric: each IPv4 address the fabric told this
+/// host the way to, as a key, with 1 as its value. What arrives wrapped the
+/// fabric's way is taken only from one of them. The speaker keeps it equal
+/// to the far endpoints whose way it keeps in the host's routes; the worker
+/// makes and pins it, empty, as it does [`LEARNED`].
+pub const ENDPOINTS: &str = "fabric_endpoints";
+pub const MOST_ENDPOINTS: u32 = 4_096;

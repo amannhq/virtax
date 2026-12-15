@@ -137,9 +137,13 @@ fn settings_with_an_endpoint(mut settings: Settings) -> Settings {
 /// connected network at [`CONNECTED`] and one of the cluster's own at
 /// [`OWN`], each with its tap's queue open, and the fabric having said that
 /// 172.16.0.0/16 is reached at [`FAR`].
-fn opened(settings: Settings) -> (Network, std::fs::File, std::fs::File) {
+fn opened(settings: Settings, endpoints: &[Ipv4Addr]) -> (Network, std::fs::File, std::fs::File) {
+    let pins = settings.pins.clone();
     let mut network =
         Network::open(settings_with_an_endpoint(settings)).expect("the network opens");
+    for endpoint in endpoints {
+        admit(&pins, *endpoint);
+    }
     let own = tap("vx-own0");
     let connected = tap("vx-conn0");
     let vni = crate::Vni::new(VNI).expect("a number");
@@ -196,6 +200,27 @@ fn opened(settings: Settings) -> (Network, std::fs::File, std::fs::File) {
     carries(&mut network.netlink, &own);
     carries(&mut network.netlink, &connected);
     (network, own_queue, connected_queue)
+}
+
+/// The far endpoints of the network pinned at `pins`, read by its pin, as
+/// the speaker opens it.
+fn far_endpoints(pins: &Path) -> aya::maps::HashMap<aya::maps::MapData, [u8; 4], u8> {
+    let data = aya::maps::MapData::from_pin(pins.join(virtax_fabric_maps::ENDPOINTS))
+        .expect("the far endpoints are pinned");
+    aya::maps::HashMap::try_from(aya::maps::Map::HashMap(data)).expect("a hash")
+}
+
+/// Has the fabric told the host the way to `endpoint`, as the speaker does.
+fn admit(pins: &Path, endpoint: Ipv4Addr) {
+    far_endpoints(pins)
+        .insert(&endpoint.octets(), &1, 0)
+        .expect("a far endpoint");
+}
+
+fn forget_endpoint(pins: &Path, endpoint: Ipv4Addr) {
+    far_endpoints(pins)
+        .remove(&endpoint.octets())
+        .expect("the far endpoint was there");
 }
 
 /// A packet wrapped the fabric's way under [`VNI`] for the connected
@@ -318,8 +343,9 @@ fn without_the_rules() {
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn the_fabrics_own_passes_by_either_link_with_this_endpoint_as_source() {
     isolated("honest", |settings| {
+        let pins = settings.pins.clone();
         let world = World::new("honest");
-        let (_network, _own, machine) = opened(settings);
+        let (_network, _own, machine) = opened(settings, &[FAR]);
         for link in [1, 2] {
             world.by(link);
             let payload = format!("in by l{link}").into_bytes();
@@ -355,6 +381,18 @@ fn the_fabrics_own_passes_by_either_link_with_this_endpoint_as_source() {
             assert_eq!(packet[8..14], FAR_ROUTER);
             assert_eq!(packet[14..20], ROUTER);
         }
+        forget_endpoint(&pins, FAR);
+        let wrapped = wrapped_for_the_machine(b"no endpoint");
+        assert!(
+            !the_machine_hears(&machine, b"no endpoint", || send_from(
+                &world.far,
+                FAR,
+                ENDPOINT,
+                maps::VXLAN_PORT,
+                &wrapped
+            )),
+            "with the far endpoints emptied nothing is taken"
+        );
     });
 }
 
@@ -362,12 +400,13 @@ fn the_fabrics_own_passes_by_either_link_with_this_endpoint_as_source() {
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn a_wrapped_packet_by_a_card_that_is_no_link_is_never_taken() {
     isolated("by-card", |settings| {
+        let pins = settings.pins.clone();
         let world = World::new("by-card");
         sh(&format!(
             "ip netns exec {} ip route add {ENDPOINT}/32 via {CARD} dev o0",
             world.outside
         ));
-        let (_network, _own, machine) = opened(settings);
+        let (_network, _own, machine) = opened(settings, &[FAR]);
         let wrapped = wrapped_for_the_machine(b"by the card");
         for to in [ENDPOINT, CARD] {
             assert!(
@@ -381,6 +420,7 @@ fn a_wrapped_packet_by_a_card_that_is_no_link_is_never_taken() {
                 "nothing wrapped to {to} by the card reaches the machine"
             );
         }
+        admit(&pins, NEIGHBOUR);
         without_the_rules();
         assert!(
             the_machine_hears(&machine, b"by the card", || send_from(
@@ -399,8 +439,9 @@ fn a_wrapped_packet_by_a_card_that_is_no_link_is_never_taken() {
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn a_wrapped_packet_by_a_link_from_an_address_no_link_reaches_is_never_taken() {
     isolated("stranger", |settings| {
+        let pins = settings.pins.clone();
         let world = World::new("stranger");
-        let (_network, _own, machine) = opened(settings);
+        let (_network, _own, machine) = opened(settings, &[FAR]);
         let wrapped = wrapped_for_the_machine(b"from a stranger");
         assert!(
             !the_machine_hears(&machine, b"from a stranger", || send_from(
@@ -412,6 +453,7 @@ fn a_wrapped_packet_by_a_link_from_an_address_no_link_reaches_is_never_taken() {
             )),
             "what comes by a link from an address reached by the card is dropped"
         );
+        admit(&pins, STRANGER);
         without_the_rules();
         assert!(
             the_machine_hears(&machine, b"from a stranger", || send_from(
@@ -431,7 +473,7 @@ fn a_wrapped_packet_by_a_link_from_an_address_no_link_reaches_is_never_taken() {
 fn a_machine_reaches_neither_a_far_endpoint_nor_a_switch_by_its_own_address() {
     isolated("bare-out", |settings| {
         let world = World::new("bare-out");
-        let (_network, own, _machine) = opened(settings);
+        let (_network, own, _machine) = opened(settings, &[FAR]);
         for to in [FAR, SWITCH] {
             let frame = udp_frame((OWN, 4444), (to, 7777), b"bare");
             let heard = heard_at(&world.far, (to, 7777), Duration::from_millis(600), || {
@@ -453,7 +495,7 @@ fn a_machine_reaches_neither_a_far_endpoint_nor_a_switch_by_its_own_address() {
 fn nothing_unwrapped_from_a_link_reaches_a_machine() {
     isolated("bare-in", |settings| {
         let world = World::new("bare-in");
-        let (_network, own, _machine) = opened(settings);
+        let (_network, own, _machine) = opened(settings, &[FAR]);
         let sent = || send_from(&world.far, FAR, OWN, 9999, b"bare in");
         let hears = |queue: &std::fs::File| {
             (0..5).any(|_| {
@@ -480,7 +522,7 @@ fn what_the_endpoint_sends_never_leaves_by_the_card_when_its_way_is_gone() {
             ip netns exec {} ip address add {FAR}/32 dev lo",
             world.outside
         ));
-        let (_network, _own, machine) = opened(settings);
+        let (_network, _own, machine) = opened(settings, &[FAR]);
         let out = udp_frame((CONNECTED, 4444), (BEYOND, 7777), b"out");
         let heard = heard_at(
             &world.outside,
@@ -543,15 +585,32 @@ impl Drop for Two {
 }
 
 const ENDPOINT_B: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 52);
+/// B's machine: an address of the cluster's own that A routes to nothing of
+/// its own, as one on another worker that A does not know yet.
+const B_MACHINE: Ipv4Addr = Ipv4Addr::new(10, 1, 2, 77);
 const B: Ipv4Addr = Ipv4Addr::new(10, 50, 0, 2);
 
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn a_machine_on_another_worker_wraps_nothing_into_this_endpoint_by_its_links() {
-    isolated("two-hosts", |settings| {
+    two_hosts("two-hosts", false);
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_machine_on_another_worker_wraps_nothing_in_even_where_every_address_is_reached_by_a_link() {
+    two_hosts("two-hosts-default", true);
+}
+
+/// B's machine wraps a packet to A's endpoint. With `by_links`, A's own
+/// default route goes by its link, so that every address, the machine's
+/// too, is one A reaches by a link and only the far endpoints can judge.
+fn two_hosts(name: &str, by_links: bool) {
+    isolated(name, |settings| {
+        let a_pins = settings.pins.clone();
         let two = Two {
-            b: format!("vxb-{}", std::process::id()),
-            fabric: format!("vxs-{}", std::process::id()),
+            b: format!("vxb-{}-{by_links}", std::process::id()),
+            fabric: format!("vxs-{}-{by_links}", std::process::id()),
         };
         let (b, fabric) = (&two.b, &two.fabric);
         let port = maps::VXLAN_PORT;
@@ -604,9 +663,12 @@ RULES'
               echo 0 > /proc/sys/net/ipv4/conf/lb/rp_filter
               ip route add {ENDPOINT}/32 via 10.200.3.2 dev lb'"
         ));
-        let (_a, _own, machine) = opened(settings.clone());
+        if by_links {
+            sh("ip route add default via 10.200.1.2 dev l1");
+        }
+        let (_a, _own, machine) = opened(settings.clone(), &[FAR]);
         let pins = Pins(PathBuf::from(format!(
-            "/sys/fs/bpf/virtax-net-test-{}-two-hosts-b",
+            "/sys/fs/bpf/virtax-net-test-{}-{name}-b",
             std::process::id()
         )));
         let mut on_b = settings;
@@ -638,15 +700,16 @@ RULES'
             let mut network = Network::open(on_b).expect("B's network opens");
             let own = tap("vx-own-b");
             network
-                .tap(&own, crate::Scope::Cluster, OWN)
+                .tap(&own, crate::Scope::Cluster, B_MACHINE)
                 .expect("the tap of B's machine");
             let mut given = routes(&own);
             given.nets.truncate(1);
             given.nets[0].egress = Egress::Everything;
+            given.nets[0].address = B_MACHINE;
             network.apply(&given).expect("apply on B");
             let queue = system::queue(&own).expect("a queue of the tap");
             carries(&mut network.netlink, &own);
-            let frame = udp_frame((OWN, 4444), (ENDPOINT, maps::VXLAN_PORT), &wrapped);
+            let frame = udp_frame((B_MACHINE, 4444), (ENDPOINT, maps::VXLAN_PORT), &wrapped);
             let send =
                 || std::io::Write::write_all(&mut &queue, &frame).expect("B's machine sends");
             let hears = || {
@@ -676,10 +739,22 @@ RULES'
                 "without B's rules it reaches A by A's link"
             );
 
-            sh(&format!(
-                "nsenter --net={a} nft delete table inet virtax-fabric"
-            ));
-            assert!(hears(), "without A's rules either, A would have taken it");
+            admit(&a_pins, B_MACHINE);
+            if by_links {
+                assert!(
+                    hears(),
+                    "where A reaches every address by a link only the far endpoints judge, and the machine is now one"
+                );
+            } else {
+                assert!(
+                    !hears(),
+                    "A's rules stop what comes from an address A reaches by no link, the far endpoints apart"
+                );
+                sh(&format!(
+                    "nsenter --net={a} nft delete table inet virtax-fabric"
+                ));
+                assert!(hears(), "without A's rules either, A would have taken it");
+            }
         });
         drop(pins);
     });
@@ -736,7 +811,7 @@ fn nothing_is_passed_through_a_link_over_ipv6_either() {
               ip -6 address add fd00:2::2/64 dev o0 nodad
               ip -6 route add fd00:1::/64 via fd00:2::1 dev o0'"
         ));
-        let (_network, _own, _machine) = opened(settings);
+        let (_network, _own, _machine) = opened(settings, &[FAR]);
         let by_the_link: std::net::Ipv6Addr = "fd00:1::2".parse().expect("an address");
         let by_the_card: std::net::Ipv6Addr = "fd00:2::2".parse().expect("an address");
         assert!(
@@ -756,5 +831,84 @@ fn nothing_is_passed_through_a_link_over_ipv6_either() {
             heard_over_ipv6(outside, by_the_card, far, by_the_link),
             "without the rules it would have"
         );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_stranger_on_the_fabrics_network_is_never_taken_where_every_address_is_reached_by_a_link() {
+    isolated("stranger-default", |settings| {
+        let pins = settings.pins.clone();
+        let world = World::new("stranger-default");
+        sh("ip route replace default via 10.200.1.2 dev l1");
+        let (_network, _own, machine) = opened(settings, &[FAR]);
+        let wrapped = wrapped_for_the_machine(b"from a stranger");
+        let sent = || {
+            send_from(&world.far, STRANGER, ENDPOINT, maps::VXLAN_PORT, &wrapped);
+        };
+        assert!(
+            !the_machine_hears(&machine, b"from a stranger", sent),
+            "an address reached by a link that is no far endpoint is not taken"
+        );
+        admit(&pins, STRANGER);
+        assert!(
+            the_machine_hears(&machine, b"from a stranger", sent),
+            "once it is a far endpoint, it is"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_endpoint_with_no_way_to_another_yet_takes_nothing_and_breaks_nothing() {
+    isolated("no-way-yet", |settings| {
+        let pins = settings.pins.clone();
+        let world = World::new("no-way-yet");
+        sh(&format!("ip route delete {FAR}/32"));
+        let (_network, _own, machine) = opened(settings, &[]);
+        let wrapped = wrapped_for_the_machine(b"too early");
+        let sent = || send_from(&world.far, FAR, ENDPOINT, maps::VXLAN_PORT, &wrapped);
+        assert!(
+            !the_machine_hears(&machine, b"too early", sent),
+            "nothing is taken before the fabric told the way to anyone"
+        );
+        world.by(1);
+        admit(&pins, FAR);
+        assert!(
+            the_machine_hears(&machine, b"too early", sent),
+            "and once it has, the way works"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_link_renamed_while_its_rules_stand_passes_nothing_on() {
+    isolated("renamed", |settings| {
+        let world = World::new("renamed");
+        let (mut network, own, _machine) = opened(settings, &[FAR]);
+        sh("ip link set l1 down
+            ip link set l1 name l1x
+            ip link set l1x up
+            echo 0 > /proc/sys/net/ipv4/conf/l1x/rp_filter
+            ip route replace 10.200.1.0/30 dev l1x");
+        let sent = || send_from(&world.far, FAR, OWN, 9999, b"by a renamed link");
+        let hears = |queue: &std::fs::File| {
+            (0..5).any(|_| {
+                sent();
+                receive(queue, Duration::from_millis(200), |seen| {
+                    seen.payload == b"by a renamed link"
+                })
+                .is_some()
+            })
+        };
+        assert!(
+            !hears(&own),
+            "a renamed link passes nothing on by its index"
+        );
+        network.keep_the_links().expect("the rules written again");
+        assert!(!hears(&own), "nor once the rules are written again");
+        without_the_rules();
+        assert!(hears(&own), "without the rules it would have");
     });
 }

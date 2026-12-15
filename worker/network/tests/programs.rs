@@ -3017,6 +3017,10 @@ impl Kernel {
         everything.verdict = verdict::EVERYTHING;
         kernel.scoped_egress(SENDER, everything);
         kernel
+            .hash::<Address, u8>(virtax_fabric_maps::ENDPOINTS)
+            .insert(&FAR, &1, 0)
+            .expect("a far endpoint");
+        kernel
     }
 
     fn scoped_egress(&mut self, address: Address, egress: Egress) {
@@ -3419,4 +3423,32 @@ fn from_the_fabric_a_broadcast_reaches_nobody_and_a_fragment_reaches_its_net_as_
     let run = kernel.sent_by_the_fabric(&later, VNI);
     redirected(&run, SCOPED_NEIGHBOUR_TAP);
     delivered_as_from_the_gateway(&run, &later, NEIGHBOUR);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn only_what_a_far_endpoint_of_the_fabric_sends_is_taken() {
+    let packet = frame(
+        ROUTER,
+        FAR_ROUTER,
+        ETHERNET_IPV4,
+        &ipv4(BEYOND, NEIGHBOUR, protocol::TCP, &tcp(443, 40000)),
+    );
+    let from = |kernel: &mut Kernel, sender: Address| {
+        let mut context = SkBuff::default();
+        context.cb[0] = u32::from_be_bytes(sender);
+        context.cb[1] = VNI;
+        context.cb[2] = u32::from_be_bytes(ENDPOINT);
+        kernel.run(Program::FromTheFabric, &packet, &context)
+    };
+    let mut kernel = Kernel::endpoint();
+    redirected(&from(&mut kernel, FAR), SCOPED_NEIGHBOUR_TAP);
+    for stranger in [[203, 0, 113, 99], SENDER, OTHER_WORKER, NEARER] {
+        dropped(&from(&mut kernel, stranger), reason::NOT_AN_ENDPOINT);
+    }
+    kernel
+        .hash::<Address, u8>(virtax_fabric_maps::ENDPOINTS)
+        .remove(&FAR)
+        .expect("the far endpoint was there");
+    dropped(&from(&mut kernel, FAR), reason::NOT_AN_ENDPOINT);
 }
