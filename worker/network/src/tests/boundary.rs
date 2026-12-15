@@ -502,3 +502,259 @@ fn what_the_endpoint_sends_never_leaves_by_the_card_when_its_way_is_gone() {
         assert!(heard.is_some(), "without the rules it would have");
     });
 }
+
+/// What the switch side in the namespace `name` counted of what is wrapped
+/// the fabric's way under its counter `counter`: `from_b` for what arrived
+/// from B, `to_a` for what it passed on toward A.
+fn wrapped_counted(name: &str, counter: &str) -> u64 {
+    let output = Command::new("ip")
+        .args([
+            "netns", "exec", name, "nft", "list", "counter", "inet", "watch", counter,
+        ])
+        .output()
+        .expect("ip runs");
+    let listed = String::from_utf8_lossy(&output.stdout);
+    listed
+        .split_whitespace()
+        .skip_while(|word| *word != "packets")
+        .nth(1)
+        .and_then(|count| count.parse().ok())
+        .expect("a count")
+}
+
+/// Another worker, B, in a namespace of its own: an endpoint of the same
+/// fabric by its link `lb`, with the /32 to this host's endpoint by that
+/// link, and the switch side between the two hosts forwarding.
+struct Two {
+    b: String,
+    fabric: String,
+}
+
+impl Drop for Two {
+    fn drop(&mut self) {
+        for name in [&self.b, &self.fabric] {
+            drop(
+                Command::new("ip")
+                    .args(["netns", "delete", name.as_str()])
+                    .status(),
+            );
+        }
+    }
+}
+
+const ENDPOINT_B: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 52);
+const B: Ipv4Addr = Ipv4Addr::new(10, 50, 0, 2);
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_machine_on_another_worker_wraps_nothing_into_this_endpoint_by_its_links() {
+    isolated("two-hosts", |settings| {
+        let two = Two {
+            b: format!("vxb-{}", std::process::id()),
+            fabric: format!("vxs-{}", std::process::id()),
+        };
+        let (b, fabric) = (&two.b, &two.fabric);
+        let port = maps::VXLAN_PORT;
+        sh(&format!(
+            "echo 1 > /proc/sys/net/ipv4/ip_forward
+            for k in all default; do echo 0 > /proc/sys/net/ipv4/conf/$k/rp_filter; done
+            ip netns add {b}
+            ip netns add {fabric}
+            ip address add {ENDPOINT}/32 dev lo
+            ip link add l1 type veth peer name s1 netns {fabric}
+            ip address add 10.200.1.1/30 dev l1
+            ip link set l1 up
+            echo 0 > /proc/sys/net/ipv4/conf/l1/rp_filter
+            ip link add lb type veth peer name sb netns {fabric}
+            ip link set lb netns {b}
+            ip netns exec {fabric} sh -c '
+              set -e
+              echo 1 > /proc/sys/net/ipv4/ip_forward
+              for k in all default; do echo 0 > /proc/sys/net/ipv4/conf/$k/rp_filter; done
+              ip address add {SWITCH}/30 dev s1
+              ip address add 10.200.3.2/30 dev sb
+              ip link set s1 up
+              ip link set sb up
+              for k in s1 sb; do echo 0 > /proc/sys/net/ipv4/conf/$k/rp_filter; done
+              ip route add {ENDPOINT}/32 via 10.200.1.1 dev s1
+              ip route add {ENDPOINT_B}/32 via 10.200.3.1 dev sb
+              nft -f - <<RULES
+              table inet watch {{
+                counter from_b {{}}
+                counter to_a {{}}
+                chain arrived {{
+                  type filter hook prerouting priority -300; policy accept;
+                  iifname \"sb\" udp dport {port} counter name from_b
+                }}
+                chain passed {{
+                  type filter hook forward priority 0; policy accept;
+                  oifname \"s1\" udp dport {port} counter name to_a
+                }}
+              }}
+RULES'
+            ip netns exec {b} sh -c '
+              set -e
+              echo 1 > /proc/sys/net/ipv4/ip_forward
+              for k in all default; do echo 0 > /proc/sys/net/ipv4/conf/$k/rp_filter; done
+              ip link set lo up
+              ip address add {B}/32 dev lo
+              ip address add {ENDPOINT_B}/32 dev lo
+              ip address add 10.200.3.1/30 dev lb
+              ip link set lb up
+              echo 0 > /proc/sys/net/ipv4/conf/lb/rp_filter
+              ip route add {ENDPOINT}/32 via 10.200.3.2 dev lb'"
+        ));
+        let (_a, _own, machine) = opened(settings.clone());
+        let pins = Pins(PathBuf::from(format!(
+            "/sys/fs/bpf/virtax-net-test-{}-two-hosts-b",
+            std::process::id()
+        )));
+        let mut on_b = settings;
+        on_b.this = B;
+        on_b.underlay = B;
+        on_b.pins = pins.0.clone();
+        on_b.endpoint = Some(crate::Endpoint {
+            address: ENDPOINT_B,
+            router: [2, 0, 0, 0, 0, 0xbb],
+            links: vec!["lb".parse().expect("a card's name")],
+        });
+        // SAFETY: gettid has no preconditions.
+        let a = format!("/proc/{}/task/{}/ns/net", std::process::id(), unsafe {
+            libc::gettid()
+        });
+        let payload = b"wrapped by a machine on B";
+        let wrapped = wrapped_for_the_machine(payload);
+        inside(b, || {
+            let mut netlink = Netlink::open().expect("a netlink socket");
+            if !super::dummies() {
+                netlink
+                    .make_pair(DEVICE, "virtax-net0p")
+                    .expect("a pair in place of the dummy");
+                let pair = system::index(DEVICE).expect("the pair");
+                netlink
+                    .without_arp(pair)
+                    .expect("a pair that answers no ARP");
+            }
+            let mut network = Network::open(on_b).expect("B's network opens");
+            let own = tap("vx-own-b");
+            network
+                .tap(&own, crate::Scope::Cluster, OWN)
+                .expect("the tap of B's machine");
+            let mut given = routes(&own);
+            given.nets.truncate(1);
+            given.nets[0].egress = Egress::Everything;
+            network.apply(&given).expect("apply on B");
+            let queue = system::queue(&own).expect("a queue of the tap");
+            carries(&mut network.netlink, &own);
+            let frame = udp_frame((OWN, 4444), (ENDPOINT, maps::VXLAN_PORT), &wrapped);
+            let send =
+                || std::io::Write::write_all(&mut &queue, &frame).expect("B's machine sends");
+            let hears = || {
+                (0..5).any(|_| {
+                    send();
+                    receive(&machine, Duration::from_millis(200), |seen| {
+                        seen.payload == payload
+                    })
+                    .is_some()
+                })
+            };
+
+            assert!(!hears(), "the machine on A hears nothing from B's machine");
+            assert_eq!(
+                wrapped_counted(fabric, "from_b"),
+                0,
+                "B passes nothing of its machine on by its link"
+            );
+
+            sh("nft delete table inet virtax-fabric");
+            assert!(
+                !hears(),
+                "A takes nothing wrapped from an address it reaches by no link"
+            );
+            assert!(
+                wrapped_counted(fabric, "to_a") > 0,
+                "without B's rules it reaches A by A's link"
+            );
+
+            sh(&format!(
+                "nsenter --net={a} nft delete table inet virtax-fabric"
+            ));
+            assert!(hears(), "without A's rules either, A would have taken it");
+        });
+        drop(pins);
+    });
+}
+
+/// Whether a datagram sent from `from` in `sender` to `to` is heard at `to`
+/// in `listener`, over IPv6.
+fn heard_over_ipv6(
+    sender: &str,
+    from: std::net::Ipv6Addr,
+    listener: &str,
+    to: std::net::Ipv6Addr,
+) -> bool {
+    let (bound, ready) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let listening = scope.spawn(|| {
+            inside(listener, || {
+                let socket = std::net::UdpSocket::bind((to, 7777)).expect("a socket");
+                socket
+                    .set_read_timeout(Some(Duration::from_millis(600)))
+                    .expect("a timeout");
+                bound.send(()).expect("told");
+                let mut buffer = [0; 64];
+                socket.recv_from(&mut buffer).is_ok()
+            })
+        });
+        ready.recv().expect("bound");
+        inside(sender, || {
+            let socket = std::net::UdpSocket::bind((from, 0)).expect("a socket");
+            for _ in 0..3 {
+                socket.send_to(b"over IPv6", (to, 7777)).expect("sent");
+            }
+        });
+        listening.join().expect("the listener")
+    })
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn nothing_is_passed_through_a_link_over_ipv6_either() {
+    isolated("ipv6", |settings| {
+        let world = World::new("ipv6");
+        let (far, outside) = (&world.far, &world.outside);
+        sh(&format!(
+            "echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
+            ip -6 address add fd00:1::1/64 dev l1 nodad
+            ip -6 address add fd00:2::1/64 dev h0 nodad
+            ip netns exec {far} sh -c '
+              set -e
+              ip -6 address add fd00:1::2/64 dev s1 nodad
+              ip -6 route add fd00:2::/64 via fd00:1::1 dev s1'
+            ip netns exec {outside} sh -c '
+              set -e
+              ip -6 address add fd00:2::2/64 dev o0 nodad
+              ip -6 route add fd00:1::/64 via fd00:2::1 dev o0'"
+        ));
+        let (_network, _own, _machine) = opened(settings);
+        let by_the_link: std::net::Ipv6Addr = "fd00:1::2".parse().expect("an address");
+        let by_the_card: std::net::Ipv6Addr = "fd00:2::2".parse().expect("an address");
+        assert!(
+            !heard_over_ipv6(far, by_the_link, outside, by_the_card),
+            "nothing that arrives by a link leaves the host again"
+        );
+        assert!(
+            !heard_over_ipv6(outside, by_the_card, far, by_the_link),
+            "nothing leaves the host by a link that it did not wrap"
+        );
+        without_the_rules();
+        assert!(
+            heard_over_ipv6(far, by_the_link, outside, by_the_card),
+            "without the rules it would have"
+        );
+        assert!(
+            heard_over_ipv6(outside, by_the_card, far, by_the_link),
+            "without the rules it would have"
+        );
+    });
+}
