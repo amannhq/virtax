@@ -206,7 +206,16 @@ impl Speaker for Service {
         _call: Call<proto::SeenRequest>,
     ) -> Result<Response<proto::SpeakerSeen>, Status> {
         let seen = self.ask(Request::Seen).await?;
+        let passed_over = seen
+            .links
+            .iter()
+            .map(|state| proto::PassedOver {
+                link: state.link.to_string(),
+                blocks: u32::try_from(state.passed_over).unwrap_or(u32::MAX),
+            })
+            .collect();
         Ok(Response::new(proto::SpeakerSeen {
+            passed_over,
             endpoint: Some(proto::EndpointSeen {
                 r#as: self.as_number.get(),
                 endpoint: self.endpoint.to_string(),
@@ -216,7 +225,6 @@ impl Speaker for Service {
                     .map(|state| proto::LinkSeen {
                         link: state.link.to_string(),
                         up: state.up,
-                        passed_over: u32::try_from(state.passed_over).unwrap_or(u32::MAX),
                     })
                     .collect(),
             }),

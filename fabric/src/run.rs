@@ -1,22 +1,26 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ipnet::Ipv4Net;
+use nix::sys::stat::{Mode, umask};
 use serde::Deserialize;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::{Instant, interval};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{EndpointAddress, Link, Node, NotAnEndpoint, Written, fits};
 use crate::host::{HostCards, KernelTable, LazyLearned};
-use crate::link::{self, Carried};
+use crate::link::{self, Carried, LinkEvent};
 use crate::netlink;
 use crate::reconcile::{Gate, Reconciler};
 use crate::service::{Service, proto::speaker_server::SpeakerServer};
-use crate::session::{Forwarding, HoldTime, Restart, Settings};
+use crate::session::{Ended, Forwarding, HoldTime, Restart, Settings};
 use crate::speaker::{Core, Pending, Record};
 use crate::wire::{Own, RouterAddress};
 
@@ -161,22 +165,31 @@ pub async fn run(
     tracing::info!(%endpoint, as_number = %own.as_number, kept_from_before = found, "the speaker begins");
 
     let (events, mut events_in) = mpsc::unbounded_channel();
-    let mut carried = BTreeMap::new();
-    let mut by_name: BTreeMap<String, mpsc::UnboundedSender<Carried>> = BTreeMap::new();
-    for link in config.links() {
+    let by_name: Arc<Mutex<BTreeMap<String, mpsc::UnboundedSender<Carried>>>> = Arc::default();
+    let mut links = Links::default();
+    let start = |links: &mut Links, link: &Link| {
         let (to_link, from_core) = mpsc::unbounded_channel();
-        by_name.insert(link.to_string(), to_link.clone());
-        carried.insert(link.clone(), to_link);
-        tokio::spawn(link::run(
+        if let Ok(mut by_name) = by_name.lock() {
+            by_name.insert(link.to_string(), to_link.clone());
+        }
+        links.spawn(
             link.clone(),
-            settings,
-            true,
-            from_core,
-            events.clone(),
-        ));
-    }
+            link::run(link.clone(), settings, true, from_core, events.clone()),
+        );
+        to_link
+    };
+    let carried: BTreeMap<Link, mpsc::UnboundedSender<Carried>> = config
+        .links()
+        .iter()
+        .map(|link| (link.clone(), start(&mut links, link)))
+        .collect();
+    let followed = Arc::clone(&by_name);
     let watched = netlink::watch_links(move |carrier| {
-        if let Some(link) = carrier.name.as_ref().and_then(|name| by_name.get(name)) {
+        let to_link = followed
+            .lock()
+            .ok()
+            .and_then(|by_name| by_name.get(carrier.name.as_deref()?).cloned());
+        if let Some(link) = to_link {
             let _ = link.send(Carried::Carrier(carrier.up));
         }
     });
@@ -185,15 +198,29 @@ pub async fn run(
     }
 
     let record = Record::load(record_path);
-    let mut core = Core::new(&config, own, carried, record, reconciler, gate);
+    let states: BTreeMap<Link, (u32, bool)> = netlink::Netlink::open()
+        .map(|mut netlink| {
+            config
+                .links()
+                .iter()
+                .filter_map(|link| Some((link.clone(), netlink.link_state(link.as_str()).ok()??)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut core = Core::new(&config, own, carried, record, reconciler, gate, &states);
     core.reconcile();
 
     let (requests, mut requests_in) = mpsc::unbounded_channel();
+    umask(Mode::from_bits_truncate(0o077));
     if let Some(directory) = socket.parent() {
-        std::fs::create_dir_all(directory).map_err(|error| Begin::Serve {
-            at: socket.to_owned(),
-            why: error.to_string(),
-        })?;
+        std::fs::create_dir_all(directory)
+            .and_then(|()| {
+                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+            })
+            .map_err(|error| Begin::Serve {
+                at: socket.to_owned(),
+                why: error.to_string(),
+            })?;
     }
     let router = virtax_program::server().add_service(SpeakerServer::new(Service::new(
         requests,
@@ -207,9 +234,16 @@ pub async fn run(
     };
 
     let mut tick = interval(Duration::from_secs(1));
+    let mut socket_mode_set = false;
     loop {
         tokio::select! {
             () = stop.cancelled() => break,
+            Some(link) = links.ended() => {
+                tracing::error!(%link, "the link's task ended: its session is taken as down and the link is begun again");
+                core.link(&link, LinkEvent::Down(Ended::Closed));
+                let to_link = start(&mut links, &link);
+                core.carried_to(&link, to_link);
+            }
             Some((link, event)) = events_in.recv() => core.link(&link, event),
             Some(request) = requests_in.recv() => {
                 if let Some(Pending { sent, answer }) = core.request(request) {
@@ -221,7 +255,15 @@ pub async fn run(
                     });
                 }
             }
-            _ = tick.tick() => core.reconcile(),
+            _ = tick.tick() => {
+                if !socket_mode_set && socket.exists() {
+                    socket_mode_set = true;
+                    if let Err(error) = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)) {
+                        tracing::warn!(at = %socket.display(), %error, "the socket's mode was not set");
+                    }
+                }
+                core.reconcile();
+            }
         }
     }
     match serving.await {
@@ -234,6 +276,29 @@ pub async fn run(
             at: socket.to_owned(),
             why: error.to_string(),
         }),
+    }
+}
+
+/// The links' tasks, each run until it ends or panics, when it is said which.
+#[derive(Default)]
+struct Links {
+    tasks: JoinSet<()>,
+    ids: BTreeMap<tokio::task::Id, Link>,
+}
+
+impl Links {
+    fn spawn(&mut self, link: Link, task: impl Future<Output = ()> + Send + 'static) {
+        let handle = self.tasks.spawn(task);
+        self.ids.insert(handle.id(), link);
+    }
+
+    async fn ended(&mut self) -> Option<Link> {
+        let ended = self.tasks.join_next_with_id().await?;
+        let id = match &ended {
+            Ok((id, ())) => *id,
+            Err(error) => error.id(),
+        };
+        self.ids.remove(&id)
     }
 }
 

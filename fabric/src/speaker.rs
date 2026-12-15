@@ -13,6 +13,7 @@ use crate::config::{EvpnConfig, Link};
 use crate::link::{Carried, LinkEvent};
 use crate::reconcile::{Applied, Gate, Learned, Reconciler, Table};
 use crate::rib::{LinkSession, Network, Rib};
+use crate::session::RESTART_TIME;
 use crate::wire::{
     Family, Mark, Own, Prefix, RouteTarget, Targets, Vni, announce, announce_endpoint, end_of_rib,
     withdraw,
@@ -95,37 +96,104 @@ struct KeptNetwork {
     nets: Vec<Ipv4Addr>,
 }
 
+/// How the record was found when the speaker began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    Read,
+    Missing,
+    SetAside,
+}
+
 #[derive(Debug)]
 pub struct Record {
     path: PathBuf,
     networks: BTreeMap<NetworkId, (Mark, Connected)>,
+    found: Found,
+}
+
+fn kept_network(kept: KeptNetwork) -> Option<(NetworkId, (Mark, Connected))> {
+    let targets = |texts: &[String]| -> Option<BTreeSet<RouteTarget>> {
+        texts.iter().map(|text| text.parse().ok()).collect()
+    };
+    let connected = Connected {
+        network: kept.network.clone(),
+        vni: Vni::new(kept.vni).ok()?,
+        import: targets(&kept.import)?,
+        export: Targets::new(targets(&kept.export)?).ok()?,
+        range: kept.range,
+        nets: kept.nets.into_iter().collect(),
+    };
+    Some((kept.network, (Mark::new(kept.mark), connected)))
+}
+
+fn read_back(bytes: &[u8]) -> Option<BTreeMap<NetworkId, (Mark, Connected)>> {
+    let kept: Kept = serde_json::from_slice(bytes).ok()?;
+    kept.networks.into_iter().map(kept_network).collect()
 }
 
 impl Record {
+    /// What the speaker announced before it began this time. A record that cannot
+    /// be read is set aside beside it, never taken as empty.
     #[must_use]
     pub fn load(path: PathBuf) -> Self {
-        let kept: Kept = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        let networks = kept
-            .networks
-            .into_iter()
-            .filter_map(|kept| {
-                let targets =
-                    |texts: &[String]| texts.iter().filter_map(|text| text.parse().ok()).collect();
-                let connected = Connected {
-                    network: kept.network.clone(),
-                    vni: Vni::new(kept.vni).ok()?,
-                    import: targets(&kept.import),
-                    export: Targets::new(targets(&kept.export)).ok()?,
-                    range: kept.range,
-                    nets: kept.nets.into_iter().collect(),
+        let read = match std::fs::read(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Self {
+                    path,
+                    networks: BTreeMap::new(),
+                    found: Found::Missing,
                 };
-                Some((kept.network, (Mark::new(kept.mark), connected)))
-            })
-            .collect();
-        Self { path, networks }
+            }
+            Err(error) => Err(error.to_string()),
+            Ok(bytes) => read_back(&bytes).ok_or_else(|| "not a record of this build".to_owned()),
+        };
+        match read {
+            Ok(networks) => Self {
+                path,
+                networks,
+                found: Found::Read,
+            },
+            Err(why) => {
+                let aside = path.with_extension(format!(
+                    "set-aside-{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|since| since.as_secs())
+                        .unwrap_or(0)
+                ));
+                let moved = std::fs::rename(&path, &aside);
+                tracing::error!(
+                    path = %path.display(),
+                    aside = %aside.display(),
+                    moved = moved.is_ok(),
+                    %why,
+                    "the record of what the speaker announces cannot be read: it is set aside, and nothing is announced for any network until the worker says which it has"
+                );
+                Self {
+                    path,
+                    networks: BTreeMap::new(),
+                    found: Found::SetAside,
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn found(&self) -> Found {
+        self.found
+    }
+
+    fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        let fresh = self.path.with_extension("fresh");
+        let mut file = std::fs::File::create(&fresh)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&fresh, &self.path)?;
+        if let Some(directory) = self.path.parent() {
+            std::fs::File::open(directory)?.sync_all()?;
+        }
+        Ok(())
     }
 
     fn save(&self) {
@@ -151,30 +219,27 @@ impl Record {
         };
         let written = serde_json::to_vec_pretty(&kept)
             .map_err(std::io::Error::other)
-            .and_then(|bytes| {
-                let fresh = self.path.with_extension("fresh");
-                std::fs::write(&fresh, bytes)?;
-                std::fs::rename(&fresh, &self.path)
-            });
+            .and_then(|bytes| self.write(&bytes));
         if let Err(error) = written {
-            tracing::warn!(path = %self.path.display(), %error, "what the speaker announces was not recorded");
+            tracing::error!(path = %self.path.display(), %error, "what the speaker announces was not recorded: the record before stays as it was");
         }
     }
 
-    fn mark_for(&self, network: &NetworkId) -> Mark {
+    fn mark_for(&self, network: &NetworkId) -> Option<Mark> {
         if let Some((mark, _)) = self.networks.get(network) {
-            return *mark;
+            return Some(*mark);
         }
         let used: BTreeSet<u16> = self.networks.values().map(|(mark, _)| mark.get()).collect();
-        Mark::new(
-            (1..=u16::MAX)
-                .find(|number| !used.contains(number))
-                .unwrap_or(u16::MAX),
-        )
+        (1..=u16::MAX)
+            .find(|number| !used.contains(number))
+            .map(Mark::new)
     }
 
     fn put(&mut self, connected: Connected) {
-        let mark = self.mark_for(&connected.network);
+        let Some(mark) = self.mark_for(&connected.network) else {
+            tracing::error!(network = %connected.network, "every mark is given: this network is not announced");
+            return;
+        };
         self.networks
             .insert(connected.network.clone(), (mark, connected));
     }
@@ -225,9 +290,12 @@ pub struct Core<T, L> {
     reconciler: Reconciler<T, L>,
     gate: Gate,
     read_at: Option<Instant>,
+    withheld: Option<Instant>,
 }
 
 impl<T: Table, L: Learned> Core<T, L> {
+    /// `states` gives each link's index and carrier as begin found them; a link
+    /// not in it starts with neither.
     pub fn new(
         config: &EvpnConfig,
         own: Own,
@@ -235,28 +303,17 @@ impl<T: Table, L: Learned> Core<T, L> {
         record: Record,
         reconciler: Reconciler<T, L>,
         gate: Gate,
+        states: &BTreeMap<Link, (u32, bool)>,
     ) -> Self {
-        let indexes: BTreeMap<Link, u32> = config
-            .links()
+        let indexes: BTreeMap<Link, u32> = states
             .iter()
-            .filter_map(|link| {
-                let index =
-                    std::fs::read_to_string(format!("/sys/class/net/{link}/ifindex")).ok()?;
-                Some((link.clone(), index.trim().parse().ok()?))
-            })
+            .map(|(link, (index, _))| (link.clone(), *index))
             .collect();
-        let carrier = |link: &Link| {
-            std::fs::read_to_string(format!("/sys/class/net/{link}/carrier"))
-                .map_or(true, |carrier| carrier.trim() == "1")
-        };
         let rib = Rib::new(
             config.endpoint(),
             config.links().iter().map(|link| {
-                (
-                    link.clone(),
-                    indexes.get(link).copied().unwrap_or(0),
-                    carrier(link),
-                )
+                let (index, carrier) = states.get(link).copied().unwrap_or((0, false));
+                (link.clone(), index, carrier)
             }),
         );
         Self {
@@ -265,9 +322,11 @@ impl<T: Table, L: Learned> Core<T, L> {
             carried,
             up: BTreeMap::new(),
             indexes,
-            record,
             rib,
             reconciler,
+            withheld: (record.found() == Found::SetAside)
+                .then(|| Instant::now() + std::time::Duration::from_secs(u64::from(RESTART_TIME))),
+            record,
             gate,
             read_at: None,
         }
@@ -284,15 +343,41 @@ impl<T: Table, L: Learned> Core<T, L> {
         let mut messages = vec![announce_endpoint(self.own, own_link_local)];
         messages.extend(announce(self.own, &prefixes));
         messages.push(end_of_rib(Family::Ipv4));
-        messages.push(end_of_rib(Family::Evpn));
+        if self.withheld.is_none() {
+            messages.push(end_of_rib(Family::Evpn));
+        }
         self.send(link, messages, None);
+    }
+
+    fn end_withholding(&mut self) {
+        if self.withheld.take().is_some() {
+            let links: Vec<Link> = self.up.keys().cloned().collect();
+            for link in links {
+                self.send(&link, vec![end_of_rib(Family::Evpn)], None);
+            }
+        }
     }
 
     fn told(&mut self, before: &BTreeSet<Prefix>) -> Vec<oneshot::Receiver<()>> {
         self.record.save();
         let after = self.record.prefixes();
-        let gone: Vec<Prefix> = before.difference(&after).cloned().collect();
-        let new: Vec<Prefix> = after.difference(before).cloned().collect();
+        let keyed = |prefixes: &BTreeSet<Prefix>| -> BTreeMap<(Mark, Ipv4Net), Prefix> {
+            prefixes
+                .iter()
+                .map(|prefix| ((prefix.mark, prefix.block), prefix.clone()))
+                .collect()
+        };
+        let (was, is) = (keyed(before), keyed(&after));
+        let gone: Vec<Prefix> = was
+            .iter()
+            .filter(|(key, _)| !is.contains_key(key))
+            .map(|(_, prefix)| prefix.clone())
+            .collect();
+        let new: Vec<Prefix> = is
+            .iter()
+            .filter(|(key, prefix)| was.get(key) != Some(prefix))
+            .map(|(_, prefix)| prefix.clone())
+            .collect();
         if gone.is_empty() && new.is_empty() {
             return vec![];
         }
@@ -311,12 +396,16 @@ impl<T: Table, L: Learned> Core<T, L> {
 
     pub fn reconcile(&mut self) {
         let now = Instant::now();
+        if self.withheld.is_some_and(|until| now >= until) {
+            self.end_withholding();
+        }
         if self.read_at.is_none_or(|at| now >= at + READ_AGAIN) {
             if let Err(error) = self.reconciler.refresh() {
                 tracing::warn!(%error, "the host's routes and learned map could not be read again");
             }
             self.read_at = Some(now);
         }
+        self.reconciler.renew();
         let wanted = self.rib.wanted(&self.record.networks());
         let removing = self.gate.removing(now, self.rib.all_said());
         let applied = self
@@ -385,6 +474,11 @@ impl<T: Table, L: Learned> Core<T, L> {
         self.reconcile();
     }
 
+    /// The link's task began again: what is carried to it goes on the new channel.
+    pub fn carried_to(&mut self, link: &Link, carried: mpsc::UnboundedSender<Carried>) {
+        self.carried.insert(link.clone(), carried);
+    }
+
     fn index(&self, link: &Link) -> Option<u32> {
         self.indexes.get(link).copied()
     }
@@ -403,6 +497,7 @@ impl<T: Table, L: Learned> Core<T, L> {
                     self.record.put(one);
                 }
                 let sent = self.told(&before);
+                self.end_withholding();
                 Some(Pending {
                     sent,
                     answer: Box::new(move || {

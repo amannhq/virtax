@@ -1,6 +1,10 @@
 #![no_std]
 
 pub const LEARNED: &str = "fabric_learned";
+// What the map holds at most, and BPF_F_NO_PREALLOC, which an LPM trie requires:
+// the speaker makes the map in this shape when the loader has not.
+pub const LEARNED_ENTRIES: u32 = 1 << 16;
+pub const LEARNED_FLAGS: u32 = 1;
 /// A route reached by more endpoints keeps eight: a map's value has a fixed size.
 /// They are the first eight by endpoint address and then router address, so that
 /// every host keeps the same eight.

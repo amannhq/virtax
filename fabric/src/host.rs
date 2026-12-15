@@ -14,7 +14,7 @@ use netlink_packet_route::route::{
     RouteVia,
 };
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
-use virtax_fabric_maps::{LEARNED, MOST_WAYS, Reached, Way, Ways};
+use virtax_fabric_maps::{LEARNED, LEARNED_ENTRIES, LEARNED_FLAGS, MOST_WAYS, Reached, Way, Ways};
 
 use crate::config::{Card, Cards, EndpointAddress, Link, Master};
 use crate::netlink::Netlink;
@@ -172,6 +172,7 @@ impl Table for KernelTable {
 
 pub struct LearnedMap {
     map: LpmTrie<MapData, Reached, Ways>,
+    id: u32,
 }
 
 fn not_open(error: MapError) -> io::Error {
@@ -183,11 +184,36 @@ impl LearnedMap {
     ///
     /// When the map is not pinned there yet, or is not of its shape.
     pub fn open(pins: &Path) -> io::Result<Self> {
-        let data = MapData::from_pin(pins.join(LEARNED)).map_err(not_open)?;
+        Self::of(MapData::from_pin(pins.join(LEARNED)).map_err(not_open)?)
+    }
+
+    fn of(data: MapData) -> io::Result<Self> {
+        let id = data.info().map_err(not_open)?.id();
         let map = LpmTrie::try_from(aya::maps::Map::LpmTrie(data)).map_err(not_open)?;
-        Ok(Self { map })
+        Ok(Self { map, id })
+    }
+
+    /// Makes the map in the crate's shape and pins it, for a loader that has not.
+    ///
+    /// # Errors
+    ///
+    /// When the kernel refuses the map or its pin.
+    pub fn make(pins: &Path) -> io::Result<Self> {
+        let shape = aya_obj::Map::new_from_params(
+            LPM_TRIE,
+            u32::try_from(size_of::<Key<Reached>>()).unwrap_or(u32::MAX),
+            u32::try_from(size_of::<Ways>()).unwrap_or(u32::MAX),
+            LEARNED_ENTRIES,
+            LEARNED_FLAGS,
+        );
+        let data = MapData::create(shape, LEARNED, None).map_err(not_open)?;
+        data.pin(pins.join(LEARNED)).map_err(io::Error::other)?;
+        Self::of(data)
     }
 }
+
+// The kernel's map type number for an LPM trie (BPF_MAP_TYPE_LPM_TRIE).
+const LPM_TRIE: u32 = 11;
 
 fn key(vni: Vni, block: Ipv4Net) -> Key<Reached> {
     Key::new(
@@ -255,6 +281,9 @@ impl Learned for LearnedMap {
             Err(MapError::KeyNotFound) | Ok(()) => Ok(()),
             Err(error) => Err(not_open(error)),
         }
+    }
+    fn renewed(&mut self) -> io::Result<bool> {
+        Ok(false)
     }
 }
 
@@ -414,6 +443,39 @@ impl Learned for LazyLearned {
 
     fn take(&mut self, key: (Vni, Ipv4Net)) -> io::Result<()> {
         self.map()?.take(key)
+    }
+
+    fn renewed(&mut self) -> io::Result<bool> {
+        let pin = self.pins.join(LEARNED);
+        let pinned = match MapData::from_pin(&pin) {
+            Ok(data) => data,
+            Err(_) if !pin.exists() && self.pins.exists() => {
+                self.map = Some(LearnedMap::make(&self.pins)?);
+                tracing::warn!(pin = %pin.display(), "the learned map was not pinned: the speaker made it");
+                return Ok(true);
+            }
+            Err(error) => {
+                self.map = None;
+                return Err(not_open(error));
+            }
+        };
+        let id = pinned.info().map_err(not_open)?.id();
+        if self.map.as_ref().is_some_and(|map| map.id == id) {
+            return Ok(false);
+        }
+        match LearnedMap::of(pinned) {
+            Ok(map) => {
+                self.map = Some(map);
+                Ok(true)
+            }
+            Err(error) => {
+                self.map = None;
+                Err(io::Error::other(format!(
+                    "the map pinned at {} is not of this build's shape: {error}",
+                    pin.display()
+                )))
+            }
+        }
     }
 }
 

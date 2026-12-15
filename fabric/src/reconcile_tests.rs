@@ -297,3 +297,41 @@ fn more_endpoints_than_a_way_holds_keep_the_first_and_are_counted() {
         "said once, not on every pass"
     );
 }
+
+#[test]
+fn a_learned_map_found_anew_is_written_whole_again() {
+    let learned = Fake::<(Vni, Ipv4Net), BTreeSet<Reaching>>::default();
+    let mut reconciler =
+        Reconciler::new(Fake::<Ipv4Net, Hops>::default(), learned.clone()).expect("read back");
+    let key = (vni(), block("10.60.1.0/24"));
+    let wanted = Wanted {
+        endpoints: BTreeMap::new(),
+        learned: BTreeMap::from([(key, ways(1))]),
+    };
+    reconciler.apply(&wanted, Removing::Allowed, &both());
+    learned.held.borrow_mut().clear();
+    learned.renew.set(crate::testing::Renew::Other);
+    reconciler.renew();
+    assert_eq!(reconciler.apply(&wanted, Removing::Allowed, &both()).put, 1);
+    assert_eq!(
+        learned.held.borrow()[&key],
+        ways(1),
+        "written to the new map"
+    );
+}
+
+#[test]
+fn a_learned_map_of_another_shape_is_said_and_not_written() {
+    let learned = Fake::<(Vni, Ipv4Net), BTreeSet<Reaching>>::default();
+    let mut reconciler =
+        Reconciler::new(Fake::<Ipv4Net, Hops>::default(), learned.clone()).expect("read back");
+    learned.renew.set(crate::testing::Renew::OfAnotherShape);
+    reconciler.renew();
+    reconciler.renew();
+    assert_eq!(
+        learned.renew.get(),
+        crate::testing::Renew::OfAnotherShape,
+        "looked at again on every pass while it lasts"
+    );
+    assert_eq!(reconciler.said.len(), 1, "said once for the cause");
+}

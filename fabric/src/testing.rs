@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::rc::Rc;
@@ -9,10 +9,20 @@ use crate::reconcile::{Learned, Table};
 use crate::rib::{Hops, Reaching};
 use crate::wire::Vni;
 
+/// What the fake learned map's pin is found as at the next look.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Renew {
+    #[default]
+    Same,
+    Other,
+    OfAnotherShape,
+}
+
 #[derive(Clone)]
 pub struct Fake<K: Ord + Clone, V: Clone> {
     pub held: Rc<RefCell<BTreeMap<K, V>>>,
     pub refused: Rc<RefCell<BTreeSet<K>>>,
+    pub renew: Rc<Cell<Renew>>,
 }
 
 impl<K: Ord + Clone, V: Clone> Default for Fake<K, V> {
@@ -20,6 +30,7 @@ impl<K: Ord + Clone, V: Clone> Default for Fake<K, V> {
         Self {
             held: Rc::default(),
             refused: Rc::default(),
+            renew: Rc::default(),
         }
     }
 }
@@ -55,5 +66,15 @@ impl Learned for Fake<(Vni, Ipv4Net), BTreeSet<Reaching>> {
     fn take(&mut self, key: (Vni, Ipv4Net)) -> io::Result<()> {
         self.held.borrow_mut().remove(&key);
         Ok(())
+    }
+    fn renewed(&mut self) -> io::Result<bool> {
+        match self.renew.take() {
+            Renew::Same => Ok(false),
+            Renew::Other => Ok(true),
+            Renew::OfAnotherShape => {
+                self.renew.set(Renew::OfAnotherShape);
+                Err(io::Error::other("not of this build's shape"))
+            }
+        }
     }
 }

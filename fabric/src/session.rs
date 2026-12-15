@@ -73,6 +73,16 @@ pub struct PeerRestart {
 }
 
 impl PeerRestart {
+    #[cfg(test)]
+    pub(crate) const fn fresh() -> Self {
+        Self {
+            restarted: false,
+            time: Duration::from_secs(120),
+            ipv4_kept: false,
+            evpn_kept: false,
+        }
+    }
+
     fn from(capability: &GracefulRestart) -> Self {
         let kept = |wanted: AfiSafi| {
             capability

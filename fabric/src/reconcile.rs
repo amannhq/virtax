@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io;
 use std::time::Duration;
 
@@ -39,6 +40,28 @@ pub trait Learned {
     ///
     /// When the map refuses to remove the entry.
     fn take(&mut self, key: (Vni, Ipv4Net)) -> io::Result<()>;
+    /// Whether the map written to is no longer the one pinned, and another is now
+    /// written to: what it holds must then be read again and written whole.
+    ///
+    /// # Errors
+    ///
+    /// When the pinned map cannot be opened, made, or written by this build.
+    fn renewed(&mut self) -> io::Result<bool>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Place {
+    Table,
+    Map,
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Table => "the kernel's table",
+            Self::Map => "the learned map",
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +113,7 @@ pub struct Reconciler<T, L> {
     table: T,
     learned: L,
     holds: Wanted,
+    said: BTreeSet<(Place, String)>,
 }
 
 impl<T: Table, L: Learned> Reconciler<T, L> {
@@ -105,7 +129,35 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
             table,
             learned,
             holds,
+            said: BTreeSet::new(),
         })
+    }
+
+    fn fault(&mut self, place: Place, error: &io::Error) {
+        if self.said.insert((place, error.to_string())) {
+            tracing::warn!(%place, %error, "a route was refused: said once for each cause, while it lasts");
+        }
+    }
+
+    fn settled(&mut self, failed: BTreeSet<Place>) {
+        self.said.retain(|(place, _)| failed.contains(place));
+    }
+
+    /// Opens the learned map again when its pin is gone or holds another map, and
+    /// then reads what it holds, so that everything is written to it again.
+    pub fn renew(&mut self) {
+        match self.learned.renewed() {
+            Ok(false) => {}
+            Ok(true) => match self.learned.read() {
+                Ok(learned) => self.holds.learned = learned,
+                Err(error) => self.fault(Place::Map, &error),
+            },
+            Err(error) => {
+                if self.said.insert((Place::Map, error.to_string())) {
+                    tracing::error!(%error, "the learned map cannot be written: packets into the fabric go nowhere until it can");
+                }
+            }
+        }
     }
 
     /// Reads the kernel's table and the map again, for what was lost behind the
@@ -142,6 +194,7 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
         carrying: &BTreeSet<u32>,
     ) -> Applied {
         let mut applied = Applied::default();
+        let mut failed = BTreeSet::new();
         let held = removing == Removing::Held;
         for (block, hops) in &wanted.endpoints {
             let kept: Option<Hops> = self.holds.endpoints.get(block).map(|kept| {
@@ -163,7 +216,8 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
                     applied.put += 1;
                 }
                 Err(error) => {
-                    tracing::warn!(%block, %error, "a route to an endpoint was not put in the kernel's table");
+                    self.fault(Place::Table, &error);
+                    failed.insert(Place::Table);
                     applied.failed += 1;
                 }
             }
@@ -190,7 +244,8 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
                         applied.put += 1;
                     }
                     Err(error) => {
-                        tracing::warn!(%block, %error, "a route to an endpoint was not put in the kernel's table");
+                        self.fault(Place::Table, &error);
+                        failed.insert(Place::Table);
                         applied.failed += 1;
                     }
                 }
@@ -221,12 +276,14 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
                     applied.put += 1;
                 }
                 Err(error) => {
-                    tracing::warn!(vni = %key.0, block = %key.1, %error, "a learned route was not put in its map");
+                    self.fault(Place::Map, &error);
+                    failed.insert(Place::Map);
                     applied.failed += 1;
                 }
             }
         }
         if removing == Removing::Held {
+            self.settled(failed);
             return applied;
         }
         let gone: Vec<Ipv4Net> = self
@@ -243,7 +300,8 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
                     applied.taken += 1;
                 }
                 Err(error) => {
-                    tracing::warn!(%block, %error, "a route to an endpoint was not taken out of the kernel's table");
+                    self.fault(Place::Table, &error);
+                    failed.insert(Place::Table);
                     applied.failed += 1;
                 }
             }
@@ -262,11 +320,13 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
                     applied.taken += 1;
                 }
                 Err(error) => {
-                    tracing::warn!(vni = %key.0, block = %key.1, %error, "a learned route was not taken out of its map");
+                    self.fault(Place::Map, &error);
+                    failed.insert(Place::Map);
                     applied.failed += 1;
                 }
             }
         }
+        self.settled(failed);
         applied
     }
 }

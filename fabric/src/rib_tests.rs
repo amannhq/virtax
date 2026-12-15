@@ -322,3 +322,16 @@ fn a_link_the_rib_was_not_given_carries_nothing() {
     assert!(rib.wanted(&[]).endpoints.is_empty());
     assert!(rib.carrying().is_empty());
 }
+
+#[test]
+fn the_same_block_told_twice_is_counted_once() {
+    let mut rib = two_links();
+    for _ in 0..2 {
+        rib.heard(
+            &link("up1"),
+            4,
+            Heard::Changes(vec![endpoint("10.255.0.0/24", "fe80::1", 2)]),
+        );
+    }
+    assert_eq!(rib.passed_over(&link("up1")), 1);
+}

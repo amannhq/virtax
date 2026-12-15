@@ -74,6 +74,7 @@ aes-gcm = "0.10"
 hkdf = "0.13"
 anyhow = "1"
 aya = "0.16"
+aya-obj = "0.6"
 base64 = "0.22"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 bytes = "1"
