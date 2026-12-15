@@ -1770,11 +1770,14 @@ package_module_ready() {
     echo "the package's module for $running: $built (source $source), into bin/ as the module to load"
 }
 
-# On a worker, read only: whether bin/virtax_host.ko.new is the package's module built here already (it says the
-# package's source), so that a later step does not build it again.
+# On a worker, read only: whether bin/virtax_host.ko.new is the package's module built here already for the kernel
+# that runs (it says the package's source, and its vermagic this kernel), so that a later step does not build it
+# again. bin/ outlives a restart: one built before the worker restarted into another kernel is built again.
 package_module_built() {
     local new=$1 bin=$2
-    [ -f "$bin/virtax_host.ko.new" ] && [ "$(modinfo -F virtax_source "$bin/virtax_host.ko.new" 2>/dev/null)" = "$(sed -n 's/^package_source=//p' "$new/manifest")" ]
+    [ -f "$bin/virtax_host.ko.new" ] &&
+        [ "$(modinfo -F virtax_source "$bin/virtax_host.ko.new" 2>/dev/null)" = "$(sed -n 's/^package_source=//p' "$new/manifest")" ] &&
+        [ "$(modinfo -F vermagic "$bin/virtax_host.ko.new" 2>/dev/null | cut -d' ' -f1)" = "$(uname -r)" ]
 }
 
 # On a worker, before its drain in a roll one by one: the package's module built here when the roll changes it

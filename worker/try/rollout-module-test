@@ -54,7 +54,7 @@ read_file() { case "$1" in *.zst) zstd -qdc "$1" ;; *) cat "$1" ;; esac; }
 case "$*" in
 *" -n virtax_host"*) [ -n "${DKMS_BUILT:-}" ] && [ -f "$DKMS_BUILT" ] && echo "$DKMS_BUILT" ;;
 *"-F srcversion"*) echo "sv-$(read_file "$file")" ;;
-*"-F vermagic"*) case "$(read_file "$file")" in tree-for-old-kernel*) echo "6.17.0-boxd+ SMP preempt mod_unload" ;; *) echo "$(uname -r) SMP preempt mod_unload" ;; esac ;;
+*"-F vermagic"*) case "$(read_file "$file")" in tree-for-old-kernel* | *-for-old-kernel) echo "6.17.0-boxd+ SMP preempt mod_unload" ;; *) echo "$(uname -r) SMP preempt mod_unload" ;; esac ;;
 *"-F virtax_source"*) case "$(read_file "$file")" in pkg*) echo "${PKG_SAYS:-the-package-source}" ;; esac ;;
 *"-F parm"*)
     echo "abi:the number of the ABI the module speaks (read only) (uint)"
@@ -282,6 +282,14 @@ result "a build that fails before the drain refuses with the worker undrained an
 setup earlytree; look "$nothing" "$node/bin"
 ( worker_module_build worker-9 "$node" "$sha" ) > "$root/out" 2>&1; status=$?
 result "a worker on the tree kernel builds nothing before its drain" '[ $status = 0 ] && grep -q "no module to build here" "$root/out" && ! grep -q "^dpkg" "$CALLS"'
+
+# A roll built the package's module on the old kernel and stopped; the worker restarted into the stock kernel: the
+# next roll builds it again, and never reuses the one built for the other kernel.
+package_case reboot; rm -rf "$VIRTAX_MODULE_SYS"; : > "$VIRTAX_PROC_MODULES"; export NEEDS=""
+echo pkg-module-for-old-kernel > "$node/bin/virtax_host.ko.new"
+( worker_module_build worker-9 "$node" "$sha" && worker_preflight worker-9 "$node" "$sha" module && worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a module built before a restart into another kernel is built again, once, and the swap loads the new one" '[ $status = 0 ] && [ "$(grep -c "^dpkg -i" "$CALLS")" = 1 ] && [ "$(cat "$node/bin/virtax_host.ko")" = pkg-module ] && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-pkg-module ]'
+result "kill is the logging stand-in in every case, not the shell's own" '[ "$(type -t kill)" = function ] && ( setup killcheck; kill -TERM 4242; grep -qx "kill -TERM 4242" "$CALLS" )'
 
 # package_needs, on a host laid out under VIRTAX_HOST_ROOT: kernel KERNEL, its configuration in its headers or in
 # /boot (CONFIG_GCC_VERSION 990000 is a gcc 99 no machine has).
