@@ -40,7 +40,7 @@ add() {
 timings() {
     local status=$?
     if [ $status -eq 0 ]; then
-        echo "virtax-demo: timings of $(basename "$0"): build and module gate ${build_s} s; preparation $(add "$copy_s" "$host_preparation_s") s (copying to the hosts ${copy_s} s, on the hosts ${host_preparation_s} s: module, storage server, stand-in, base imported); demonstration ${demonstration_s} s; cleaning up ${cleanup_s} s; in all $(since "$began") s"
+        echo "virtax-demo: timings of $(basename "$0"): build ${build_s} s; preparation $(add "$copy_s" "$host_preparation_s") s (copying to the hosts ${copy_s} s, on the hosts ${host_preparation_s} s: module, storage server, stand-in, base imported); demonstration ${demonstration_s} s; cleaning up ${cleanup_s} s; in all $(since "$began") s"
     fi
 }
 
@@ -62,7 +62,7 @@ prebuilt_module() {
         [ -e "$given/$name" ] || { echo "VIRTAX_TRY_PREBUILT: $given has no $name" >&2; exit 1; }
     done
     module=$given/virtax_host.ko
-    [ -n "${VIRTAX_TRY_MODULE_SHA256:-}" ] || { echo "VIRTAX_TRY_PREBUILT needs VIRTAX_TRY_MODULE_SHA256, the module's sha256 that passed the gate" >&2; exit 1; }
+    [ -n "${VIRTAX_TRY_MODULE_SHA256:-}" ] || { echo "VIRTAX_TRY_PREBUILT needs VIRTAX_TRY_MODULE_SHA256, the module's sha256 as the build that made it said it" >&2; exit 1; }
     echo "$VIRTAX_TRY_MODULE_SHA256  $module" | sha256sum --check --quiet || { echo "the module in $given is not the one named by VIRTAX_TRY_MODULE_SHA256" >&2; exit 1; }
     refuse_test_hooks "$module"
     release=$(strings -a "$module" | sed -n 's/^vermagic=//p' | head -n 1 | cut -d' ' -f1)
@@ -72,179 +72,21 @@ prebuilt_module() {
     echo "virtax-demo: the host module, the guest and the firmware come from $given (module sha256 ${VIRTAX_TRY_MODULE_SHA256:0:16}, for $release); nothing of them is built"
 }
 
-# Builds the host module a host gets and sets module to it, once it passed
-# the gate. Run in the repository with VIRTAX_KERNEL_HEADERS and release set.
-# Every part of the repository the module and its suite are built from: the
-# crates of this repository that virtax-host-module depends on, itself and
-# for its tests (cargo's own resolution, so a new dependency counts at once),
-# and the workspace's manifest, lock file, toolchain and cargo configuration.
-module_paths() {
-    local meta crates file
-    meta=$(cargo metadata --format-version 1 --manifest-path "$repository/Cargo.toml" </dev/null) ||
-        { echo "cargo metadata failed: what the host module is built from is not known" >&2; return 1; }
-    crates=$(python3 -I -c '
-import json, os, sys
-meta = json.load(sys.stdin)
-packages = {package["id"]: package for package in meta["packages"]}
-nodes = {node["id"]: node for node in meta["resolve"]["nodes"]}
-todo = [id for id, package in packages.items() if package["name"] == "virtax-host-module"]
-seen = set()
-while todo:
-    id = todo.pop()
-    if id not in seen:
-        seen.add(id)
-        todo.extend(dep["pkg"] for dep in nodes[id]["deps"])
-root = meta["workspace_root"]
-for id in sorted(seen):
-    if packages[id]["source"] is None:
-        print(os.path.relpath(os.path.dirname(packages[id]["manifest_path"]), root))
-' <<<"$meta") || { echo "the crates the host module is built from could not be read from cargo metadata" >&2; return 1; }
-    printf '%s\n' "$crates"
-    for file in Cargo.toml Cargo.lock rust-toolchain.toml .cargo release/tree-module release/module-in-container release/debian; do
-        [ ! -e "$repository/$file" ] || echo "$file"
-    done
-}
-
-# The parts module_paths names, into the array module_parts, or the gate
-# stops: never a list from a failed reading, and never one without the
-# module's own crate.
-read_module_parts() {
-    local text
-    text=$(module_paths) || { echo "the gate stops: what the host module is built from could not be read" >&2; exit 1; }
-    mapfile -t module_parts <<<"$text"
-    printf '%s\n' "${module_parts[@]}" | grep -qx worker/kernel ||
-        { echo "the gate stops: worker/kernel is not among what the host module is built from (${module_parts[*]})" >&2; exit 1; }
-}
-
-# What the module and its suite are built from: the commit, and the content
-# of every change on top of it to the parts they are built from.
-module_source() {
-    local module_parts
-    read_module_parts
-    {
-        printf '%s\n' "${module_parts[@]}"
-        git -C "$repository" rev-parse HEAD
-        git -C "$repository" diff --binary HEAD -- "${module_parts[@]}"
-        git -C "$repository" ls-files --others --exclude-standard -- "${module_parts[@]}" |
-            while read -r file; do sha256sum "$repository/$file"; done
-    } | sha256sum | cut -d' ' -f1
-}
-
-# The tests a gate run's log $1 ran, passed and left out: the suite's own
-# summary, its last (a test that runs a child prints one of its own before).
-gate_counts() {
-    local summary
-    summary=$(grep '^test result: ' "$1" | tail -n 1)
-    sed -n 's/^test result: ok\. \([0-9]*\) passed; 0 failed; 0 ignored; 0 measured; \([0-9]*\) filtered out;.*/\1 \2/p' <<<"$summary"
-}
-
-# Runs the module's suite in a virtual machine as the gate runs it: the whole
-# suite once, whatever filter, other test binary, rounds or module a caller
-# has in its environment. Further arguments are VAR=VALUE for in-vm.
-gate_run() {
-    local log=$1
-    shift
-    env -u VIRTAX_TRY_FILTER -u VIRTAX_TRY_TEST -u VIRTAX_TRY_ROUNDS -u VIRTAX_TRY_MODULE \
-        VIRTAX_TRY_ROUNDS=1 VIRTAX_TRY_FREEZE_MIB="${VIRTAX_TRY_FREEZE_MIB:-512}" "$@" \
-        "$repository/worker/kernel/try/in-vm" "$tree" >"$log" 2>&1 ||
-        { tail -n 30 "$log" >&2; exit 1; }
-}
-
-# Writes line $2, the gate's word for kernel $1, into release/gated-modules in place of any line for that kernel. It
-# is committed with the change it gates; release/build ships the kernel's module only as those bytes from that source.
-gated_line() {
-    local file=$repository/release/gated-modules
-    {
-        grep -e '^#' "$file" 2>/dev/null || true
-        {
-            grep -v -e '^#' -e "^$1 " "$file" 2>/dev/null || true
-            printf '%s\n' "$2"
-        } | LC_ALL=C sort
-    } >"$file.part"
-    mv "$file.part" "$file"
-}
-
-module_gated() {
-    local source_before gated_source
-    source_before=$(module_source)
-    gated_source=$("$repository/release/module-source" "$release")
-    # The module a host gets: built as the release builds it for a tree
-    # kernel (release/tree-module: in the tree's own container, by the
-    # compiler that built the tree, without the module's test hooks), and
-    # copied out at once, so that no later build (the gate's, with the hooks,
-    # in a target of its own) can change what is shipped. What is shipped is
-    # that copy, and the marker names its sha256 for release/build to match.
+# The host module the demonstration's host gets, which runs boxd's tree kernel: built as the rollout builds it for a
+# worker on that kernel (worker/try/tree-module: in the tree's own container, by the compiler that built the tree,
+# without the module's test hooks), and copied out at once, so that no later build can change what is shipped. The
+# module's gate is its own (worker/kernel/try/gate), on a distribution's kernel; the demonstration gates nothing. Run
+# in the repository with release set.
+demo_module() {
     local built shipped_sha
-    built=$("$repository/release/tree-module" "$tree/linux" "$cache/tree-module")
+    built=$("$repository/worker/try/tree-module" "$tree/linux" "$cache/tree-module")
     [ -f "$built" ] || { echo "no host module was built ($built)" >&2; exit 1; }
     [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ] || { echo "$built was not built for $release" >&2; exit 1; }
     shipped_sha=$(sha256sum "$built" | cut -d' ' -f1)
     module=$cache/shipped/$shipped_sha/virtax_host.ko
     install -D -m 0644 "$built" "$module"
     refuse_test_hooks "$module"
-    # It passes the gate once both runs passed: the whole suite on a build of
-    # the same source with the test hooks, then the suite on these very bytes
-    # (the tests that need the hooks skipped by name); both of one source,
-    # and each having run the tests it must, counted.
-    #
-    # A pass counts for these bytes from this source (release/module-source)
-    # together: the marker, the line it gave and the two runs' logs are kept
-    # under both, and a pass for the same bytes from another source never
-    # counts. A pass kept from before still writes its line.
-    local passed hooks_sha package_source hooked hooks_ran hooks_out shipped_ran shipped_out logs
-    passed="$cache/module-passed-$shipped_sha-$gated_source"
-    logs="$cache/gate-logs/$shipped_sha-$gated_source"
-    if [ ! -e "$passed" ] || [ ! -e "$passed.line" ]; then
-        hooked=$(grep -cv -e '^$' -e '^#' "$repository/worker/kernel/tests/memory/hooked" || true)
-        if [ "$hooked" -eq 0 ]; then
-            echo "worker/kernel/tests/memory/hooked names no test: the gate needs there the tests that need the module's test hooks, which a run on the module as shipped skips" >&2
-            exit 1
-        fi
-        gate_run "$cache/module-vm-hooks.out"
-        hooks_sha=$(sed -n 's/^virtax-try: the module, built with its test hooks, is sha256 \([0-9a-f]*\).*/\1/p' "$cache/module-vm-hooks.out" | head -n 1)
-        test -n "$hooks_sha" || { echo "the gate's run with the test hooks did not say its module" >&2; exit 1; }
-        package_source=$(sed -n 's/^virtax-try: the module.s source is sha256 \([0-9a-f]*\).*/\1/p' "$cache/module-vm-hooks.out" | head -n 1)
-        test -n "$package_source" || { echo "the gate's run with the test hooks did not say its module's source" >&2; exit 1; }
-        read -r hooks_ran hooks_out < <(gate_counts "$cache/module-vm-hooks.out") || true
-        if [ -z "${hooks_ran:-}" ] || [ "$hooks_out" -ne 0 ] || [ "$hooks_ran" -le "$hooked" ]; then
-            # In the virtual machine the suite runs its tests that need root and
-            # the module (#[ignore]): with no filter, a test it leaves out is one
-            # without #[ignore], which the gate never runs, so it refuses.
-            echo "the gate's run with the test hooks did not run the whole suite (${hooks_ran:-no} passed, ${hooks_out:-?} left out): with no filter, a test left out is one without #[ignore] in the module's suite, which no run in the virtual machine runs" >&2
-            exit 1
-        fi
-        gate_run "$cache/module-vm-shipped.out" VIRTAX_TRY_MODULE="$module"
-        read -r shipped_ran shipped_out < <(gate_counts "$cache/module-vm-shipped.out") || true
-        if [ "${shipped_ran:-}" != $((hooks_ran - hooked)) ] || [ "${shipped_out:-}" != "$hooked" ]; then
-            echo "the gate's run on the module as shipped ran ${shipped_ran:-no} tests and left out ${shipped_out:-?}, not $((hooks_ran - hooked)) and the $hooked that need the test hooks" >&2
-            exit 1
-        fi
-        echo "$shipped_sha  $module" | sha256sum --check --quiet || { echo "$module changed while the gate ran" >&2; exit 1; }
-        local source_after module_parts changed
-        source_after=$(module_source)
-        [ "$source_after" = "$source_before" ] || { echo "what the module is built from changed while the gate ran: its two runs may be of two sources" >&2; exit 1; }
-        read_module_parts
-        changed=$(git -C "$repository" status --porcelain -- "${module_parts[@]}")
-        printf 'shipped=%s\nhooks=%s\ncommit=%s%s\nsource=%s\npackage_source=%s\nwith the hooks: %s tests ran, none left out\nas shipped: %s tests ran, %s that need the hooks left out\n' \
-            "$shipped_sha" "$hooks_sha" "$(git -C "$repository" rev-parse HEAD)" \
-            "$([ -z "$changed" ] || echo ' with changes to what the module is built from')" \
-            "$source_before" "$package_source" "$hooks_ran" "$shipped_ran" "$shipped_out" >"$passed.part"
-        [ "$("$repository/release/module-source" "$release")" = "$gated_source" ] ||
-            { echo "what release/module-source digests changed while the gate ran: the run counts for nothing" >&2; exit 1; }
-        mkdir -p "$logs"
-        cp "$cache/module-vm-hooks.out" "$logs/hooks.out"
-        cp "$cache/module-vm-shipped.out" "$logs/shipped.out"
-        printf '%s module=%s source=%s commit=%s hooks=%s shipped=%s left-out=%s hooks-log=%s shipped-log=%s\n' \
-            "$release" "$shipped_sha" "$gated_source" \
-            "$(git -C "$repository" rev-parse HEAD)$([ -z "$changed" ] || echo +changes)" "$hooks_ran" "$shipped_ran" "$shipped_out" \
-            "$(sha256sum <"$logs/hooks.out" | cut -d' ' -f1)" "$(sha256sum <"$logs/shipped.out" | cut -d' ' -f1)" >"$passed.line"
-        mv "$passed.part" "$passed"
-        echo "virtax-demo: this build of the host module passed in a virtual machine first, with its test hooks built in ($hooks_ran tests) and as shipped ($shipped_ran tests)"
-    else
-        echo "virtax-demo: these bytes from this source passed the gate before ($passed): no run now, and its line is written again"
-    fi
-    gated_line "$release" "$(cat "$passed.line")"
-    echo "virtax-demo: release/gated-modules names $shipped_sha for kernel $release from source $gated_source; the gate's two logs are in $logs: commit the line with the change it gates, and attach the logs to its pull request"
+    echo "virtax-demo: the host module for $release is sha256 $shipped_sha"
 }
 
 build() {
@@ -262,7 +104,7 @@ build() {
     export VIRTAX_KERNEL_HEADERS=$tree/linux
     cargo build --release --package virtax-vmm --package virtax-worker --package virtax-stand-in
     release=$(cat "$tree/linux/include/config/kernel.release")
-    module_gated
+    demo_module
     cd "$repository"
     build_s=$(since "$started")
 }
