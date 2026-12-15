@@ -28,7 +28,13 @@ trap 'rm -rf "$scratch"' EXIT
 # What the module is built from, here: the commit, and whether the module's parts have changes on top of it.
 commit=$(git -C "$repository" rev-parse HEAD)
 parts=(worker/kernel release/build-host-dkms)
+# The module's parts as they stand: their trees at HEAD and any change on top, so that a commit elsewhere in the
+# repository while the gate runs does not void it.
 changes() {
+    local part
+    for part in "${parts[@]}"; do
+        git -C "$repository" rev-parse "HEAD:$part"
+    done
     git -C "$repository" status --porcelain -- "${parts[@]}"
 }
 changed_before=$(changes)
@@ -87,7 +93,7 @@ if [ "${shipped_ran:-}" != $((hooks_ran - hooked)) ] || [ "${shipped_out:-}" != 
     exit 1
 fi
 
-[ "$(changes)" = "$changed_before" ] && [ "$(git -C "$repository" rev-parse HEAD)" = "$commit" ] ||
+[ "$(changes)" = "$changed_before" ] ||
     { echo "what the module is built from changed while the gate ran: the run counts for nothing" >&2; exit 1; }
 [ "$("$repository/release/build-host-dkms" 0.0.0 "$scratch/again")" = "$source" ] ||
     { echo "the package's source changed while the gate ran: the run counts for nothing" >&2; exit 1; }
@@ -97,7 +103,7 @@ mkdir -p "$logs"
 cp "$scratch/hooks.out" "$logs/hooks.out"
 cp "$scratch/shipped.out" "$logs/shipped.out"
 line=$(printf 'source=%s kernel=%s compiler=%s commit=%s%s hooks=%s shipped=%s left-out=%s hooks-log=%s shipped-log=%s' \
-    "$source" "$release" "$(tr ' ' _ <<<"$compiler")" "$commit" "$([ -z "$changed_before" ] || echo +changes)" \
+    "$source" "$release" "$(tr ' ' _ <<<"$compiler")" "$commit" "$([ -z "$(git -C "$repository" status --porcelain -- "${parts[@]}")" ] || echo +changes)" \
     "$hooks_ran" "$shipped_ran" "$shipped_out" \
     "$(sha256sum <"$logs/hooks.out" | cut -d' ' -f1)" "$(sha256sum <"$logs/shipped.out" | cut -d' ' -f1)")
 {
