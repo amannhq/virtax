@@ -17,6 +17,7 @@ if [ $# -ne 2 ]; then
     exit 2
 fi
 version=$1 out=$2
+mkdir -p "$out"
 here=$(cd "$(dirname "$0")" && pwd)
 dkms="$here/../worker/kernel/dkms"
 
