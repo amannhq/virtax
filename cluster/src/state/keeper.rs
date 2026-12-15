@@ -589,6 +589,8 @@ impl Keeper {
             .database
             .keyspace(ASIDE, KeyspaceCreateOptions::default)
             .map_err(io)?;
+        bounds::row(ASIDE, ASIDE_META, meta)?;
+        bounds::row(ASIDE, ASIDE_STATE, state)?;
         let mut batch = self.database.batch().durability(Some(PersistMode::SyncAll));
         batch.insert(&aside, ASIDE_META, meta);
         batch.insert(&aside, ASIDE_STATE, state);
