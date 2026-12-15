@@ -81,6 +81,19 @@ impl Clone for State {
 }
 
 impl State {
+    /// A copy that keeps what this state noted since it was last taken, its
+    /// touched rows and its runs written, where [`Clone`] starts with none:
+    /// what a change refused after it was applied puts back, so that the
+    /// marks a state taken in whole holds for the first change after it are
+    /// not lost when that change is the one refused.
+    pub(crate) fn copy_noting(&self) -> Self {
+        Self {
+            touched: self.touched.clone(),
+            ran: self.ran.clone(),
+            ..self.clone()
+        }
+    }
+
     /// A whole agreed state written out ([`State::encode`]), taken in: the
     /// kinds held as tables read into their tables by their field numbers,
     /// the rest by prost. Refused when the bytes do not read or a kind lists

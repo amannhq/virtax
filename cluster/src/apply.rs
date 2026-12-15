@@ -406,7 +406,7 @@ pub struct Noted {
 
 /// Applies `change` as [`apply_to`] does, and says what it came to: see [`Noted`].
 pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
-    let before = keys_looked_at(state, &change).then(|| state.clone());
+    let before = keys_looked_at(state, &change).then(|| state.copy_noting());
     let mut noted = applied_noting(state, change);
     if let Some(before) = before
         && let Some(refusal) = key_too_long(state, &noted.touched)
@@ -423,7 +423,13 @@ pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
 
 /// Whether the keys of the rows `change` makes are looked at as it is
 /// applied to `state`: from the sixth rules, and only for a change long
-/// enough to make one the store cannot keep, as the door looks. A build
+/// enough to make one the store cannot keep, as the door looks. The length
+/// is that of `change` as this build encodes it again, not of the entry's
+/// bytes: every node of the sixth rules runs a build that knows the same
+/// fields of a change (a field only newer rules know is never proposed
+/// before they are agreed), so every node sizes the same entry alike; and
+/// the bound is a quarter of the longest key, far below any change that
+/// makes one, so a length near it decides nothing. A build
 /// that proposes without the door (0.1.9 and older) could still send one,
 /// and it would hold every node that keeps it.
 fn keys_looked_at(state: &State, change: &proto::Change) -> bool {

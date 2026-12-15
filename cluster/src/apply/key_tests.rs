@@ -100,3 +100,14 @@ fn from_the_sixth_rules_a_long_change_whose_keys_fit_is_applied_as_it_always_was
         "as it is applied when no key is looked at"
     );
 }
+
+#[test]
+fn a_refused_change_first_after_a_state_taken_in_whole_keeps_its_marks() {
+    let bytes = at(6).encode();
+    let mut state = State::decode(&bytes).expect("it reads");
+    let marks = State::decode(&bytes).expect("it reads").take_touched();
+    assert!(!marks.is_empty(), "a state taken in whole marks its kinds");
+    let noted = apply_noting(&mut state, too_long());
+    assert!(matches!(noted.outcome, Outcome::Refused(_)));
+    assert_eq!(format!("{:?}", noted.touched), format!("{marks:?}"));
+}
