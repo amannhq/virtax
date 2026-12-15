@@ -7,7 +7,11 @@
 # a put-back says what is held and goes on; an unchanged module is not touched. A failing rmmod, a failing
 # insmod of the new module, a module loaded that is not the one installed, or one with the test hooks puts the
 # module before and the old programs back and says which; a put-back that fails too says the worker may be
-# down (exit 3); worker_now says from the host whether the old programs, the new ones, or neither run.
+# down (exit 3); worker_now says from the host whether the old programs, the new ones, or neither run. On a worker that
+# runs another kernel than the build's tree kernel, the module comes from the release's package: built in the
+# preflight (apt-get and dpkg stand-ins), refused there when dpkg fails or DKMS's module says another source, a .zst
+# module unpacked; a worker restarted onto such a kernel with no module loaded holds nothing and is rolled; and a
+# put-back there refuses a kept module built for another kernel.
 #
 # usage: rollout-module-test [ROLLOUT]     prints one line per case, then PASS or FAIL
 #
@@ -46,19 +50,37 @@ cat > "$stubs/modinfo" <<'STUB'
 echo "modinfo $*" >> "$CALLS"
 [ "${MODINFO_FAILS:-}" != 1 ] || { echo "modinfo: ERROR: could not get modinfo" >&2; exit 1; }
 file=${*: -1}
+read_file() { case "$1" in *.zst) zstd -qdc "$1" ;; *) cat "$1" ;; esac; }
 case "$*" in
-*"-F srcversion"*) echo "sv-$(cat "$file")" ;;
+*" -n virtax_host"*) [ -n "${DKMS_BUILT:-}" ] && [ -f "$DKMS_BUILT" ] && echo "$DKMS_BUILT" ;;
+*"-F srcversion"*) echo "sv-$(read_file "$file")" ;;
+*"-F vermagic"*) case "$(read_file "$file")" in tree-for-old-kernel*) echo "6.17.0-boxd+ SMP preempt mod_unload" ;; *) echo "$(uname -r) SMP preempt mod_unload" ;; esac ;;
+*"-F virtax_source"*) case "$(read_file "$file")" in pkg*) echo "${PKG_SAYS:-the-package-source}" ;; esac ;;
 *"-F parm"*)
     echo "abi:the number of the ABI the module speaks (read only) (uint)"
     echo "copies_outside_locks:copies to and from callers only with no lock held (read only) (bool)"
-    case "$(cat "$file")" in hooked*) echo "fail_writebacks:for tests: the next so many batches' write-backs fail (uint)" ;; esac
+    case "$(read_file "$file")" in hooked*) echo "fail_writebacks:for tests: the next so many batches' write-backs fail (uint)" ;; esac
     ;;
 esac
 STUB
 printf '#!/bin/bash\nargs=(); while [ $# -gt 0 ]; do case $1 in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac; done\n/usr/bin/install "${args[@]}"\n' > "$stubs/install"
+# dpkg -i stands for the package's install: DKMS's module for the running kernel appears at DKMS_BUILT (content
+# "pkg-module", zstd-compressed when the path ends .zst); DPKG_FAILS=1 makes it fail. apt-get only logs.
+cat > "$stubs/dpkg" <<'STUB'
+#!/bin/bash
+echo "dpkg $*" >> "$CALLS"
+[ "${DPKG_FAILS:-}" != 1 ] || { echo "dpkg: error processing package virtax-host-dkms (--install): installed post-installation script subprocess returned error exit status 1" >&2; exit 1; }
+mkdir -p "$(dirname "$DKMS_BUILT")"
+case "$DKMS_BUILT" in *.zst) echo pkg-module | zstd -q > "$DKMS_BUILT" ;; *) echo pkg-module > "$DKMS_BUILT" ;; esac
+STUB
+printf '#!/bin/bash
+echo "apt-get $*" >> "$CALLS"
+' > "$stubs/apt-get"
 chmod +x "$stubs"/*
 export PATH=$stubs:$PATH
-eval "$(sed -n '/^module_holds() {/,/^}/p;/^worker_preflight() {/,/^}/p;/^worker_swap() {/,/^}/p;/^worker_restore() {/,/^}/p;/^worker_now() {/,/^}/p' "$tool")"
+eval "$(sed -n '/^module_holds() {/,/^}/p;/^module_way() {/,/^}/p;/^module_differs() {/,/^}/p;/^module_loaded_from() {/,/^}/p;/^package_module_ready() {/,/^}/p;/^worker_preflight() {/,/^}/p;/^worker_swap() {/,/^}/p;/^worker_restore() {/,/^}/p;/^worker_now() {/,/^}/p' "$tool")"
+# What the archive must give is the host's own to find (package_needs reads its kernel and apt): here, NEEDS.
+package_needs() { echo "${NEEDS:-}"; }
 worker_up() { echo "worker_up $*" >> "$CALLS"; [ "${UP_FAILS:-}" != "$4" ]; }
 # systemctl only logs, and shows a worker's command line as a host has it.
 systemctl() {
@@ -78,6 +100,9 @@ setup() {
     for f in virtax-worker virtax-vmm guest-bzImage firmware.fd; do echo old > "$node/bin/$f"; echo new > "$new/$f"; done
     echo old-module > "$node/bin/virtax_host.ko"; echo new-module > "$new/virtax_host.ko"
     mkdir -p "$node/bin/assets/init/abc123"
+    # The build's module is for the kernel this host runs (the tree's way) unless a case says otherwise.
+    printf 'kernel=%s\nsrcversion=sv-new-module\npackage=virtax-host-dkms_1_all.deb\npackage_source=the-package-source\n' "$(uname -r)" > "$new/manifest"
+    echo deb > "$new/virtax-host-dkms_1_all.deb"
     (cd "$new" && sha256sum virtax-worker virtax-vmm guest-bzImage firmware.fd virtax_host.ko > SHA256SUMS)
     echo "[own]" > "$node/run/worker-9/worker/node.toml"
     export CALLS=$root/calls && : > "$CALLS"
@@ -85,7 +110,8 @@ setup() {
     export VIRTAX_MODULE_SYS=$root/sys VIRTAX_PROC_MODULES=$root/modules
     mkdir -p "$VIRTAX_MODULE_SYS/parameters" && echo sv-old-module > "$VIRTAX_MODULE_SYS/srcversion"
     echo "virtax_host 253952 0 - Live 0x0 (OE)" > "$VIRTAX_PROC_MODULES"
-    unset RMMOD_FAILS INSMOD_FAILS LOADS_AS UP_FAILS MODINFO_FAILS
+    export DKMS_BUILT=$root/lib/modules/updates/dkms/virtax_host.ko
+    unset RMMOD_FAILS INSMOD_FAILS LOADS_AS UP_FAILS MODINFO_FAILS DPKG_FAILS PKG_SAYS NEEDS
 }
 look() { printf '#!/bin/bash\necho %q\n' "$1" > "$2/virtax-module-look"; chmod +x "$2/virtax-module-look"; }
 result() { local name=$1 want=$2; if eval "$want"; then echo "PASS $name"; else echo "FAIL $name"; echo "  calls: $(tr '\n' ';' < "$CALLS")"; failed=1; fi; }
@@ -192,6 +218,45 @@ setup leftover; look '{"abi":2,"in_memory":9035776,"put_away":0,"room":0,"layers
 ( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
 result "layers held with no region are refused, and it says how to name them" '[ $status = 1 ] && grep -q "worker/try/leftover-layers" "$root/out" && grep -q "virtax-module-look forget" "$root/out"'
 result "a region held gives no such words" 'setup leftover2; look "{\"abi\":2,\"in_memory\":1,\"put_away\":0,\"room\":0,\"layers\":2,\"regions\":1}" "$node/bin"; ( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; ! grep -q "leftover-layers" "$root/out"'
+
+
+# The release's package, on a worker that runs another kernel than the build's tree kernel.
+package_case() { setup "$1"; look "$nothing" "$node/bin"; sed -i 's/^kernel=.*/kernel=6.17.0-boxd+/' "$new/manifest"; }
+
+package_case pkgbuild; export NEEDS="gcc-15 dkms"
+( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "the package's module is built in the preflight, the module loaded untouched" '[ $status = 0 ] && grep -q "^apt-get install -y -qq --no-install-recommends gcc-15 dkms" "$CALLS" && grep -q "^dpkg -i .*virtax-host-dkms_1_all.deb" "$CALLS" && [ "$(cat "$node/bin/virtax_host.ko.new")" = pkg-module ] && ! grep -qE "^(rmmod|insmod|systemctl stop)" "$CALLS" && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-old-module ]'
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "the swap then loads the package's module, built once" '[ $status = 0 ] && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-pkg-module ] && [ "$(cat "$node/bin/virtax_host.ko")" = pkg-module ] && [ "$(grep -c "^dpkg" "$CALLS")" = 1 ] && grep -q "source the-package-source" "$root/out"'
+
+package_case pkgdpkg; export DPKG_FAILS=1
+( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a dpkg that fails refuses in the preflight, says what the next run does, changes no module" '[ $status = 1 ] && grep -q "REFUSED on worker-9: the host module was not built here" "$root/out" && grep -q "half-configured" "$root/out" && grep -q "next roll" "$root/out" && ! grep -qE "^(rmmod|insmod|systemctl stop)" "$CALLS" && [ ! -e "$node/bin/virtax_host.ko.new" ] && [ "$(cat "$node/bin/virtax_host.ko")" = old-module ]'
+
+package_case pkgsource; export PKG_SAYS=another-source
+( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a module DKMS built that says another source is refused in the preflight" '[ $status = 1 ] && grep -q "says source another-source, not the package.s the-package-source" "$root/out" && ! grep -qE "^(rmmod|insmod)" "$CALLS" && [ "$(cat "$node/bin/virtax_host.ko")" = old-module ]'
+
+package_case pkgzst; export DKMS_BUILT=$root/lib/modules/updates/dkms/virtax_host.ko.zst
+( worker_preflight worker-9 "$node" "$sha" module && worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a .zst module from DKMS is unpacked into bin/ and loaded" '[ $status = 0 ] && [ "$(cat "$node/bin/virtax_host.ko")" = pkg-module ] && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-pkg-module ]'
+
+package_case pkgsame; echo pkg-module > "$node/bin/virtax_host.ko"; echo sv-pkg-module > "$VIRTAX_MODULE_SYS/srcversion"
+( worker_preflight worker-9 "$node" "$sha" module && worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a loaded module that says the package's source is not touched" '[ $status = 0 ] && ! grep -qE "^(dpkg|rmmod|insmod)" "$CALLS"'
+
+# A worker restarted into a distribution's kernel: no module loaded.
+package_case stock; rm -rf "$VIRTAX_MODULE_SYS"; : > "$VIRTAX_PROC_MODULES"; rm -f "$node/bin/virtax-module-look"; echo tree-for-old-kernel > "$node/bin/virtax_host.ko"
+( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a worker with no module loaded holds nothing and passes the preflight" '[ $status = 0 ] && grep -q "no host module is loaded: nothing is held" "$root/out"'
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "it is rolled with no rmmod, the package's module loaded" '[ $status = 0 ] && ! grep -q "^rmmod" "$CALLS" && grep -q "^insmod" "$CALLS" && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-pkg-module ]'
+
+setup stockback; look "$nothing" "$node/bin"; rm -rf "$VIRTAX_MODULE_SYS"; : > "$VIRTAX_PROC_MODULES"
+mkdir -p "$node/bin/before-$sha-1"; for f in virtax-worker virtax-vmm guest-bzImage firmware.fd; do cp "$node/bin/$f" "$node/bin/before-$sha-1/"; done
+echo tree-for-old-kernel > "$node/bin/before-$sha-1/virtax_host.ko"
+( worker_restore worker-9 "$node" "$sha" ) > "$root/out" 2>&1; status=$?
+result "back refuses a kept module built for another kernel, and loads nothing" '[ $status = 1 ] && grep -q "is built for kernel 6.17.0-boxd+, and worker-9 runs" "$root/out" && ! grep -q "^insmod" "$CALLS" && ! grep -q "^rmmod" "$CALLS"'
 
 # worker_now: a fake /proc with each unit's program, and systemctl answering a pid per unit.
 now_case() {
