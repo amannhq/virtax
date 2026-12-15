@@ -8,6 +8,8 @@ use crate::{Block, TapName, Transport};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("{0} is not the number of a routed network: a whole number from 1 to 16777215")]
+    NotAVni(u32),
     #[error("{0:?} is not a device name: 1 to 15 visible characters, none of them / : \" or \\")]
     DeviceName(String),
     #[error("a block's prefix length is at most 32, not {0}")]
@@ -55,6 +57,12 @@ pub enum Error {
     NoTap(TapName),
     #[error("there is no net {0} to move")]
     NoNet(Ipv4Addr),
+    #[error("net {0} is not moved to another worker at this worker's own address")]
+    MovedHere(Ipv4Addr),
+    #[error(
+        "net {address} of the routed network {vni} has no tap here: the kernel refused the program for nets of connected networks"
+    )]
+    NoConnectedScopes { vni: crate::Vni, address: Ipv4Addr },
     #[error("there is no device {0}")]
     NoDevice(String),
     #[error("{0} is not on the kernel's file system for packet programs (bpf)")]

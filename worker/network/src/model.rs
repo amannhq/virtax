@@ -119,6 +119,39 @@ impl fmt::Display for NetworkId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Position(pub u64);
 
+/// The number a fabric knows one of its routed networks by: 1 to 16777215.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Vni(u32);
+
+impl Vni {
+    pub fn new(number: u32) -> Result<Self, Error> {
+        match number {
+            1..=virtax_network_maps::scope::MOST => Ok(Self(number)),
+            _ => Err(Error::NotAVni(number)),
+        }
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Display for Vni {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// The addresses a net has its address in: the cluster's own, or those of
+/// the routed network its network is connected to. Two nets of two scopes
+/// may have one address, and nothing of the one reaches the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum Scope {
+    #[default]
+    Cluster,
+    Evpn(Vni),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Routes {
     pub nets: Vec<NetRoute>,
@@ -133,6 +166,7 @@ pub struct Routes {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetRoute {
+    pub scope: Scope,
     pub address: Ipv4Addr,
     pub network: NetworkId,
     pub place: Place,

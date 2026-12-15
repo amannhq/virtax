@@ -369,10 +369,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .address
                     .parse()
                     .map_err(|_| anyhow!("{} is not an address of a net", net.address))?;
-                network
-                    .lock()
-                    .expect("the network is not poisoned")
-                    .tap(&tap.parse()?, address)?;
+                network.lock().expect("the network is not poisoned").tap(
+                    &tap.parse()?,
+                    virtax_network::Scope::Cluster,
+                    address,
+                )?;
             }
             None => self.parts.processes.make_tap(&tap)?,
         }
