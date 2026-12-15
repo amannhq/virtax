@@ -2745,10 +2745,7 @@ fn a_machine_of_a_connected_network_reaches_the_net_of_its_scope_and_not_the_one
         .hash::<Scoped, Net>(names::SCOPED_NETS)
         .remove(&scoped(NEIGHBOUR))
         .expect("the net was there");
-    dropped(
-        &kernel.sent_by_the_connected_machine(&packet),
-        reason::OTHER_NETWORK,
-    );
+    dropped(&kernel.sent_by_the_connected_machine(&packet), reason::NODE);
 }
 
 #[test]
@@ -2793,9 +2790,16 @@ fn a_machine_of_a_connected_network_reaches_nothing_of_the_clusters_own() {
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn a_machine_of_a_connected_network_reaches_no_other_network_of_its_scope_this_way() {
     let mut kernel = Kernel::connected();
+    kernel
+        .hash::<Address, Net>(names::NETS)
+        .remove(&FOREIGN)
+        .expect("the cluster's net of that address");
+    let mut everything = rules(&[]);
+    everything.verdict = verdict::EVERYTHING;
+    kernel.scoped_egress(SENDER, everything);
     dropped(
         &kernel.sent_by_the_connected_machine(&tcp_from_sender(FOREIGN, 22)),
-        reason::OTHER_NETWORK,
+        reason::NOT_REACHED,
     );
 }
 
@@ -3192,7 +3196,9 @@ fn nothing_of_the_clusters_own_is_reached_through_the_fabric_even_by_its_default
         (GATEWAY, reason::NODE),
         ([198, 18, 4, 4], reason::NODE),
         ([127, 0, 0, 1], reason::NODE),
-        (FOREIGN_REMOTE, reason::OTHER_NETWORK),
+        (FOREIGN_REMOTE, reason::NODE),
+        ([10, 255, 0, 77], reason::NODE),
+        ([10, 192, 0, 1], reason::NODE),
     ] {
         let run = kernel.sent_by_the_connected_machine(&tcp_from_sender(destination, 443));
         assert_eq!(

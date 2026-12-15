@@ -151,6 +151,9 @@ pub struct Network {
     /// The indexes of the cards named as links to the fabric, as the rules
     /// for the links were last written with.
     fabric_links: Vec<u32>,
+    /// Whether the last try to write the links' rules again failed: the
+    /// routes are then to be applied again even when they did not change.
+    links_unwritten: bool,
     /// The machine each address belonged to at the last apply.
     owners: HashMap<Ipv4Addr, String>,
     /// The nets here that let nothing out because their rules cannot be
@@ -280,6 +283,7 @@ impl Network {
             connected,
             fabric: None,
             fabric_links: Vec::new(),
+            links_unwritten: false,
             settings,
             owners: HashMap::new(),
             shut: crate::shut::Shut::default(),
@@ -409,6 +413,12 @@ impl Network {
         )?;
         self.netlink.set(index, Change::Up)?;
         Ok(index)
+    }
+
+    /// Whether the routes are to be applied again though they did not
+    /// change: the last try to write the links' rules again failed.
+    pub fn wants_again(&self) -> bool {
+        self.links_unwritten
     }
 
     pub fn settings(&self) -> &Settings {
@@ -730,9 +740,13 @@ impl Network {
     }
 
     pub fn apply(&mut self, routes: &Routes) -> Result<(), Error> {
-        if let Err(error) = self.keep_the_links() {
-            error!(error = %error, "the rules for the links to the fabric are not written again: they stand as they were, closed to the cards they were written for, and the routes are applied all the same");
-        }
+        self.links_unwritten = match self.keep_the_links() {
+            Ok(()) => false,
+            Err(error) => {
+                error!(error = %error, "the rules for the links to the fabric are not written again: they stand as they were, closed to the cards they were written for, and the routes are applied all the same, and tried again at the next pass");
+                true
+            }
+        };
         if self.edge.is_none() && !routes.public.is_empty() {
             return Err(Error::NoEdge);
         }

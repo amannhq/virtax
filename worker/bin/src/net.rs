@@ -219,25 +219,6 @@ pub fn scope_of_net(net: &crate::state::Net) -> Option<Scope> {
     }
 }
 
-/// The scope of the net of the machine `machine` at `at`, as this worker's
-/// view of the cluster has it; the cluster's own when the view has no such
-/// net or cannot read its scope, which carries nothing, since the address is
-/// then in no scope's map.
-pub fn scope_at(
-    state: &crate::state::State,
-    machine: &crate::names::MachineId,
-    at: Ipv4Addr,
-) -> Scope {
-    state
-        .machines
-        .get(machine)
-        .into_iter()
-        .flat_map(|machine| machine.shape.nets.iter())
-        .find(|net| address(&net.address) == Some(at))
-        .and_then(scope_of_net)
-        .unwrap_or(Scope::Cluster)
-}
-
 /// Every network of the cluster that is connected to a routed network, with
 /// its range.
 fn connected(state: &virtax_cluster::state::State) -> Vec<ConnectedRoute> {
@@ -627,6 +608,16 @@ mod tests {
             own(&unsaid),
             ["mch_own0", "mch_con0", "mch_own1"],
             "nor one that has not said what it applies"
+        );
+        let Ok(_) = behind.put::<virtax_cluster::state::Members>(applying(
+            worker("worker-1", "10.1.0.2"),
+            5,
+            7,
+        ));
+        assert_eq!(
+            own(&behind),
+            ["mch_own0", "mch_con0", "mch_own1", "mch_con1"],
+            "and a worker that comes back to rules 7 is a connected net's place again"
         );
     }
 

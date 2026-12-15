@@ -101,8 +101,8 @@ fn route(frame: Frame, config: &Config, tap: Scoped) -> Toward {
     if maps::range_of(tap.vni, destination) == Some(sender.network) {
         return Decision::Drop(Reason::NoRoute).into();
     }
-    if maps::net(destination).is_some() {
-        return Decision::Drop(Reason::OtherNetwork).into();
+    if nodes::in_the_clusters_block(destination, config) || maps::net(destination).is_some() {
+        return Decision::Drop(Reason::Node).into();
     }
     if maps::is_service(destination)
         || maps::node_kind(destination) != 0

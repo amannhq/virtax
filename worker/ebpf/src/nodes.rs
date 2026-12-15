@@ -64,6 +64,13 @@ pub fn answers_what_this_node_opened(packet: &Packet) -> bool {
 /// address of the machines' network (its broadcast) or a group of addresses
 /// (multicast): what a machine sends there reaches nobody, its question for
 /// its settings aside.
+/// Whether `address` lies in the block the cluster gives its own machines
+/// their addresses from, taken or not.
+pub fn in_the_clusters_block(address: [u8; 4], config: &Config) -> bool {
+    let mask = u32::from_ne_bytes(config.mask);
+    u32::from_ne_bytes(address) & mask == u32::from_ne_bytes(config.gateway) & mask
+}
+
 pub fn reaches_many(address: [u8; 4], config: &Config) -> bool {
     let broadcast = u32::from_ne_bytes(config.gateway) | !u32::from_ne_bytes(config.mask);
     address == [255; 4]

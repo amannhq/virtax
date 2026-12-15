@@ -453,6 +453,33 @@ pub struct HeldMachine {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Held(BTreeMap<MachineId, HeldMachine>);
 
+/// The nets of `wanted` with their taps under `taps`, addresses and scopes:
+/// what a move, a going back and a redirect carry for each net. A net whose
+/// scope names no routed network is left out, and said: it is never moved
+/// or pointed anywhere under a scope guessed for it.
+pub(crate) fn nets_with_scopes(
+    taps: &str,
+    id: &MachineId,
+    wanted: &Machine,
+) -> Vec<(String, std::net::Ipv4Addr, virtax_network::Scope)> {
+    wanted
+        .shape
+        .nets
+        .iter()
+        .filter_map(|net| {
+            let Some(scope) = crate::net::scope_of_net(net) else {
+                tracing::warn!(%id, net = %net.name, "a net whose scope names no routed network is neither moved nor pointed");
+                return None;
+            };
+            Some((
+                crate::vmm::tap_name(taps, &id.0, &net.name.0),
+                net.address.parse().ok()?,
+                scope,
+            ))
+        })
+        .collect()
+}
+
 impl Held {
     /// Where this worker let go each disk it still holds.
     fn left(&self) -> BTreeMap<VolumeName, crate::state::LiveLeft> {
@@ -749,7 +776,7 @@ struct Expected {
     attempt: String,
     /// How the machine is built where it runs now, as its vmm there says.
     built: Option<vmm::AsBuilt>,
-    nets: Vec<(String, std::net::Ipv4Addr)>,
+    nets: Vec<(String, std::net::Ipv4Addr, virtax_network::Scope)>,
     vmm: Option<PathBuf>,
     /// The layers of its memory brought here ahead of it, kept for it.
     layers: BTreeSet<MemoryLayerName>,
@@ -3476,7 +3503,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         else {
             return;
         };
-        if lock(&self.shared.routed).as_ref() == Some(&routes) {
+        let again = network
+            .lock()
+            .expect("the network is not poisoned")
+            .wants_again();
+        if !again && lock(&self.shared.routed).as_ref() == Some(&routes) {
             return;
         }
         let applied = network
@@ -4711,18 +4742,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         Ok((socket, orders))
     }
 
-    fn nets_of(&self, id: &MachineId, wanted: &Machine) -> Vec<(String, std::net::Ipv4Addr)> {
-        wanted
-            .shape
-            .nets
-            .iter()
-            .filter_map(|net| {
-                Some((
-                    crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0),
-                    net.address.parse().ok()?,
-                ))
-            })
-            .collect()
+    fn nets_of(
+        &self,
+        id: &MachineId,
+        wanted: &Machine,
+    ) -> Vec<(String, std::net::Ipv4Addr, virtax_network::Scope)> {
+        nets_with_scopes(&self.parts.paths.taps, id, wanted)
     }
 
     /// Orders the storage server to save the layers of `taken` that are not
@@ -5098,7 +5123,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 expected
                     .nets
                     .iter()
-                    .map(|(tap, _)| tap.clone())
+                    .map(|(tap, _, _)| tap.clone())
                     .collect::<Vec<_>>(),
                 expected.from.clone(),
                 expected.shows,
@@ -5930,16 +5955,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     })?;
                     network.tap(&name, scope, address)?;
                     network.lengthen(&name, redirect::COMING_QUEUE)?;
+                    nets.push((tap, address, scope));
                 }
-                None => self.parts.processes.make_tap(&tap)?,
+                None => {
+                    self.parts.processes.make_tap(&tap)?;
+                    nets.push((tap, address, virtax_network::Scope::Cluster));
+                }
             }
-            nets.push((tap, address));
         }
-        tracing::info!(%id, taps = ?nets.iter().map(|(tap, _)| tap.as_str()).collect::<Vec<_>>(), frames = redirect::COMING_QUEUE, "the taps of a coming machine hold this many frames a queue while it is on its way");
+        tracing::info!(%id, taps = ?nets.iter().map(|(tap, _, _)| tap.as_str()).collect::<Vec<_>>(), frames = redirect::COMING_QUEUE, "the taps of a coming machine hold this many frames a queue while it is on its way");
         let (socket, mut orders) = self.spare().await?;
         let held = orders
             .hold(vmm::HoldRequest {
-                taps: nets.iter().map(|(tap, _)| tap.clone()).collect(),
+                taps: nets.iter().map(|(tap, _, _)| tap.clone()).collect(),
             })
             .await;
         if let Err(status) = held {
@@ -6030,8 +6058,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let at = virtax_network::Position(self.parts.cluster.position());
         let mut network = network.lock().expect("the network is not poisoned");
         if let Some(connections) = &coming.connections {
-            let addresses: Vec<std::net::Ipv4Addr> =
-                nets.iter().map(|(_, address)| *address).collect();
+            let addresses: Vec<std::net::Ipv4Addr> = nets
+                .iter()
+                .filter(|(_, _, scope)| *scope == virtax_network::Scope::Cluster)
+                .map(|(_, address, _)| *address)
+                .collect();
             let carried = network.carry_for(
                 &addresses,
                 &crate::peers::connections_of(connections),
@@ -6039,10 +6070,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             )?;
             self.shared.carried(&id, carried);
         }
-        let state = self.parts.cluster.state();
-        for (tap, address) in &nets {
+        for (tap, address, scope) in &nets {
             network.moved(
-                crate::net::scope_at(&state, &id, *address),
+                *scope,
                 *address,
                 &virtax_network::Place::Here { tap: tap.parse()? },
                 at,
@@ -6141,7 +6171,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         }
         let back = self.parts.cluster.worker_at(from);
-        for (tap, address) in &expected.nets {
+        for (tap, address, scope) in &expected.nets {
             #[cfg(test)]
             {
                 redirect::flips::told(
@@ -6161,7 +6191,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     if let Some(worker) = back {
                         let at = virtax_network::Position(self.parts.cluster.position());
                         if let Err(error) = network.moved(
-                            crate::net::scope_at(&self.parts.cluster.state(), id, *address),
+                            *scope,
                             *address,
                             &virtax_network::Place::On { worker },
                             at,
@@ -6307,7 +6337,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             (Some(Phase::Stopped | Phase::Hibernated), _) if lock(&self.arriving).contains(id) => {
                 tracing::warn!(%id, "the vmm here holds a machine on its way here that never ran here: it is ended with its taps; the machine is neither reported stopped nor are its disks let go here");
                 self.give_up_machine(id, Leaving::Stays).await?;
-                for (tap, _) in self.nets_of(id, wanted) {
+                for (tap, _, _) in self.nets_of(id, wanted) {
                     self.untap(&tap);
                 }
             }
@@ -8972,8 +9002,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return Ok(());
         }
         if self.parts.cluster.worker_at(to).is_some() || self.parts.network.is_none() {
-            for (_, address) in &nets {
-                self.point(id, *address, &redirect::Toward::Worker(to.clone()))
+            for (_, address, scope) in &nets {
+                self.point(id, *scope, *address, &redirect::Toward::Worker(to.clone()))
                     .with_context(|| format!("its packets are not sent on to {to}"))?;
             }
         }
@@ -9097,8 +9127,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             },
         );
         lock(&self.redirected).remove(id);
-        for (tap, address) in self.nets_of(id, wanted) {
-            if let Err(error) = self.point(id, address, &redirect::Toward::Tap(tap)) {
+        for (tap, address, scope) in self.nets_of(id, wanted) {
+            if let Err(error) = self.point(id, scope, address, &redirect::Toward::Tap(tap)) {
                 tracing::warn!(%id, %address, "the net does not come back here: {error:#}");
             }
         }
@@ -9237,7 +9267,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 tracing::info!(%id, volumes = held.volumes.len(), "a machine on its way here that never ran here is let go: its disks are left as the worker it came from left them, never dropped here");
                 self.unfollow_disks(&held.volumes);
                 if let Some(machine) = self.parts.cluster.state().machines.get(id) {
-                    for (tap, _) in self.nets_of(id, machine) {
+                    for (tap, _, _) in self.nets_of(id, machine) {
                         self.untap(&tap);
                     }
                 }
