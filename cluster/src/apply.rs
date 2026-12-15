@@ -747,6 +747,7 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::BringBack(back) => bring_back(state, &back),
         Change::Identify(identify) => self::identify(state, &identify),
         Change::SetLicense(set) => set_license(state, set),
+        Change::EndpointSaid(_) => Err(unknown_below_seventh()),
         Change::Capacity(change) => place::capacity(state, change),
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),
@@ -2003,6 +2004,12 @@ fn unknown_below_sixth() -> Refusal {
     malformed("the change is empty")
 }
 
+/// The same for a change of the seventh rules, which this build does not
+/// apply yet.
+fn unknown_below_seventh() -> Refusal {
+    malformed("the change is empty")
+}
+
 /// The cluster is given its id: the first that is agreed is its id for
 /// good, and one that comes after changes nothing. From the sixth rules.
 fn identify(state: &mut State, identify: &proto::Identify) -> Applied {
@@ -2658,6 +2665,7 @@ fn placed_device(
                     egress: Some(model::egress::Egress::Everything(true)),
                 })),
                 names: net.names,
+                scope: None,
             }))
         }
         None => Err(malformed("the device's kind")),
@@ -5132,6 +5140,8 @@ mod tests {
         done::<model::Network>(apply_to(
             &mut state,
             change(Change::CreateNetwork(proto::CreateNetwork {
+                extern_: None,
+                own: None,
                 id: String::from("n1"),
                 made: None,
                 described: named("lan"),
@@ -6396,6 +6406,8 @@ mod tests {
         let refusal = refused(apply(
             &mut state,
             change(Change::CreateNetwork(proto::CreateNetwork {
+                extern_: None,
+                own: None,
                 id: String::from("n1"),
                 made: None,
                 described: named(&"x".repeat(LIMITS.name + 1)),

@@ -328,6 +328,8 @@ fn usage_request(
     cluster::UsageRequest {
         from: node.0.clone(),
         usage: Some(cluster::Usage {
+            endpoint: None,
+            networks: Vec::new(),
             load: usage.load,
             cpu: usage.cpu,
             memory: usage.memory,
@@ -3660,6 +3662,7 @@ mod tests {
                         },
                         model::Device {
                             kind: Some(device::Kind::Net(model::NetDevice {
+                                scope: None,
                                 name: "eth0".into(),
                                 network: "net_a".into(),
                                 address: Some("10.64.0.2".into()),

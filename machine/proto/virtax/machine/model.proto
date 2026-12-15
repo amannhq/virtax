@@ -40,6 +40,7 @@ message OverLimit {
     WHAT_RULES = 6;
     WHAT_FROM = 7;
     WHAT_NAMES = 8;
+    WHAT_TARGETS = 9;
   }
   What what = 1;
 }
@@ -72,6 +73,100 @@ message Network {
   // The addresses the nets on this network are given, as an IPv4 block, when
   // the network was made with a range of its own.
   optional string range = 6;
+  // From rules 7: what the network is connected to outside the cluster, as
+  // it was made and as its targets were last changed; none on a network of
+  // the cluster's own.
+  optional Extern extern = 7;
+  // What the cluster's hosts last said of a connected network. Never part
+  // of the cluster's state: only a control node's answer fills it.
+  optional ExternSeen seen = 8;
+}
+
+// What a network is connected to outside the cluster.
+message Extern {
+  oneof kind {
+    Evpn evpn = 1;
+  }
+}
+
+// A routed network of an EVPN fabric, as a caller names it.
+message Evpn {
+  uint32 vni = 1;
+  repeated string import = 2;
+  repeated string export = 3;
+}
+
+// A change of the route targets of a connected network: each list given
+// replaces the one it had, and one not given stays as it is.
+message ExternChange {
+  oneof kind {
+    EvpnChange evpn = 1;
+  }
+}
+
+message EvpnChange {
+  optional Targets import = 1;
+  optional Targets export = 2;
+}
+
+message Targets {
+  repeated string targets = 1;
+}
+
+// What the cluster's hosts last said of a connected network, beside what
+// it is connected to.
+message ExternSeen {
+  oneof kind {
+    EvpnSeen evpn = 1;
+  }
+}
+
+message EvpnSeen {
+  // Routes of the fabric taken in, on the host that holds the most.
+  uint64 learned = 1;
+  // Routes the cluster's hosts announce, added up.
+  uint64 announced = 2;
+  // The sessions with the fabric over every host that has an endpoint.
+  uint32 sessions_up = 3;
+  uint32 sessions_of = 4;
+  // When a host last said any of this; none until one has.
+  google.protobuf.Timestamp said = 5;
+}
+
+message NotAVni {
+  uint64 vni = 1;
+}
+
+message NotATarget {
+  string target = 1;
+}
+
+message NoTargets {
+  enum Missing {
+    MISSING_IMPORT = 0;
+    MISSING_EXPORT = 1;
+  }
+  Missing missing = 1;
+}
+
+message NoRangeGiven {}
+
+message InOwnAddresses {
+  string range = 1;
+  string addresses = 2;
+}
+
+message NotConnected {
+  string network = 1;
+}
+
+message NetConnected {
+  string machine = 1;
+  string net = 2;
+}
+
+message NoEndpointThere {
+  string node = 1;
 }
 
 message NotOfTheNetwork {
@@ -172,6 +267,9 @@ message NetDevice {
   optional string address = 3;
   Egress egress = 4;
   repeated string names = 5;
+  // From rules 7: the routed network whose scope the address is in, by its
+  // number in the fabric; none for the cluster's own addresses.
+  optional uint32 scope = 6;
 }
 
 message Device {

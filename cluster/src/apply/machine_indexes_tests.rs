@@ -215,6 +215,8 @@ fn over_a_random_run_of_changes_every_machine_index_is_its_scan_and_reads_in_blo
         applied(
             &mut state,
             Change::CreateNetwork(proto::CreateNetwork {
+                extern_: None,
+                own: None,
                 id: String::from("n"),
                 made: None,
                 described: None,
@@ -484,6 +486,8 @@ fn one_worker_and_its_network() -> State {
     applied(
         &mut state,
         Change::CreateNetwork(proto::CreateNetwork {
+            extern_: None,
+            own: None,
             id: String::from("n"),
             made: None,
             described: None,

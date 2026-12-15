@@ -133,6 +133,7 @@ async fn machine(
         .expect("the machine is made");
     let network = NetworkClient::with_interceptor(api.clone(), proof.clone())
         .create(network::CreateRequest {
+            extern_: None,
             described: named("front"),
             range: None,
         })
@@ -192,6 +193,7 @@ async fn machine(
             described: named("app"),
             devices: vec![Device {
                 kind: Some(device::Kind::Net(NetDevice {
+                    scope: None,
                     name: "eth0".to_owned(),
                     network: network.id,
                     address: None,
@@ -522,6 +524,7 @@ fn spanned(from: u32, to: u32) -> NotAPort {
 async fn agreed(api: &Channel, proof: &virtax_control_api::proof::Proof) -> u64 {
     let made = NetworkClient::with_interceptor(api.clone(), proof.clone())
         .create(network::CreateRequest {
+            extern_: None,
             described: None,
             range: None,
         })
@@ -752,6 +755,7 @@ async fn every_operation_that_takes_a_name_or_blocks_of_addresses_refuses_what_i
         let mut networks = NetworkClient::with_interceptor(api.clone(), proof.clone());
         let network = networks
             .create(network::CreateRequest {
+                extern_: None,
                 described: named("ok"),
                 range: None,
             })
@@ -761,6 +765,7 @@ async fn every_operation_that_takes_a_name_or_blocks_of_addresses_refuses_what_i
         over(
             networks
                 .create(network::CreateRequest {
+                    extern_: None,
                     described: long(),
                     range: None,
                 })
@@ -771,6 +776,7 @@ async fn every_operation_that_takes_a_name_or_blocks_of_addresses_refuses_what_i
         over(
             networks
                 .update(network::UpdateRequest {
+                    extern_: None,
                     network: network.id.clone(),
                     described: long(),
                 })
@@ -2323,6 +2329,7 @@ async fn a_nets_rules_and_names_are_answered_as_the_typescript_fake_answers_them
         let net =
             |name: String, rules: Vec<virtax_machine::proto::Rule>, names: Vec<String>| Device {
                 kind: Some(device::Kind::Net(NetDevice {
+                    scope: None,
                     name,
                     network: network.clone(),
                     address: None,
@@ -2525,6 +2532,7 @@ async fn networks_ranges_ports_and_gateways_are_answered_from_the_state_held() {
         for name in ["first", "second", "third"] {
             let network = networks
                 .create(network::CreateRequest {
+                    extern_: None,
                     described: named(name),
                     range: None,
                 })

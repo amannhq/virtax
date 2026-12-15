@@ -212,6 +212,8 @@ fn hold(node: &str, held: &[(&str, &str, proto::RangeUse)], dns: Option<(&str, &
 
 fn network(id: &str, range: Option<&str>) -> Change {
     Change::CreateNetwork(proto::CreateNetwork {
+        extern_: None,
+        own: None,
         id: String::from(id),
         made: None,
         described: None,
@@ -232,6 +234,7 @@ fn a_network_updated_keeps_its_place_and_one_removed_leaves_the_rest_in_theirs()
     done::<model::Network>(applied(
         &mut state,
         Change::UpdateNetwork(proto::UpdateNetwork {
+            extern_: None,
             network: String::from("n-c"),
             described: Some(model::Described {
                 name: Some(String::from("front")),
@@ -670,6 +673,7 @@ fn a_write_in_place_answers_the_row_it_wrote() {
         (
             "update_network",
             Change::UpdateNetwork(proto::UpdateNetwork {
+                extern_: None,
                 network: String::from("n-1"),
                 described: named("front"),
             }),

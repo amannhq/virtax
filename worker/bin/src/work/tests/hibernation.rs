@@ -749,6 +749,8 @@ impl Staged {
         staged
             .propose(cluster::change::Change::CreateNetwork(
                 cluster::CreateNetwork {
+                    extern_: None,
+                    own: None,
                     id: "net-0".into(),
                     made: None,
                     described: None,

@@ -952,6 +952,8 @@ fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
                 node: format!("w{}", dice.roll(4)),
             })],
             2 => vec![Kind::CreateNetwork(virtax_cluster::proto::CreateNetwork {
+                extern_: None,
+                own: None,
                 id: format!("net_{step}"),
                 made: None,
                 described: None,

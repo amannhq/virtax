@@ -67,6 +67,8 @@ impl Service for Api {
             }
         }
         self.propose(Change::CreateNetwork(CreateNetwork {
+            extern_: None,
+            own: None,
             id: new_id(Kind::Network)?,
             made: Some(now()),
             described: request.described,
@@ -98,6 +100,7 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         self.propose(Change::UpdateNetwork(UpdateNetwork {
+            extern_: None,
             network: request.network,
             described: request.described,
         }))

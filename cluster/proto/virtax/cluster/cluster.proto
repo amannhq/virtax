@@ -86,6 +86,9 @@ message Member {
   optional uint64 disk_cached = 20;
   // The rules the member's build can apply, as it last said.
   Applies applies = 21;
+  // From rules 7: the endpoint the worker's host has in a fabric, as the
+  // worker last said; none on a worker whose host has none.
+  optional EndpointSeen endpoint = 22;
 }
 
 message WorkerPool {
@@ -204,6 +207,7 @@ message Change {
     BringBack bring_back = 117;
     Identify identify = 118;
     SetLicense set_license = 119;
+    EndpointSaid endpoint_said = 120;
   }
 }
 

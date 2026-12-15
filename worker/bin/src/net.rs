@@ -350,6 +350,7 @@ mod tests {
             shape: Some(model::Shape {
                 devices: vec![model::Device {
                     kind: Some(model::device::Kind::Net(model::NetDevice {
+                        scope: None,
                         name: "eth0".into(),
                         network: "net_a".into(),
                         address: Some(address.into()),
