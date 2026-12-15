@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Writes the repository's license texts, as they are at the commit checked out (HEAD), into DIRECTORY: LICENSE, every
+# file of LICENSES/ and NOTICE. With --module, also the host module's own, beside them as in the repository:
+# worker/kernel/c/LICENSE as c/LICENSE and worker/kernel/zig/LICENSE as zig/LICENSE. Every archive and package of a
+# release carries them (release/carries-licenses checks it).
+#
+#   release/license-files [--module] DIRECTORY
+set -euo pipefail
+
+module=no
+if [ "${1:-}" = --module ]; then
+    module=yes
+    shift
+fi
+if [ $# -ne 1 ]; then
+    echo "usage: release/license-files [--module] DIRECTORY" >&2
+    exit 2
+fi
+mkdir -p "$1"
+out=$(cd "$1" && pwd)
+repo=$(cd "$(dirname "$0")/.." && pwd)
+
+# From the commit, not the working tree: what is published is what the release's commit says.
+git -C "$repo" archive --format=tar HEAD LICENSE LICENSES NOTICE | tar -x -m -C "$out" --no-same-owner
+if [ "$module" = yes ]; then
+    mkdir -p "$out/c" "$out/zig"
+    git -C "$repo" show HEAD:worker/kernel/c/LICENSE >"$out/c/LICENSE"
+    git -C "$repo" show HEAD:worker/kernel/zig/LICENSE >"$out/zig/LICENSE"
+fi
+find "$out/LICENSE" "$out/LICENSES" "$out/NOTICE" -type d -exec chmod 0755 {} + -o -type f -exec chmod 0644 {} +
+if [ "$module" = yes ]; then
+    chmod 0755 "$out/c" "$out/zig"
+    chmod 0644 "$out/c/LICENSE" "$out/zig/LICENSE"
+fi

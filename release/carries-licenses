@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# A release's own check of what it is about to publish: every archive and package holds the repository's LICENSE,
+# every file of its LICENSES/ and its NOTICE, the same in content as at the commit the release is built from; the host
+# module's packages hold, besides, the module's own (c/LICENSE, zig/LICENSE), in the package's place for them and beside
+# the source under /usr/src, and the .rpm marks the former as license files; and the guest kernel's source is there, its
+# tarball the one guest/linux/build pins, with the configuration and the script as at the commit. It fails, saying
+# each fault, on any release that lacks any of this. Read with dpkg-deb, rpm2cpio, cpio and rpm.
+#
+#   release/carries-licenses [--repository DIRECTORY] <release directory>
+#
+# The commit is DIRECTORY's HEAD (the repository's own by default).
+set -euo pipefail
+shopt -s nullglob
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+if [ "${1:-}" = --repository ]; then
+    repo=$(cd "$2" && pwd)
+    shift 2
+fi
+if [ $# -ne 1 ] || [ ! -d "$1" ]; then
+    echo "usage: release/carries-licenses [--repository DIRECTORY] <release directory>" >&2
+    exit 2
+fi
+release=$(cd "$1" && pwd)
+
+for tool in tar dpkg-deb rpm2cpio cpio rpm; do
+    command -v "$tool" >/dev/null || { echo "release/carries-licenses: $tool is not here" >&2; exit 1; }
+done
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+faults=0
+fault() {
+    printf 'release/carries-licenses: %s\n' "$*" >&2
+    faults=$((faults + 1))
+}
+
+# What every archive and package must hold, as the commit has it.
+want="$scratch/want"
+mkdir -p "$want/repository" "$want/module/c" "$want/module/zig"
+git -C "$repo" archive --format=tar HEAD LICENSE LICENSES NOTICE | tar -x -C "$want/repository"
+git -C "$repo" show HEAD:worker/kernel/c/LICENSE >"$want/module/c/LICENSE"
+git -C "$repo" show HEAD:worker/kernel/zig/LICENSE >"$want/module/zig/LICENSE"
+cp -R "$want/repository"/. "$want/module/"
+
+# holds WHAT KIND DIRECTORY: whether DIRECTORY (unpacked from WHAT) holds the license files of KIND, each the same as the
+# commit's, and nothing in LICENSES/ that the commit does not have.
+holds() {
+    local what=$1 kind=$2 dir=$3 file
+    while IFS= read -r file; do
+        if [ ! -f "$dir/$file" ]; then
+            fault "$what has no $file"
+        elif ! cmp -s "$want/$kind/$file" "$dir/$file"; then
+            fault "$what has a $file that is not the commit's"
+        fi
+    done < <(cd "$want/$kind" && find . -type f -printf '%P\n' | LC_ALL=C sort)
+    if [ -d "$dir/LICENSES" ]; then
+        while IFS= read -r file; do
+            [ -e "$want/$kind/LICENSES/$file" ] || fault "$what has LICENSES/$file, which the commit has not"
+        done < <(cd "$dir/LICENSES" && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
+    fi
+}
+
+# A directory of its own for each archive or package unpacked.
+unpack() {
+    mktemp -d "$scratch/unpacked.XXXXXX"
+}
+
+archives=("$release"/*.tar.gz)
+[ -e "$release/virtax-server-linux-x86_64.tar.gz" ] || fault "there is no virtax-server-linux-x86_64.tar.gz"
+[ -e "$release/virtax-guest-x86_64.tar.gz" ] || fault "there is no virtax-guest-x86_64.tar.gz"
+vx=("$release"/vx-*.tar.gz)
+[ "${#vx[@]}" -gt 0 ] || fault "there is no vx-<os>-<arch>.tar.gz"
+for archive in "${archives[@]}"; do
+    name=$(basename "$archive")
+    dir=$(unpack)
+    if ! tar -xzf "$archive" -C "$dir" 2>"$scratch/err"; then
+        fault "$name does not unpack: $(head -n 1 "$scratch/err")"
+        continue
+    fi
+    holds "$name" repository "$dir"
+done
+
+debs=("$release"/virtax-host-dkms_*_all.deb)
+[ "${#debs[@]}" -eq 1 ] || fault "there is not one virtax-host-dkms .deb but ${#debs[@]}"
+for deb in "${debs[@]}"; do
+    name=$(basename "$deb")
+    dir=$(unpack)
+    if ! dpkg-deb -x "$deb" "$dir" 2>"$scratch/err"; then
+        fault "$name does not unpack: $(head -n 1 "$scratch/err")"
+        continue
+    fi
+    holds "$name (/usr/share/doc/virtax-host-dkms)" module "$dir/usr/share/doc/virtax-host-dkms"
+    sources=("$dir"/usr/src/virtax-host-*)
+    if [ "${#sources[@]}" -ne 1 ]; then
+        fault "$name has not one /usr/src/virtax-host-<version>"
+    else
+        holds "$name (/usr/src/$(basename "${sources[0]}"))" module "${sources[0]}"
+    fi
+done
+
+rpms=("$release"/virtax-host-dkms-*.noarch.rpm)
+[ "${#rpms[@]}" -eq 1 ] || fault "there is not one virtax-host-dkms .rpm but ${#rpms[@]}"
+for package in "${rpms[@]}"; do
+    name=$(basename "$package")
+    dir=$(unpack)
+    if ! (cd "$dir" && rpm2cpio "$package" | cpio -idm --quiet) 2>"$scratch/err"; then
+        fault "$name does not unpack: $(head -n 1 "$scratch/err")"
+        continue
+    fi
+    licensed="$dir/usr/share/licenses/virtax-host-dkms"
+    holds "$name (/usr/share/licenses/virtax-host-dkms)" module "$licensed"
+    marked=$(rpm -qp --licensefiles "$package" 2>/dev/null || true)
+    while IFS= read -r file; do
+        grep -qxF "/usr/share/licenses/virtax-host-dkms/$file" <<<"$marked" ||
+            fault "$name does not mark /usr/share/licenses/virtax-host-dkms/$file as a license file"
+    done < <(cd "$want/module" && find . -type f -printf '%P\n' | LC_ALL=C sort)
+    sources=("$dir"/usr/src/virtax-host-*)
+    if [ "${#sources[@]}" -ne 1 ]; then
+        fault "$name has not one /usr/src/virtax-host-<version>"
+    else
+        holds "$name (/usr/src/$(basename "${sources[0]}"))" module "${sources[0]}"
+    fi
+done
+
+# The guest kernel's source: the tarball guest/linux/build pins, by sha256, and the configuration and the script.
+source_file=virtax-guest-linux-source.tar
+build=$(git -C "$repo" show HEAD:guest/linux/build)
+version=$(sed -n 's/^version=//p' <<<"$build")
+pinned=$(sed -n 's/^sha256=//p' <<<"$build")
+if [ ! -f "$release/$source_file" ]; then
+    fault "there is no $source_file, the guest kernel's source"
+else
+    dir=$(unpack)
+    if ! tar -xf "$release/$source_file" -C "$dir" 2>"$scratch/err"; then
+        fault "$source_file does not unpack: $(head -n 1 "$scratch/err")"
+    else
+        tarball="$dir/linux-$version.tar.xz"
+        if [ ! -f "$tarball" ]; then
+            fault "$source_file has no linux-$version.tar.xz"
+        elif [ "$(sha256sum <"$tarball" | cut -d' ' -f1)" != "$pinned" ]; then
+            fault "$source_file's linux-$version.tar.xz is not the one guest/linux/build pins (sha256 $pinned)"
+        fi
+        for file in guest/linux/config guest/linux/build; do
+            if [ ! -f "$dir/$file" ]; then
+                fault "$source_file has no $file"
+            elif ! git -C "$repo" show "HEAD:$file" | cmp -s - "$dir/$file"; then
+                fault "$source_file has a $file that is not the commit's"
+            fi
+        done
+    fi
+fi
+
+if [ "$faults" -ne 0 ]; then
+    echo "release/carries-licenses: $release is not published: $faults faults" >&2
+    exit 1
+fi
+printf 'release/carries-licenses: %s archives and %s packages hold the license texts; %s holds linux-%s.tar.xz (sha256 %s)\n' \
+    "${#archives[@]}" "$((${#debs[@]} + ${#rpms[@]}))" "$source_file" "$version" "$pinned"

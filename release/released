@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The files of a release that are attested and attached to its GitHub release, one a line, as they are named in the
-# release's directory: the server and guest bundles, the host module's packages, the installer and vx for each system,
+# release's directory: the server and guest bundles, the guest kernel's source, the host module's packages, the installer and vx for each system,
 # and manifest.json. The SDKs and their crates are not among them: they are in the bucket only.
 #
 #   release/released <release directory>
@@ -16,6 +16,7 @@ cd "$1"
 # written, which is not always the release's.
 for pattern in \
     manifest.json \
+    virtax-guest-linux-source.tar \
     virtax-guest-x86_64.tar.gz \
     'virtax-host-dkms-*.noarch.rpm' \
     'virtax-host-dkms_*_all.deb' \

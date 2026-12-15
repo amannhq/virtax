@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# release/carries-licenses on a made-up repository and a made-up release of it: the whole release passes, and each
+# release that lacks a part is refused, saying what it lacks.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+repo="$scratch/repo"
+mkdir -p "$repo/LICENSES" "$repo/worker/kernel/c" "$repo/worker/kernel/zig" "$repo/guest/linux" "$scratch/linux-1.0"
+echo "the license" >"$repo/LICENSE"
+echo "the notice" >"$repo/NOTICE"
+echo "one text" >"$repo/LICENSES/One.txt"
+echo "another text" >"$repo/LICENSES/Two.txt"
+echo "the module's C" >"$repo/worker/kernel/c/LICENSE"
+echo "the module's Zig" >"$repo/worker/kernel/zig/LICENSE"
+echo "the kernel" >"$scratch/linux-1.0/Makefile"
+tar --sort=name --mtime=@0 --owner=0 --group=0 -C "$scratch" -cJf "$scratch/linux-1.0.tar.xz" linux-1.0
+printf '#!/bin/bash\nversion=1.0\nsha256=%s\n' "$(sha256sum <"$scratch/linux-1.0.tar.xz" | cut -d' ' -f1)" >"$repo/guest/linux/build"
+echo "CONFIG_ONE=y" >"$repo/guest/linux/config"
+git -C "$repo" init -q
+git -C "$repo" add -A
+git -C "$repo" -c user.name=test -c user.email=test@example.invalid commit -q -m made-up
+
+# A whole release of the made-up repository: every archive and package with the texts.
+whole="$scratch/whole"
+mkdir -p "$whole"
+texts="$scratch/texts"
+mkdir -p "$texts"
+cp -R "$repo/LICENSE" "$repo/LICENSES" "$repo/NOTICE" "$texts/"
+module="$scratch/module-texts"
+mkdir -p "$module/c" "$module/zig"
+cp -R "$texts"/. "$module/"
+cp "$repo/worker/kernel/c/LICENSE" "$module/c/LICENSE"
+cp "$repo/worker/kernel/zig/LICENSE" "$module/zig/LICENSE"
+for archive in virtax-server-linux-x86_64 virtax-guest-x86_64 vx-linux-x86_64 vx-darwin-arm64; do
+    stage="$scratch/stage-$archive"
+    mkdir -p "$stage"
+    echo "a program" >"$stage/program"
+    cp -R "$texts"/. "$stage/"
+    tar -C "$stage" -czf "$whole/$archive.tar.gz" .
+done
+
+deb="$scratch/deb"
+mkdir -p "$deb/DEBIAN" "$deb/usr/share/doc/virtax-host-dkms" "$deb/usr/src/virtax-host-1.0"
+printf 'Package: virtax-host-dkms\nVersion: 1.0\nArchitecture: all\nMaintainer: test <test@example.invalid>\nDescription: made up\n' >"$deb/DEBIAN/control"
+cp -R "$module"/. "$deb/usr/share/doc/virtax-host-dkms/"
+cp -R "$module"/. "$deb/usr/src/virtax-host-1.0/"
+dpkg-deb --root-owner-group --build "$deb" "$whole/virtax-host-dkms_1.0_all.deb" >/dev/null
+
+# rpm_with SPEC_FILES OUT: a made-up .rpm of the module's texts, with SPEC_FILES as the lines of its %files.
+rpm_with() {
+    local top="$scratch/rpm-$RANDOM"
+    mkdir -p "$top/SPECS"
+    cat >"$top/SPECS/made-up.spec" <<SPEC
+Name: virtax-host-dkms
+Version: 1.0
+Release: 1
+Summary: made up
+License: made up
+BuildArch: noarch
+
+%description
+made up
+
+%install
+mkdir -p %{buildroot}/usr/share/licenses/virtax-host-dkms %{buildroot}/usr/src/virtax-host-1.0
+cp -R "$module"/. %{buildroot}/usr/share/licenses/virtax-host-dkms/
+cp -R "$module"/. %{buildroot}/usr/src/virtax-host-1.0/
+
+%files
+$1
+/usr/src/virtax-host-1.0
+SPEC
+    rpmbuild --quiet -bb --define "_topdir $top" --define "_build_id_links none" "$top/SPECS/made-up.spec" >/dev/null 2>&1
+    install -m 0644 "$top/RPMS/noarch/virtax-host-dkms-1.0-1.noarch.rpm" "$2"
+}
+marked=$(cd "$module" && find . -type f -printf '%%license /usr/share/licenses/virtax-host-dkms/%P\n' | LC_ALL=C sort)
+rpm_with "$marked" "$whole/virtax-host-dkms-1.0.noarch.rpm"
+
+mkdir -p "$scratch/source/guest/linux"
+cp "$scratch/linux-1.0.tar.xz" "$scratch/source/"
+cp "$repo/guest/linux/build" "$repo/guest/linux/config" "$scratch/source/guest/linux/"
+tar -C "$scratch/source" -cf "$whole/virtax-guest-linux-source.tar" linux-1.0.tar.xz guest
+
+check() {
+    "$here/carries-licenses" --repository "$repo" "$1"
+}
+
+check "$whole" >"$scratch/out" 2>&1 || { cat "$scratch/out" >&2; echo "carries-licenses-test: a whole release was refused" >&2; exit 1; }
+echo "ok: a whole release passes"
+
+failed=0
+# refused NAME WANTED CHANGE: a copy of the whole release, changed by CHANGE (run in it), is refused with WANTED said.
+refused() {
+    local name=$1 wanted=$2 change=$3 broken="$scratch/broken-$RANDOM"
+    cp -R "$whole" "$broken"
+    (cd "$broken" && eval "$change")
+    if check "$broken" >"$scratch/out" 2>&1; then
+        echo "FAILED: $name: passed" >&2
+        failed=1
+    elif ! grep -qF -- "$wanted" "$scratch/out"; then
+        echo "FAILED: $name: refused without saying '$wanted':" >&2
+        cat "$scratch/out" >&2
+        failed=1
+    else
+        echo "ok: $name is refused"
+    fi
+}
+
+# repack ARCHIVE COMMAND: ARCHIVE unpacked, COMMAND run in it, packed again.
+repack() {
+    local dir
+    dir=$(mktemp -d "$scratch/repack.XXXX")
+    tar -xzf "$1" -C "$dir"
+    (cd "$dir" && eval "$2")
+    tar -C "$dir" -czf "$1" .
+}
+
+refused "an archive without NOTICE" "vx-darwin-arm64.tar.gz has no NOTICE" 'repack vx-darwin-arm64.tar.gz "rm NOTICE"'
+refused "an archive without a file of LICENSES" "virtax-server-linux-x86_64.tar.gz has no LICENSES/Two.txt" \
+    'repack virtax-server-linux-x86_64.tar.gz "rm LICENSES/Two.txt"'
+refused "an archive whose LICENSE is not the commit's" "virtax-guest-x86_64.tar.gz has a LICENSE that is not the commit's" \
+    'repack virtax-guest-x86_64.tar.gz "echo changed >LICENSE"'
+refused "a release without vx" "there is no vx-<os>-<arch>.tar.gz" 'rm vx-*.tar.gz'
+refused "a .deb without the module's Zig license" "has no zig/LICENSE" \
+    'dir=$(mktemp -d); dpkg-deb -R virtax-host-dkms_1.0_all.deb $dir; rm $dir/usr/src/virtax-host-1.0/zig/LICENSE; dpkg-deb --root-owner-group --build $dir virtax-host-dkms_1.0_all.deb >/dev/null'
+refused "a .rpm that does not mark its license files" "does not mark /usr/share/licenses/virtax-host-dkms/NOTICE" \
+    'rpm_with /usr/share/licenses/virtax-host-dkms virtax-host-dkms-1.0.noarch.rpm'
+refused "a release without the kernel's source" "there is no virtax-guest-linux-source.tar" 'rm virtax-guest-linux-source.tar'
+refused "a kernel tarball that is not the pinned one" "linux-1.0.tar.xz is not the one guest/linux/build pins" \
+    'dir=$(mktemp -d); tar -xf virtax-guest-linux-source.tar -C $dir; echo more >>$dir/linux-1.0.tar.xz; tar -C $dir -cf virtax-guest-linux-source.tar linux-1.0.tar.xz guest'
+exit "$failed"

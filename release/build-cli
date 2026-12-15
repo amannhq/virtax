@@ -54,7 +54,8 @@ bin_dir="$target_dir/release"
 
 mkdir -p "$scratch/cli"
 install -m 0755 "$bin_dir/vx" "$scratch/cli/vx"
-tar -C "$scratch/cli" -czf "$out/vx-$os-$arch.tar.gz" vx
+"$repo/release/license-files" "$scratch/cli"
+COPYFILE_DISABLE=1 tar -C "$scratch/cli" -czf "$out/vx-$os-$arch.tar.gz" vx LICENSE LICENSES NOTICE
 install -m 0755 "$bin_dir/virtax-install" "$out/virtax-install-$os-$arch"
 
 (
