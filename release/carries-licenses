@@ -176,6 +176,21 @@ else
     fi
 fi
 
+# The release's own files that say the terms and the source are listed in SHA256SUMS, by their sums, as the rest.
+if [ ! -f "$release/SHA256SUMS" ]; then
+    fault "there is no SHA256SUMS"
+else
+    for file in LICENSE NOTICE LICENSES.tar.gz "$source_file"; do
+        [ -f "$release/$file" ] || continue
+        listed=$(awk -v file="$file" '$2 == file || $2 == ("*" file) { print $1 }' "$release/SHA256SUMS")
+        if [ -z "$listed" ]; then
+            fault "SHA256SUMS does not list $file"
+        elif [ "$listed" != "$(sha256sum <"$release/$file" | cut -d' ' -f1)" ]; then
+            fault "SHA256SUMS lists $file with a sum that is not its own"
+        fi
+    done
+fi
+
 if [ "$faults" -ne 0 ]; then
     echo "release/carries-licenses: $release is not published: $faults faults" >&2
     exit 1

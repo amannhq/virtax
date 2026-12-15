@@ -217,6 +217,10 @@ say "packaging virtax (TypeScript)"
 say "packaging virtax, the Rust SDK"
 "$here/build-rust-sdk" "$version"
 
+# What a release publishes bare (virtax-install-<os>-<arch>, and install-vx.sh, which release/publish puts out) has the
+# texts beside it as files of the release, in SHA256SUMS with the rest.
+"$here/license-files" --bare "$out"
+
 say "writing manifest.json and SHA256SUMS"
 VIRTAX_APPLIES=$applies python3 - "$out/manifest.json" "$version" "$commit" "$cluster" \
     "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "$host_module_deb" <<'PYTHON'
@@ -250,10 +254,6 @@ PYTHON
         sha256sum "$file"
     done | LC_ALL=C sort -k2 >SHA256SUMS
 )
-
-# What a release publishes bare (virtax-install-<os>-<arch>, and install-vx.sh, which release/publish puts out) has the
-# texts beside it as files of the release.
-"$here/license-files" --bare "$out"
 
 say "proving every archive and package carries the license texts, and the guest kernel's source is beside them"
 "$here/carries-licenses" "$out"
