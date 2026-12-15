@@ -1,11 +1,13 @@
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Address, Config, FlowKey, Net, host, option, place, reason, wrapped};
+use virtax_network_maps::{
+    Address, Config, FlowKey, Net, host, option, place, reason, scope, wrapped,
+};
 
 use crate::decision::{self, Decision, Reason};
 use crate::egress::{self, Leaving};
 use crate::packet::{self, End, Frame, IPV4, Packet, same};
 use crate::wrap::{self, NO_INGRESS, NO_PUBLIC, Wrapping};
-use crate::{deliver, maps, nodes};
+use crate::{connected, deliver, maps, nodes};
 
 /// What this program does with a packet: what any program decides, or send
 /// it on naming the ingress node it came through.
@@ -52,6 +54,18 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
     let destination = packet.ip.destination;
     if nodes::reaches_many(destination, config) {
         return Decision::Drop(Reason::Node).into();
+    }
+    // Kinds 5 and 6 are sent only under rules 7, which every node applies before any network is connected; a build before reads them as normal.
+    if matches!(wrapping.wrapped, wrapped::SCOPED | wrapped::SCOPED_SENT_ON) {
+        return connected::from_other_hosts(
+            frame,
+            &packet,
+            config,
+            scope::of(ethernet.destination),
+            wrapping.source,
+            wrapping.wrapped,
+        )
+        .into();
     }
     if wrapping.wrapped == wrapped::LEFT {
         return left_here(frame, &packet, config, wrapping.source).into();
@@ -113,7 +127,14 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
     }
     match maps::net(packet.ip.source) {
         Some(sender) if sender.network != net.network => Decision::Drop(Reason::OtherNetwork),
-        _ => deliver::to_net(frame, config, &net, destination, wrapped::NORMAL),
+        _ => deliver::to_net(
+            frame,
+            config,
+            &net,
+            scope::CLUSTER,
+            destination,
+            wrapped::NORMAL,
+        ),
     }
     .into()
 }
@@ -163,7 +184,15 @@ fn sent_on(
     through: Address,
 ) -> Outcome {
     if through == NO_INGRESS {
-        return deliver::to_net(frame, config, net, destination, wrapped::SENT_ON).into();
+        return deliver::to_net(
+            frame,
+            config,
+            net,
+            scope::CLUSTER,
+            destination,
+            wrapped::SENT_ON,
+        )
+        .into();
     }
     match deliver::there(net) {
         Some(remote) => Outcome::SentOnNaming {

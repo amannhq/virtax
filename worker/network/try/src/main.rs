@@ -224,6 +224,7 @@ fn routes(host: &Host) -> anyhow::Result<Routes> {
             .iter()
             .map(|net| {
                 Ok(NetRoute {
+                    scope: virtax_network::Scope::Cluster,
                     owner: String::new(),
                     name: String::new(),
                     address: net.address,
@@ -302,13 +303,17 @@ fn main() -> anyhow::Result<()> {
     let mut network = Network::open(settings(&host)?)?;
     match arguments.command {
         Command::Tap { name, address } => {
-            let index = network.tap(&name.parse::<TapName>()?, address)?;
+            let index = network.tap(
+                &name.parse::<TapName>()?,
+                virtax_network::Scope::Cluster,
+                address,
+            )?;
             println!("{name} {index}");
         }
         Command::Untap { name } => network.untap(&name.parse::<TapName>()?)?,
         Command::Apply => network.apply(&routes(&host)?)?,
         Command::Seen => {
-            for (address, since) in network.seen()? {
+            for (_, address, since) in network.seen()? {
                 println!("{address} {:.1}s", since.as_secs_f64());
             }
         }

@@ -22,11 +22,65 @@ pub const fn hardware(address: Address) -> Hardware {
     [0x02, 0x00, address[0], address[1], address[2], address[3]]
 }
 
+/// A net's scope as the programs keep it: the number of the routed network
+/// its network is connected to, or [`CLUSTER`](scope::CLUSTER) for the
+/// cluster's own, which is never a routed network's number.
+pub mod scope {
+    pub const CLUSTER: u32 = 0;
+    pub const MOST: u32 = 0x00ff_ffff;
+
+    /// The first three bytes of the inner destination of a packet wrapped
+    /// as [`SCOPED`](super::wrapped::SCOPED) or
+    /// [`SCOPED_SENT_ON`](super::wrapped::SCOPED_SENT_ON); the last three are
+    /// the routed network's number. Under any other kind the inner
+    /// destination is never read for a scope.
+    pub const MARK: [u8; 3] = [0x06, 0x00, 0x00];
+
+    pub const fn hardware(vni: u32) -> super::Hardware {
+        let number = vni.to_be_bytes();
+        [MARK[0], MARK[1], MARK[2], number[1], number[2], number[3]]
+    }
+
+    /// The routed network a wrapped packet's inner destination names, or
+    /// [`CLUSTER`] when it names none.
+    pub const fn of(destination: super::Hardware) -> u32 {
+        if destination[0] == MARK[0] && destination[1] == MARK[1] && destination[2] == MARK[2] {
+            u32::from_be_bytes([0, destination[3], destination[4], destination[5]])
+        } else {
+            CLUSTER
+        }
+    }
+}
+
+/// An address within a routed network: what finds a net of a connected
+/// network. A net of the cluster's own is found by its address alone.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Scoped {
+    pub vni: u32,
+    pub address: Address,
+}
+
 pub mod wrapped {
     pub const NORMAL: u32 = 1;
     pub const SENT_ON: u32 = 2;
     pub const PUBLIC: u32 = 3;
     pub const LEFT: u32 = 4;
+    /// For a net of a connected network, its scope in the inner destination
+    /// ([`scope::MARK`](super::scope::MARK)): as [`NORMAL`] in that scope.
+    pub const SCOPED: u32 = 5;
+    /// As [`SENT_ON`] in the scope the inner destination names.
+    pub const SCOPED_SENT_ON: u32 = 6;
+
+    /// The kind a packet for a net of the scope `vni` is wrapped as, for
+    /// what it would be wrapped as in the cluster's own.
+    pub const fn in_scope(kind: u32, vni: u32) -> u32 {
+        match (vni, kind) {
+            (super::scope::CLUSTER, kind) => kind,
+            (_, SENT_ON) => SCOPED_SENT_ON,
+            (_, _) => SCOPED,
+        }
+    }
 }
 
 /// The Geneve option a worker adds to a public packet it sends on to the
@@ -246,6 +300,12 @@ pub mod names {
     pub const WIDE: &str = "VIRTAX_WIDE";
     /// How many ranges [`WIDE`] holds: while none, it is not looked up.
     pub const WIDE_HELD: &str = "VIRTAX_WIDE_N";
+    /// The nets of connected networks, by [`Scoped`](super::Scoped).
+    pub const SCOPED_NETS: &str = "VIRTAX_SNETS";
+    /// The taps of nets of connected networks: each one's routed network and
+    /// address. A tap is in this map or in [`TAPS`], never in both.
+    pub const SCOPED_TAPS: &str = "VIRTAX_STAPS";
+    pub const SCOPED_SEEN: &str = "VIRTAX_SSEEN";
     pub const FLOWS: &str = "VIRTAX_FLOWS";
     pub const PUBLIC: &str = "VIRTAX_PUBLIC";
     pub const ENTERED: &str = "VIRTAX_ENTERED";
@@ -397,8 +457,8 @@ pub struct Trace {
 #[cfg(feature = "user")]
 mod user {
     use super::{
-        Back, Blocks, Config, Egress, FlowKey, Host, Left, Net, PortKey, Public, Tap, Through,
-        Trace,
+        Back, Blocks, Config, Egress, FlowKey, Host, Left, Net, PortKey, Public, Scoped, Tap,
+        Through, Trace,
     };
 
     macro_rules! pod {
@@ -410,6 +470,6 @@ mod user {
 
     pod!(
         Net, Tap, Host, PortKey, FlowKey, Through, Left, Public, Back, Egress, Config, Trace,
-        Blocks
+        Blocks, Scoped
     );
 }

@@ -6,8 +6,8 @@ use aya_ebpf::macros::map;
 use aya_ebpf::maps::lpm_trie::Key;
 use aya_ebpf::maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray};
 use virtax_network_maps::{
-    Address, Back, Block, Blocks, Config, Egress, FlowKey, Host, Left, MOST_BLOCKS, Net, Tap,
-    Through, Trace, flags, host, most, reason,
+    Address, Back, Block, Blocks, Config, Egress, FlowKey, Host, Left, MOST_BLOCKS, Net, Scoped,
+    Tap, Through, Trace, flags, host, most, reason, scope,
 };
 
 use crate::packet::tcp;
@@ -17,6 +17,15 @@ static NETS: HashMap<Address, Net> = HashMap::pinned(most::NETS, 0);
 
 #[map(name = "VIRTAX_TAPS")]
 static TAPS: HashMap<u32, Tap> = HashMap::pinned(most::TAPS, 0);
+
+#[map(name = "VIRTAX_SNETS")]
+static SCOPED_NETS: HashMap<Scoped, Net> = HashMap::pinned(most::NETS, BPF_F_NO_PREALLOC);
+
+#[map(name = "VIRTAX_STAPS")]
+static SCOPED_TAPS: HashMap<u32, Scoped> = HashMap::pinned(most::TAPS, BPF_F_NO_PREALLOC);
+
+#[map(name = "VIRTAX_SSEEN")]
+static SCOPED_SEEN: HashMap<Scoped, u64> = HashMap::pinned(most::NETS, BPF_F_NO_PREALLOC);
 
 #[map(name = "VIRTAX_HOSTS")]
 static HOSTS: HashMap<Address, Host> = HashMap::pinned(most::HOSTS, 0);
@@ -165,6 +174,35 @@ pub fn config() -> Option<&'static Config> {
 pub fn net(address: Address) -> Option<Net> {
     // SAFETY: the value is copied out at once; a concurrent update can only make it a mix of two entries the worker wrote.
     unsafe { NETS.get(&address).copied() }
+}
+
+pub fn scoped_net(at: Scoped) -> Option<Net> {
+    // SAFETY: as in net.
+    unsafe { SCOPED_NETS.get(&at).copied() }
+}
+
+pub fn scoped_tap(ifindex: u32) -> Option<Scoped> {
+    // SAFETY: as in net.
+    unsafe { SCOPED_TAPS.get(&ifindex).copied() }
+}
+
+pub fn seen_in(vni: u32, address: Address) {
+    match vni {
+        scope::CLUSTER => seen(address),
+        vni => scoped_seen(Scoped { vni, address }),
+    }
+}
+
+fn scoped_seen(at: Scoped) {
+    // SAFETY: bpf_ktime_get_ns has no preconditions.
+    let now = unsafe { bpf_ktime_get_ns() };
+    match SCOPED_SEEN.get_ptr_mut(&at) {
+        // SAFETY: as in seen.
+        Some(was) => unsafe { was.write_volatile(now) },
+        None => {
+            let _ = SCOPED_SEEN.insert(&at, &now, u64::from(BPF_ANY));
+        }
+    }
 }
 
 pub fn tap(ifindex: u32) -> Option<Tap> {
