@@ -12,6 +12,7 @@ members = [
     "control/license",
     "fabric",
     "fabric/maps",
+    "fabric/try",
     "guest/init",
     "guest/init/proto",
     "guest/program",
@@ -57,6 +58,7 @@ virtax-host-module = { path = "worker/kernel" }
 virtax-images = { path = "worker/images" }
 virtax-license = { path = "control/license" }
 virtax-init-proto = { path = "guest/init/proto" }
+virtax-fabric = { path = "fabric" }
 virtax-fabric-maps = { path = "fabric/maps" }
 virtax-network = { path = "worker/network" }
 virtax-network-maps = { path = "worker/network/maps" }

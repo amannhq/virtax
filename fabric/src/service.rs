@@ -1,0 +1,234 @@
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
+
+use tokio::sync::{mpsc, oneshot};
+use tonic::{Code, Request as Call, Response, Status};
+
+use crate::config::{AsNumber, EndpointAddress};
+use crate::speaker::{Connected, NetworkId, NotTold, Request};
+use crate::wire::{RouteTarget, Targets, Vni};
+
+pub mod proto {
+    tonic::include_proto!("virtax.fabric");
+}
+
+use proto::speaker_server::Speaker;
+
+fn not_given(field: &str) -> Status {
+    virtax_program::failure(
+        Code::InvalidArgument,
+        format!("the request leaves out {field}"),
+        "virtax.NotGiven",
+        &virtax_machine::refused::NotGiven {
+            field: field.to_owned(),
+        },
+    )
+}
+
+fn invalid(field: &str, why: impl std::fmt::Display) -> Status {
+    Status::invalid_argument(format!("{field} is not what it stands for: {why}"))
+}
+
+fn not_told(NotTold(network): NotTold) -> Status {
+    virtax_program::failure(
+        Code::NotFound,
+        "the speaker was not told of this network",
+        "virtax.fabric.NotTold",
+        &proto::NotTold {
+            network: network.to_string(),
+        },
+    )
+}
+
+fn network(text: String) -> Result<NetworkId, Status> {
+    if text.is_empty() {
+        return Err(not_given("network"));
+    }
+    Ok(NetworkId::new(text))
+}
+
+fn address(field: &str, text: &str) -> Result<Ipv4Addr, Status> {
+    if text.is_empty() {
+        return Err(not_given(field));
+    }
+    text.parse().map_err(|error| invalid(field, error))
+}
+
+fn targets(field: &str, texts: Vec<String>) -> Result<BTreeSet<RouteTarget>, Status> {
+    if texts.is_empty() {
+        return Err(not_given(field));
+    }
+    texts
+        .iter()
+        .map(|text| text.parse().map_err(|error| invalid(field, error)))
+        .collect()
+}
+
+fn connected(
+    network_text: String,
+    evpn: Option<proto::Evpn>,
+    range: String,
+    nets: Vec<String>,
+) -> Result<Connected, Status> {
+    let network = network(network_text)?;
+    let evpn = evpn.ok_or_else(|| not_given("evpn"))?;
+    if evpn.vni == 0 {
+        return Err(not_given("evpn.vni"));
+    }
+    let vni = Vni::new(evpn.vni).map_err(|error| invalid("evpn.vni", error))?;
+    if range.is_empty() {
+        return Err(not_given("range"));
+    }
+    Ok(Connected {
+        network,
+        vni,
+        import: targets("evpn.import", evpn.import)?,
+        export: Targets::new(targets("evpn.export", evpn.export)?)
+            .map_err(|error| invalid("evpn.export", error))?,
+        range: range.parse().map_err(|error| invalid("range", error))?,
+        nets: nets
+            .iter()
+            .map(|net| address("nets", net))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+pub struct Service {
+    requests: mpsc::UnboundedSender<Request>,
+    as_number: AsNumber,
+    endpoint: EndpointAddress,
+}
+
+impl Service {
+    #[must_use]
+    pub const fn new(
+        requests: mpsc::UnboundedSender<Request>,
+        as_number: AsNumber,
+        endpoint: EndpointAddress,
+    ) -> Self {
+        Self {
+            requests,
+            as_number,
+            endpoint,
+        }
+    }
+
+    async fn ask<T>(
+        &self,
+        request: impl FnOnce(oneshot::Sender<T>) -> Request,
+    ) -> Result<T, Status> {
+        let (answer, answered) = oneshot::channel();
+        self.requests
+            .send(request(answer))
+            .map_err(|_| Status::unavailable("the speaker is ending"))?;
+        answered
+            .await
+            .map_err(|_| Status::unavailable("the speaker is ending"))
+    }
+}
+
+#[tonic::async_trait]
+impl Speaker for Service {
+    async fn know(
+        &self,
+        call: Call<proto::KnowRequest>,
+    ) -> Result<Response<proto::KnowAnswer>, Status> {
+        let told: Vec<Connected> = call
+            .into_inner()
+            .connected
+            .into_iter()
+            .map(|one| connected(one.network, one.evpn, one.range, one.nets))
+            .collect::<Result<_, _>>()?;
+        let count = self.ask(|answer| Request::Know(told, answer)).await?;
+        Ok(Response::new(proto::KnowAnswer {
+            connected: u32::try_from(count).unwrap_or(u32::MAX),
+        }))
+    }
+
+    async fn connect(
+        &self,
+        call: Call<proto::ConnectRequest>,
+    ) -> Result<Response<proto::ConnectAnswer>, Status> {
+        let call = call.into_inner();
+        let one = connected(call.network, call.evpn, call.range, call.nets)?;
+        let network = self.ask(|answer| Request::Connect(one, answer)).await?;
+        Ok(Response::new(proto::ConnectAnswer {
+            connected: network.to_string(),
+        }))
+    }
+
+    async fn disconnect(
+        &self,
+        call: Call<proto::DisconnectRequest>,
+    ) -> Result<Response<proto::DisconnectAnswer>, Status> {
+        let network = network(call.into_inner().network)?;
+        let done = self
+            .ask(|answer| Request::Disconnect(network, answer))
+            .await?
+            .map_err(not_told)?;
+        Ok(Response::new(proto::DisconnectAnswer {
+            disconnected: done.to_string(),
+        }))
+    }
+
+    async fn hold(
+        &self,
+        call: Call<proto::HoldRequest>,
+    ) -> Result<Response<proto::HoldAnswer>, Status> {
+        let call = call.into_inner();
+        let (network, address) = (network(call.network)?, address("address", &call.address)?);
+        let held = self
+            .ask(|answer| Request::Hold(network, address, answer))
+            .await?
+            .map_err(not_told)?;
+        Ok(Response::new(proto::HoldAnswer {
+            announced: held.to_string(),
+        }))
+    }
+
+    async fn release(
+        &self,
+        call: Call<proto::ReleaseRequest>,
+    ) -> Result<Response<proto::ReleaseAnswer>, Status> {
+        let call = call.into_inner();
+        let (network, address) = (network(call.network)?, address("address", &call.address)?);
+        let released = self
+            .ask(|answer| Request::Release(network, address, answer))
+            .await?
+            .map_err(not_told)?;
+        Ok(Response::new(proto::ReleaseAnswer {
+            withdrawn: released.to_string(),
+        }))
+    }
+
+    async fn seen(
+        &self,
+        _call: Call<proto::SeenRequest>,
+    ) -> Result<Response<proto::SpeakerSeen>, Status> {
+        let seen = self.ask(Request::Seen).await?;
+        Ok(Response::new(proto::SpeakerSeen {
+            endpoint: Some(proto::EndpointSeen {
+                r#as: self.as_number.get(),
+                endpoint: self.endpoint.to_string(),
+                links: seen
+                    .links
+                    .into_iter()
+                    .map(|state| proto::LinkSeen {
+                        link: state.link.to_string(),
+                        up: state.up,
+                        passed_over: u32::try_from(state.passed_over).unwrap_or(u32::MAX),
+                    })
+                    .collect(),
+            }),
+            connected: seen
+                .connected
+                .into_iter()
+                .map(|(network, learned, announced)| proto::ConnectedSeen {
+                    network: network.to_string(),
+                    learned: u32::try_from(learned).unwrap_or(u32::MAX),
+                    announced: u32::try_from(announced).unwrap_or(u32::MAX),
+                })
+                .collect(),
+        }))
+    }
+}

@@ -190,7 +190,11 @@ impl Connections {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LinkEvent {
-    Up { agreed: Agreed, own: Ipv6Addr },
+    Up {
+        agreed: Agreed,
+        own: Ipv6Addr,
+        index: u32,
+    },
     Heard(Heard),
     Refresh,
     Down(Ended),
@@ -200,7 +204,7 @@ pub enum LinkEvent {
 
 #[derive(Debug)]
 pub enum Carried {
-    Send(Vec<Message>),
+    Send(Vec<Message>, Option<tokio::sync::oneshot::Sender<()>>),
     Carrier(bool),
 }
 
@@ -596,7 +600,7 @@ async fn speak_on(
                         for other in others {
                             running.tell(other, Command::Collision);
                         }
-                        tell(LinkEvent::Up { agreed, own: at.own });
+                        tell(LinkEvent::Up { agreed, own: at.own, index: at.index });
                     }
                     None => running.tell(id, Command::Collision),
                 },
@@ -618,9 +622,9 @@ async fn speak_on(
                 }
             }
             command = carried.recv() => match command {
-                Some(Carried::Send(messages)) => {
+                Some(Carried::Send(messages, sent)) => {
                     if let Some(session) = connections.session() {
-                        running.tell(session, Command::Send(messages));
+                        running.tell(session, Command::Send(messages, sent));
                     }
                 }
                 Some(Carried::Carrier(up)) => {

@@ -283,7 +283,7 @@ async fn a_session_comes_up_with_the_shorter_hold_and_hears_routes() {
     );
     speaker
         .commands
-        .send(Command::Send(vec![end_of_rib(Family::Evpn)]))
+        .send(Command::Send(vec![end_of_rib(Family::Evpn)], None))
         .expect("sent");
     assert_eq!(
         leaf.next_but_keepalives().await,
@@ -377,7 +377,7 @@ async fn a_malformed_attribute_withdraws_the_routes_of_its_update_and_the_sessio
     ));
     speaker
         .commands
-        .send(Command::Send(vec![end_of_rib(Family::Ipv4)]))
+        .send(Command::Send(vec![end_of_rib(Family::Ipv4)], None))
         .expect("sent");
     assert_eq!(
         leaf.next_but_keepalives().await,
@@ -662,7 +662,10 @@ async fn a_peer_that_stops_reading_ends_the_session_within_the_hold_time() {
         })
         .collect();
     let began = Instant::now();
-    speaker.commands.send(Command::Send(many)).expect("sent");
+    speaker
+        .commands
+        .send(Command::Send(many, None))
+        .expect("sent");
     let ended = timeout(Duration::from_secs(30), speaker.ended)
         .await
         .expect("ended within the hold time")
@@ -750,7 +753,10 @@ async fn a_peer_that_reads_a_few_bytes_at_a_time_still_meets_the_hold_time() {
         }
     });
     let many: Vec<Message> = (0..2000).map(|_| end_of_rib(Family::Evpn)).collect();
-    speaker.commands.send(Command::Send(many)).expect("sent");
+    speaker
+        .commands
+        .send(Command::Send(many, None))
+        .expect("sent");
     let ended = timeout(Duration::from_secs(60), speaker.ended)
         .await
         .expect("ended")
@@ -770,7 +776,10 @@ async fn more_waiting_to_be_sent_than_a_session_may_hold_ends_it() {
     let (speaker, leaf) = start_with(settings(), 4096);
     let (speaker, _leaf, _) = establish_on(speaker, leaf).await;
     let flood: Vec<Message> = (0..300_000).map(|_| end_of_rib(Family::Evpn)).collect();
-    speaker.commands.send(Command::Send(flood)).expect("sent");
+    speaker
+        .commands
+        .send(Command::Send(flood, None))
+        .expect("sent");
     assert_eq!(
         speaker.ended.await.expect("ended"),
         Ended::WeNotified(Notification::of(Fault::Cease(Cease::OutOfResources)))
@@ -889,4 +898,31 @@ async fn an_update_with_two_mp_reach_attributes_resets_the_session() {
             ..
         }
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_is_acknowledged_once_written_and_not_before() {
+    let (speaker, leaf) = start_with(settings(), 4096);
+    let (speaker, mut leaf, _) = establish_on(speaker, leaf).await;
+    let (sent, mut acknowledged) = oneshot::channel();
+    speaker
+        .commands
+        .send(Command::Send(vec![end_of_rib(Family::Evpn)], Some(sent)))
+        .expect("sent");
+    assert_eq!(
+        leaf.next_but_keepalives().await,
+        Some(end_of_rib(Family::Evpn))
+    );
+    assert_eq!(acknowledged.try_recv(), Ok(()));
+    let many: Vec<Message> = (0..200).map(|_| end_of_rib(Family::Evpn)).collect();
+    let (sent, mut acknowledged) = oneshot::channel();
+    speaker
+        .commands
+        .send(Command::Send(many, Some(sent)))
+        .expect("sent");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        acknowledged.try_recv().is_err(),
+        "not acknowledged while the peer reads nothing"
+    );
 }

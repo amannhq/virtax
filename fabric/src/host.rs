@@ -7,6 +7,8 @@ use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{MapData, MapError};
 use ipnet::Ipv4Net;
 use netlink_packet_core::{NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_REPLACE};
+use netlink_packet_route::address::{AddressAttribute, AddressMessage};
+use netlink_packet_route::link::{InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage};
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteMessage, RouteNextHop, RouteProtocol, RouteScope, RouteType,
     RouteVia,
@@ -14,7 +16,7 @@ use netlink_packet_route::route::{
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use virtax_fabric_maps::{LEARNED, MOST_WAYS, Reached, Way, Ways};
 
-use crate::config::EndpointAddress;
+use crate::config::{Card, Cards, EndpointAddress, Link, Master};
 use crate::netlink::Netlink;
 use crate::reconcile::{Learned, Table};
 use crate::rib::{Hops, Reaching};
@@ -253,6 +255,165 @@ impl Learned for LearnedMap {
             Err(MapError::KeyNotFound) | Ok(()) => Ok(()),
             Err(error) => Err(not_open(error)),
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HostCard {
+    name: String,
+    master: Option<u32>,
+    kind: Option<Master>,
+    up: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HostCards {
+    cards: BTreeMap<u32, HostCard>,
+    addresses: BTreeMap<u32, Vec<Ipv4Addr>>,
+}
+
+fn kind_of(link: &LinkMessage) -> Option<Master> {
+    link.attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            LinkAttribute::LinkInfo(infos) => infos.iter().find_map(|info| match info {
+                LinkInfo::Kind(InfoKind::Bond) => Some(Master::Bond),
+                LinkInfo::Kind(InfoKind::Bridge) => Some(Master::Bridge),
+                LinkInfo::Kind(_) => Some(Master::Other),
+                _ => None,
+            }),
+            _ => None,
+        })
+}
+
+impl HostCards {
+    /// # Errors
+    ///
+    /// When the host's cards or addresses cannot be read.
+    pub fn read() -> io::Result<Self> {
+        let mut netlink = Netlink::open()?;
+        let links = netlink.call(
+            RouteNetlinkMessage::GetLink(LinkMessage::default()),
+            NLM_F_DUMP,
+        )?;
+        let cards = links
+            .into_iter()
+            .filter_map(|answer| match answer {
+                RouteNetlinkMessage::NewLink(link) => {
+                    let name = link
+                        .attributes
+                        .iter()
+                        .find_map(|attribute| match attribute {
+                            LinkAttribute::IfName(name) => Some(name.clone()),
+                            _ => None,
+                        })?;
+                    let master = link
+                        .attributes
+                        .iter()
+                        .find_map(|attribute| match attribute {
+                            LinkAttribute::Controller(index) => Some(*index),
+                            _ => None,
+                        });
+                    let card = HostCard {
+                        name,
+                        master,
+                        kind: kind_of(&link),
+                        up: link.header.flags.contains(LinkFlags::Up),
+                    };
+                    Some((link.header.index, card))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut request = AddressMessage::default();
+        request.header.family = AddressFamily::Inet;
+        let mut addresses: BTreeMap<u32, Vec<Ipv4Addr>> = BTreeMap::new();
+        for answer in netlink.call(RouteNetlinkMessage::GetAddress(request), NLM_F_DUMP)? {
+            if let RouteNetlinkMessage::NewAddress(address) = answer {
+                for attribute in &address.attributes {
+                    if let AddressAttribute::Local(std::net::IpAddr::V4(local)) = attribute {
+                        addresses
+                            .entry(address.header.index)
+                            .or_default()
+                            .push(*local);
+                    }
+                }
+            }
+        }
+        Ok(Self { cards, addresses })
+    }
+
+    fn find(&self, link: &Link) -> Option<(u32, &HostCard)> {
+        self.cards
+            .iter()
+            .find(|(_, card)| card.name == link.as_str())
+            .map(|(index, card)| (*index, card))
+    }
+
+    #[must_use]
+    pub fn holds(&self, address: Ipv4Addr) -> bool {
+        self.addresses
+            .values()
+            .any(|addresses| addresses.contains(&address))
+    }
+
+    #[must_use]
+    pub fn is_up(&self, link: &Link) -> bool {
+        self.find(link).is_some_and(|(_, card)| card.up)
+    }
+}
+
+impl Cards for HostCards {
+    fn card(&self, link: &Link) -> Option<Card> {
+        let (index, card) = self.find(link)?;
+        let master = card.master.map(|master| {
+            self.cards
+                .get(&master)
+                .and_then(|master| master.kind)
+                .unwrap_or(Master::Other)
+        });
+        Some(Card {
+            master,
+            addresses: self.addresses.get(&index).cloned().unwrap_or_default(),
+        })
+    }
+}
+
+pub struct LazyLearned {
+    pins: std::path::PathBuf,
+    map: Option<LearnedMap>,
+}
+
+impl LazyLearned {
+    #[must_use]
+    pub fn new(pins: std::path::PathBuf) -> Self {
+        Self { pins, map: None }
+    }
+
+    fn map(&mut self) -> io::Result<&mut LearnedMap> {
+        if self.map.is_none() {
+            self.map = Some(LearnedMap::open(&self.pins)?);
+        }
+        self.map
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the learned map is not there"))
+    }
+}
+
+impl Learned for LazyLearned {
+    fn read(&mut self) -> io::Result<BTreeMap<(Vni, Ipv4Net), BTreeSet<Reaching>>> {
+        match self.map() {
+            Ok(map) => map.read(),
+            Err(_) => Ok(BTreeMap::new()),
+        }
+    }
+
+    fn put(&mut self, key: (Vni, Ipv4Net), ways: &BTreeSet<Reaching>) -> io::Result<()> {
+        self.map()?.put(key, ways)
+    }
+
+    fn take(&mut self, key: (Vni, Ipv4Net)) -> io::Result<()> {
+        self.map()?.take(key)
     }
 }
 

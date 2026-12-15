@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::{Buf, BytesMut};
 use ipnet::Ipv4Net;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_stream::StreamExt;
 use tokio_util::codec::{Decoder, FramedRead};
@@ -362,7 +362,7 @@ pub fn keeps_the_one_it_opened(own_id: Ipv4Addr, their_id: Ipv4Addr) -> bool {
 
 #[derive(Debug)]
 pub enum Command {
-    Send(Vec<Message>),
+    Send(Vec<Message>, Option<oneshot::Sender<()>>),
     Close,
     Collision,
     CheckFailed,
@@ -400,23 +400,44 @@ struct Outgoing {
     bytes: BytesMut,
     stalled_since: Option<Instant>,
     progress: usize,
+    pushed: u64,
+    written: u64,
+    acks: VecDeque<(u64, oneshot::Sender<()>)>,
 }
 
 impl Outgoing {
     fn push(&mut self, message: &Message) {
-        self.bytes.extend_from_slice(&encoded(message));
+        let written = encoded(message);
+        self.pushed += written.len() as u64;
+        self.bytes.extend_from_slice(&written);
         self.stalled_since.get_or_insert_with(Instant::now);
+    }
+
+    fn ack(&mut self, sent: oneshot::Sender<()>) {
+        if self.written == self.pushed {
+            let _ = sent.send(());
+        } else {
+            self.acks.push_back((self.pushed, sent));
+        }
     }
 
     fn wrote(&mut self, count: usize) {
         self.bytes.advance(count);
         self.progress += count;
+        self.written += count as u64;
         if self.bytes.is_empty() {
             self.stalled_since = None;
             self.progress = 0;
         } else if self.progress >= LONGEST {
             self.stalled_since = Some(Instant::now());
             self.progress = 0;
+        }
+        while let Some((at, _)) = self.acks.front()
+            && *at <= self.written
+        {
+            if let Some((_, sent)) = self.acks.pop_front() {
+                let _ = sent.send(());
+            }
         }
     }
 
@@ -450,7 +471,7 @@ fn closing(command: Option<Command>) -> (Cease, Ended) {
     match command {
         Some(Command::Collision) => (Cease::CollisionResolution, Ended::Collision),
         Some(Command::CheckFailed) => (Cease::BfdDown, Ended::CheckFailed),
-        Some(Command::Close | Command::Send(_)) | None => {
+        Some(Command::Close | Command::Send(..)) | None => {
             (Cease::AdministrativeShutdown, Ended::Asked)
         }
     }
@@ -508,7 +529,15 @@ where
                 read(&mut session, frame)
             }
             command = commands.recv() => match command {
-                Some(Command::Send(messages)) => messages.into_iter().map(Step::Send).collect(),
+                Some(Command::Send(messages, sent)) => {
+                    for message in &messages {
+                        out.push(message);
+                    }
+                    if let Some(sent) = sent {
+                        out.ack(sent);
+                    }
+                    vec![]
+                }
                 other => {
                     let (cease, ended) = closing(other);
                     out.push(&Message::Notification(Notification::of(Fault::Cease(cease))));

@@ -1,0 +1,526 @@
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use crate::codec::{EvpnRoute, Message, MpReach, MpUnreach};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use super::*;
+use crate::config::{AsNumber, EndpointAddress, Node, Value, Written};
+use crate::reconcile::Gate;
+use crate::session::Agreed;
+use crate::testing::Fake;
+use crate::wire::{RouterAddress, Targets};
+
+type Speaker =
+    Core<Fake<Ipv4Net, crate::rib::Hops>, Fake<(Vni, Ipv4Net), BTreeSet<crate::rib::Reaching>>>;
+
+struct Bench {
+    core: Speaker,
+    up1: UnboundedReceiver<Carried>,
+    _up2: UnboundedReceiver<Carried>,
+    _dir: tempfile::TempDir,
+    record: PathBuf,
+}
+
+fn config() -> EvpnConfig {
+    Written {
+        as_number: Some(Value::Number(65012)),
+        endpoint: Some(Value::Text("10.255.0.12".to_owned())),
+        links: vec!["up1".to_owned(), "up2".to_owned()],
+    }
+    .read(Node {
+        address: None,
+        machines: "10.64.0.0/10".parse().expect("a block"),
+    })
+    .expect("an endpoint")
+}
+
+fn own() -> Own {
+    Own {
+        as_number: AsNumber::new(NonZeroU32::new(65012).expect("not zero")),
+        endpoint: EndpointAddress::new(Ipv4Addr::new(10, 255, 0, 12)).expect("an endpoint"),
+        router: RouterAddress::new([2, 0, 10, 255, 0, 12]),
+    }
+}
+
+fn bench() -> Bench {
+    let dir = tempfile::tempdir().expect("a directory");
+    let record = dir.path().join("speaker.json");
+    let (to_up1, up1) = mpsc::unbounded_channel();
+    let (to_up2, up2) = mpsc::unbounded_channel();
+    let carried = BTreeMap::from([(Link::new("up1"), to_up1), (Link::new("up2"), to_up2)]);
+    let reconciler = Reconciler::new(Fake::default(), Fake::default()).expect("read back");
+    let core = Core::new(
+        &config(),
+        own(),
+        carried,
+        Record::load(record.clone()),
+        reconciler,
+        Gate::Open,
+    );
+    Bench {
+        core,
+        up1,
+        _up2: up2,
+        _dir: dir,
+        record,
+    }
+}
+
+fn connected(network: &str, vni: u32, range: &str, nets: &[&str]) -> Connected {
+    Connected {
+        network: NetworkId::new(network),
+        vni: Vni::new(vni).expect("a VNI"),
+        import: BTreeSet::from([format!("65100:{vni}").parse().expect("a target")]),
+        export: Targets::new(BTreeSet::from([format!("65100:{vni}")
+            .parse()
+            .expect("a target")]))
+        .expect("few targets"),
+        range: range.parse().expect("a block"),
+        nets: nets
+            .iter()
+            .map(|net| net.parse().expect("an address"))
+            .collect(),
+    }
+}
+
+fn up(bench: &mut Bench) {
+    let agreed = Agreed {
+        peer_as: AsNumber::new(NonZeroU32::new(65201).expect("not zero")),
+        peer_id: Ipv4Addr::new(10, 255, 1, 1),
+        hold: Duration::from_secs(9),
+        peer_restart: None,
+    };
+    bench.core.link(
+        &Link::new("up1"),
+        LinkEvent::Up {
+            agreed,
+            own: "fe80::1".parse().expect("an address"),
+            index: 4,
+        },
+    );
+}
+
+fn drain(receiver: &mut UnboundedReceiver<Carried>) -> Vec<(Vec<Message>, bool)> {
+    let mut sent = Vec::new();
+    while let Ok(Carried::Send(messages, ack)) = receiver.try_recv() {
+        let acknowledged = ack.is_some();
+        if let Some(ack) = ack {
+            let _ = ack.send(());
+        }
+        sent.push((messages, acknowledged));
+    }
+    sent
+}
+
+fn evpn_blocks(messages: &[Message]) -> (Vec<Ipv4Net>, Vec<Ipv4Net>) {
+    let block_of = |route: &EvpnRoute| match route {
+        EvpnRoute::Prefix(prefix) => Some(prefix.block),
+        EvpnRoute::Host(_) => None,
+    };
+    let (mut announced, mut withdrawn) = (Vec::new(), Vec::new());
+    for message in messages {
+        let Message::Update(update) = message else {
+            continue;
+        };
+        if let Some(MpReach::Evpn { routes, .. }) = &update.reach {
+            announced.extend(routes.iter().filter_map(block_of));
+        }
+        if let Some(MpUnreach::Evpn(routes)) = &update.unreach {
+            withdrawn.extend(routes.iter().filter_map(block_of));
+        }
+    }
+    announced.sort();
+    withdrawn.sort();
+    (announced, withdrawn)
+}
+
+fn blocks(texts: &[&str]) -> Vec<Ipv4Net> {
+    let mut blocks: Vec<Ipv4Net> = texts
+        .iter()
+        .map(|text| text.parse().expect("a block"))
+        .collect();
+    blocks.sort();
+    blocks
+}
+
+#[tokio::test]
+async fn a_session_that_comes_up_is_told_everything_and_that_it_is_all() {
+    let mut bench = bench();
+    let (answer, _) = oneshot::channel();
+    bench.core.request(Request::Connect(
+        connected("net-a", 1001, "10.50.8.0/24", &["10.50.8.20"]),
+        answer,
+    ));
+    up(&mut bench);
+    let sent = drain(&mut bench.up1);
+    let [(messages, false)] = sent.as_slice() else {
+        panic!("one send, unacknowledged: {sent:?}")
+    };
+    assert_eq!(
+        evpn_blocks(messages).0,
+        blocks(&["10.50.8.0/24", "10.50.8.20/32"])
+    );
+    assert_eq!(
+        messages.last(),
+        Some(&end_of_rib(Family::Evpn)),
+        "End-of-RIB for both families last"
+    );
+    assert_eq!(messages[messages.len() - 2], end_of_rib(Family::Ipv4));
+}
+
+#[tokio::test]
+async fn holding_the_first_net_announces_it_and_the_range_and_answers_once_sent() {
+    let mut bench = bench();
+    let (answer, _) = oneshot::channel();
+    bench.core.request(Request::Connect(
+        connected("net-a", 1001, "10.50.8.0/24", &[]),
+        answer,
+    ));
+    up(&mut bench);
+    drain(&mut bench.up1);
+    let (answer, answered) = oneshot::channel();
+    let Pending {
+        sent: waiting,
+        answer: reply,
+    } = bench
+        .core
+        .request(Request::Hold(
+            NetworkId::new("net-a"),
+            Ipv4Addr::new(10, 50, 8, 20),
+            answer,
+        ))
+        .expect("an answer that waits");
+    assert_eq!(waiting.len(), 1, "one session up");
+    let sent = drain(&mut bench.up1);
+    let [(messages, true)] = sent.as_slice() else {
+        panic!("one acknowledged send: {sent:?}")
+    };
+    assert_eq!(
+        evpn_blocks(messages),
+        (blocks(&["10.50.8.0/24", "10.50.8.20/32"]), vec![])
+    );
+    for one in waiting {
+        one.await.expect("sent");
+    }
+    reply();
+    assert_eq!(
+        answered.await.expect("answered"),
+        Ok(Ipv4Addr::new(10, 50, 8, 20))
+    );
+}
+
+#[tokio::test]
+async fn with_no_session_up_a_hold_is_answered_at_once() {
+    let mut bench = bench();
+    let (answer, _) = oneshot::channel();
+    bench.core.request(Request::Connect(
+        connected("net-a", 1001, "10.50.8.0/24", &[]),
+        answer,
+    ));
+    let (answer, _) = oneshot::channel();
+    let Pending { sent: waiting, .. } = bench
+        .core
+        .request(Request::Hold(
+            NetworkId::new("net-a"),
+            Ipv4Addr::new(10, 50, 8, 20),
+            answer,
+        ))
+        .expect("an answer");
+    assert!(waiting.is_empty());
+}
+
+#[tokio::test]
+async fn releasing_the_last_net_withdraws_it_and_the_range() {
+    let mut bench = bench();
+    let (answer, _) = oneshot::channel();
+    bench.core.request(Request::Connect(
+        connected("net-a", 1001, "10.50.8.0/24", &["10.50.8.20"]),
+        answer,
+    ));
+    up(&mut bench);
+    drain(&mut bench.up1);
+    let (answer, _) = oneshot::channel();
+    bench.core.request(Request::Release(
+        NetworkId::new("net-a"),
+        Ipv4Addr::new(10, 50, 8, 20),
+        answer,
+    ));
+    let sent = drain(&mut bench.up1);
+    assert_eq!(
+        evpn_blocks(&sent[0].0),
+        (vec![], blocks(&["10.50.8.0/24", "10.50.8.20/32"]))
+    );
+}
+
+#[tokio::test]
+async fn knowing_withdraws_only_what_is_forgotten() {
+    let mut bench = bench();
+    for (network, vni, range, net) in [
+        ("net-a", 1001, "10.50.8.0/24", "10.50.8.20"),
+        ("net-b", 1002, "10.60.8.0/24", "10.60.8.5"),
+    ] {
+        let (answer, _) = oneshot::channel();
+        bench.core.request(Request::Connect(
+            connected(network, vni, range, &[net]),
+            answer,
+        ));
+    }
+    up(&mut bench);
+    drain(&mut bench.up1);
+    let (answer, _) = oneshot::channel();
+    bench.core.request(Request::Know(
+        vec![connected("net-a", 1001, "10.50.8.0/24", &["10.50.8.20"])],
+        answer,
+    ));
+    let sent = drain(&mut bench.up1);
+    assert_eq!(
+        evpn_blocks(&sent[0].0),
+        (vec![], blocks(&["10.60.8.0/24", "10.60.8.5/32"])),
+        "only net-b's"
+    );
+}
+
+#[tokio::test]
+async fn each_network_keeps_its_mark_across_a_restart() {
+    let mut bench = bench();
+    for network in ["net-a", "net-b"] {
+        let (answer, _) = oneshot::channel();
+        bench.core.request(Request::Connect(
+            connected(network, 1001, "10.50.8.0/24", &[]),
+            answer,
+        ));
+    }
+    let before = Record::load(bench.record.clone());
+    let marks: Vec<Mark> = before.networks.values().map(|(mark, _)| *mark).collect();
+    assert_eq!(marks, [Mark::new(1), Mark::new(2)]);
+    let (answer, _) = oneshot::channel();
+    bench
+        .core
+        .request(Request::Disconnect(NetworkId::new("net-a"), answer));
+    let (answer, _) = oneshot::channel();
+    bench.core.request(Request::Connect(
+        connected("net-c", 1003, "10.70.8.0/24", &[]),
+        answer,
+    ));
+    let after = Record::load(bench.record.clone());
+    assert_eq!(
+        after.networks[&NetworkId::new("net-b")].0,
+        Mark::new(2),
+        "net-b keeps its mark"
+    );
+    assert_eq!(
+        after.networks[&NetworkId::new("net-c")].0,
+        Mark::new(1),
+        "a freed mark is given again"
+    );
+}
+
+#[tokio::test]
+async fn a_network_the_speaker_was_not_told_of_is_said_so() {
+    let mut bench = bench();
+    let (answer, answered) = oneshot::channel();
+    bench
+        .core
+        .request(Request::Disconnect(NetworkId::new("net-x"), answer));
+    assert_eq!(
+        answered.await.expect("answered"),
+        Err(NotTold(NetworkId::new("net-x")))
+    );
+    let (answer, answered) = oneshot::channel();
+    assert!(
+        bench
+            .core
+            .request(Request::Hold(
+                NetworkId::new("net-x"),
+                Ipv4Addr::new(10, 0, 0, 1),
+                answer
+            ))
+            .is_none()
+    );
+    assert_eq!(
+        answered.await.expect("answered"),
+        Err(NotTold(NetworkId::new("net-x")))
+    );
+}
+
+#[tokio::test]
+async fn seen_says_each_link_and_what_each_network_learned_and_announces() {
+    let mut bench = bench();
+    let (answer, _) = oneshot::channel();
+    bench.core.request(Request::Connect(
+        connected("net-a", 1001, "10.50.8.0/24", &["10.50.8.20", "10.50.8.21"]),
+        answer,
+    ));
+    up(&mut bench);
+    let reach = crate::wire::Reach {
+        block: "10.60.1.0/24".parse().expect("a block"),
+        vni: Vni::new(1001).expect("a VNI"),
+        endpoint: Ipv4Addr::new(10, 255, 0, 1),
+        router: RouterAddress::new([2, 0, 0, 0, 0, 1]),
+        targets: BTreeSet::from(["65100:1001".parse().expect("a target")]),
+    };
+    let key = crate::wire::EvpnKey::Prefix {
+        distinguisher: crate::wire::Distinguisher::Ipv4 {
+            address: Ipv4Addr::new(10, 255, 0, 1),
+            number: 2,
+        },
+        tag: 0,
+        block: reach.block,
+    };
+    bench.core.link(
+        &Link::new("up1"),
+        LinkEvent::Heard(crate::wire::Heard::Changes(vec![
+            crate::wire::Change::Evpn {
+                key,
+                reach: Some(reach),
+            },
+        ])),
+    );
+    let seen = bench.core.seen();
+    assert_eq!(
+        seen.links,
+        [
+            LinkState {
+                link: Link::new("up1"),
+                up: true,
+                passed_over: 0
+            },
+            LinkState {
+                link: Link::new("up2"),
+                up: false,
+                passed_over: 0
+            }
+        ]
+    );
+    assert_eq!(seen.connected, [(NetworkId::new("net-a"), 1, 3)]);
+}
+
+#[tokio::test]
+async fn the_switchs_admin_down_leaves_the_link_and_a_failed_check_takes_it_out() {
+    let table = Fake::default();
+    let dir = tempfile::tempdir().expect("a directory");
+    let (to_up1, _up1) = mpsc::unbounded_channel();
+    let (to_up2, _up2) = mpsc::unbounded_channel();
+    let carried = BTreeMap::from([(Link::new("up1"), to_up1), (Link::new("up2"), to_up2)]);
+    let reconciler = Reconciler::new(table.clone(), Fake::default()).expect("read back");
+    let mut bench = Bench {
+        core: Core::new(
+            &config(),
+            own(),
+            carried,
+            Record::load(dir.path().join("speaker.json")),
+            reconciler,
+            Gate::Open,
+        ),
+        up1: mpsc::unbounded_channel().1,
+        _up2: mpsc::unbounded_channel().1,
+        _dir: dir,
+        record: std::path::PathBuf::new(),
+    };
+    up(&mut bench);
+    let up1 = Link::new("up1");
+    let far: Ipv4Net = "10.255.0.1/32".parse().expect("a block");
+    bench
+        .core
+        .link(&up1, LinkEvent::Checked(crate::bfd::Change::Up));
+    bench.core.link(
+        &up1,
+        LinkEvent::Heard(crate::wire::Heard::Changes(vec![
+            crate::wire::Change::Endpoint {
+                block: far,
+                way: Some(crate::wire::Way {
+                    next_hop: "fe80::9".parse().expect("an address"),
+                    path_length: 1,
+                }),
+            },
+        ])),
+    );
+    assert!(table.held.borrow().contains_key(&far), "the way is kept");
+    bench.core.link(
+        &up1,
+        LinkEvent::Checked(crate::bfd::Change::Down(crate::bfd::Why::PeerAdminDown)),
+    );
+    assert!(
+        table.held.borrow().contains_key(&far),
+        "the switch's admin down is no failure of the path"
+    );
+    bench.core.link(
+        &up1,
+        LinkEvent::Checked(crate::bfd::Change::Down(
+            crate::bfd::Why::DetectionTimeExpired,
+        )),
+    );
+    assert!(
+        !table.held.borrow().contains_key(&far),
+        "a failed check takes it out"
+    );
+}
+
+#[tokio::test]
+async fn a_route_the_kernel_dropped_is_put_back_after_a_link_event() {
+    let table = Fake::default();
+    let dir = tempfile::tempdir().expect("a directory");
+    let (to_up1, _up1) = mpsc::unbounded_channel();
+    let carried = BTreeMap::from([(Link::new("up1"), to_up1)]);
+    let reconciler = Reconciler::new(table.clone(), Fake::default()).expect("read back");
+    let mut bench = Bench {
+        core: Core::new(
+            &config(),
+            own(),
+            carried,
+            Record::load(dir.path().join("speaker.json")),
+            reconciler,
+            Gate::Open,
+        ),
+        up1: mpsc::unbounded_channel().1,
+        _up2: mpsc::unbounded_channel().1,
+        _dir: dir,
+        record: std::path::PathBuf::new(),
+    };
+    up(&mut bench);
+    let up1 = Link::new("up1");
+    let far: Ipv4Net = "10.255.0.1/32".parse().expect("a block");
+    bench.core.link(
+        &up1,
+        LinkEvent::Heard(crate::wire::Heard::Changes(vec![
+            crate::wire::Change::Endpoint {
+                block: far,
+                way: Some(crate::wire::Way {
+                    next_hop: "fe80::9".parse().expect("an address"),
+                    path_length: 1,
+                }),
+            },
+        ])),
+    );
+    table.held.borrow_mut().clear();
+    bench.core.reconcile();
+    assert!(
+        !table.held.borrow().contains_key(&far),
+        "not read again yet"
+    );
+    bench.core.link(&up1, LinkEvent::Carrier(true));
+    assert!(
+        table.held.borrow().contains_key(&far),
+        "read again and put back"
+    );
+}
+
+#[tokio::test]
+async fn a_summary_the_switch_tells_is_said_in_what_the_speaker_sees() {
+    let mut bench = bench();
+    up(&mut bench);
+    bench.core.link(
+        &Link::new("up1"),
+        LinkEvent::Heard(crate::wire::Heard::Changes(vec![
+            crate::wire::Change::Endpoint {
+                block: "10.255.0.0/24".parse().expect("a block"),
+                way: Some(crate::wire::Way {
+                    next_hop: "fe80::9".parse().expect("an address"),
+                    path_length: 1,
+                }),
+            },
+        ])),
+    );
+    assert_eq!(bench.core.seen().links[0].passed_over, 1);
+}
