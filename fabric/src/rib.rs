@@ -48,6 +48,14 @@ struct LinkRoutes {
     evpn: BTreeMap<EvpnKey, Reach>,
     said_all: BTreeSet<Family>,
     restarts: bool,
+    passed_over: BTreeSet<Ipv4Net>,
+    warned: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkSession {
+    Down,
+    Up { restarts: bool },
 }
 
 impl LinkRoutes {
@@ -63,6 +71,8 @@ impl LinkRoutes {
             evpn: BTreeMap::new(),
             said_all: BTreeSet::new(),
             restarts: false,
+            passed_over: BTreeSet::new(),
+            warned: false,
         }
     }
 
@@ -97,25 +107,28 @@ impl Rib {
         let routes = self
             .links
             .entry(link.clone())
-            .or_insert_with(|| LinkRoutes::new(index, true));
+            .or_insert_with(|| LinkRoutes::new(index, false));
         routes.index = index;
         routes
     }
 
-    pub fn session(&mut self, link: &Link, index: u32, up: bool) {
+    pub fn session(&mut self, link: &Link, index: u32, session: LinkSession) {
         let heard = self.link(link, index);
-        heard.index = index;
-        heard.alive.session = up;
-        if !up {
-            heard.endpoints.clear();
-            heard.evpn.clear();
-            heard.said_all.clear();
-            heard.restarts = false;
+        match session {
+            LinkSession::Up { restarts } => {
+                heard.alive.session = true;
+                heard.restarts = restarts;
+            }
+            LinkSession::Down => {
+                heard.alive.session = false;
+                heard.restarts = false;
+                heard.endpoints.clear();
+                heard.evpn.clear();
+                heard.said_all.clear();
+                heard.passed_over.clear();
+                heard.warned = false;
+            }
         }
-    }
-
-    pub fn restarts(&mut self, link: &Link, index: u32, agreed: bool) {
-        self.link(link, index).restarts = agreed;
     }
 
     pub fn carrier(&mut self, link: &Link, index: u32, up: bool) {
@@ -132,6 +145,15 @@ impl Rib {
         let changes = match heard {
             Heard::EndOfRib(family) => {
                 routes.said_all.insert(family);
+                if family == Family::Ipv4 && !routes.passed_over.is_empty() && !routes.warned {
+                    routes.warned = true;
+                    tracing::warn!(
+                        %link,
+                        blocks = routes.passed_over.len(),
+                        ways = routes.endpoints.len(),
+                        "the switch told blocks that are no endpoint's own address, and they were passed over: an endpoint known only by a summary has no way to it"
+                    );
+                }
                 return;
             }
             Heard::Changes(changes) => changes,
@@ -145,12 +167,13 @@ impl Rib {
                 } => {
                     if block.prefix_len() == 32 && block != own {
                         heard.endpoints.insert(block, way);
-                    } else {
-                        tracing::debug!(%link, %block, "passed over: only another endpoint's own address is a way to an endpoint");
+                    } else if block.prefix_len() != 32 {
+                        heard.passed_over.insert(block);
                     }
                 }
                 Change::Endpoint { block, way: None } => {
                     heard.endpoints.remove(&block);
+                    heard.passed_over.remove(&block);
                 }
                 Change::Evpn {
                     key,
@@ -171,6 +194,24 @@ impl Rib {
     #[must_use]
     pub fn all_said(&self) -> bool {
         !self.links.is_empty() && self.links.values().all(LinkRoutes::has_said_all)
+    }
+
+    /// How many blocks the link's switch told that are no endpoint's own address.
+    #[must_use]
+    pub fn passed_over(&self, link: &Link) -> usize {
+        self.links
+            .get(link)
+            .map_or(0, |routes| routes.passed_over.len())
+    }
+
+    /// The indexes of the links that carry now: session, carrier and check.
+    #[must_use]
+    pub fn carrying(&self) -> BTreeSet<u32> {
+        self.links
+            .values()
+            .filter(|routes| routes.alive.carries())
+            .map(|routes| routes.index)
+            .collect()
     }
 
     #[must_use]

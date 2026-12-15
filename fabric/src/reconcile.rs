@@ -8,6 +8,7 @@ use ipnet::Ipv4Net;
 use virtax_fabric_maps::MOST_WAYS;
 
 use crate::rib::{Hops, Reaching, Wanted};
+use crate::session::RESTART_TIME;
 use crate::wire::Vni;
 
 pub trait Table {
@@ -54,10 +55,10 @@ pub enum Gate {
 
 impl Gate {
     #[must_use]
-    pub fn new(found_from_before: bool, now: Instant, patience: Duration) -> Self {
+    pub fn new(found_from_before: bool, now: Instant) -> Self {
         if found_from_before {
             Self::Restarting {
-                until: now + patience,
+                until: now + Duration::from_secs(u64::from(RESTART_TIME)),
             }
         } else {
             Self::Open
@@ -131,12 +132,26 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
         &self.holds
     }
 
-    pub fn apply(&mut self, wanted: &Wanted, removing: Removing) -> Applied {
+    /// Makes the host hold what is wanted. While removing is held, a route already
+    /// held stays as it is, less the ways over links that no longer carry; only
+    /// what is missing is added.
+    pub fn apply(
+        &mut self,
+        wanted: &Wanted,
+        removing: Removing,
+        carrying: &BTreeSet<u32>,
+    ) -> Applied {
         let mut applied = Applied::default();
         let held = removing == Removing::Held;
         for (block, hops) in &wanted.endpoints {
-            let hops = match self.holds.endpoints.get(block) {
-                Some(kept) if held => kept.union(hops).copied().collect(),
+            let kept: Option<Hops> = self.holds.endpoints.get(block).map(|kept| {
+                kept.iter()
+                    .filter(|(index, _)| carrying.contains(index))
+                    .copied()
+                    .collect()
+            });
+            let hops = match kept {
+                Some(kept) if held && !kept.is_empty() => kept,
                 _ => hops.clone(),
             };
             if self.holds.endpoints.get(block) == Some(&hops) {
@@ -153,9 +168,37 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
                 }
             }
         }
+        if held {
+            let narrowed: Vec<(Ipv4Net, Hops)> = self
+                .holds
+                .endpoints
+                .iter()
+                .filter(|(block, _)| !wanted.endpoints.contains_key(block))
+                .filter_map(|(block, hops)| {
+                    let carried: Hops = hops
+                        .iter()
+                        .filter(|(index, _)| carrying.contains(index))
+                        .copied()
+                        .collect();
+                    (!carried.is_empty() && carried != *hops).then_some((*block, carried))
+                })
+                .collect();
+            for (block, hops) in narrowed {
+                match self.table.put(block, &hops) {
+                    Ok(()) => {
+                        self.holds.endpoints.insert(block, hops);
+                        applied.put += 1;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%block, %error, "a route to an endpoint was not put in the kernel's table");
+                        applied.failed += 1;
+                    }
+                }
+            }
+        }
         for (key, ways) in &wanted.learned {
             let mut ways = match self.holds.learned.get(key) {
-                Some(kept) if held => kept.union(ways).copied().collect(),
+                Some(kept) if held => kept.clone(),
                 _ => ways.clone(),
             };
             if ways.len() > MOST_WAYS {

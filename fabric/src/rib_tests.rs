@@ -53,9 +53,13 @@ fn network() -> Network {
 
 fn two_links() -> Rib {
     let mut rib = Rib::new(own(), [(link("up1"), 4, true), (link("up2"), 5, true)]);
-    rib.session(&link("up1"), 4, true);
-    rib.session(&link("up2"), 5, true);
+    rib.session(&link("up1"), 4, up(false));
+    rib.session(&link("up2"), 5, up(false));
     rib
+}
+
+const fn up(restarts: bool) -> LinkSession {
+    LinkSession::Up { restarts }
 }
 
 #[test]
@@ -136,7 +140,7 @@ fn a_session_that_ends_takes_what_it_told_with_it() {
             &["65100:1001"],
         )]),
     );
-    rib.session(&link("up1"), 4, false);
+    rib.session(&link("up1"), 4, LinkSession::Down);
     assert_eq!(
         rib.wanted(&[network()]),
         Wanted::default(),
@@ -176,15 +180,15 @@ fn a_network_learns_what_it_imports_from_others_and_never_its_own() {
 fn every_switch_has_said_all_only_with_both_families_on_every_link() {
     let mut rib = two_links();
     let links = [link("up1"), link("up2")];
-    rib.restarts(&links[0], 4, true);
-    rib.restarts(&links[1], 5, true);
+    rib.session(&links[0], 4, up(true));
+    rib.session(&links[1], 5, up(true));
     rib.heard(&links[0], 4, Heard::EndOfRib(Family::Ipv4));
     rib.heard(&links[0], 4, Heard::EndOfRib(Family::Evpn));
     rib.heard(&links[1], 5, Heard::EndOfRib(Family::Ipv4));
     assert!(!rib.all_said());
     rib.heard(&links[1], 5, Heard::EndOfRib(Family::Evpn));
     assert!(rib.all_said());
-    rib.session(&links[1], 5, false);
+    rib.session(&links[1], 5, LinkSession::Down);
     assert!(!rib.all_said(), "a session that ends has said nothing yet");
 }
 
@@ -239,9 +243,12 @@ fn before_any_session_no_switch_has_said_all_and_one_without_restart_support_is_
     let mut rib = Rib::new(own(), [(link("up1"), 4, true), (link("up2"), 5, true)]);
     assert!(!rib.all_said(), "configured links that have said nothing");
     assert!(!Rib::new(own(), []).all_said());
-    rib.session(&link("up1"), 4, true);
-    rib.restarts(&link("up1"), 4, true);
-    rib.session(&link("up2"), 5, true);
+    rib.session(&link("up1"), 4, up(true));
+    assert!(
+        !rib.all_said(),
+        "one call: a switch that agreed to restart support is waited for from the first"
+    );
+    rib.session(&link("up2"), 5, up(false));
     assert!(
         !rib.all_said(),
         "up1 agreed to restart support and has said nothing"
@@ -257,7 +264,7 @@ fn before_any_session_no_switch_has_said_all_and_one_without_restart_support_is_
 #[test]
 fn a_link_without_carrier_at_the_start_carries_nothing_until_it_has_it() {
     let mut rib = Rib::new(own(), [(link("up1"), 4, false)]);
-    rib.session(&link("up1"), 4, true);
+    rib.session(&link("up1"), 4, up(false));
     rib.heard(
         &link("up1"),
         4,
@@ -266,4 +273,52 @@ fn a_link_without_carrier_at_the_start_carries_nothing_until_it_has_it() {
     assert!(rib.wanted(&[]).endpoints.is_empty());
     rib.carrier(&link("up1"), 4, true);
     assert_eq!(rib.wanted(&[]).endpoints.len(), 1);
+}
+
+#[test]
+fn blocks_that_are_no_endpoints_own_address_are_counted_for_the_link() {
+    let mut rib = two_links();
+    rib.heard(
+        &link("up1"),
+        4,
+        Heard::Changes(vec![
+            endpoint("10.255.0.0/24", "fe80::1", 2),
+            endpoint("192.168.10.0/24", "fe80::1", 2),
+            endpoint("10.255.0.12/32", "fe80::1", 2),
+        ]),
+    );
+    rib.heard(&link("up1"), 4, Heard::EndOfRib(Family::Ipv4));
+    assert_eq!(
+        rib.passed_over(&link("up1")),
+        2,
+        "our own address is not counted"
+    );
+    assert!(
+        rib.wanted(&[]).endpoints.is_empty(),
+        "no way to any endpoint"
+    );
+    rib.heard(
+        &link("up1"),
+        4,
+        Heard::Changes(vec![Change::Endpoint {
+            block: "192.168.10.0/24".parse().expect("a block"),
+            way: None,
+        }]),
+    );
+    assert_eq!(rib.passed_over(&link("up1")), 1);
+    rib.session(&link("up1"), 4, LinkSession::Down);
+    assert_eq!(rib.passed_over(&link("up1")), 0);
+}
+
+#[test]
+fn a_link_the_rib_was_not_given_carries_nothing() {
+    let mut rib = Rib::new(own(), []);
+    rib.session(&link("up9"), 9, up(false));
+    rib.heard(
+        &link("up9"),
+        9,
+        Heard::Changes(vec![endpoint("10.255.0.1/32", "fe80::1", 2)]),
+    );
+    assert!(rib.wanted(&[]).endpoints.is_empty());
+    assert!(rib.carrying().is_empty());
 }

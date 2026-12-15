@@ -98,7 +98,7 @@ fn what_the_last_run_left_is_read_back_and_kept_until_removing_is_allowed() {
         ]),
         learned: BTreeMap::new(),
     };
-    let applied = reconciler.apply(&wanted, Removing::Held);
+    let applied = reconciler.apply(&wanted, Removing::Held, &both());
     assert_eq!(
         applied,
         Applied {
@@ -114,7 +114,7 @@ fn what_the_last_run_left_is_read_back_and_kept_until_removing_is_allowed() {
         "kept while removing is held"
     );
     assert_eq!(learned.held.borrow().len(), 1, "learned kept too");
-    let applied = reconciler.apply(&wanted, Removing::Allowed);
+    let applied = reconciler.apply(&wanted, Removing::Allowed, &both());
     assert_eq!(
         applied,
         Applied {
@@ -146,7 +146,7 @@ fn one_refused_entry_neither_stops_the_others_nor_is_forgotten() {
         learned: BTreeMap::from([((vni(), block("10.60.1.0/24")), ways(1))]),
     };
     assert_eq!(
-        reconciler.apply(&wanted, Removing::Allowed),
+        reconciler.apply(&wanted, Removing::Allowed, &both()),
         Applied {
             put: 2,
             taken: 0,
@@ -156,7 +156,7 @@ fn one_refused_entry_neither_stops_the_others_nor_is_forgotten() {
     );
     table.refused.borrow_mut().clear();
     assert_eq!(
-        reconciler.apply(&wanted, Removing::Allowed),
+        reconciler.apply(&wanted, Removing::Allowed, &both()),
         Applied {
             put: 1,
             taken: 0,
@@ -170,10 +170,10 @@ fn one_refused_entry_neither_stops_the_others_nor_is_forgotten() {
 #[test]
 fn after_a_restart_removing_waits_for_every_switch_or_the_time_asked_for() {
     let now = Instant::now();
-    let patience = Duration::from_secs(120);
-    let mut fresh = Gate::new(false, now, patience);
+    let patience = Duration::from_secs(u64::from(RESTART_TIME));
+    let mut fresh = Gate::new(false, now);
     assert_eq!(fresh.removing(now, false), Removing::Allowed);
-    let mut restarted = Gate::new(true, now, patience);
+    let mut restarted = Gate::new(true, now);
     assert_eq!(restarted.removing(now, false), Removing::Held);
     assert_eq!(
         restarted.removing(now + Duration::from_secs(10), true),
@@ -185,7 +185,7 @@ fn after_a_restart_removing_waits_for_every_switch_or_the_time_asked_for() {
         Removing::Allowed,
         "and stays open"
     );
-    let mut silent = Gate::new(true, now, patience);
+    let mut silent = Gate::new(true, now);
     assert_eq!(
         silent.removing(now + Duration::from_secs(119), false),
         Removing::Held
@@ -201,8 +201,12 @@ fn two_hops() -> Hops {
     hops(4).union(&hops(5)).copied().collect()
 }
 
+fn both() -> BTreeSet<u32> {
+    BTreeSet::from([4, 5])
+}
+
 #[test]
-fn while_removing_is_held_a_put_widens_what_was_held_and_never_narrows_it() {
+fn while_removing_is_held_a_route_held_stays_as_it_is_and_only_what_is_missing_is_added() {
     let table = Fake::<Ipv4Net, Hops>::default();
     let learned = Fake::<(Vni, Ipv4Net), BTreeSet<Reaching>>::default();
     table
@@ -215,24 +219,65 @@ fn while_removing_is_held_a_put_widens_what_was_held_and_never_narrows_it() {
         .insert((vni(), block("10.60.1.0/24")), ways(1));
     let mut reconciler = Reconciler::new(table.clone(), learned.clone()).expect("read back");
     let wanted = Wanted {
-        endpoints: BTreeMap::from([(block("10.255.0.1/32"), hops(4))]),
+        endpoints: BTreeMap::from([
+            (block("10.255.0.1/32"), hops(4)),
+            (block("10.255.0.11/32"), hops(4)),
+        ]),
         learned: BTreeMap::from([((vni(), block("10.60.1.0/24")), ways(2))]),
     };
-    reconciler.apply(&wanted, Removing::Held);
+    reconciler.apply(&wanted, Removing::Held, &both());
     assert_eq!(
         table.held.borrow()[&block("10.255.0.1/32")],
-        two_hops(),
-        "the way kept from before stays beside the new one"
+        hops(5),
+        "the shorter way kept from before is not joined by the longer one"
+    );
+    assert_eq!(
+        table.held.borrow()[&block("10.255.0.11/32")],
+        hops(4),
+        "added"
     );
     assert_eq!(
         learned.held.borrow()[&(vni(), block("10.60.1.0/24"))],
-        ways(1).union(&ways(2)).copied().collect()
+        ways(1)
     );
-    reconciler.apply(&wanted, Removing::Allowed);
+    reconciler.apply(&wanted, Removing::Allowed, &both());
     assert_eq!(table.held.borrow()[&block("10.255.0.1/32")], hops(4));
     assert_eq!(
         learned.held.borrow()[&(vni(), block("10.60.1.0/24"))],
         ways(2)
+    );
+}
+
+#[test]
+fn while_removing_is_held_a_way_over_a_link_that_stops_carrying_goes_at_once() {
+    let table = Fake::<Ipv4Net, Hops>::default();
+    table
+        .held
+        .borrow_mut()
+        .insert(block("10.255.0.1/32"), hops(5));
+    table
+        .held
+        .borrow_mut()
+        .insert(block("10.255.0.2/32"), two_hops());
+    let mut reconciler = Reconciler::new(
+        table.clone(),
+        Fake::<(Vni, Ipv4Net), BTreeSet<Reaching>>::default(),
+    )
+    .expect("read back");
+    let wanted = Wanted {
+        endpoints: BTreeMap::from([(block("10.255.0.1/32"), hops(4))]),
+        learned: BTreeMap::new(),
+    };
+    reconciler.apply(&wanted, Removing::Held, &BTreeSet::from([4]));
+    assert_eq!(
+        table.held.borrow()[&block("10.255.0.1/32")],
+        hops(4),
+        "its only way was over link 5: the wanted one takes its place"
+    );
+    assert_eq!(
+        table.held.borrow()[&block("10.255.0.2/32")],
+        hops(4),
+        "held but no longer heard: the way over link 5 goes"
     );
 }
 
@@ -245,12 +290,12 @@ fn what_the_kernel_lost_is_put_again_once_read_again() {
         endpoints: BTreeMap::from([(block("10.255.0.1/32"), hops(4))]),
         learned: BTreeMap::from([((vni(), block("10.60.1.0/24")), ways(1))]),
     };
-    reconciler.apply(&wanted, Removing::Allowed);
+    reconciler.apply(&wanted, Removing::Allowed, &both());
     table.held.borrow_mut().clear();
     learned.held.borrow_mut().clear();
-    assert_eq!(reconciler.apply(&wanted, Removing::Allowed).put, 0);
+    assert_eq!(reconciler.apply(&wanted, Removing::Allowed, &both()).put, 0);
     reconciler.refresh().expect("read again");
-    assert_eq!(reconciler.apply(&wanted, Removing::Allowed).put, 2);
+    assert_eq!(reconciler.apply(&wanted, Removing::Allowed, &both()).put, 2);
     assert!(table.held.borrow().contains_key(&block("10.255.0.1/32")));
     assert_eq!(learned.held.borrow().len(), 1);
 }
@@ -266,10 +311,16 @@ fn a_full_map_is_counted_and_tried_again() {
         endpoints: BTreeMap::new(),
         learned: BTreeMap::from([(key, ways(1))]),
     };
-    assert_eq!(reconciler.apply(&wanted, Removing::Allowed).failed, 1);
-    assert_eq!(reconciler.apply(&wanted, Removing::Allowed).failed, 1);
+    assert_eq!(
+        reconciler.apply(&wanted, Removing::Allowed, &both()).failed,
+        1
+    );
+    assert_eq!(
+        reconciler.apply(&wanted, Removing::Allowed, &both()).failed,
+        1
+    );
     learned.refused.borrow_mut().clear();
-    assert_eq!(reconciler.apply(&wanted, Removing::Allowed).put, 1);
+    assert_eq!(reconciler.apply(&wanted, Removing::Allowed, &both()).put, 1);
 }
 
 #[test]
@@ -283,14 +334,14 @@ fn more_endpoints_than_a_way_holds_keep_the_first_and_are_counted() {
         endpoints: BTreeMap::new(),
         learned: BTreeMap::from([(key, many.clone())]),
     };
-    let applied = reconciler.apply(&wanted, Removing::Allowed);
+    let applied = reconciler.apply(&wanted, Removing::Allowed, &both());
     assert_eq!((applied.put, applied.crowded), (1, 1));
     assert_eq!(
         learned.held.borrow()[&key],
         many.into_iter().take(MOST_WAYS).collect()
     );
     assert_eq!(
-        reconciler.apply(&wanted, Removing::Allowed),
+        reconciler.apply(&wanted, Removing::Allowed, &both()),
         Applied::default(),
         "said once, not on every pass"
     );
