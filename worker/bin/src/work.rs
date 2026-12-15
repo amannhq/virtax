@@ -5925,7 +5925,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 Some(network) => {
                     let mut network = network.lock().expect("the network is not poisoned");
                     let name = tap.parse()?;
-                    network.tap(&name, virtax_network::Scope::Cluster, address)?;
+                    let scope = crate::net::scope_of_net(net).ok_or_else(|| {
+                        anyhow!("net {} of {id} names no routed network", net.name)
+                    })?;
+                    network.tap(&name, scope, address)?;
                     network.lengthen(&name, redirect::COMING_QUEUE)?;
                 }
                 None => self.parts.processes.make_tap(&tap)?,
@@ -6036,9 +6039,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             )?;
             self.shared.carried(&id, carried);
         }
+        let state = self.parts.cluster.state();
         for (tap, address) in &nets {
             network.moved(
-                virtax_network::Scope::Cluster,
+                crate::net::scope_at(&state, &id, *address),
                 *address,
                 &virtax_network::Place::Here { tap: tap.parse()? },
                 at,
@@ -6157,7 +6161,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     if let Some(worker) = back {
                         let at = virtax_network::Position(self.parts.cluster.position());
                         if let Err(error) = network.moved(
-                            virtax_network::Scope::Cluster,
+                            crate::net::scope_at(&self.parts.cluster.state(), id, *address),
                             *address,
                             &virtax_network::Place::On { worker },
                             at,

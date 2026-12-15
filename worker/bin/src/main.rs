@@ -293,6 +293,7 @@ fn net(text: &str) -> Result<Net, String> {
     Ok(Net {
         name: name.into(),
         address: address.to_owned(),
+        scope: None,
     })
 }
 

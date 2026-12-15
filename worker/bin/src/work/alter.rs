@@ -48,6 +48,7 @@ impl From<&machine::Machine> for Has {
                 .map(|net| Net {
                     name: net.name.as_str().into(),
                     address: net.address.clone(),
+                    scope: None,
                 })
                 .collect(),
         }
@@ -91,7 +92,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return false;
         }
         let had = &running.has;
-        if had.nets.iter().any(|net| !wanted.shape.nets.contains(net)) {
+        if had
+            .nets
+            .iter()
+            .any(|net| !wanted.shape.nets.iter().any(|wanted| wanted.is(net)))
+        {
             return true;
         }
         if had
@@ -177,7 +182,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         for net in had
             .nets
             .iter()
-            .filter(|net| !wanted.shape.nets.contains(net))
+            .filter(|net| !wanted.shape.nets.iter().any(|wanted| wanted.is(net)))
         {
             tracing::info!(%id, net = %net.name, "the net leaves the machine");
             self.unplug(id, &Device::Net(net))
@@ -339,7 +344,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .shape
             .nets
             .iter()
-            .filter(|net| has.nets.contains(net))
+            .filter(|net| has.nets.iter().any(|held| held.is(net)))
             .cloned()
             .collect();
         Some(
@@ -369,9 +374,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .address
                     .parse()
                     .map_err(|_| anyhow!("{} is not an address of a net", net.address))?;
+                let scope = crate::net::scope_of_net(net)
+                    .ok_or_else(|| anyhow!("net {} of {id} names no routed network", net.name))?;
                 network.lock().expect("the network is not poisoned").tap(
                     &tap.parse()?,
-                    virtax_network::Scope::Cluster,
+                    scope,
                     address,
                 )?;
             }

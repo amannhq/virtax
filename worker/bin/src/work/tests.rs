@@ -3212,6 +3212,7 @@ fn eth0(address: &str) -> Vec<Net> {
     vec![Net {
         name: "eth0".into(),
         address: address.into(),
+        scope: None,
     }]
 }
 
