@@ -21,6 +21,13 @@ impl Lack {
     }
 }
 
+/// The rules a release's build applies, oldest to newest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub struct Applies {
+    pub from: u32,
+    pub to: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
     StateNotWhole {
@@ -38,6 +45,28 @@ pub enum Failure {
         agreed: u32,
         waits_for: Vec<String>,
     },
+    CannotFollow {
+        applies: Applies,
+        agreed: u32,
+    },
+}
+
+/// What a cluster on `agreed` goes through before a release that applies
+/// `applies`, in words.
+fn first(applies: Applies, agreed: u32) -> String {
+    if agreed > applies.to {
+        return format!(
+            "the cluster is on rules {agreed}, newer than this release knows: a release that applies rules {agreed}"
+        );
+    }
+    let through = match applies.from {
+        5 => " (0.1.7, 0.1.8 or 0.1.9)",
+        _ => "",
+    };
+    format!(
+        "a release that applies rules {agreed} to {}{through}, and the cluster raised to rules {} by it (vx cluster version says when), then this release",
+        applies.from, applies.from
+    )
 }
 
 impl Failure {
@@ -50,6 +79,9 @@ impl Failure {
             Self::NotTaken { .. } => "the text is not a license this cluster takes",
             Self::RulesNotAgreed { .. } => {
                 "the cluster's nodes do not all run a build that can do this yet"
+            }
+            Self::CannotFollow { .. } => {
+                "the release's build cannot apply the rules the cluster has agreed to"
             }
         }
     }
@@ -78,6 +110,14 @@ impl Failure {
                 ("agreed", agreed.to_string()),
                 ("waitsFor", waits_for.join(", ")),
             ],
+            Self::CannotFollow { applies, agreed } => vec![
+                (
+                    "applies",
+                    format!("rules {} to {}", applies.from, applies.to),
+                ),
+                ("agreed", format!("rules {agreed}")),
+                ("first", first(*applies, *agreed)),
+            ],
         }
     }
 
@@ -89,6 +129,7 @@ impl Failure {
             Self::StateNotWhole { .. } => 3,
             Self::NotThisCluster { .. } => 4,
             Self::RulesNotAgreed { .. } => 7,
+            Self::CannotFollow { .. } => 4,
         }
     }
 
