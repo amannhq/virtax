@@ -145,8 +145,11 @@ impl Connections {
     }
 
     /// The connections to close once this one is up: none of it is the session
-    /// when it was already told to close, or another is the session.
+    /// when it has already ended, was told to close, or another is the session.
     pub fn up(&mut self, id: u64) -> Option<Vec<u64>> {
+        if !self.open.contains_key(&id) {
+            return None;
+        }
         let condemned =
             self.closing.contains(&id) || self.session.is_some_and(|session| session != id);
         if condemned {
@@ -512,6 +515,7 @@ async fn speak_on(
     let mut advertise_at = Instant::now();
     let mut try_at = Instant::now();
     let mut patience = TRY_EVERY;
+    let mut lasting: Option<Instant> = None;
     let stopped: io::Result<()> = loop {
         let may_connect = carrier
             && switch.is_some()
@@ -588,7 +592,7 @@ async fn speak_on(
                 }
                 Event::Up(agreed) => match connections.up(id) {
                     Some(others) => {
-                        patience = TRY_EVERY;
+                        lasting = Some(Instant::now() + agreed.hold / 3);
                         for other in others {
                             running.tell(other, Command::Collision);
                         }
@@ -607,6 +611,9 @@ async fn speak_on(
                 if let Some((id, ended)) = running.finished(joined)
                     && connections.ended(id)
                 {
+                    if lasting.take().is_some() {
+                        patience = (patience * 2).min(MOST_PATIENCE);
+                    }
                     tell(LinkEvent::Down(ended));
                 }
             }
@@ -652,10 +659,17 @@ async fn speak_on(
                 }
             }
             () = sleep_until(try_at), if may_connect => {}
+            () = sleep_until(lasting.unwrap_or_else(Instant::now)), if lasting.is_some() => {
+                lasting = None;
+                patience = TRY_EVERY;
+            }
             () = sleep_until(bfd_deadline.unwrap_or_else(Instant::now)), if bfd_deadline.is_some() => {
                 if let Some(checking) = checking_now.as_mut()
                     && let Some(change) = checking.bfd.expired(Instant::now())
                 {
+                    if checking.next_send.is_none() && checking.bfd.interval().is_some() {
+                        checking.next_send = Some(Instant::now());
+                    }
                     checked(link, change, &connections, &running, &tell);
                 }
             }

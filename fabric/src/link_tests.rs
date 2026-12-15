@@ -158,3 +158,31 @@ async fn a_session_whose_task_panics_is_taken_as_closed_and_ended() {
     assert!(connections.ended(7), "it was the session: Down is told");
     assert_eq!(connections.session(), None, "no ghost is left");
 }
+
+#[test]
+fn a_connection_that_has_ended_is_never_the_session() {
+    let mut connections = Connections::new(Ipv4Addr::new(10, 255, 0, 1));
+    let switch = Ipv4Addr::new(10, 255, 1, 1);
+    connections.add(1, Opened::ByUs);
+    assert!(
+        connections.agreed(1, switch).is_empty(),
+        "alone: nothing to close"
+    );
+    connections.add(2, Opened::ByThem);
+    assert!(
+        !connections.ended(1),
+        "the switch closed it, and its end came before its Up"
+    );
+    assert_eq!(
+        connections.up(1),
+        None,
+        "the Up of a connection gone is not taken"
+    );
+    assert_eq!(connections.session(), None);
+    assert_eq!(
+        connections.up(2),
+        Some(vec![]),
+        "the live one is the session"
+    );
+    assert_eq!(connections.session(), Some(2));
+}
