@@ -2014,6 +2014,9 @@ fn unknown_below_seventh() -> Refusal {
     malformed("the change is empty")
 }
 
+#[cfg(test)]
+mod connected_below_tests;
+
 /// The cluster is given its id: the first that is agreed is its id for
 /// good, and one that comes after changes nothing. From the sixth rules.
 fn identify(state: &mut State, identify: &proto::Identify) -> Applied {
