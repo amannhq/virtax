@@ -47,7 +47,13 @@ pub const SIXTH: u32 = 6;
 /// keeps its id, its license and the sizes of its control and ingress nodes
 /// only from them on.
 pub fn sixth(state: &crate::state::State) -> bool {
-    crate::rules_of(state) >= SIXTH
+    sixth_number(crate::rules_of(state))
+}
+
+/// [`sixth`] for a number of rules that no state holds yet (a log made for
+/// those rules).
+pub fn sixth_number(rules: u32) -> bool {
+    rules >= SIXTH
 }
 
 fn can(applies: Option<Applies>, rules: u32) -> bool {

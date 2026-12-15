@@ -3028,7 +3028,7 @@ impl Log {
                 applies: Some(proto::Applies { from: 1, to: 4 }),
             }));
         }
-        if self.rules >= virtax_cluster::rules::SIXTH {
+        if virtax_cluster::rules::sixth_number(self.rules) {
             self.covered_sixth();
         }
         for name in ["nobody", "i9"] {
