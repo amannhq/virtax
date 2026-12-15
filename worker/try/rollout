@@ -1581,7 +1581,7 @@ on() {
     if [ -n "$dry_run" ]; then
         printf '  on %-9s %s\n' "$host:" "$call"
     else
-        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
+        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
     fi
 }
 
@@ -1699,11 +1699,12 @@ package_needs() {
         echo "this host runs kernel $running, and the host module needs 6.17 or later" >&2
         return 1
     fi
-    headers=/lib/modules/$running/build/include/config/auto.conf
+    # VIRTAX_HOST_ROOT, empty on a host, is where rollout's test lays out a host's /lib/modules and /boot.
+    headers=${VIRTAX_HOST_ROOT:-}/lib/modules/$running/build/include/config/auto.conf
     if [ -f "$headers" ]; then
         config=$headers
-    elif [ -f "/boot/config-$running" ]; then
-        config=/boot/config-$running
+    elif [ -f "${VIRTAX_HOST_ROOT:-}/boot/config-$running" ]; then
+        config=${VIRTAX_HOST_ROOT:-}/boot/config-$running
     else
         echo "this host runs kernel $running, and the module cannot be built for it: its configuration is in neither /lib/modules/$running/build nor /boot/config-$running" >&2
         return 1
@@ -1769,6 +1770,28 @@ package_module_ready() {
     echo "the package's module for $running: $built (source $source), into bin/ as the module to load"
 }
 
+# On a worker, read only: whether bin/virtax_host.ko.new is the package's module built here already (it says the
+# package's source), so that a later step does not build it again.
+package_module_built() {
+    local new=$1 bin=$2
+    [ -f "$bin/virtax_host.ko.new" ] && [ "$(modinfo -F virtax_source "$bin/virtax_host.ko.new" 2>/dev/null)" = "$(sed -n 's/^package_source=//p' "$new/manifest")" ]
+}
+
+# On a worker, before its drain in a roll one by one: the package's module built here when the roll changes it
+# (package_module_ready), so that a build that fails refuses the roll with the worker still serving and undrained.
+worker_module_build() {
+    local host=$1 node_dir=$2 sha=$3
+    set -euo pipefail
+    local new=/var/tmp/virtax-$sha
+    if [ "$(module_way "$new")" != package ] || ! module_differs "$new" "$node_dir/bin"; then
+        echo "$host: no module to build here for ${sha:0:12}"
+        return 0
+    fi
+    package_needs >/dev/null || { echo "REFUSED on $host: the host module cannot be built here from ${sha:0:12}'s package (above); it is not drained, and nothing of it is changed" >&2; exit 1; }
+    package_module_built "$new" "$node_dir/bin" || package_module_ready "$new" "$node_dir/bin" ||
+        { echo "REFUSED on $host: the host module was not built here from ${sha:0:12}'s package (above); it is not drained, and its module is not changed" >&2; exit 1; }
+}
+
 # On a worker, before anything changes: the staged build verifies, the staged
 # virtax-worker reads the files both units will start with (the worker's
 # --config with the --own keys set, its --pools, the storage server's
@@ -1813,7 +1836,7 @@ worker_preflight() {
         # archive's packages, then dpkg -i, DKMS's build put beside bin/'s as virtax_host.ko.new): a build that fails
         # refuses the roll before the worker goes down, and the swap holds no compile.
         if [ "$(module_way "$new")" = package ]; then
-            package_module_ready "$new" "$node_dir/bin" || { echo "REFUSED on $host: the host module was not built here from ${sha:0:12}'s package (above); the worker is not changed" >&2; exit 1; }
+            package_module_built "$new" "$node_dir/bin" || package_module_ready "$new" "$node_dir/bin" || { echo "REFUSED on $host: the host module was not built here from ${sha:0:12}'s package (above); the worker is not changed" >&2; exit 1; }
         fi
     fi
     echo "preflight on $host: $new verifies; libraries kept: $(cd "$node_dir/bin/assets/init" && ls -d [0-9a-f]* | cut -c1-12 | tr '\n' ' ')"
@@ -2051,8 +2074,8 @@ worker_swap() {
         case "$(module_way "$new")" in
         tree) install -m 0644 "$new/virtax_host.ko" "$bin/virtax_host.ko.new" || put_back "SWAP FAILED on $host: ${sha:0:12}'s module could not be copied into bin/ (above), so the module before stays loaded" ;;
         package)
-            # Built in the preflight; built now when the preflight was run before this build was staged.
-            if ! { [ -f "$bin/virtax_host.ko.new" ] && [ "$(modinfo -F virtax_source "$bin/virtax_host.ko.new" 2>/dev/null)" = "$(sed -n 's/^package_source=//p' "$new/manifest")" ]; }; then
+            # Built before the drain or in the preflight; built now only when neither left it.
+            if ! package_module_built "$new" "$bin"; then
                 package_module_ready "$new" "$bin" || put_back "SWAP FAILED on $host: the module was not built here from ${sha:0:12}'s package (above), so the module before stays loaded"
             fi
             ;;
@@ -2240,6 +2263,18 @@ worker_restore() {
     local bin=$node_dir/bin kept
     kept=$(find "$bin" -maxdepth 1 -name "before-$sha-*" -type d | sort | tail -n 1)
     [ -n "$kept" ] || { echo "nothing kept to put back on $host" >&2; return 1; }
+    # A module kept from before for another kernel (a worker restarted into a distribution's kernel since) never loads
+    # here: the put-back is refused before anything changes (no unit stopped, no vmm signalled, nothing in bin/
+    # replaced), and what runs and what is loaded now stay. One modinfo cannot read is tried as before.
+    local loaded="" kept_for
+    grep -q '^virtax_host ' "${VIRTAX_PROC_MODULES:-/proc/modules}" && loaded=1
+    if ! cmp -s "$kept/virtax_host.ko" "$bin/virtax_host.ko" || [ -z "$loaded" ]; then
+        kept_for=$(modinfo -F vermagic "$kept/virtax_host.ko" 2>/dev/null | cut -d' ' -f1)
+        if [ -n "$kept_for" ] && [ "$kept_for" != "$(uname -r)" ]; then
+            echo "the module kept from before on $host is built for kernel $kept_for, and $host runs $(uname -r): nothing is put back, and what runs and the module loaded now ($(cat "${VIRTAX_MODULE_SYS:-/sys/module/virtax_host}/srcversion" 2>/dev/null || echo none)) stay; roll it onto a build whose module is for this kernel (its package)" >&2
+            return 1
+        fi
+    fi
     systemctl stop "virtax-worker-$host" 2>/dev/null || :
     systemctl stop "virtax-storage-$host" 2>/dev/null || :
     local name pid
@@ -2256,16 +2291,7 @@ worker_restore() {
     # is loaded (an insmod that failed): a put-back is never refused, what
     # the module holds is only said. Called after a failed swap, this runs
     # where errexit does not hold, so every step says its own failure.
-    local loaded="" kept_for
-    grep -q '^virtax_host ' "${VIRTAX_PROC_MODULES:-/proc/modules}" && loaded=1
     if ! cmp -s "$kept/virtax_host.ko" "$bin/virtax_host.ko" || [ -z "$loaded" ]; then
-        # A module kept from before for another kernel (a worker restarted into a distribution's kernel since) never
-        # loads here: it is refused, and what is loaded now stays. One modinfo cannot read is tried as before.
-        kept_for=$(modinfo -F vermagic "$kept/virtax_host.ko" 2>/dev/null | cut -d' ' -f1)
-        if [ -n "$kept_for" ] && [ "$kept_for" != "$(uname -r)" ]; then
-            echo "the module kept from before on $host is built for kernel ${kept_for:-unknown}, and $host runs $(uname -r): it is not put back, and the module loaded now ($(cat "${VIRTAX_MODULE_SYS:-/sys/module/virtax_host}/srcversion" 2>/dev/null || echo none)) stays; roll it onto a build whose module is for this kernel (its package)" >&2
-            return 1
-        fi
         if [ -n "$loaded" ]; then
             module_holds "$bin/virtax-module-look" || echo "putting $host's module back with that held (above)"
             rmmod virtax_host || { echo "rmmod virtax_host failed while putting $host's module back" >&2; return 1; }
@@ -3060,7 +3086,7 @@ roll() {
             ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named); for name in virtax-control virtax-console virtax-ingress; do pid=\$(pids_named \$name | tail -n 1); printf '  ctl-0: %s %s -> %s, same command line, directory, user and environment\n' \$name \"\$(sha256sum /proc/\$pid/exe | cut -c1-12)\" \"\$(sha256sum /var/tmp/virtax-$sha/\$name | cut -c1-12)\"; done"
         fi
         printf '\n----- the host functions each call below runs, as root over ssh -----\n'
-        declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready worker_swap worker_up worker_restore worker_now program_roll program_down program_up program_restore ingress_preflight
+        declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore worker_now program_roll program_down program_up program_restore ingress_preflight
         printf '\n----- and on ctl-0, as its user, each first-check step -----\n'
         declare -f fc_remote
         printf '\n----- the calls, in order -----\n'
@@ -3491,6 +3517,9 @@ roll_one_by_one() {
             missing=$(uncovered "$target" "$worker")
             [ -z "$missing" ] || fail "$target lacks the init libraries $missing that machines on $worker may run: draining $worker would move them through a point"
         done
+        # The package's module is built before the drain: a build that fails leaves the worker serving, undrained.
+        on "$worker" "worker_module_build $worker $node_dir $sha" ||
+            fail "$worker's host module was not built (above): it is not drained, and nothing of it is changed"
         if [ -n "$dry_run" ]; then
             printf '  vx node drain %s; until control records it drained (3 min with no machine leaving, 15 min in all: then undrain and stop)\n' "$worker"
             printf '  rollout drained %s, twice 15 s apart, within 2 min (any proof failing: undrain and stop; never rmmod, never a signal to a vmm)\n' "$worker"
