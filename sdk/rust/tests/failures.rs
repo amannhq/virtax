@@ -656,7 +656,7 @@ fn table() -> Vec<Sent> {
             code: Code::ResourceExhausted,
             sentence: "no worker has room for the machine",
             name: "virtax.machine.NoRoom",
-            detail: model::NoRoom {}.encode_to_vec(),
+            detail: model::NoRoom { why: None }.encode_to_vec(),
             shown: &[],
             class: Class::Exhausted,
             is: |e| matches!(e, Error::Exhausted(Exhausted::NoRoom)),

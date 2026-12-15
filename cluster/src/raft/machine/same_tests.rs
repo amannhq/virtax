@@ -30,7 +30,7 @@ pub(super) mod generator;
 
 const STEPS: usize = 1_500;
 const SEEDS: [u64; 3] = [11, 12, 13];
-const RULES: [u32; 1] = [5];
+const RULES: [u32; 2] = [5, 7];
 /// The node whose own changes are laid over what is agreed in the view.
 const OWN: &str = "w1";
 
@@ -399,17 +399,34 @@ fn sent_row_by_row(
 /// stake: no rules number changes, only how the state travels.
 #[test]
 fn a_state_sent_row_by_row_along_a_generated_log_is_the_learner_s_state() {
+    for rules in [5, 7] {
+        sent_along(rules);
+    }
+}
+
+/// [`a_state_sent_row_by_row_along_a_generated_log_is_the_learner_s_state`]
+/// at `rules`: at the seventh, a state holding connected networks, nets of
+/// them and the workers' endpoints.
+fn sent_along(rules: u32) {
     let mut state = crate::state::State::default();
     let raise = proto::Change {
         change: Some(proto::change::Change::RaiseRules(proto::RaiseRules {
-            to: 5,
+            to: rules,
         })),
     };
     let _ = apply::apply_to(&mut state, raise);
     let mut runs = 0;
-    for (at, change) in generator::generated(7, 300, 5).into_iter().enumerate() {
+    let mut connected = 0;
+    for (at, change) in generator::generated(7, 600, rules).into_iter().enumerate() {
         let _ = apply::apply_to(&mut state, change);
         runs = runs.max(state.runs().rows().count());
+        connected = connected.max(
+            state
+                .table::<crate::state::Networks>()
+                .in_order()
+                .filter(|network| network.extern_.is_some())
+                .count(),
+        );
         if at % 25 != 24 {
             continue;
         }
@@ -417,11 +434,17 @@ fn a_state_sent_row_by_row_along_a_generated_log_is_the_learner_s_state() {
             match sent_row_by_row(&state, before) {
                 Ok(read) => assert!(
                     read == state,
-                    "after change {at}, sent as before: {before}: the learner's state differs"
+                    "rules {rules}, after change {at}, sent as before: {before}: the learner's state differs"
                 ),
-                Err(why) => panic!("after change {at}, sent as before: {before}: {why}"),
+                Err(why) => {
+                    panic!("rules {rules}, after change {at}, sent as before: {before}: {why}")
+                }
             }
         }
     }
     assert!(runs > 0, "the log holds places as runs");
+    assert!(
+        rules < 7 || connected > 0,
+        "at the seventh rules the learner is sent connected networks"
+    );
 }

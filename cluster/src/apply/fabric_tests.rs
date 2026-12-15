@@ -354,18 +354,10 @@ fn a_machine_of_a_connected_network_goes_only_on_a_worker_whose_endpoint_has_a_s
     worker(&mut state, "w-2");
     done::<model::Network>(&connected(&mut state, "a", Some("172.16.4.0/24"), 10042));
     let nowhere = machine(&mut state, "m-1", vec![net("a", "")], "w-1");
-    assert_eq!(refused(&nowhere).detail_type, "virtax.machine.NoRoom");
-    assert_eq!(
-        refused(&nowhere).reason,
-        "no worker that could take the machine has an endpoint in the fabric with a session up"
-    );
+    no_session(&nowhere);
     done::<proto::Noted>(&endpoint(&mut state, "w-2", false));
     let down = machine(&mut state, "m-2", vec![net("a", "")], "");
-    assert_eq!(
-        refused(&down).reason,
-        "no worker that could take the machine has an endpoint in the fabric with a session up",
-        "an endpoint whose sessions are all down takes nothing"
-    );
+    no_session(&down);
     done::<proto::Noted>(&endpoint(&mut state, "w-2", true));
     let placed: proto::Placed = done(&machine(&mut state, "m-3", vec![net("a", "")], ""));
     assert_eq!(placed.on.as_deref(), Some("w-2"));
@@ -481,4 +473,295 @@ fn no_port_host_or_gateway_is_pointed_at_a_net_of_a_connected_network() {
             .detail_type,
         "virtax.machine.NetConnected"
     );
+}
+
+/// NoRoom, keeping its reason, its why saying that no worker's host has an
+/// endpoint in the fabric with a session up.
+fn no_session(outcome: &Outcome) {
+    let refusal = refused(outcome);
+    assert_eq!(refusal.detail_type, "virtax.machine.NoRoom");
+    assert_eq!(refusal.reason, "no worker has room for the machine");
+    let detail: model::NoRoom = refusal.decode().expect("its detail");
+    assert_eq!(
+        detail.why.as_deref(),
+        Some("no worker's host has an endpoint in the fabric with a session up")
+    );
+}
+
+#[test]
+fn of_a_connected_network_s_range_failures_the_first_in_the_spec_s_order_is_said() {
+    let mut state = at(7);
+    done::<model::Network>(&connected(&mut state, "a", Some("172.16.4.0/24"), 10042));
+    done::<model::Network>(&connected(&mut state, "b", Some("10.63.0.0/16"), 10043));
+    let both = connected(&mut state, "c", Some("10.0.0.0/8"), 10043);
+    assert_eq!(
+        refused(&both).detail_type,
+        "virtax.machine.RangeTaken",
+        "taken within its scope and inside the cluster's own: RangeTaken comes first"
+    );
+    let none = connected(&mut state, "d", None, 10043);
+    assert_eq!(refused(&none).detail_type, "virtax.machine.NoRangeGiven");
+    let own = connected(&mut state, "e", Some("10.64.0.0/24"), 10044);
+    assert_eq!(refused(&own).detail_type, "virtax.machine.InOwnAddresses");
+}
+
+fn plug(state: &mut State, machine: &str, device: proto::NewDevice) -> Outcome {
+    apply_to(
+        state,
+        change(Change::PlugDevice(proto::PlugDevice {
+            machine: String::from(machine),
+            device: Some(device),
+        })),
+    )
+}
+
+fn unplug(state: &mut State, machine: &str, name: &str) -> Outcome {
+    apply_to(
+        state,
+        change(Change::UnplugDevice(proto::UnplugDevice {
+            machine: String::from(machine),
+            name: String::from(name),
+        })),
+    )
+}
+
+fn host_at(state: &mut State, machine: &str) {
+    state
+        .put::<crate::state::Hosts>(proto::Host {
+            id: format!("host-{machine}"),
+            hostname: format!("{machine}.example.com"),
+            to: Some(proto::HostTarget {
+                machine: String::from(machine),
+                port: 80,
+            }),
+            ..Default::default()
+        })
+        .expect("a fresh host");
+}
+
+fn port_at(state: &mut State, machine: &str, net: &str) {
+    let Ok(_) = state.put::<crate::state::Ports>(proto::PublicPort {
+        id: format!("port-{machine}"),
+        to: Some(proto::Target {
+            machine: String::from(machine),
+            net: String::from(net),
+            port: 80,
+        }),
+        ..Default::default()
+    });
+}
+
+fn net_named(name: &str, network: &str) -> proto::NewDevice {
+    proto::NewDevice {
+        kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+            name: String::from(name),
+            network: String::from(network),
+            pick_from: String::from(BLOCK),
+            ..Default::default()
+        })),
+    }
+}
+
+fn net_connected(outcome: &Outcome, net: &str) {
+    let refusal = refused(outcome);
+    assert_eq!(refusal.detail_type, "virtax.machine.NetConnected");
+    let detail: model::NetConnected = refusal.decode().expect("its detail");
+    assert_eq!(detail.net, net);
+}
+
+#[test]
+fn no_plug_or_unplug_leaves_the_cluster_s_way_in_pointing_at_a_connected_net() {
+    let mut state = at(7);
+    worker(&mut state, "w-1");
+    done::<proto::Noted>(&endpoint(&mut state, "w-1", true));
+    done::<model::Network>(&connected(&mut state, "a", Some("172.16.4.0/24"), 10042));
+    done::<model::Network>(&own(&mut state, "mine", None));
+
+    done::<proto::Placed>(&machine(
+        &mut state,
+        "m-1",
+        vec![net_named("eth-mine", "mine")],
+        "",
+    ));
+    host_at(&mut state, "m-1");
+    net_connected(
+        &unplug(&mut state, "m-1", "eth-mine")
+            .pipe_done_or(|| plug(&mut state, "m-1", net_named("eth-mine", "a"))),
+        "eth-mine",
+    );
+
+    done::<proto::Placed>(&machine(
+        &mut state,
+        "m-2",
+        vec![net_named("eth0", "mine"), net_named("eth1", "a")],
+        "",
+    ));
+    host_at(&mut state, "m-2");
+    net_connected(&unplug(&mut state, "m-2", "eth0"), "eth1");
+    done::<proto::Placed>(&unplug(&mut state, "m-2", "eth1"));
+
+    done::<proto::Placed>(&machine(
+        &mut state,
+        "m-3",
+        vec![net_named("eth0", "mine")],
+        "",
+    ));
+    port_at(&mut state, "m-3", "eth9");
+    net_connected(&plug(&mut state, "m-3", net_named("eth9", "a")), "eth9");
+    done::<proto::Placed>(&plug(&mut state, "m-3", net_named("eth8", "a")));
+
+    done::<proto::Placed>(&machine(&mut state, "m-4", Vec::new(), ""));
+    let Ok(_) = state.put::<crate::state::Gateways>(proto::KeptGateway {
+        gateway: Some(proto::Gateway {
+            id: String::from("gw-1"),
+            to: Some(String::from("m-4")),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    net_connected(&plug(&mut state, "m-4", net_named("eth0", "a")), "eth0");
+    done::<proto::Placed>(&plug(&mut state, "m-4", net_named("eth0", "mine")));
+    done::<proto::Placed>(&plug(&mut state, "m-4", net_named("eth1", "a")));
+}
+
+trait DoneOr {
+    fn pipe_done_or(self, then: impl FnOnce() -> Outcome) -> Outcome;
+}
+
+impl DoneOr for Outcome {
+    fn pipe_done_or(self, then: impl FnOnce() -> Outcome) -> Outcome {
+        match self {
+            Outcome::Done(_) => then(),
+            refused => refused,
+        }
+    }
+}
+
+#[test]
+fn an_endpoint_said_by_a_node_that_is_no_worker_is_refused_and_one_that_changes_nothing_writes_nothing()
+ {
+    let mut state = at(7);
+    worker(&mut state, "w-1");
+    done::<proto::Member>(&apply_to(
+        &mut state,
+        change(Change::Join(proto::JoinNode {
+            name: String::from("ing-1"),
+            at: String::from("10.0.0.8"),
+            kind: proto::NodeKind::Ingress as i32,
+            applies: Some(crate::proto::Applies { from: 5, to: 7 }),
+        })),
+    ));
+    assert_eq!(
+        refused(&endpoint(&mut state, "ing-1", true)).detail_type,
+        "virtax.cluster.NotWorker"
+    );
+    done::<proto::Noted>(&endpoint(&mut state, "w-1", true));
+    drop(state.take_touched());
+    let cost = crate::state::cost_of(|| {
+        done::<proto::Noted>(&endpoint(&mut state, "w-1", true));
+    });
+    assert_eq!(
+        cost.written, 0,
+        "the same endpoint said again writes nothing"
+    );
+}
+
+#[test]
+fn a_machine_of_a_connected_network_is_started_and_moved_only_where_a_session_is_up() {
+    let mut state = at(7);
+    worker(&mut state, "w-1");
+    worker(&mut state, "w-2");
+    done::<proto::Noted>(&endpoint(&mut state, "w-1", true));
+    done::<model::Network>(&connected(&mut state, "a", Some("172.16.4.0/24"), 10042));
+    let made: proto::Placed = done(&machine(&mut state, "m-1", vec![net("a", "")], ""));
+    assert_eq!(made.on.as_deref(), Some("w-1"));
+    done::<proto::Placed>(&apply_to(
+        &mut state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(proto::reported::Reported::Transition(proto::Transition {
+                machine: String::from("m-1"),
+                to: Phase::Running as i32,
+                on: String::from("w-1"),
+            })),
+            ..Default::default()
+        })),
+    ));
+
+    let moved = apply_to(
+        &mut state,
+        change(Change::MoveMachine(proto::MoveMachine {
+            machine: String::from("m-1"),
+            to: String::from("w-2"),
+            ..Default::default()
+        })),
+    );
+    no_session(&moved);
+
+    let _ = apply_to(
+        &mut state,
+        change(Change::StopMachine(proto::StopMachine {
+            machine: String::from("m-1"),
+            force: true,
+            grace: 0,
+        })),
+    );
+    let _ = apply_to(
+        &mut state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(proto::reported::Reported::Transition(proto::Transition {
+                machine: String::from("m-1"),
+                to: Phase::Stopped as i32,
+                on: String::from("w-1"),
+            })),
+            ..Default::default()
+        })),
+    );
+    done::<proto::Noted>(&endpoint(&mut state, "w-1", false));
+    let start = |state: &mut State, on: &str| {
+        apply_to(
+            state,
+            change(Change::StartMachine(proto::StartMachine {
+                machine: String::from("m-1"),
+                on: String::from(on),
+            })),
+        )
+    };
+    no_session(&start(&mut state, ""));
+    no_session(&start(&mut state, "w-1"));
+    done::<proto::Noted>(&endpoint(&mut state, "w-2", true));
+    no_session(&start(&mut state, ""));
+    let on = |state: &State| {
+        state
+            .table::<Machines>()
+            .get(&String::from("m-1"))
+            .and_then(|machine| machine.on.clone())
+    };
+    assert_eq!(
+        on(&state),
+        None,
+        "w-1 holds its disk and has no session up: the answer says the session, not the disk"
+    );
+    done::<proto::Noted>(&endpoint(&mut state, "w-1", true));
+    let _ = start(&mut state, "");
+    assert_eq!(
+        on(&state).as_deref(),
+        Some("w-1"),
+        "started where its disk is once that worker's session is up"
+    );
+}
+
+#[test]
+fn two_networks_of_one_routed_network_may_not_overlap_and_one_of_another_may() {
+    let mut state = at(7);
+    done::<model::Network>(&connected(&mut state, "a", Some("172.16.4.0/24"), 10042));
+    assert_eq!(
+        refused(&connected(&mut state, "b", Some("172.16.4.0/25"), 10042)).detail_type,
+        "virtax.machine.RangeTaken"
+    );
+    let detail: model::RangeTaken =
+        refused(&connected(&mut state, "b", Some("172.16.0.0/16"), 10042))
+            .decode()
+            .expect("its detail");
+    assert_eq!(detail.network.as_deref(), Some("a"));
+    done::<model::Network>(&connected(&mut state, "c", Some("172.16.0.0/16"), 10043));
 }

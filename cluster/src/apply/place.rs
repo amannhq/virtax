@@ -53,13 +53,14 @@ impl Need {
 }
 
 /// The answer when only the fabric keeps a machine off every worker that
-/// could take it.
+/// could take it: NoRoom, its why saying so.
 fn no_session() -> Refusal {
-    let mut refusal: Refusal = model::NoRoom {}.into();
-    refusal.reason = String::from(
-        "no worker that could take the machine has an endpoint in the fabric with a session up",
-    );
-    refusal
+    model::NoRoom {
+        why: Some(String::from(
+            "no worker's host has an endpoint in the fabric with a session up",
+        )),
+    }
+    .into()
 }
 
 pub use crate::state::takes_machines;
@@ -159,7 +160,7 @@ pub fn grows(state: &State, worker: &str, cpus: u32, more: u64) -> Result<(), Re
     let member = worker_at(state, worker)?;
     match takes(state, worker, member, cpus, more) {
         true => Ok(()),
-        false => Err(model::NoRoom {}.into()),
+        false => Err(model::NoRoom { why: None }.into()),
     }
 }
 
@@ -185,9 +186,18 @@ pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refu
                 .any(|(_, member)| room(state, member, need.anywhere()).is_some());
         match only_the_fabric {
             true => no_session(),
-            false => model::NoRoom {}.into(),
+            false => model::NoRoom { why: None }.into(),
         }
     })
+}
+
+/// Whether only its endpoint keeps `worker` from taking a machine of
+/// `need`: it would take one that needs no fabric.
+fn only_the_fabric(state: &State, worker: &str, need: Need) -> bool {
+    need.reach == Reach::Fabric
+        && worker_at(state, worker).is_ok_and(|member| {
+            room(state, member, need).is_none() && room(state, member, need.anywhere()).is_some()
+        })
 }
 
 pub fn check(state: &State, worker: &str, need: Need) -> Result<(), Refusal> {
@@ -198,7 +208,7 @@ pub fn check(state: &State, worker: &str, need: Need) -> Result<(), Refusal> {
     ) {
         (Some(_), _) => Ok(()),
         (None, Some(_)) => Err(no_session()),
-        (None, None) => Err(model::NoRoom {}.into()),
+        (None, None) => Err(model::NoRoom { why: None }.into()),
     }
 }
 
@@ -250,8 +260,12 @@ pub fn to_start(
         worker_at(state, given)?;
     }
     if let Some((volume, holder)) = where_held(state, disks()) {
-        if (given.is_empty() || given == holder) && check(state, &holder, need).is_ok() {
-            return Ok(Placing::On(holder));
+        if given.is_empty() || given == holder {
+            match check(state, &holder, need) {
+                Ok(()) => return Ok(Placing::On(holder)),
+                Err(refusal) if only_the_fabric(state, &holder, need) => return Err(refusal),
+                Err(_) => {}
+            }
         }
         return Ok(Placing::Waits(format!(
             "it waits for its disk {volume} to be let go by {holder}"

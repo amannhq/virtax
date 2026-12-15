@@ -1336,20 +1336,21 @@ fn create_network(state: &mut State, change: proto::CreateNetwork) -> Applied {
     let scope = match fabric::connecting(extern_.as_ref())? {
         None => fabric::Scope::Cluster,
         Some(evpn) => {
-            let range = change
-                .range
-                .as_deref()
-                .ok_or_else(|| Refusal::from(model::NoRangeGiven {}))?;
-            let own = change
-                .own
-                .as_deref()
-                .ok_or_else(|| malformed("the addresses the cluster gives its own machines"))?;
-            in_own_addresses(range, own)?;
+            if change.range.is_none() {
+                return Err(model::NoRangeGiven {}.into());
+            }
             fabric::Scope::Evpn(evpn.vni)
         }
     };
     if let Some(range) = &change.range {
         range_free(state, range, scope)?;
+        if scope != fabric::Scope::Cluster {
+            let own = change
+                .own
+                .as_deref()
+                .ok_or_else(|| malformed("the addresses the cluster gives its own machines"))?;
+            in_own_addresses(range, own)?;
+        }
     }
     let mut network = proto::KeptNetwork {
         id: change.id,
@@ -3673,7 +3674,18 @@ fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
     if let model::device::Kind::Net(net) = &kind
         && net.scope.is_some()
     {
-        endpoint_there(state, machine_at(state, &change.machine)?)?;
+        let machine = machine_at(state, &change.machine)?;
+        endpoint_there(state, machine)?;
+        let pointed = state
+            .table::<crate::state::Ports>()
+            .by_in_order::<crate::state::PortByMachine>(machine.id.clone()..=machine.id.clone())
+            .any(|port| port.to.as_ref().is_some_and(|to| to.net == net.name));
+        if pointed {
+            return Err(net_connected(machine, net));
+        }
+        if nets(machine.shape.as_ref()).next().is_none() {
+            way_in_by_first_net(state, machine, net)?;
+        }
     }
     let opened = match (&kind, open_on(machine_at(state, &change.machine)?)) {
         (model::device::Kind::Block(block), Some(on)) => Some((block.disk.clone(), on)),
@@ -3706,6 +3718,40 @@ fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
     Ok(answer)
 }
 
+fn net_connected(machine: &proto::Placed, net: &model::NetDevice) -> Refusal {
+    model::NetConnected {
+        machine: machine.id.clone(),
+        net: net.name.clone(),
+    }
+    .into()
+}
+
+/// `net` may become the first net of `machine` only if it is of the
+/// cluster's own, or no host and no SSH gateway's forwarding points at the
+/// machine: those reach a machine by its first net.
+fn way_in_by_first_net(
+    state: &State,
+    machine: &proto::Placed,
+    net: &model::NetDevice,
+) -> Result<(), Refusal> {
+    if net.scope.is_none() {
+        return Ok(());
+    }
+    let id = machine.id.clone();
+    let reached = state
+        .table::<crate::state::Hosts>()
+        .count::<crate::state::HostByMachine>(&id)
+        > 0
+        || state
+            .table::<crate::state::Gateways>()
+            .count::<crate::state::GatewayByMachine>(&id)
+            > 0;
+    match reached {
+        true => Err(net_connected(machine, net)),
+        false => Ok(()),
+    }
+}
+
 /// A machine that runs or is paused on a worker, or is wanted so there, is
 /// given a net of a connected network only when that worker's endpoint has
 /// a session up; a stopped or hibernated one takes it, and is then placed
@@ -3735,6 +3781,15 @@ fn open_on(machine: &proto::Placed) -> Option<String> {
 }
 
 fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
+    if let Ok(machine) = machine_at(state, &change.machine) {
+        let after = nets(machine.shape.as_ref()).find(|net| net.name != change.name);
+        let first = nets(machine.shape.as_ref()).next();
+        if let Some(after) = after
+            && first.is_some_and(|first| first.name == change.name)
+        {
+            way_in_by_first_net(state, machine, after)?;
+        }
+    }
     let (removed, answer) =
         change_machine(state, &change.machine, |machine| -> Result<_, Refusal> {
             pluggable(machine)?;

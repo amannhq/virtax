@@ -251,3 +251,144 @@ fn a_cluster_with_no_connected_network_works_out_at_the_seventh_rules_what_it_di
         );
     });
 }
+
+/// What a log at the seventh rules makes of a fabric, seed by seed: each
+/// kind is done and refused, sessions are said up and down, and machines
+/// are placed on a connected network. Printed for the record.
+#[test]
+fn a_log_at_the_seventh_rules_makes_what_they_are_for() {
+    in_runs(|seed| {
+        let changes = generator::generated(seed, STEPS * 2, 7);
+        let mut state = adapter::hold_whole(&generator::start(7, seed));
+        let mut tally: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
+        let (mut up, mut down, mut placed) = (0, 0, 0);
+        for change in changes {
+            let kind = match &change.change {
+                Some(Change::CreateNetwork(create)) if create.extern_.is_some() => "connect",
+                Some(Change::UpdateNetwork(update)) if update.extern_.is_some() => "retarget",
+                Some(Change::EndpointSaid(said)) => {
+                    let links = said.endpoint.iter().flat_map(|endpoint| &endpoint.links);
+                    for link in links {
+                        match link.up {
+                            true => up += 1,
+                            false => down += 1,
+                        }
+                    }
+                    "endpoint"
+                }
+                Some(Change::PlugDevice(plug)) => match &plug.device {
+                    Some(proto::NewDevice {
+                        kind: Some(proto::new_device::Kind::Net(net)),
+                    }) if net.network.starts_with('c') => "plug connected",
+                    _ => "plug",
+                },
+                Some(Change::UnplugDevice(_)) => "unplug",
+                _ => "",
+            };
+            let outcome = adapter::apply(&mut state, change);
+            if kind.is_empty() {
+                continue;
+            }
+            let entry = tally.entry(kind).or_default();
+            match outcome {
+                Outcome::Done(answer) => {
+                    entry.0 += 1;
+                    if kind == "plug connected" {
+                        let machine: proto::Placed =
+                            prost::Message::decode(answer.bytes.as_slice()).expect("a machine");
+                        placed += usize::from(machine.on.is_some());
+                    }
+                }
+                Outcome::Refused(_) => entry.1 += 1,
+            }
+        }
+        println!(
+            "virtax-try: seed {seed} at rules 7: {tally:?}; links said up {up}, down {down}; connected nets plugged on a placed machine {placed}"
+        );
+        for kind in [
+            "connect",
+            "retarget",
+            "endpoint",
+            "plug connected",
+            "unplug",
+        ] {
+            let (done, refused) = tally.get(kind).copied().unwrap_or_default();
+            assert!(done > 0, "seed {seed}: {kind} done");
+            assert!(refused > 0, "seed {seed}: {kind} refused");
+        }
+        assert!(up > 0 && down > 0, "seed {seed}: sessions up and down");
+    });
+}
+
+/// The three messages as main's build (bd26118d) knows them, field for
+/// field: what a node of the sixth rules reads of this build's bytes.
+mod main_build {
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct CreateNetwork {
+        #[prost(string, tag = "1")]
+        pub id: String,
+        #[prost(message, optional, tag = "2")]
+        pub made: Option<prost_types::Timestamp>,
+        #[prost(message, optional, tag = "3")]
+        pub described: Option<virtax_machine::proto::Described>,
+        #[prost(string, optional, tag = "4")]
+        pub range: Option<String>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct UpdateNetwork {
+        #[prost(string, tag = "1")]
+        pub network: String,
+        #[prost(message, optional, tag = "2")]
+        pub described: Option<virtax_machine::proto::Described>,
+    }
+
+    /// A change of which main knows none of the kinds below: it reads an
+    /// EndpointSaid as no change at all.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ChangeOfNothingKnown {}
+}
+
+/// `bytes` read by a message of main's and written again.
+fn read_by_main<M: prost::Message + Default>(bytes: &[u8]) -> Vec<u8> {
+    prost::Message::encode_to_vec(&M::decode(bytes).expect("main reads it"))
+}
+
+#[test]
+fn the_model_of_the_sixth_rules_reading_is_what_main_s_messages_read_of_these_bytes() {
+    let changes = mixed(generator::generated(1, STEPS, 6));
+    let mut seen = [0usize; 3];
+    for change in &changes {
+        let modelled = as_the_sixth_reads(change);
+        match (&change.change, &modelled.change) {
+            (Some(Change::CreateNetwork(ours)), Some(Change::CreateNetwork(theirs))) => {
+                seen[0] += 1;
+                assert_eq!(
+                    read_by_main::<main_build::CreateNetwork>(&prost::Message::encode_to_vec(ours)),
+                    prost::Message::encode_to_vec(theirs)
+                );
+            }
+            (Some(Change::UpdateNetwork(ours)), Some(Change::UpdateNetwork(theirs))) => {
+                seen[1] += 1;
+                assert_eq!(
+                    read_by_main::<main_build::UpdateNetwork>(&prost::Message::encode_to_vec(ours)),
+                    prost::Message::encode_to_vec(theirs)
+                );
+            }
+            (Some(Change::EndpointSaid(_)), None) => {
+                seen[2] += 1;
+                assert_eq!(
+                    read_by_main::<main_build::ChangeOfNothingKnown>(
+                        &prost::Message::encode_to_vec(change)
+                    ),
+                    prost::Message::encode_to_vec(&modelled)
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        seen.iter().all(|seen| *seen > 0),
+        "each of the three is read: {seen:?}"
+    );
+}

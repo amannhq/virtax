@@ -504,7 +504,10 @@ message NoInit {
   string machine = 1;
 }
 
-message NoRoom {}
+message NoRoom {
+  // In words, when it says more than the reason does.
+  optional string why = 1;
+}
 
 message SecretStore {
   string id = 1;
