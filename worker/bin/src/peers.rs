@@ -324,7 +324,7 @@ impl Peers {
         let why = match shown.lacks(here) {
             lacks if lacks.is_empty() => return Ok(()),
             lacks => format!(
-                "its processors cannot show the machine all it is shown where it runs; they lack {}",
+                "its processors, as its KVM said when the worker started, cannot show the machine all it is shown where it runs; they lack {}",
                 lacks.join(", ")
             ),
         };
