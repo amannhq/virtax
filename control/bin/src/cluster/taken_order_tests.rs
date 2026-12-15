@@ -134,42 +134,26 @@ fn worker(name: &str) -> virtax_cluster::proto::Member {
     }
 }
 
-fn nodes(state: &virtax_cluster::state::State) -> Vec<u8> {
-    use prost::Message;
-    super::given(state)
-        .iter()
-        .flat_map(Message::encode_length_delimited_to_vec)
-        .collect()
-}
-
-/// The nodes list, as the handler answers it from the node's state, is the
-/// same bytes in a cluster raised to rules 5 as in one that stayed at
-/// rules 4, through the same joins and leaves: the nodes in the order they
-/// joined in, though the members stand by name from the raise.
+/// The nodes list, as the handler answers it from the node's state at
+/// rules 5, gives the nodes in the order they joined in, through joins and
+/// leaves, though the members stand by name.
 #[test]
-fn the_nodes_list_answers_the_same_bytes_across_the_raise() {
+fn the_nodes_list_answers_the_nodes_in_the_order_they_joined_in() {
     use virtax_cluster::proto;
     use virtax_cluster::state::{Members, State};
-    let mut below = State::from(proto::State {
-        rules: 4,
+    let mut state = State::from(proto::State {
+        rules: 5,
         ..Default::default()
     });
     for name in ["w2", "w3", "w1"] {
-        let Ok(_) = below.put::<Members>(worker(name));
+        let Ok(_) = state.put::<Members>(worker(name));
     }
-    let mut raised = below.clone();
-    virtax_cluster::rules::fifth::raised(&mut raised);
-    assert!(virtax_cluster::rules::fifth(&raised));
-    assert_eq!(nodes(&raised), nodes(&below));
-    for state in [&mut below, &mut raised] {
-        let _ = state.delete::<Members>(&String::from("w2"));
-        let Ok(_) = state.put::<Members>(worker("w0"));
-        let Ok(_) = state.put::<Members>(worker("w2"));
-    }
-    let names: Vec<String> = super::given(&raised)
+    let _ = state.delete::<Members>(&String::from("w2"));
+    let Ok(_) = state.put::<Members>(worker("w0"));
+    let Ok(_) = state.put::<Members>(worker("w2"));
+    let names: Vec<String> = super::given(&state)
         .iter()
         .map(|member| super::member_name(member).to_owned())
         .collect();
     assert_eq!(names, ["w3", "w1", "w0", "w2"]);
-    assert_eq!(nodes(&raised), nodes(&below));
 }

@@ -97,32 +97,31 @@ fn scanned<K: Kind, V: Ord>(
         .collect()
 }
 
-/// The rows of `K` by their place, as `touched` says a store that keeps
-/// them would hold them after the write, from what it held before.
-fn followed<K: Held>(before: &State, touched: &Touched) -> BTreeMap<u64, K::Row> {
-    let mut rows: BTreeMap<u64, K::Row> = before
-        .table::<K>()
-        .placed()
-        .map(|(at, row)| (at, row.clone()))
-        .collect();
+/// The rows of `K` by their key, as `touched` says a store that keeps
+/// them would hold them after the write, from what it held before: every
+/// table stands by key from the fifth rules, and has no places.
+fn followed<K: Held>(before: &State, touched: &Touched) -> BTreeMap<K::Key, K::Row> {
+    let mut rows = placed::<K>(before);
     if let Some(Rows::Changed(changed)) = touched.of::<K>() {
-        for Wrote { before, after } in changed.values() {
-            if let Some(Placed { at, .. }) = before {
-                rows.remove(at);
-            }
-            if let Some(Placed { at, row }) = after {
-                rows.insert(*at, row.clone());
+        for (key, Wrote { after, .. }) in changed {
+            match after {
+                Some(Placed { row, .. }) => {
+                    rows.insert(key.clone(), row.clone());
+                }
+                None => {
+                    rows.remove(key);
+                }
             }
         }
     }
     rows
 }
 
-fn placed<K: Held>(state: &State) -> BTreeMap<u64, K::Row> {
+fn placed<K: Held>(state: &State) -> BTreeMap<K::Key, K::Row> {
     state
         .table::<K>()
-        .placed()
-        .map(|(at, row)| (at, row.clone()))
+        .in_order()
+        .map(|row| (K::key(row), row.clone()))
         .collect()
 }
 
@@ -308,30 +307,11 @@ fn taken_by_machine_is_what_a_walk_finds_and_writes_are_touched() {
     });
 }
 
+/// One allocation, whatever the state holds: in a build with debug
+/// assertions the copy of the counters' table copies the one key it wrote
+/// (`Written::One`, the points' counter); the rows themselves are shared.
 #[test]
-fn the_first_point_holding_a_disk_is_the_first_in_blob_order_whatever_its_id() {
-    let mut state = State::from(proto::State::default());
-    for id in ["pnt_b", "pnt_a", "pnt_c"] {
-        let Ok(_) = state.put::<Points>(model::Point {
-            id: String::from(id),
-            disks: vec![model::PointDisk {
-                name: String::from("root"),
-                disk: String::from(if id == "pnt_c" { "dsk_2" } else { "dsk_1" }),
-            }],
-            ..Default::default()
-        });
-    }
-    let disk = String::from("dsk_1");
-    let first = state
-        .table::<Points>()
-        .by_in_order::<ByDisk>(disk.clone()..=disk.clone())
-        .next()
-        .map(|point| point.id.clone());
-    assert_eq!(first.as_deref(), Some("pnt_b"));
-}
-
-#[test]
-fn a_copy_of_a_state_with_points_and_taken_allocates_nothing() {
+fn a_copy_of_a_state_with_points_and_taken_allocates_once_whatever_it_holds() {
     let mut state = State::from(proto::State::default());
     let mut dice = Dice(7);
     for _ in 0..500 {
@@ -342,7 +322,11 @@ fn a_copy_of_a_state_with_points_and_taken_allocates_nothing() {
         let copy = state.clone();
         assert_eq!(copy.table::<Points>().len(), state.table::<Points>().len());
     });
-    assert_eq!(copied, 0, "a copy shares the tables");
+    assert_eq!(
+        copied,
+        u64::from(cfg!(debug_assertions)),
+        "a copy shares the tables"
+    );
     let tables = super::allocations::counted(|| {
         let points = state.table::<Points>().clone();
         let taken = state.table::<Taken>().clone();

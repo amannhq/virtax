@@ -374,11 +374,7 @@ impl Real {
     /// `reported` as the agreed rules have it said, from the agreed state.
     fn said(&self, reported: cluster::Reported) -> cluster::Reported {
         let (_, agreed) = self.cluster.repository().agreed();
-        reported::said_as_changed(
-            &agreed,
-            &self.node.0,
-            reported::under(virtax_cluster::rules_of(&agreed), reported),
-        )
+        reported::said_as_changed(&agreed, &self.node.0, reported)
     }
 
     /// How far this worker lets placement promise its memory, which it says
@@ -899,11 +895,9 @@ async fn propose_in_order(
 > {
     let count = stamped.len();
     let mut stamped = stamped;
-    if virtax_cluster::rules::fifth(&repository.agreed().1) {
-        stamped
-            .iter_mut()
-            .for_each(virtax_cluster::state::runs::by_runs);
-    }
+    stamped
+        .iter_mut()
+        .for_each(virtax_cluster::state::runs::by_runs);
     let change = match <[cluster::Reported; 1]>::try_from(stamped) {
         Ok([one]) => cluster::change::Change::Reported(one),
         Err(many) => cluster::change::Change::ReportedMany(cluster::ReportedMany { reports: many }),
@@ -2346,10 +2340,6 @@ impl Cluster for Real {
                 self.proof.carry(),
             ),
         )
-    }
-
-    fn rules(&self) -> u32 {
-        virtax_cluster::rules_of(&self.cluster.repository().agreed().1)
     }
 
     async fn runs_there(&self, worker: &NodeName, machine: &MachineId) -> Option<bool> {
@@ -3977,8 +3967,8 @@ mod tests {
     }
 
     /// A memory layer that two rows of what was taken name with other sizes
-    /// has the size of the last row in the order the state holds them, as
-    /// the list gave it, whatever the order of their points.
+    /// has the size of the last row in the order the state holds them: at
+    /// rules 5, by key.
     #[test]
     fn a_memory_layer_named_twice_has_the_size_the_last_row_held_gives() {
         let row = |point: &str, size: u64| cluster::PointTaken {
@@ -3996,6 +3986,7 @@ mod tests {
         let agreed = taken_in(
             agreed_of(
                 Agreed::from(cluster::State {
+                    rules: 5,
                     ..Default::default()
                 }),
                 Vec::new(),
@@ -4009,7 +4000,7 @@ mod tests {
             vec![row("pnt_b", 10 << 20), row("pnt_a", 20 << 20)],
         );
         let state = from_cluster(&agreed, &fitted());
-        assert_eq!(state.memory[&MemoryLayerName::from("mem_x")].size, 20 << 20);
+        assert_eq!(state.memory[&MemoryLayerName::from("mem_x")].size, 10 << 20);
     }
 
     #[test]
@@ -4226,7 +4217,7 @@ mod tests {
     }
 
     #[test]
-    fn the_machine_at_an_address_here_is_the_first_made_with_a_net_at_it() {
+    fn the_machine_at_an_address_here_is_the_first_by_key_with_a_net_at_it() {
         let at = |id: &str, on: &str, address: &str| cluster::Placed {
             id: id.into(),
             on: Some(on.into()),
@@ -4243,7 +4234,10 @@ mod tests {
             ..Default::default()
         };
         let agreed = crate::machines_held::with(
-            cluster::State::default(),
+            cluster::State {
+                rules: 5,
+                ..Default::default()
+            },
             vec![
                 at("mch_x", "worker-1", "10.64.0.9"),
                 at("mch_z", "worker-0", "10.64.0.9"),
@@ -4253,8 +4247,8 @@ mod tests {
         let here = NodeName::from("worker-0");
         assert_eq!(
             super::placed_at(&agreed, &here, "10.64.0.9").map(|placed| placed.id),
-            Some(String::from("mch_z")),
-            "on this worker, made first, not the lowest id"
+            Some(String::from("mch_a")),
+            "on this worker, the first by key"
         );
         assert_eq!(super::placed_at(&agreed, &here, "10.64.0.8"), None);
     }

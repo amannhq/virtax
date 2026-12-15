@@ -214,6 +214,7 @@ fn rolled(dice: &mut Rolls) -> State {
         .collect();
     let mut state = {
         let mut state = State::from(proto::State {
+            rules: 5,
             ..Default::default()
         });
         let Ok(_) = state.put::<crate::state::Ranges>(proto::Range {
@@ -236,7 +237,9 @@ fn rolled(dice: &mut Rolls) -> State {
         refresh_name_servers(&mut state, &[], None);
     }
     for zone in ["a", "b"] {
-        let records = (0..dice.roll(8)).map(|_| rolled_record(dice)).collect();
+        let mut records: Vec<proto::DnsRecord> =
+            (0..dice.roll(8)).map(|_| rolled_record(dice)).collect();
+        in_key_order(&mut records);
         let name_servers = listener_names(&state);
         assert!(
             state
@@ -358,7 +361,7 @@ fn alike(
 fn each_pass_that_looks_first_leaves_what_updating_every_row_left() {
     alike(
         "settle_hosts",
-        |state, _| settle_hosts(state),
+        |state, _| settle_all_hosts(state),
         |state, _| settle_every_host(state),
     );
     alike(
@@ -397,6 +400,7 @@ fn each_pass_that_looks_first_leaves_what_updating_every_row_left() {
 fn settled(zones: usize) -> State {
     let mut state = {
         let mut state = State::from(proto::State {
+            rules: 5,
             ..Default::default()
         });
         let Ok(_) = state.put::<crate::state::Ranges>(proto::Range {
@@ -477,12 +481,12 @@ fn a_pass_with_nothing_to_change_costs_the_same_for_any_number_of_rows() {
         (
             "refresh_name_servers",
             |state, gone, _, _| refresh_name_servers(state, gone, None),
-            2,
+            3,
         ),
         (
             "refresh_own_names",
             |state, _, old, _| refresh_own_names(state, old),
-            2,
+            3,
         ),
         (
             "unprove",

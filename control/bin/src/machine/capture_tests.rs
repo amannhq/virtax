@@ -22,7 +22,7 @@ fn block(name: &str) -> Device {
 fn running(blocks: &[&str]) -> State {
     crate::machines_held::with(
         proto::State {
-            rules: 4,
+            rules: 5,
             ..Default::default()
         },
         vec![Placed {
@@ -177,7 +177,7 @@ async fn a_caller_that_gives_up_while_plugs_keep_crossing_ends_the_call_with_not
 
 fn nothing() -> State {
     State::from(proto::State {
-        rules: 4,
+        rules: 5,
         ..Default::default()
     })
 }

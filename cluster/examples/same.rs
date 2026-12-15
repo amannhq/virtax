@@ -107,7 +107,7 @@ mod tests {
 
     fn with(issuer: &str) -> State {
         let mut state = State::from(proto::State {
-            rules: 4,
+            rules: 5,
             ..Default::default()
         });
         let Ok(_) = state.put::<Accounts>(proto::AcmeAccount {
@@ -131,7 +131,7 @@ mod tests {
     fn two_states_differing_in_a_part_the_list_misses_are_still_different() {
         let a = with("le");
         let mut b = with("le");
-        b = b.with_rules(5);
+        b = b.with_rules(6);
         let nothing = |_: &State, _: &State| Vec::new();
         assert_eq!(super::differing_by(&a, &b, nothing), ["rules"]);
         assert_eq!(super::differing_by(&a, &a, nothing), Vec::<&str>::new());

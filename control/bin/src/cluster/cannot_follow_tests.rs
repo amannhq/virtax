@@ -8,7 +8,7 @@ use crate::failure;
 #[test]
 fn a_node_refused_for_its_build_is_told_so_under_the_one_name_applying_its_join_gives() {
     let mut state = State::from(proto::State {
-        rules: 2,
+        rules: 5,
         ..Default::default()
     });
     let applies = Applies { from: 1, to: 1 };
@@ -25,7 +25,7 @@ fn a_node_refused_for_its_build_is_told_so_under_the_one_name_applying_its_join_
     ) else {
         panic!("applying the join refuses the node");
     };
-    let handler = cannot_follow(applies, 2);
+    let handler = cannot_follow(applies, 5);
     let from_apply = failure::of_refusal(applied);
     assert_eq!(
         failure::detail_name(&handler).as_deref(),

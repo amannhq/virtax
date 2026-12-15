@@ -16,7 +16,7 @@
 //!
 //! cargo run --release -p virtax-cluster --example order [STEPS [RULES...]]
 //!
-//! RULES are the rules the runs start at (1 and 4 when not given); each run
+//! RULES are the rules the runs start at (5 when not given); each run
 //! is sent the log the generator makes for its rules. A run at the fifth
 //! rules or later has its tables in key order from the start, so a kind put
 //! in another order by its own writes stands where it stood: only the kinds
@@ -56,7 +56,7 @@ use virtax_cluster::state::{Field, PoolPlaces, Regions, State, Tables};
 use virtax_machine::proto as model;
 
 const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
-const RULES: [u32; 2] = [1, 4];
+const RULES: [u32; 1] = [5];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum How {
@@ -91,7 +91,7 @@ macro_rules! lists {
                     order = in_groups(state, &order);
                 }
                 let places = list == <PoolPlaces as Field>::FIELD;
-                if places && virtax_cluster::rules::fifth(state) {
+                if places {
                     order = firsts_first(state, &order);
                 }
                 assert_eq!(
@@ -418,23 +418,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use virtax_cluster::proto;
-    use virtax_cluster::state::{Accounts, State, Tables};
-
-    /// A seed run at the fifth rules besides, for the kinds written only
-    /// from them: people. Only what it reorders is counted, so what is told
-    /// is still the fourth rules' runs alone.
-    const FROM_THE_FIFTH_RULES: [u64; 1] = [5];
+    use virtax_cluster::state::Tables;
 
     #[test]
     fn the_order_run_runs_and_reorders_every_held_kind() {
-        let (mut all, fifth) = std::thread::scope(|scope| {
-            let fifth = scope.spawn(|| super::tallied(&FROM_THE_FIFTH_RULES, &[5], 300));
-            let fourth = super::tallied(&[5, 7, 29, 74, 141, 172, 333, 364], &[4], 300);
-            (fourth, fifth.join().expect("the fifth rules' run"))
-        });
-        for (key, (tried, ..)) in fifth {
-            all.entry(key).or_default().0 += tried;
-        }
+        let all = super::tallied(&[5, 7, 29, 74, 141, 172, 333, 364], &[5], 300);
         let tried: usize = all.values().map(|(tried, ..)| tried).sum();
         assert!(tried > 1_000, "the order run tried {tried} reorders");
         let maps_tried = all.keys().any(|(_, list, _)| *list == "(maps)");
@@ -477,25 +465,5 @@ mod tests {
             all.keys().any(|(_, list, _)| *list == "making"),
             "making was reordered"
         );
-    }
-
-    #[test]
-    fn a_table_is_put_in_another_order_by_its_own_writes() {
-        let mut state = State::from(proto::State::default());
-        for issuer in ["a", "b", "c"] {
-            let Ok(_) = state.put::<Accounts>(proto::AcmeAccount {
-                issuer: issuer.into(),
-                directory: String::from("https://x.example/dir"),
-                credentials: vec![1],
-            });
-        }
-        let mut dice = 1;
-        super::reorder(&mut state, "accounts", super::How::Reversed, &mut dice);
-        let issuers: Vec<String> = state
-            .table::<Accounts>()
-            .in_order()
-            .map(|account| account.issuer.clone())
-            .collect();
-        assert_eq!(issuers, ["c", "b", "a"]);
     }
 }

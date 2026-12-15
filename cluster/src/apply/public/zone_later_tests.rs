@@ -212,3 +212,23 @@ fn names_outside_a_zone_made_later_are_left_as_they_were() {
     pointed(&state, "app.staging.virtax.dev");
     assert_eq!(first_zone(&state).records.len(), 1);
 }
+
+#[test]
+fn two_own_names_are_refused_one_new_certificate_between_them() {
+    let mut state = cluster();
+    let before = state.clone();
+    let outcome = apply(
+        &mut state,
+        proto::Change {
+            change: Some(Change::SetOwnNames(proto::SetOwnNames {
+                names: vec![
+                    own(Program::Api, "api.example.com", "c-1"),
+                    own(Program::Console, "app.example.com", "c-1"),
+                ],
+                made: None,
+            })),
+        },
+    );
+    assert!(matches!(outcome, Outcome::Refused(_)));
+    assert!(state == before, "a refused change changes nothing");
+}

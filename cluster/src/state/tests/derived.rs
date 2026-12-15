@@ -80,13 +80,6 @@ pub(super) fn fed_is_built_again<K: Held>(
     clippy::extra_unused_type_parameters,
     reason = "the kind names, at the call, which kind's proof this is"
 )]
-pub(crate) fn listed_fed_is_built_again<K: super::super::Registered>(
-    steps: u32,
-    write: impl FnMut(&mut State, &mut Dice),
-    model: impl Fn(&State) -> Derived,
-) {
-    fed_by_writes_is_built_again(steps, write, model);
-}
 
 /// [`fed_is_built_again`] for a kind whose writes are not a table's put and
 /// delete: `write` makes one write of its own (a place granted, given back,

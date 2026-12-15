@@ -9,7 +9,7 @@ use crate::failure;
 fn a_machine_found_not_between_two_workers_by_applying_back_is_answered_as_back_finds_it() {
     let mut state = crate::machines_held::with(
         proto::State {
-            rules: 2,
+            rules: 5,
             ..Default::default()
         },
         vec![Placed {

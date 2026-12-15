@@ -586,13 +586,12 @@ pub(super) fn create_gateway(state: &mut State, change: proto::CreateGateway) ->
             .find(|kept| kept.fingerprint == key.fingerprint || kept.id == key.id)
         {
             None => keys.push(key),
-            Some(twice) if crate::rules::fifth(state) => {
+            Some(twice) => {
                 return Err(proto::KeyTwice {
                     key: twice.id.clone(),
                 }
                 .into());
             }
-            Some(_) => {}
         }
     }
     let (address, port) = allocated(state, &ask)?;
@@ -774,12 +773,9 @@ fn change_zone<T>(
     id: &str,
     change: impl FnOnce(&mut proto::Zone) -> T,
 ) -> Option<T> {
-    let fifth = crate::rules::fifth(state);
     let Ok(made) = state.update::<Zones, _>(&id.to_owned(), |zone| {
         let made = change(zone);
-        if fifth {
-            in_key_order(&mut zone.records);
-        }
+        in_key_order(&mut zone.records);
         made
     })?;
     Some(made)
@@ -1081,13 +1077,11 @@ pub(super) fn set_own_names(state: &mut State, change: proto::SetOwnNames) -> Ap
             Some(_) => return Err(malformed("a certificate of the own name's alone")),
             None => {
                 fresh(state, &name.certificate)?;
-                if crate::rules::fifth(state)
-                    && new.iter().any(|made| {
-                        made.certificate
-                            .as_ref()
-                            .is_some_and(|made| made.id == name.certificate)
-                    })
-                {
+                if new.iter().any(|made| {
+                    made.certificate
+                        .as_ref()
+                        .is_some_and(|made| made.id == name.certificate)
+                }) {
                     return Err(malformed("a new certificate of its own for each own name"));
                 }
                 let hostnames = vec![name.hostname.clone()];
@@ -1290,12 +1284,9 @@ pub(super) fn certificate_ordered(
     ordered: proto::CertificateOrdered,
 ) -> Applied {
     certificate_at(state, &ordered.certificate)?;
-    let fifth = crate::rules::fifth(state);
     change_certificate(state, &ordered.certificate, |kept| {
         let key = match kept.ordered.as_ref() {
-            Some(known) if fifth && known.url == ordered.url && !known.key.is_empty() => {
-                known.key.clone()
-            }
+            Some(known) if known.url == ordered.url && !known.key.is_empty() => known.key.clone(),
             _ => ordered.key,
         };
         kept.ordered = match ordered.url.is_empty() {
@@ -1465,9 +1456,7 @@ fn keep_shown(state: &mut State, host: &str, shown: Shown) {
 /// certificate or a zone it touched), every host otherwise and whenever a
 /// kind was taken in whole. Every host was settled at the raise.
 pub(super) fn settle_hosts(state: &mut State) {
-    if crate::rules::fifth(state)
-        && let Some(ids) = hosts_touched(state)
-    {
+    if let Some(ids) = hosts_touched(state) {
         settle_these(state, ids);
         return;
     }
@@ -1665,7 +1654,7 @@ fn no_such_host(id: &str) -> Refusal {
 /// Where a host goes: a machine and a port; or, under the second rules,
 /// nowhere, and it answers as for a machine that does not answer.
 fn host_target(state: &State, to: Option<&proto::HostTarget>) -> Result<(), Refusal> {
-    if to.is_none() && crate::rules::second(state) {
+    if to.is_none() {
         return Ok(());
     }
     let to = to.ok_or_else(|| malformed("where the host goes"))?;
@@ -1709,7 +1698,6 @@ pub(super) fn refresh_hosts(state: &mut State) {
             _ => owned.push(host.id.clone()),
         }
     }
-    let fifth = crate::rules::fifth(state);
     for (zone, hostnames) in zones {
         let names: HashSet<&str> = hostnames.iter().map(String::as_str).collect();
         let Some(held) = state.table::<Zones>().get(&zone) else {
@@ -1726,9 +1714,7 @@ pub(super) fn refresh_hosts(state: &mut State) {
                 .iter()
                 .flat_map(|hostname| address_records(hostname, &addresses)),
         );
-        if fifth {
-            in_key_order(&mut records);
-        }
+        in_key_order(&mut records);
         if records != held.records {
             change_zone(state, &zone, |zone| zone.records = records);
         }
@@ -1920,9 +1906,7 @@ pub(super) fn given_certificate(state: &mut State, change: proto::GivenCertifica
                 .and_then(|kept| kept.sealed.get(&secret.name))
                 .is_some_and(|sealed| sealed.as_slice() == read)
     };
-    if crate::rules::fifth(state)
-        && !(holds(&certificate, &change.certificate_read) && holds(&key, &change.key_read))
-    {
+    if !(holds(&certificate, &change.certificate_read) && holds(&key, &change.key_read)) {
         return Err(proto::NotACertificate {
             certificate: Some(certificate),
             key: Some(key),
@@ -2481,24 +2465,15 @@ mod tests {
 
     /// One key there may be only one of: from the fifth rules a gateway
     /// asked for with the same key twice is refused at its change, naming
-    /// the first; below them it keeps the key once.
+    /// the first.
     #[test]
     fn a_gateway_asked_with_one_key_twice_is_refused_from_the_fifth_rules() {
-        for rules in [4, 5] {
-            let mut state = cluster();
-            state.set_rules(rules);
-            let outcome = run(&mut state, gateway("g-1", Some("m-1")));
-            match crate::rules::fifth(&state) {
-                true => assert_eq!(
-                    refused(outcome).decode::<proto::KeyTwice>().unwrap().key,
-                    String::from("k-1")
-                ),
-                false => {
-                    let made: proto::Gateway = done(outcome);
-                    assert_eq!(made.keys.len(), 1);
-                }
-            }
-        }
+        let mut state = cluster();
+        let outcome = run(&mut state, gateway("g-1", Some("m-1")));
+        assert_eq!(
+            refused(outcome).decode::<proto::KeyTwice>().unwrap().key,
+            String::from("k-1")
+        );
     }
 
     #[test]
@@ -2506,7 +2481,11 @@ mod tests {
         let mut state = cluster();
         let efi = refused(run(&mut state, gateway("g-0", Some("m-efi"))));
         assert_eq!(efi.detail_type, "virtax.machine.NoInit");
-        let made: proto::Gateway = done(run(&mut state, gateway("g-1", Some("m-1"))));
+        let Change::CreateGateway(mut asked) = gateway("g-1", Some("m-1")) else {
+            unreachable!("a gateway's change")
+        };
+        asked.keys.truncate(1);
+        let made: proto::Gateway = done(run(&mut state, Change::CreateGateway(asked)));
         assert_eq!((made.address.as_str(), made.port), ("203.0.113.9", 2222));
         assert_eq!(made.keys.len(), 1);
         assert_eq!(

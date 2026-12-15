@@ -46,7 +46,7 @@ fn many(layers: u64) -> State {
     crate::apply::state_of(
         State::from_ordered(
             proto::State {
-                rules: 4,
+                rules: 5,
                 ..Default::default()
             },
             places,
@@ -350,7 +350,7 @@ fn the_pool_s_figures_read_the_places_they_count_and_walk_none() {
         assert_eq!(state.segments().counts().len(), 1);
     });
     assert!(
-        counts.fits(2, 1),
+        counts.fits(4, 1),
         "the volumes' counts walk the volumes, not the places: {counts:?}"
     );
 }

@@ -11,9 +11,10 @@
 //!
 //! What each log came to there is a chain of SHA-256 digests over each
 //! change's outcome and the state it left, encoded: equal chains are equal
-//! states after every change. The digests were made by ef19b9f8's build with
-//! the `apply_log` example of this build (it computes the chain the same way)
-//! over the logs this test writes when VIRTAX_WRITE_SEGMENTS_LOGS names a
+//! states after every change. The digests at the fifth rules were made by
+//! c875a118's build, the one before the old rules' branches went, computing
+//! the chain as `chained` does; the `apply_log` example computes it the same
+//! way over the logs this test writes when VIRTAX_WRITE_SEGMENTS_LOGS names a
 //! directory:
 //!
 //! VIRTAX_WRITE_SEGMENTS_LOGS=/tmp/logs cargo test -p virtax-cluster --test segments_same
@@ -753,48 +754,39 @@ const STEPS: usize = 1_200;
 
 const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
-/// For each seed, the chains ef19b9f8 came to at the third and the fourth
-/// rules.
-const BEFORE: [(u64, &str, &str); 8] = [
+/// For each seed, the chain c875a118 came to at the fifth rules.
+const BEFORE: [(u64, &str); 8] = [
     (
         1,
-        "e52e868f7e191201d787898a8b030869f8681126a7454b67fb7a7d415ad2b5f8",
-        "7f05f36668a3a95a3cc97db361ffa1774430457a89e9d9eea236b718b00770c7",
+        "26250cdeb44eca873ddd21b99950a3716b3d13f00f3249d00375e3cf2c59c697",
     ),
     (
         2,
-        "19a485e743834b9800d37af34dc8abf742f954a6244681b70eeac533fc99f5d1",
-        "802bf298946e5e3eb57ebdef2ecc0d27c1ac766f739eb9fdf7cf332957eb823a",
+        "a02bfa16f233f67a7185b9ff04a67dbde04581e42157c9c6c347a560dcb5c6ed",
     ),
     (
         3,
-        "275307d93a3187b8c3864d01a1e1834fcfc82d9fc66f85f272e6c18342951ac7",
-        "0ddb6ce8629e7f9b29e3cf2e4dc592208fb7b540d04ebd30246be81cba75efed",
+        "7596e865c7b66cc26715803cf17f58eca93e83c173b6acc7740c40fe959293e2",
     ),
     (
         4,
-        "d1230fd0a49123b4de96eb560de579b68543299094fd5d44a9fddb585cad0552",
-        "548379e0b9de1892a39200d99e2c037ed4e99bd8164d02f08c32166f35ea0d31",
+        "de1b4b4e04828492dd1b78c7850960f3620d4cfac4316fe6ceff81478b99fab4",
     ),
     (
         5,
-        "238e1130afcacab8fffa3ee4d46c8fc188dc2a180c3e18368a0d58c616f25cea",
-        "47065d97255063bf7635f206f37da2105b0056035d4995cddc1d15666f3d906a",
+        "a4a2e71c12581db37d7461f5a2e350b9231202b40e245ebfa62e3caa5f984b2f",
     ),
     (
         6,
-        "70c21bb2380fb43adfef06a752c2eec75c1d5a05cc9a408356bb51d3a9e28a82",
-        "df80d24ee79bfc33261968974f8eab914af9c52c9c4a8b50ed91a73677d74a0a",
+        "65c148bdc9f6968983461cdb52cec166b4368f35ca15401797df21f3c6c1287f",
     ),
     (
         7,
-        "8428084f0403a4fc4c61df76314da28648e1b1d477ce01ae3175afb51f829b45",
-        "2eccd8f8db7dc2958547df689d59bf51ae4b9a5421de07a34cfe3470936ce04a",
+        "c928699f1dd591c85e072eaee99fa903544e1a40c1923514ccd53ebd3c3c10bf",
     ),
     (
         8,
-        "cbaa6e8eba5eaae0a83a94bff49225bedf3e1f9d73179f3faf94e8d10e5c6afd",
-        "9d2e20f92c4bd82ff2a99d73c667255864605deb8fdbc2b2892e339986419567",
+        "70f91d23f332727ebc4aedda461fe5be2f07e672859a50ebb1dbfd05ff0f1eae",
     ),
 ];
 
@@ -812,13 +804,13 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
         }
     }
     assert_eq!(
-        BEFORE.iter().map(|(seed, _, _)| *seed).collect::<Vec<_>>(),
+        BEFORE.iter().map(|(seed, _)| *seed).collect::<Vec<_>>(),
         SEEDS.to_vec(),
         "every seed has its chains"
     );
-    for (seed, third, fourth) in BEFORE {
+    for (seed, fifth) in BEFORE {
         let changes = generated(seed, STEPS);
-        for (rules, before) in [(3, third), (4, fourth)] {
+        for (rules, before) in [(5, fifth)] {
             let (chain, done) = chained(rules, &changes);
             assert!(
                 done * 4 > changes.len(),
@@ -851,10 +843,10 @@ fn fixture(name: &str) -> virtax_cluster::state::State {
         .expect("a state")
 }
 
-/// Whole, maps and all, two logs end where they ended at ef19b9f8: its
-/// `apply_log` example wrote the fixtures.
+/// Whole, maps and all, two logs end where they ended at c875a118, at the
+/// fifth rules.
 #[test]
 fn two_generated_logs_end_in_the_whole_state_the_build_before_left() {
-    assert!(fixture("seed-1.fourth") == left(4, &generated(1, STEPS)));
-    assert!(fixture("seed-2.third") == left(3, &generated(2, STEPS)));
+    assert!(fixture("seed-1.fifth") == left(5, &generated(1, STEPS)));
+    assert!(fixture("seed-2.fifth") == left(5, &generated(2, STEPS)));
 }

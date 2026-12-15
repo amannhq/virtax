@@ -38,7 +38,7 @@ fn steps(seed: u64) -> usize {
         _ => STEPS,
     }
 }
-const RULES: [u32; 5] = [1, 2, 3, 4, 5];
+const RULES: [u32; 1] = [5];
 
 /// What a run's rules are: those of its start throughout, or the fourth
 /// raised to the fifth by a change halfway through its log
@@ -47,7 +47,6 @@ const RULES: [u32; 5] = [1, 2, 3, 4, 5];
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Ruled {
     At(u32),
-    RaisedToFifth,
 }
 
 impl Ruled {
@@ -55,7 +54,6 @@ impl Ruled {
     fn start(self) -> u32 {
         match self {
             Ruled::At(rules) => rules,
-            Ruled::RaisedToFifth => 4,
         }
     }
 
@@ -63,7 +61,6 @@ impl Ruled {
     fn told(self) -> String {
         match self {
             Ruled::At(rules) => format!("rules {rules}"),
-            Ruled::RaisedToFifth => String::from("rules 4 raised to 5"),
         }
     }
 
@@ -71,23 +68,34 @@ impl Ruled {
     fn log(self, seed: u64) -> (Vec<proto::Change>, Option<usize>) {
         match self {
             Ruled::At(rules) => (generator::generated(seed, steps(seed), rules), None),
-            Ruled::RaisedToFifth => {
-                let (changes, at) = generator::generated_raising(seed, steps(seed));
-                (changes, Some(at))
-            }
         }
     }
 }
 
 /// Every run's rules: each of [`RULES`], then the raise to the fifth.
 fn every_ruled() -> impl Iterator<Item = Ruled> {
-    RULES
-        .into_iter()
-        .map(Ruled::At)
-        .chain([Ruled::RaisedToFifth])
+    RULES.into_iter().map(Ruled::At)
 }
 /// The runs whose last state is kept whole as well, in the canonical form.
-const WHOLE: [(u64, Ruled); 2] = [(1, Ruled::At(4)), (2, Ruled::At(1))];
+const WHOLE: [(u64, Ruled); 0] = [];
+
+/// The choices of those kinds, which no change that went through takes.
+const NEVER_TAKEN_AT_FIVE: &[&str] = &[
+    "virtax.cluster.Change.change=bring_back",
+    "virtax.cluster.Change.change=raise_rules",
+];
+
+/// Kinds of change a log at rules 5 makes but no run applies, with why.
+const NEVER_DONE_AT_FIVE: &[(&str, &str)] = &[
+    (
+        "BringBack",
+        "the generator names no arrival, which a bring back at rules 5 must name",
+    ),
+    (
+        "RaiseRules",
+        "a log at rules 5 has no newer rules to raise to",
+    ),
+];
 const WRITE: &str = "VIRTAX_WRITE_SAME_STATE";
 
 fn fixtures() -> std::path::PathBuf {
@@ -266,7 +274,6 @@ fn run(
 fn name(seed: u64, ruled: Ruled) -> String {
     match ruled {
         Ruled::At(rules) => format!("seed-{seed}.rules-{rules}"),
-        Ruled::RaisedToFifth => format!("seed-{seed}.raise-5"),
     }
 }
 
@@ -369,7 +376,9 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
     );
     let never_done: Vec<&String> = tally
         .iter()
-        .filter(|(_, (done, _))| *done == 0)
+        .filter(|(kind, (done, _))| {
+            *done == 0 && !NEVER_DONE_AT_FIVE.iter().any(|(never, _)| never == kind)
+        })
         .map(|(kind, _)| kind)
         .collect();
     assert!(
@@ -395,6 +404,7 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
         .iter()
         .filter(|variant| {
             !taken.contains(*variant)
+                && !NEVER_TAKEN_AT_FIVE.contains(&variant.as_str())
                 && !generator::NESTED_NOT_MADE
                     .iter()
                     .any(|(listed, _)| listed == variant)

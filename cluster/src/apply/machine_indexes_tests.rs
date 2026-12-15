@@ -452,60 +452,6 @@ fn over_a_random_run_of_changes_every_machine_index_is_its_scan_and_reads_in_blo
     }
 }
 
-/// Machine `id` with `disk` as its root, arriving from `from`.
-fn arriving(id: &str, disk: &str, from: &str) -> proto::Placed {
-    proto::Placed {
-        id: String::from(id),
-        shape: Some(model::Shape {
-            devices: vec![model::Device {
-                kind: Some(model::device::Kind::Block(model::BlockDevice {
-                    name: String::from("root"),
-                    disk: String::from(disk),
-                    ..Default::default()
-                })),
-            }],
-            ..Default::default()
-        }),
-        arriving: Some(proto::Arriving {
-            from: String::from(from),
-        }),
-        ..Default::default()
-    }
-}
-
-#[test]
-fn a_disk_two_kept_machines_have_is_used_by_and_not_let_go_for_the_one_made_first() {
-    let mut state = held::with(
-        proto::State::default(),
-        [
-            arriving("mch_z", "shared", "w1"),
-            arriving("mch_a", "shared", "w2"),
-        ],
-    );
-    let Ok(_) = state.put::<Disks>(model::Disk {
-        id: String::from("shared"),
-        ..Default::default()
-    });
-    assert_eq!(
-        not_let_go(&state, "shared").map(|refused| refused.worker),
-        Some(String::from("w1")),
-        "the worker of the machine made first, not of the lowest id"
-    );
-    let Outcome::Refused(refusal) = applied(
-        &mut state,
-        Change::RemoveDisk(proto::RemoveDisk {
-            disk: String::from("shared"),
-        }),
-    ) else {
-        panic!("a disk two machines have is removed");
-    };
-    let in_use: model::DiskInUse = refusal.decode().expect("in use");
-    assert_eq!(
-        in_use.machine, "mch_z",
-        "the machine made first, not the lowest id"
-    );
-}
-
 /// Makes machine `id` on w1 with its own root disk and a net at `address`.
 fn made_with(state: &mut State, id: &str, address: &str) -> Outcome {
     let root = format!("{id}-root");
@@ -593,4 +539,63 @@ fn an_address_a_machine_s_net_has_is_taken_for_the_next_machine() {
     };
     let taken: model::AddressTaken = refusal.decode().expect("taken");
     assert_eq!(taken.address, "10.0.0.5");
+}
+
+fn arriving(id: &str, disk: &str, from: &str) -> proto::Placed {
+    proto::Placed {
+        id: String::from(id),
+        shape: Some(model::Shape {
+            devices: vec![model::Device {
+                kind: Some(model::device::Kind::Block(model::BlockDevice {
+                    name: String::from("root"),
+                    disk: String::from(disk),
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        }),
+        arriving: Some(proto::Arriving {
+            from: String::from(from),
+        }),
+        ..Default::default()
+    }
+}
+
+/// At the fifth rules the machines stand by key: of two kept machines that
+/// have one disk, the one of the lowest id is named, though it was made
+/// last.
+#[test]
+fn a_disk_two_kept_machines_have_is_used_by_and_not_let_go_for_the_first_by_key() {
+    let mut state = held::with(
+        proto::State {
+            rules: 5,
+            ..Default::default()
+        },
+        [
+            arriving("mch_z", "shared", "w1"),
+            arriving("mch_a", "shared", "w2"),
+        ],
+    );
+    let Ok(_) = state.put::<Disks>(model::Disk {
+        id: String::from("shared"),
+        ..Default::default()
+    });
+    assert_eq!(
+        not_let_go(&state, "shared").map(|refused| refused.worker),
+        Some(String::from("w2")),
+        "the worker of the machine first by key, not of the one made first"
+    );
+    let Outcome::Refused(refusal) = applied(
+        &mut state,
+        Change::RemoveDisk(proto::RemoveDisk {
+            disk: String::from("shared"),
+        }),
+    ) else {
+        panic!("a disk two machines have is removed");
+    };
+    let in_use: model::DiskInUse = refusal.decode().expect("in use");
+    assert_eq!(
+        in_use.machine, "mch_a",
+        "the machine first by key, not the one made first"
+    );
 }

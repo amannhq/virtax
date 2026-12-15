@@ -20,7 +20,7 @@ use virtax_machine::proto as model;
 
 const SEEDS: [u64; 2] = [1, 9];
 const STEPS: usize = 1_500;
-const RULES: u32 = 4;
+const RULES: u32 = 5;
 const FILLER_ROWS: usize = 8;
 const LONGER_BY: usize = 40;
 const FIRST_OF_EACH_KIND: usize = 1;
@@ -118,7 +118,7 @@ fn lengthened(message: &mut DynamicMessage) {
                 if let Some(last) = last {
                     for n in 0..LONGER_BY {
                         let mut more = last.clone();
-                        padded(&mut more, &format!("~long{n}"));
+                        padded(&mut more, &format!("!~long{n:02}"));
                         items.push(more);
                     }
                 }
@@ -134,7 +134,10 @@ fn lengthened(message: &mut DynamicMessage) {
 fn scaled(described: &MessageDescriptor, state: &State) -> State {
     let mut whole = DynamicMessage::decode(described.clone(), state.encode().as_slice())
         .expect("the state reads as itself");
-    for (_, field) in whole.fields_mut() {
+    for (descriptor, field) in whole.fields_mut() {
+        if descriptor.name().ends_with("_taken") {
+            continue;
+        }
         match field {
             Value::List(rows) => {
                 for row in rows.iter_mut() {
@@ -146,7 +149,7 @@ fn scaled(described: &MessageDescriptor, state: &State) -> State {
                 for n in 0..FILLER_ROWS {
                     if let Some(row) = some.get(n % some.len().max(1)) {
                         let mut filler = row.clone();
-                        padded(&mut filler, &format!("~pad{n}"));
+                        padded(&mut filler, &format!("!pad{n}"));
                         rows.push(filler);
                     }
                 }
@@ -158,7 +161,7 @@ fn scaled(described: &MessageDescriptor, state: &State) -> State {
                     .collect();
                 for n in 0..FILLER_ROWS {
                     if let Some((key, value)) = some.get(n % some.len().max(1)) {
-                        let mark = format!("~pad{n}");
+                        let mark = format!("!pad{n}");
                         let mut value = value.clone();
                         padded(&mut value, &mark);
                         if let MapKey::String(text) = key {
@@ -341,10 +344,8 @@ fn no_change_writes_a_row_again_or_is_handed_more_rows_as_the_state_grows() {
 
 /// A hold that leaves the listeners' names as they were gives no zone new
 /// name servers, however many zones the state holds: the one case of
-/// [`GROWS_BY_DESIGN`] for holds is a change of the names. Below the fifth
-/// rules the hold takes its listener's records out and puts them back last,
-/// as every build before did, so a zone over a listener's name whose
-/// records were put after them is written again; no other zone is.
+/// [`GROWS_BY_DESIGN`] for holds is a change of the names. A zone over a
+/// listener's name may be written again; no other zone is.
 #[test]
 fn a_hold_that_leaves_the_names_as_they_were_writes_no_zone_but_its_own() {
     use virtax_cluster::state::{Table, Zones};
