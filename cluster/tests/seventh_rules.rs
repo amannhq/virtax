@@ -295,7 +295,8 @@ fn a_log_at_the_seventh_rules_makes_what_they_are_for() {
                     entry.0 += 1;
                     if kind == "plug connected" {
                         let machine: proto::Placed =
-                            prost::Message::decode(answer.bytes.as_slice()).expect("a machine");
+                            <proto::Placed as prost::Message>::decode(answer.bytes.as_slice())
+                                .expect("a machine");
                         placed += usize::from(machine.on.is_some());
                     }
                 }
@@ -350,8 +351,35 @@ mod main_build {
 }
 
 /// `bytes` read by a message of main's and written again.
-fn read_by_main<M: prost::Message + Default>(bytes: &[u8]) -> Vec<u8> {
-    prost::Message::encode_to_vec(&M::decode(bytes).expect("main reads it"))
+fn create_as_main_reads(ours: &proto::CreateNetwork) -> proto::CreateNetwork {
+    let main = <main_build::CreateNetwork as prost::Message>::decode(
+        prost::Message::encode_to_vec(ours).as_slice(),
+    )
+    .expect("main reads it");
+    <proto::CreateNetwork as prost::Message>::decode(
+        prost::Message::encode_to_vec(&main).as_slice(),
+    )
+    .expect("read again")
+}
+
+fn update_as_main_reads(ours: &proto::UpdateNetwork) -> proto::UpdateNetwork {
+    let main = <main_build::UpdateNetwork as prost::Message>::decode(
+        prost::Message::encode_to_vec(ours).as_slice(),
+    )
+    .expect("main reads it");
+    <proto::UpdateNetwork as prost::Message>::decode(
+        prost::Message::encode_to_vec(&main).as_slice(),
+    )
+    .expect("read again")
+}
+
+fn change_as_main_reads(ours: &proto::Change) -> proto::Change {
+    let main = <main_build::ChangeOfNothingKnown as prost::Message>::decode(
+        prost::Message::encode_to_vec(ours).as_slice(),
+    )
+    .expect("main reads it");
+    <proto::Change as prost::Message>::decode(prost::Message::encode_to_vec(&main).as_slice())
+        .expect("read again")
 }
 
 #[test]
@@ -363,26 +391,15 @@ fn the_model_of_the_sixth_rules_reading_is_what_main_s_messages_read_of_these_by
         match (&change.change, &modelled.change) {
             (Some(Change::CreateNetwork(ours)), Some(Change::CreateNetwork(theirs))) => {
                 seen[0] += 1;
-                assert_eq!(
-                    read_by_main::<main_build::CreateNetwork>(&prost::Message::encode_to_vec(ours)),
-                    prost::Message::encode_to_vec(theirs)
-                );
+                assert_eq!(&create_as_main_reads(ours), theirs);
             }
             (Some(Change::UpdateNetwork(ours)), Some(Change::UpdateNetwork(theirs))) => {
                 seen[1] += 1;
-                assert_eq!(
-                    read_by_main::<main_build::UpdateNetwork>(&prost::Message::encode_to_vec(ours)),
-                    prost::Message::encode_to_vec(theirs)
-                );
+                assert_eq!(&update_as_main_reads(ours), theirs);
             }
             (Some(Change::EndpointSaid(_)), None) => {
                 seen[2] += 1;
-                assert_eq!(
-                    read_by_main::<main_build::ChangeOfNothingKnown>(
-                        &prost::Message::encode_to_vec(change)
-                    ),
-                    prost::Message::encode_to_vec(&modelled)
-                );
+                assert_eq!(change_as_main_reads(change), modelled);
             }
             _ => {}
         }
