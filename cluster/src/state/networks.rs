@@ -28,8 +28,8 @@ impl Kind for Networks {
 }
 
 /// A network as it is answered, from the network the state keeps: a
-/// connected one with nothing seen yet, which only a control node's answer
-/// adds. The two messages hold the same fields under the same numbers.
+/// connected one with no route and no session counted yet, and no time it
+/// was said, which only a control node's answer fills. The two messages hold the same fields under the same numbers.
 pub fn answered(kept: &proto::KeptNetwork) -> model::Network {
     model::Network {
         id: kept.id.clone(),
@@ -45,8 +45,8 @@ pub fn answered(kept: &proto::KeptNetwork) -> model::Network {
                         vni: evpn.vni,
                         import: evpn.import.clone(),
                         export: evpn.export.clone(),
-                        routes: None,
-                        sessions: None,
+                        routes: Some(model::Routes::default()),
+                        sessions: Some(model::Sessions::default()),
                         said: None,
                     })
                 }

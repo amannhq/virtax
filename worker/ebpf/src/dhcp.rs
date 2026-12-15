@@ -38,6 +38,10 @@ const PAD: u8 = 0;
 const SUBNET_MASK: u8 = 1;
 const ROUTER: u8 = 3;
 const DOMAIN_NAME_SERVER: u8 = 6;
+// RFC 3442: a client that is given these routes uses them and not the router option.
+const CLASSLESS_ROUTES: u8 = 121;
+const ALONE: [u8; 4] = [255; 4];
+const ON_THE_LINK: [u8; 4] = [0; 4];
 const INTERFACE_MTU: u8 = 26;
 const REQUESTED_ADDRESS: u8 = 50;
 const LEASE_TIME: u8 = 51;
@@ -81,12 +85,15 @@ struct Question {
     chaddr: Hardware,
 }
 
-/// Whether the answer offers the configuration's name servers: a net that
-/// cannot reach them is offered none.
+/// The net that asks, as its settings differ: one of the cluster's own has
+/// its address in the cluster's block with the gateway, and is offered the
+/// name servers; one of a connected network has an address of its routed
+/// network's, alone on its link, and reaches the gateway by a route given
+/// with the settings, with no name server it could not reach.
 #[derive(Clone, Copy)]
-pub enum Names {
-    Offered,
-    Withheld,
+pub enum Asking {
+    OfTheCluster,
+    Connected,
 }
 
 // Inlined into each program that answers, as with one such program: called, its frame on top of theirs goes over the verifier's 512 bytes.
@@ -96,12 +103,12 @@ pub fn answer(
     config: &Config,
     ifindex: u32,
     address: Address,
-    names: Names,
+    asking: Asking,
 ) -> i32 {
     let Some((question, answer)) = ask(ctx, address) else {
         return TC_ACT_SHOT;
     };
-    if write(ctx, config, address, &question, answer, names).is_none() {
+    if write(ctx, config, address, &question, answer, asking).is_none() {
         return TC_ACT_SHOT;
     }
     // SAFETY: bpf_redirect only records the target device; it is valid in a tc program for any ifindex.
@@ -186,7 +193,7 @@ fn write(
     address: Address,
     question: &Question,
     answer: Answer,
-    names: Names,
+    asking: Asking,
 ) -> Option<()> {
     let broadcast = matches!(answer, Answer::Nak) || question.flags[0] & BROADCAST != 0;
     let (to, toward) = if broadcast {
@@ -241,12 +248,12 @@ fn write(
         ctx.store(SNAME + part * ZEROS, &zeros, 0).ok()?;
     }
 
-    let vendor = vendor(config, answer, names);
+    let vendor = vendor(config, answer, asking);
     ctx.store(COOKIE, &vendor, 0).ok()
 }
 
 #[inline(always)]
-fn vendor(config: &Config, answer: Answer, names: Names) -> [u8; VENDOR] {
+fn vendor(config: &Config, answer: Answer, asking: Asking) -> [u8; VENDOR] {
     let mut vendor = [0u8; VENDOR];
     vendor[..4].copy_from_slice(&MAGIC);
     vendor[4..7].copy_from_slice(&[MESSAGE_TYPE, 1, answer.kind()]);
@@ -259,24 +266,37 @@ fn vendor(config: &Config, answer: Answer, names: Names) -> [u8; VENDOR] {
     vendor[13..15].copy_from_slice(&[LEASE_TIME, 4]);
     vendor[15..19].copy_from_slice(&FOREVER);
     vendor[19..21].copy_from_slice(&[SUBNET_MASK, 4]);
-    vendor[21..25].copy_from_slice(&config.mask);
+    vendor[21..25].copy_from_slice(match asking {
+        Asking::OfTheCluster => &config.mask,
+        Asking::Connected => &ALONE,
+    });
     vendor[25..27].copy_from_slice(&[ROUTER, 4]);
     vendor[27..31].copy_from_slice(&config.gateway);
     vendor[31..33].copy_from_slice(&[INTERFACE_MTU, 2]);
     vendor[33..35].copy_from_slice(&config.mtu.to_be_bytes());
-    let servers = match names {
-        Names::Offered => usize::from(config.servers).min(MOST_NAME_SERVERS),
-        Names::Withheld => 0,
-    };
-    let end = if servers == 0 {
-        35
-    } else {
-        vendor[35] = DOMAIN_NAME_SERVER;
-        vendor[36] = (servers * 4) as u8;
-        for (slot, server) in config.name_servers.iter().take(servers).enumerate() {
-            vendor[37 + slot * 4..41 + slot * 4].copy_from_slice(server);
+    let end = match asking {
+        Asking::OfTheCluster => {
+            let servers = usize::from(config.servers).min(MOST_NAME_SERVERS);
+            if servers == 0 {
+                35
+            } else {
+                vendor[35] = DOMAIN_NAME_SERVER;
+                vendor[36] = (servers * 4) as u8;
+                for (slot, server) in config.name_servers.iter().take(servers).enumerate() {
+                    vendor[37 + slot * 4..41 + slot * 4].copy_from_slice(server);
+                }
+                37 + servers * 4
+            }
         }
-        37 + servers * 4
+        Asking::Connected => {
+            vendor[35..37].copy_from_slice(&[CLASSLESS_ROUTES, 14]);
+            vendor[37] = 32;
+            vendor[38..42].copy_from_slice(&config.gateway);
+            vendor[42..46].copy_from_slice(&ON_THE_LINK);
+            vendor[46] = 0;
+            vendor[47..51].copy_from_slice(&config.gateway);
+            51
+        }
     };
     if let Some(last) = vendor.get_mut(end) {
         *last = END;

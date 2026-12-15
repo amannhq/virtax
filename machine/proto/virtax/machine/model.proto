@@ -155,8 +155,9 @@ message NotATarget {
 
 message NoTargets {
   enum Missing {
-    MISSING_IMPORT = 0;
-    MISSING_EXPORT = 1;
+    MISSING_UNSPECIFIED = 0;
+    MISSING_IMPORT = 1;
+    MISSING_EXPORT = 2;
   }
   Missing missing = 1;
 }
