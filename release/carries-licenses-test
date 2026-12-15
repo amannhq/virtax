@@ -25,6 +25,28 @@ for part in sdk/typescript sdk client cluster/protocol control/api machine; do
     mkdir -p "$repo/$part"
     cp "$repo/LICENSES/Apache-2.0.txt" "$repo/$part/LICENSE"
 done
+# Which license each part is under, as release/published-files reads it, and where each package's files come from.
+cat >"$repo/REUSE.toml" <<'TOML'
+version = 1
+
+[[annotations]]
+path = "**"
+SPDX-License-Identifier = "One"
+
+[[annotations]]
+path = ["sdk/**", "client/**", "cluster/protocol/**", "control/api/**", "machine/**"]
+SPDX-License-Identifier = "Apache-2.0"
+TOML
+cat >"$scratch/packages.json" <<'JSON'
+{
+ "npm virtax": {"LICENSE": "sdk/typescript/LICENSE", "package.json": "sdk/typescript/package.json"},
+ "crate virtax": {"LICENSE": "sdk/LICENSE"},
+ "crate virtax-client": {"LICENSE": "client/LICENSE"},
+ "crate virtax-cluster-proto": {"LICENSE": "cluster/protocol/LICENSE"},
+ "crate virtax-control-api": {"LICENSE": "control/api/LICENSE"},
+ "crate virtax-machine": {"LICENSE": "machine/LICENSE"}
+}
+JSON
 # A made-up snapshot, served from a directory: a source package's two files, and a binary package with a library.
 snapshot="$scratch/snapshot"
 mkdir -p "$snapshot/pool/m/made" "$scratch/binary/DEBIAN" "$scratch/binary/usr/lib"
@@ -134,7 +156,7 @@ tar -C "$snapshot/pool/m/made" -cf "$whole/virtax-guest-libraries-source.tar" ma
 (cd "$whole" && sha256sum -- * >SHA256SUMS)
 
 check() {
-    "$here/carries-licenses" --repository "$repo" "$1"
+    "$here/carries-licenses" --repository "$repo" --packages "$scratch/packages.json" "$1"
 }
 
 check "$whole" >"$scratch/out" 2>&1 || { cat "$scratch/out" >&2; echo "carries-licenses-test: a whole release was refused" >&2; exit 1; }
@@ -191,7 +213,7 @@ refused "a package of an open part without its LICENSE" "virtax-1.0.tgz has no p
     'repack virtax-1.0.tgz "rm package/LICENSE"'
 refused "a crate whose LICENSE is not its part's" "virtax-client-1.0.crate has a virtax-client-1.0/LICENSE that is not the commit's client/LICENSE" \
     'repack virtax-client-1.0.crate "echo the repository license >virtax-client-1.0/LICENSE"'
-refused "a package the check does not know" "virtax-other-1.0.crate is a package the check does not know the part of" \
+refused "a package the check does not know" "virtax-other-1.0.crate is a package release/published-files does not know" \
     'cp virtax-machine-1.0.crate virtax-other-1.0.crate'
 
 # Links: never taken for the file they point at, even one of the very content wanted.

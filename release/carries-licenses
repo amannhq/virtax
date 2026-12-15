@@ -6,8 +6,8 @@
 #   hold, besides, the module's own (c/LICENSE, zig/LICENSE), in the package's place for them and beside the source
 #   under /usr/src, and the .rpm marks the former as license files;
 # - every package of an open part published on its own (the TypeScript SDK's .tgz, the Rust crates) holds, in place
-#   of the repository's texts, that part's LICENSE as the commit has it, which is the text of the part's license in
-#   LICENSES/, and the part's own NOTICE when it has one;
+#   of the repository's texts, the LICENSE release/published-files traces it to, as the commit has it, which is the
+#   text of that path's license in LICENSES/, and the part's own NOTICE (beside it) when it has one;
 # - what the release publishes bare (a program or a script that is no archive, as virtax-install-<os>-<arch>) has
 #   LICENSE, NOTICE and LICENSES.tar.gz beside it as files of the release, the same as the commit's;
 # - the guest kernel's source is there, its tarball the one guest/linux/build pins, with the configuration and the
@@ -19,20 +19,26 @@
 # - SHA256SUMS lists the release's own license files and source files by their sums.
 # Read with dpkg-deb, rpm2cpio, cpio, rpm and curl.
 #
-#   release/carries-licenses [--repository DIRECTORY] <release directory>
+#   release/carries-licenses [--repository DIRECTORY [--packages FILE]] <release directory>
 #
-# The commit is DIRECTORY's HEAD (the repository's own by default).
+# The commit is DIRECTORY's HEAD (the repository's own by default). FILE, for a made-up repository, says its packages'
+# files and where each comes from, as release/published-files --packages takes it.
 set -euo pipefail
 shopt -s nullglob
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
+made_up_packages=""
 if [ "${1:-}" = --repository ]; then
     repo=$(cd "$2" && pwd)
     shift 2
 fi
+if [ "${1:-}" = --packages ]; then
+    made_up_packages=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+    shift 2
+fi
 if [ $# -ne 1 ] || [ ! -d "$1" ]; then
-    echo "usage: release/carries-licenses [--repository DIRECTORY] <release directory>" >&2
+    echo "usage: release/carries-licenses [--repository DIRECTORY [--packages FILE]] <release directory>" >&2
     exit 2
 fi
 release=$(cd "$1" && pwd)
@@ -177,44 +183,38 @@ for package in "${rpms[@]}"; do
     fi
 done
 
-# The packages of open parts published on their own: NAME, the directory of the part (whose LICENSE is the package's,
-# or its parent's when it has none, as release/build-sdk and release/build-rust-sdk take it), and its license.
-parts="npm virtax sdk/typescript Apache-2.0
-crate virtax sdk/rust Apache-2.0
-crate virtax-client client Apache-2.0
-crate virtax-cluster-proto cluster/protocol Apache-2.0
-crate virtax-control-api control/api Apache-2.0
-crate virtax-machine machine Apache-2.0"
-
-# own PATH: the commit's file PATH, or the one of the same name in the parent directory when PATH is not there.
-own() {
-    local path=$1
-    if git -C "$repo" cat-file -e "HEAD:$path" 2>/dev/null; then
-        printf '%s\n' "$path"
-    elif [ "$(dirname "$(dirname "$path")")" != . ] && git -C "$repo" cat-file -e "HEAD:$(dirname "$(dirname "$path")")/$(basename "$path")" 2>/dev/null; then
-        printf '%s\n' "$(dirname "$(dirname "$path")")/$(basename "$path")"
-    fi
+# The packages of open parts published on their own. Where each file of each comes from, and that path's license, is
+# release/published-files's to say: it builds the packages from the commit as a release does.
+if [ -n "$made_up_packages" ]; then
+    "$here/published-files" --root "$repo" --packages "$made_up_packages" --sources >"$scratch/sources.json" 2>"$scratch/err" ||
+        fault "release/published-files refuses the packages: $(head -n 1 "$scratch/err")"
+else
+    "$here/published-files" --sources >"$scratch/sources.json" 2>"$scratch/err" ||
+        fault "release/published-files refuses the packages: $(head -n 1 "$scratch/err")"
+fi
+# what PACKAGE FILE: the one path FILE of PACKAGE (npm NAME or crate NAME) comes from, and its license, or nothing.
+what() {
+    python3 -c 'import json, sys
+sources = json.load(open(sys.argv[1])).get(sys.argv[2], {}).get(sys.argv[3], [])
+if len(sources) == 1:
+    print(sources[0]["path"], sources[0]["license"])' "$scratch/sources.json" "$1" "$2" 2>/dev/null || true
 }
+known_packages=$(python3 -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))))' "$scratch/sources.json" 2>/dev/null || true)
 
 packages=("$release"/*.tgz "$release"/*.crate)
 for package in "${packages[@]}"; do
     name=$(basename "$package")
-    kind=crate top=""
+    kind=crate
     [ "${name%.tgz}" = "$name" ] || kind=npm
-    part="" license="" known=""
-    while read -r what crate dir id; do
-        [ "$what" = "$kind" ] || continue
+    known=""
+    while read -r what_kind what_name; do
+        [ "$what_kind" = "$kind" ] || continue
         case "$name" in
-        "$crate"-[0-9]*) ;;
-        *) continue ;;
+        "$what_name"-[0-9]*) [ "${#what_name}" -le "${#known}" ] || known=$what_name ;;
         esac
-        # The longest name that fits: virtax-client-1.0.crate is virtax-client's, not virtax's.
-        if [ "${#crate}" -gt "${#known}" ]; then
-            known=$crate part=$dir license=$id
-        fi
-    done <<<"$parts"
+    done <<<"$known_packages"
     if [ -z "$known" ]; then
-        fault "$name is a package the check does not know the part of"
+        fault "$name is a package release/published-files does not know"
         continue
     fi
     if [ "$kind" = npm ]; then
@@ -228,9 +228,11 @@ for package in "${packages[@]}"; do
         continue
     fi
     links "$name" "$dir"
-    text=$(own "$part/LICENSE")
-    if [ -z "$text" ]; then
-        fault "the commit has no LICENSE for $part, the part $name is of"
+    read -r text license < <(what "$kind $known" LICENSE) || true
+    if [ -z "${text:-}" ]; then
+        fault "$name's LICENSE comes from no one file of the commit, by release/published-files"
+    elif [ ! -f "$want/repository/LICENSES/$license.txt" ]; then
+        fault "$name is under $license, whose text LICENSES/ does not hold as LICENSES/$license.txt"
     elif ! git -C "$repo" show "HEAD:$text" | cmp -s - "$want/repository/LICENSES/$license.txt"; then
         fault "the commit's $text, the license of $name, is not LICENSES/$license.txt"
     elif linked "$dir" "$top/LICENSE"; then
@@ -240,7 +242,11 @@ for package in "${packages[@]}"; do
     elif ! git -C "$repo" show "HEAD:$text" | cmp -s - "$dir/$top/LICENSE"; then
         fault "$name has a $top/LICENSE that is not the commit's $text ($license)"
     fi
-    notice=$(own "$part/NOTICE")
+    # The part's own notice, beside its LICENSE in the commit, when it has one; and no NOTICE when it has none.
+    notice=""
+    if [ -n "${text:-}" ] && git -C "$repo" cat-file -e "HEAD:$(dirname "$text")/NOTICE" 2>/dev/null; then
+        notice="$(dirname "$text")/NOTICE"
+    fi
     if [ -n "$notice" ]; then
         if linked "$dir" "$top/NOTICE" || [ ! -f "$dir/$top/NOTICE" ] || ! git -C "$repo" show "HEAD:$notice" | cmp -s - "$dir/$top/NOTICE"; then
             fault "$name does not hold the commit's $notice as $top/NOTICE"
