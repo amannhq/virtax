@@ -478,6 +478,11 @@ fn grants_of_the_worker(agreed: &[(Instant, cluster::Change)]) -> Vec<(Instant, 
                             .iter()
                             .chain(&granted.also)
                             .map(|place| place.at >> 20)
+                            .chain(granted.runs.iter().flat_map(|run| {
+                                (0..run.length).map(move |n| {
+                                    (run.at + n * virtax_cluster::state::runs::PLACE) >> 20
+                                })
+                            }))
                             .collect(),
                     )
                 })

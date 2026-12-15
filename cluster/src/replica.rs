@@ -87,10 +87,16 @@ impl replica_server::Replica for Replica {
         }))
     }
 
+    /// A state sent whole: a node that keeps no copy of the state answers
+    /// unimplemented first, as every build does, and one that keeps it
+    /// refuses it, since it takes the state row by row only. A leader of
+    /// 0.1.7 to 0.1.9 sends rows first, and takes either answer to the whole
+    /// as a peer it cannot reach yet.
     async fn restore(
         &self,
         _request: Request<RestoreRequest>,
     ) -> Result<Response<RestoreAnswer>, Status> {
+        self.raft()?;
         Err(Status::failed_precondition(
             "this node's build takes the state row by row only: a state sent whole comes from a build before rules 5, which this cluster no longer runs",
         ))
