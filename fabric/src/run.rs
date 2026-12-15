@@ -162,14 +162,10 @@ pub async fn run(
 
     let (events, mut events_in) = mpsc::unbounded_channel();
     let mut carried = BTreeMap::new();
-    let mut by_index: BTreeMap<u32, mpsc::UnboundedSender<Carried>> = BTreeMap::new();
+    let mut by_name: BTreeMap<String, mpsc::UnboundedSender<Carried>> = BTreeMap::new();
     for link in config.links() {
         let (to_link, from_core) = mpsc::unbounded_channel();
-        if let Ok(index) = std::fs::read_to_string(format!("/sys/class/net/{link}/ifindex"))
-            && let Ok(index) = index.trim().parse()
-        {
-            by_index.insert(index, to_link.clone());
-        }
+        by_name.insert(link.to_string(), to_link.clone());
         carried.insert(link.clone(), to_link);
         tokio::spawn(link::run(
             link.clone(),
@@ -180,7 +176,7 @@ pub async fn run(
         ));
     }
     let watched = netlink::watch_links(move |carrier| {
-        if let Some(link) = by_index.get(&carrier.index) {
+        if let Some(link) = carrier.name.as_ref().and_then(|name| by_name.get(name)) {
             let _ = link.send(Carried::Carrier(carrier.up));
         }
     });
