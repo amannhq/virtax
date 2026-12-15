@@ -172,6 +172,24 @@ pub fn session_up(member: &proto::Member) -> bool {
         .is_some_and(|endpoint| endpoint.links.iter().any(|link| link.up))
 }
 
+/// Whether a member's build, as it last said, applies the seventh rules and
+/// the rules the cluster has agreed: a build before them reads the wrapping
+/// a connected network's frames travel under as an ordinary one, and would
+/// carry them across scopes. A member that has said nothing is no such
+/// build.
+pub fn follows_seventh(state: &State, member: &proto::Member) -> bool {
+    let agreed = crate::rules_of(state);
+    member.applies.as_ref().is_some_and(|applies| {
+        applies.to >= crate::rules::SEVENTH && applies.from <= agreed && agreed <= applies.to
+    })
+}
+
+/// Whether a member may have a machine of a connected network: its host's
+/// endpoint has a session up and its build follows the seventh rules.
+pub fn carries(state: &State, member: &proto::Member) -> bool {
+    session_up(member) && follows_seventh(state, member)
+}
+
 /// The endpoint a worker said it has, or that it has none: from the seventh
 /// rules. A node that is not a worker of the cluster is refused.
 pub fn endpoint_said(state: &mut State, said: proto::EndpointSaid) -> Applied {

@@ -3754,15 +3754,15 @@ fn way_in_by_first_net(
 
 /// A machine that runs or is paused on a worker, or is wanted so there, is
 /// given a net of a connected network only when that worker's endpoint has
-/// a session up; a stopped or hibernated one takes it, and is then placed
-/// by it.
+/// a session up and its build follows the seventh rules; a stopped or
+/// hibernated one takes it, and is then placed by it.
 fn endpoint_there(state: &State, machine: &proto::Placed) -> Result<(), Refusal> {
     let placed = matches!(machine.phase(), Phase::Running | Phase::Paused)
         || matches!(machine.wanted(), Phase::Running | Phase::Paused);
     let Some(on) = machine.on.as_deref().filter(|_| placed) else {
         return Ok(());
     };
-    match fabric::session_up(worker_at(state, on)?) {
+    match fabric::carries(state, worker_at(state, on)?) {
         true => Ok(()),
         false => Err(model::NoEndpointThere {
             node: String::from(on),

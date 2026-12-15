@@ -53,12 +53,20 @@ impl Need {
 }
 
 /// The answer when only the fabric keeps a machine off every worker that
-/// could take it: NoRoom, its why saying so.
-fn no_session() -> Refusal {
+/// could take it: NoRoom, its why saying which: no session up, or, where
+/// one is up, no build that applies the seventh rules.
+fn no_session(state: &State, workers: &[&proto::Member], need: Need) -> Refusal {
+    let session = workers.iter().any(|member| {
+        room(state, member, need.anywhere()).is_some() && super::fabric::session_up(member)
+    });
+    let why = match session {
+        false => "no worker's host has an endpoint in the fabric with a session up",
+        true => {
+            "no worker whose host has an endpoint in the fabric with a session up runs a build that applies rules 7"
+        }
+    };
     model::NoRoom {
-        why: Some(String::from(
-            "no worker's host has an endpoint in the fabric with a session up",
-        )),
+        why: Some(String::from(why)),
     }
     .into()
 }
@@ -132,7 +140,7 @@ fn room(state: &State, member: &proto::Member, need: Need) -> Option<Room> {
     if !takes_machines(member) || !takes(state, name, member, need.cpus, need.memory) {
         return None;
     }
-    if need.reach == Reach::Fabric && !super::fabric::session_up(member) {
+    if need.reach == Reach::Fabric && !super::fabric::carries(state, member) {
         return None;
     }
     Some(match member.memory_total {
@@ -185,7 +193,11 @@ pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refu
                 .iter()
                 .any(|(_, member)| room(state, member, need.anywhere()).is_some());
         match only_the_fabric {
-            true => no_session(),
+            true => {
+                let workers: Vec<&proto::Member> =
+                    candidates.iter().map(|(_, member)| *member).collect();
+                no_session(state, &workers, need)
+            }
             false => model::NoRoom { why: None }.into(),
         }
     })
@@ -207,7 +219,7 @@ pub fn check(state: &State, worker: &str, need: Need) -> Result<(), Refusal> {
         room(state, member, need.anywhere()),
     ) {
         (Some(_), _) => Ok(()),
-        (None, Some(_)) => Err(no_session()),
+        (None, Some(_)) => Err(no_session(state, &[member], need)),
         (None, None) => Err(model::NoRoom { why: None }.into()),
     }
 }

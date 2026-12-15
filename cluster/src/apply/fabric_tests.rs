@@ -82,6 +82,20 @@ fn worker(state: &mut State, name: &str) {
             ..Default::default()
         })),
     ));
+    built(state, name, 7);
+}
+
+/// `name` says its build applies the fifth rules to `to`.
+fn built(state: &mut State, name: &str, to: u32) {
+    done::<proto::Noted>(&apply_to(
+        state,
+        change(Change::Built(proto::Built {
+            node: String::from(name),
+            build: format!("b{to}"),
+            applies: Some(crate::proto::Applies { from: 5, to }),
+            size: None,
+        })),
+    ));
 }
 
 fn endpoint(state: &mut State, name: &str, up: bool) -> Outcome {
@@ -764,4 +778,90 @@ fn two_networks_of_one_routed_network_may_not_overlap_and_one_of_another_may() {
             .expect("its detail");
     assert_eq!(detail.network.as_deref(), Some("a"));
     done::<model::Network>(&connected(&mut state, "c", Some("172.16.0.0/16"), 10043));
+}
+
+#[test]
+fn a_worker_whose_build_cannot_follow_the_seventh_rules_is_never_named_for_a_connected_net() {
+    let mut state = at(7);
+    worker(&mut state, "w-1");
+    worker(&mut state, "w-2");
+    done::<proto::Noted>(&endpoint(&mut state, "w-1", true));
+    done::<proto::Noted>(&endpoint(&mut state, "w-2", true));
+    built(&mut state, "w-2", 6);
+    done::<model::Network>(&connected(&mut state, "a", Some("172.16.4.0/24"), 10042));
+
+    let placed: proto::Placed = done(&machine(&mut state, "m-1", vec![net("a", "")], ""));
+    assert_eq!(
+        placed.on.as_deref(),
+        Some("w-1"),
+        "never the worker of an older build"
+    );
+    let named = machine(&mut state, "m-2", vec![net("a", "")], "w-2");
+    let refusal = refused(&named);
+    assert_eq!(refusal.detail_type, "virtax.machine.NoRoom");
+    let detail: model::NoRoom = refusal.decode().expect("its detail");
+    assert_eq!(
+        detail.why.as_deref(),
+        Some(
+            "no worker whose host has an endpoint in the fabric with a session up runs a build that applies rules 7"
+        )
+    );
+
+    done::<proto::Placed>(&apply_to(
+        &mut state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(proto::reported::Reported::Transition(proto::Transition {
+                machine: String::from("m-1"),
+                to: Phase::Running as i32,
+                on: String::from("w-1"),
+            })),
+            ..Default::default()
+        })),
+    ));
+    let moved = apply_to(
+        &mut state,
+        change(Change::MoveMachine(proto::MoveMachine {
+            machine: String::from("m-1"),
+            to: String::from("w-2"),
+            ..Default::default()
+        })),
+    );
+    assert_eq!(refused(&moved).detail_type, "virtax.machine.NoRoom");
+
+    let plain: proto::Placed = done(&machine(&mut state, "m-3", Vec::new(), "w-2"));
+    assert_eq!(
+        plain.on.as_deref(),
+        Some("w-2"),
+        "a machine of no fabric goes there as ever"
+    );
+    let plugged = apply_to(
+        &mut state,
+        change(Change::PlugDevice(proto::PlugDevice {
+            machine: String::from("m-3"),
+            device: Some(net("a", "")),
+        })),
+    );
+    assert_eq!(
+        refused(&plugged).detail_type,
+        "virtax.machine.NoEndpointThere"
+    );
+
+    built(&mut state, "w-1", 6);
+    let nowhere = machine(&mut state, "m-4", vec![net("a", "")], "");
+    assert_eq!(
+        refused(&nowhere).detail_type,
+        "virtax.machine.NoRoom",
+        "a worker put back to an older build takes no more of them"
+    );
+    let member = state
+        .table::<Members>()
+        .get(&String::from("w-1"))
+        .cloned()
+        .expect("a member");
+    assert_eq!(
+        member.applies.map(|applies| applies.to),
+        Some(6),
+        "what the state shows of it: the rules its build says it applies"
+    );
+    assert!(!fabric::follows_seventh(&state, &member));
 }
