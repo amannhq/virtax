@@ -25,7 +25,13 @@ pub fn at_the_machine(mut ctx: TcContext, config: &Config, ifindex: u32, tap: Sc
         Decision::Drop(Reason::NotIpv4)
     } else if let Some(packet) = frame.ipv4() {
         if machine::asks_settings(&packet) {
-            let action = dhcp::answer(&mut ctx, config, ifindex, tap.address);
+            let action = dhcp::answer(
+                &mut ctx,
+                config,
+                ifindex,
+                tap.address,
+                dhcp::Names::Withheld,
+            );
             maps::trace(
                 config,
                 Trace {
@@ -150,9 +156,6 @@ pub fn from_other_hosts(
     };
     if sender.network != net.network {
         return Decision::Drop(Reason::OtherNetwork);
-    }
-    if kind == wrapped::SCOPED && deliver::there(&sender) != Some(wrapper) {
-        return Decision::Drop(Reason::UnknownSource);
     }
     match (deliver::here(&net), kind) {
         (Some(_), _) => deliver::to_net(frame, config, &net, vni, destination, wrapped::NORMAL),

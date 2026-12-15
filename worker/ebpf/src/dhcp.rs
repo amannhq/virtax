@@ -81,13 +81,27 @@ struct Question {
     chaddr: Hardware,
 }
 
+/// Whether the answer offers the configuration's name servers: a net that
+/// cannot reach them is offered none.
+#[derive(Clone, Copy)]
+pub enum Names {
+    Offered,
+    Withheld,
+}
+
 // Inlined into each program that answers, as with one such program: called, its frame on top of theirs goes over the verifier's 512 bytes.
 #[inline(always)]
-pub fn answer(ctx: &mut TcContext, config: &Config, ifindex: u32, address: Address) -> i32 {
+pub fn answer(
+    ctx: &mut TcContext,
+    config: &Config,
+    ifindex: u32,
+    address: Address,
+    names: Names,
+) -> i32 {
     let Some((question, answer)) = ask(ctx, address) else {
         return TC_ACT_SHOT;
     };
-    if write(ctx, config, address, &question, answer).is_none() {
+    if write(ctx, config, address, &question, answer, names).is_none() {
         return TC_ACT_SHOT;
     }
     // SAFETY: bpf_redirect only records the target device; it is valid in a tc program for any ifindex.
@@ -172,6 +186,7 @@ fn write(
     address: Address,
     question: &Question,
     answer: Answer,
+    names: Names,
 ) -> Option<()> {
     let broadcast = matches!(answer, Answer::Nak) || question.flags[0] & BROADCAST != 0;
     let (to, toward) = if broadcast {
@@ -226,12 +241,12 @@ fn write(
         ctx.store(SNAME + part * ZEROS, &zeros, 0).ok()?;
     }
 
-    let vendor = vendor(config, answer);
+    let vendor = vendor(config, answer, names);
     ctx.store(COOKIE, &vendor, 0).ok()
 }
 
 #[inline(always)]
-fn vendor(config: &Config, answer: Answer) -> [u8; VENDOR] {
+fn vendor(config: &Config, answer: Answer, names: Names) -> [u8; VENDOR] {
     let mut vendor = [0u8; VENDOR];
     vendor[..4].copy_from_slice(&MAGIC);
     vendor[4..7].copy_from_slice(&[MESSAGE_TYPE, 1, answer.kind()]);
@@ -249,7 +264,10 @@ fn vendor(config: &Config, answer: Answer) -> [u8; VENDOR] {
     vendor[27..31].copy_from_slice(&config.gateway);
     vendor[31..33].copy_from_slice(&[INTERFACE_MTU, 2]);
     vendor[33..35].copy_from_slice(&config.mtu.to_be_bytes());
-    let servers = usize::from(config.servers).min(MOST_NAME_SERVERS);
+    let servers = match names {
+        Names::Offered => usize::from(config.servers).min(MOST_NAME_SERVERS),
+        Names::Withheld => 0,
+    };
     let end = if servers == 0 {
         35
     } else {

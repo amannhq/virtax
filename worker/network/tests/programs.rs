@@ -2837,9 +2837,9 @@ fn what_another_worker_wraps_in_a_scope_reaches_the_net_of_that_scope_alone() {
         &kernel.sent_by_another_host(&packet, INGRESS, wrapped::SCOPED),
         reason::UNKNOWN_SOURCE,
     );
-    dropped(
+    redirected(
         &kernel.sent_by_another_host(&packet, NEW_WORKER, wrapped::SCOPED),
-        reason::UNKNOWN_SOURCE,
+        SCOPED_NEIGHBOUR_TAP,
     );
     let unmarked = wrapped_packet(REMOTE, NEIGHBOUR);
     dropped(
@@ -3389,6 +3389,63 @@ fn two_networks_of_one_routed_network_on_one_worker_never_seek_their_own_range_i
         FAR,
         FAR_ROUTER,
     );
+}
+
+/// The DHCP options of an answer the programs wrote, by their codes.
+fn options_of(answer: &[u8]) -> Vec<u8> {
+    const OPTIONS: usize = 14 + 20 + 8 + 236 + 4;
+    const PAD: u8 = 0;
+    const END: u8 = 255;
+    let mut codes = Vec::new();
+    let mut at = OPTIONS;
+    while let Some(&code) = answer.get(at) {
+        match code {
+            END => break,
+            PAD => at += 1,
+            code => {
+                codes.push(code);
+                at += 2 + usize::from(answer[at + 1]);
+            }
+        }
+    }
+    codes
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machine_of_a_connected_network_is_offered_no_name_server_it_cannot_reach() {
+    const DOMAIN_NAME_SERVER: u8 = 6;
+    const ROUTER: u8 = 3;
+    let discover = |sender: Address| {
+        let mut question = vec![0u8; 240];
+        question[0] = 1;
+        question[1] = 1;
+        question[2] = 6;
+        question[28..34].copy_from_slice(&hardware(sender));
+        question[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        question.extend_from_slice(&[53, 1, 1, 255]);
+        frame(
+            [0xff; 6],
+            hardware(sender),
+            ETHERNET_IPV4,
+            &ipv4(
+                UNSPECIFIED,
+                [255; 4],
+                protocol::UDP,
+                &udp(68, 67, &question),
+            ),
+        )
+    };
+    let mut own = Kernel::new();
+    let offered = own.sent_by_the_machine(&discover(SENDER));
+    assert_eq!(offered.trace.reason, reason::DHCP);
+    assert!(options_of(&offered.packet).contains(&DOMAIN_NAME_SERVER));
+    let mut kernel = Kernel::connected();
+    let run = kernel.sent_by_the_connected_machine(&discover(SENDER));
+    assert_eq!(run.trace.reason, reason::DHCP);
+    let options = options_of(&run.packet);
+    assert!(options.contains(&ROUTER), "{options:?}");
+    assert!(!options.contains(&DOMAIN_NAME_SERVER), "{options:?}");
 }
 
 #[test]
