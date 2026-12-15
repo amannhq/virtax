@@ -2279,6 +2279,24 @@ impl tracing::Subscriber for Shorts {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// Runs test `name` alone in a process of its own, and answers whether
+/// this is that process. A test that counts the lines it logs through a
+/// subscriber of its own thread needs it: a callsite's interest is the
+/// process's, so another test's threads can have an event it counts
+/// dropped.
+fn in_a_process_of_its_own(name: &str) -> bool {
+    if std::env::var_os("VIRTAX_TEST_ALONE").is_some() {
+        return true;
+    }
+    let status = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args([name, "--exact", "--test-threads=1"])
+        .env("VIRTAX_TEST_ALONE", "1")
+        .status()
+        .expect("the test in a process of its own");
+    assert!(status.success(), "{name} failed in a process of its own");
+    false
+}
+
 /// A follow asked to read further than the pool has the live layer's log
 /// says so, once a follow: what stopped it, how far short it is, what it
 /// read again from the newest checkpoint, and how many follows in a row were
@@ -2286,6 +2304,11 @@ impl tracing::Subscriber for Shorts {
 /// nothing, and the count starts again.
 #[test]
 fn a_follow_answered_short_of_its_bound_says_why_and_how_many_times() {
+    if !in_a_process_of_its_own(
+        "follow::a_follow_answered_short_of_its_bound_says_why_and_how_many_times",
+    ) {
+        return;
+    }
     let shorts = Shorts::default();
     let _logged = tracing::subscriber::set_default(shorts.clone());
     tracing::callsite::rebuild_interest_cache();
@@ -2299,8 +2322,16 @@ fn a_follow_answered_short_of_its_bound_says_why_and_how_many_times() {
     let disk = source.warm(&volume).expect("warm");
     scribble(&mut model, &disk, 12, 100);
     disk.flush().expect("a flush");
-    settle(&source);
-    let pushed = pushed(&place, "v-0");
+    // Let go, so that nothing is appended or pushed any more: a follow asked
+    // past where the pool has the log could otherwise meet a batch whose
+    // descriptor the pool has and whose payload it does not yet, and read
+    // again from the newest checkpoint for that, not for the segment it
+    // lacks.
+    let pushed = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release")
+        .tail
+        .end;
     let destination = place.worker("worker-1");
     let beyond = pushed + (64 << 20);
     for _ in 0..2 {
@@ -2435,8 +2466,18 @@ fn follow_under_writes(keeping: bool, small: bool) -> UnderWrites {
             }
         }
         // Small commits grow the log about twice as fast: followed every
-        // two rounds, the follower stays within what is kept for it.
-        if round % (if small { 2 } else { 4 }) == (if small { 1 } else { 3 }) {
+        // two rounds, the follower stays within what is kept for it. A kept
+        // log is kept at most KEPT_FOR_FOLLOWER_MOST segments behind the
+        // writer's newest checkpoint, and cleaning can carry a writer past
+        // that in four rounds of 4 MiB segments: then nothing is kept, by
+        // design, and the follower reads again from the checkpoint. A
+        // follower whose log is kept follows every round, well within it.
+        let every = match (small, keeping) {
+            (true, _) => 2,
+            (false, true) => 1,
+            (false, false) => 4,
+        };
+        if round % every == every - 1 {
             settle(&source);
             let followed = destination
                 .follow(&volume, Some(pushed(&place, "v-0")))
@@ -2955,4 +2996,184 @@ fn a_follower_reads_a_log_of_small_batches_in_a_few_large_reads() {
         .take_over(&volume, &released.tail, false)
         .expect("a take over");
     model.check(&taken);
+}
+
+/// A pool that keeps the length of each read.
+struct Counted {
+    pool: Arc<FilePool>,
+    reads: Mutex<Vec<usize>>,
+}
+
+impl Counted {
+    fn taken(&self) -> Vec<usize> {
+        std::mem::take(&mut *self.reads.lock().expect("reads"))
+    }
+
+    fn count(&self, len: usize) {
+        self.reads.lock().expect("reads").push(len);
+    }
+}
+
+impl PoolIo for Counted {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        self.pool.refresh()
+    }
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.count(into.len());
+        self.pool.read(at, into)
+    }
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        self.pool.write(at, data)
+    }
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+    fn flush(&self) -> Result<(), PoolFailure> {
+        self.pool.flush()
+    }
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.count(len);
+        self.pool.read_then(at, len, done);
+    }
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        self.pool.write_then(at, data, done);
+    }
+}
+
+/// A disk written on worker-0, whose reads there are counted, moved to
+/// worker-1, which writes nothing: worker-0 gave it up, and worker-1 writes
+/// it on from the next segment.
+struct MovedOnce {
+    place: Place,
+    counted: Arc<Counted>,
+    first: Arc<Engine>,
+    second: Arc<Engine>,
+    left: Tail,
+    since: usize,
+}
+
+fn moved_once() -> MovedOnce {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let counted = Arc::new(Counted {
+        pool: Arc::clone(&place.pool),
+        reads: Mutex::new(Vec::new()),
+    });
+    let first = place.worker_on("worker-0", Arc::clone(&counted) as Arc<dyn PoolIo>);
+    let mut model = Model::new(SIZE);
+    let disk = first.warm(&volume).expect("warm");
+    for at in 0..8u64 {
+        model.write(&disk, at * MIB, &pattern(at + 1, 64 << 10));
+        disk.flush().expect("a flush");
+    }
+    settle(&first);
+    let second = place.worker("worker-1");
+    second
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow");
+    let released = first
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    second
+        .follow(&volume, Some(released.tail.end))
+        .expect("the release's follow");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let since = place.record.state.lock().expect("record").told.len();
+    let taken = second
+        .take_over(&volume, &released.tail, false)
+        .expect("a take over");
+    model.check(&taken);
+    first.give_up_volume(&volume).expect("given up");
+    counted.taken();
+    MovedOnce {
+        place,
+        counted,
+        first,
+        second,
+        left: released.tail,
+        since,
+    }
+}
+
+/// A worker that takes a live layer over tells, before it writes anything,
+/// how far the pool has the log: where it writes it on from. A move's rounds
+/// follow up to what it tells, so the next move's follower reads up to there
+/// before the machine is held, and the release's follow reads nothing.
+#[test]
+fn a_take_over_tells_where_the_writer_is_so_the_next_release_reads_nothing() {
+    let moved = moved_once();
+    let volume = VolumeName::from("v");
+    let log = stats(&moved.second, "v-0");
+    assert!(
+        log.end > moved.left.end,
+        "the taking worker writes on from the next segment"
+    );
+    assert_eq!(
+        told_of(&moved.place, "worker-1", "v-0", moved.since),
+        [Told::Pushed {
+            layer: LayerName::from("v-0"),
+            through: log.pushed,
+            end: log.end,
+        }],
+        "it tells where the pool has the log, and its end"
+    );
+    assert_eq!(pushed(&moved.place, "v-0"), log.pushed);
+    moved
+        .first
+        .follow(&volume, Some(pushed(&moved.place, "v-0")))
+        .expect("the rounds' follow");
+    moved.counted.taken();
+    let released = moved
+        .second
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    assert_eq!(released.tail.end, log.end);
+    let followed = moved
+        .first
+        .follow(&volume, Some(released.tail.end))
+        .expect("the release's follow");
+    assert_eq!(followed.at, released.tail.end);
+    assert_eq!(
+        moved.counted.taken(),
+        Vec::<usize>::new(),
+        "the release's follow reads nothing"
+    );
+}
+
+/// A follower that has read a segment's batches and follows into the next
+/// segment reads one block where the batches end, not on ahead through the
+/// rest of the segment; the batches themselves are read ahead.
+#[test]
+fn a_follow_into_the_next_segment_reads_one_block_where_the_batches_end() {
+    let moved = moved_once();
+    let volume = VolumeName::from("v");
+    moved
+        .first
+        .follow(&volume, Some(moved.left.end))
+        .expect("a follow up to where the first writer stopped");
+    let batches = moved.counted.taken();
+    assert!(
+        batches.iter().any(|len| *len > 64 << 10),
+        "the batches are read ahead: {batches:?}"
+    );
+    let end = stats(&moved.second, "v-0").end;
+    let followed = moved
+        .first
+        .follow(&volume, Some(end))
+        .expect("a follow into the next segment");
+    assert_eq!(followed.at, end);
+    assert_eq!(
+        moved.counted.taken(),
+        [4096],
+        "one block where the batches end"
+    );
 }
