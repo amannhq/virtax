@@ -3316,3 +3316,73 @@ fn what_another_worker_sent_on_from_the_fabric_is_given_here_or_dropped() {
         reason::UNKNOWN_SOURCE,
     );
 }
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn two_networks_of_one_routed_network_on_one_worker_never_seek_their_own_range_in_the_fabric() {
+    let mut kernel = Kernel::endpoint();
+    LpmTrie::<_, Range, u64>::try_from(kernel.ebpf.map_mut(names::RANGES).expect("the map"))
+        .expect("a trie")
+        .insert(
+            &Key::new(
+                32 + 24,
+                Range {
+                    vni: VNI,
+                    address: [10, 0, 1, 0],
+                },
+            ),
+            &CONNECTED_OTHER,
+            0,
+        )
+        .expect("the other network's range");
+    for address in [FOREIGN, NEIGHBOUR] {
+        kernel
+            .hash::<Address, Net>(names::NETS)
+            .remove(&address)
+            .expect("the cluster's net of that address");
+    }
+    kernel.learn(([10, 0, 0, 0], 24), &[way(FAR, FAR_ROUTER)]);
+    kernel.learn(([10, 0, 1, 0], 24), &[way(NEARER, NEARER_ROUTER)]);
+
+    dropped(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender([10, 0, 0, 77], 22)),
+        reason::NO_ROUTE,
+    );
+    redirected(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender(NEIGHBOUR, 22)),
+        SCOPED_NEIGHBOUR_TAP,
+    );
+    into_the_fabric(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender(FOREIGN, 22)),
+        NEARER,
+        NEARER_ROUTER,
+    );
+
+    kernel
+        .hash::<u32, Scoped>(names::SCOPED_TAPS)
+        .insert(&LOOPBACK, &scoped(FOREIGN), 0)
+        .expect("the other network's machine on this tap");
+    kernel
+        .hash::<Scoped, Net>(names::SCOPED_NETS)
+        .insert(&scoped(FOREIGN), &here(CONNECTED_OTHER, LOOPBACK), 0)
+        .expect("its net");
+    let mut everything = rules(&[]);
+    everything.verdict = verdict::EVERYTHING;
+    kernel.scoped_egress(FOREIGN, everything);
+    let from_the_other =
+        |destination: Address| from_machine(FOREIGN, destination, protocol::TCP, &tcp(40000, 22));
+    dropped(
+        &kernel.sent_by_the_connected_machine(&from_the_other([10, 0, 1, 77])),
+        reason::NO_ROUTE,
+    );
+    into_the_fabric(
+        &kernel.sent_by_the_connected_machine(&from_the_other([10, 0, 0, 77])),
+        FAR,
+        FAR_ROUTER,
+    );
+    into_the_fabric(
+        &kernel.sent_by_the_connected_machine(&from_the_other(NEIGHBOUR)),
+        FAR,
+        FAR_ROUTER,
+    );
+}

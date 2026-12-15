@@ -2989,3 +2989,52 @@ fn a_restarted_worker_keeps_its_tunnel_to_the_fabric_and_gives_it_the_program_an
         );
     });
 }
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_pinned_map_of_learned_routes_of_another_shape_is_made_anew_with_the_crates() {
+    const MAP_CREATE: libc::c_long = 0;
+    const OBJ_PIN: libc::c_long = 6;
+    const LPM_TRIE: u32 = 11;
+    const NO_PREALLOC: u32 = 1;
+    isolated("learned-shape", |settings| {
+        let pins = settings.pins.clone();
+        std::fs::create_dir_all(&pins).expect("the pin directory");
+        let path = pins.join(virtax_fabric_maps::LEARNED);
+        let mut create = [0u32; 32];
+        create[..5].copy_from_slice(&[LPM_TRIE, 12, 96, 16, NO_PREALLOC]);
+        // SAFETY: create is a BPF_MAP_CREATE request of the size given, all zero but its type, sizes and flags.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_bpf,
+                MAP_CREATE,
+                create.as_mut_ptr(),
+                size_of_val(&create),
+            )
+        };
+        assert!(fd >= 0, "a map: {}", io::Error::last_os_error());
+        let name = CString::new(path.as_os_str().as_encoded_bytes()).expect("no NUL");
+        let mut pin = [0u64; 4];
+        pin[0] = name.as_ptr() as u64;
+        pin[1] = u64::try_from(fd).expect("a descriptor");
+        // SAFETY: pin is a BPF_OBJ_PIN request naming a live path and the map's descriptor.
+        let pinned =
+            unsafe { libc::syscall(libc::SYS_bpf, OBJ_PIN, pin.as_mut_ptr(), size_of_val(&pin)) };
+        assert_eq!(pinned, 0, "pinning: {}", io::Error::last_os_error());
+        // SAFETY: fd is the map's descriptor, owned here; the pin keeps the map.
+        unsafe { libc::close(i32::try_from(fd).expect("a descriptor")) };
+
+        let _network = Network::open(settings).expect("the network opens over the old map");
+        let info = aya::maps::MapData::from_pin(&path)
+            .expect("the map is pinned")
+            .info()
+            .expect("its shape");
+        assert_eq!(
+            (info.key_size(), info.value_size()),
+            (
+                u32::try_from(4 + size_of::<virtax_fabric_maps::Reached>()).expect("a size"),
+                u32::try_from(size_of::<virtax_fabric_maps::Ways>()).expect("a size"),
+            )
+        );
+    });
+}
