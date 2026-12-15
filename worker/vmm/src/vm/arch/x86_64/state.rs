@@ -182,8 +182,26 @@ pub fn processor_as(
 ) -> anyhow::Result<()> {
     vcpu.set_cpuid2(&placed_as(first, id, count)?)
         .context("this host does not take the machine's CPUID")?;
+    count_as(vcpu, first)?;
     cpu::msrs(vcpu)?;
     cpu::local_interrupts(vcpu)
+}
+
+/// The rate, in kHz, at which a processor of the machine whose processor
+/// was saved counting at `saved` is set to count, here where it would count
+/// at `here`: none when it already counts so, or when the state is of a vmm
+/// that did not keep it.
+fn rate(saved: u32, here: Option<u32>) -> Option<u32> {
+    (saved != 0 && here != Some(saved)).then_some(saved)
+}
+
+/// Sets `vcpu` to count time at the rate `saved` was saved counting at.
+fn count_as(vcpu: &VcpuFd, saved: &saved::Processor) -> anyhow::Result<()> {
+    if let Some(khz) = rate(saved.tsc_khz, vcpu.get_tsc_khz().ok()) {
+        vcpu.set_tsc_khz(khz)
+            .with_context(|| format!("this host cannot run the machine's clock at {khz} kHz"))?;
+    }
+    Ok(())
 }
 
 fn check_features(saved: &[kvm_cpuid_entry2], host: &CpuId) -> anyhow::Result<()> {
@@ -206,14 +224,7 @@ pub fn restore_processor(
     let cpuid = CpuId::from_entries(&entries).map_err(|error| anyhow::anyhow!("{error:?}"))?;
     vcpu.set_cpuid2(&cpuid)
         .context("this host does not take the machine's CPUID")?;
-    if saved.tsc_khz != 0 && vcpu.get_tsc_khz().ok() != Some(saved.tsc_khz) {
-        vcpu.set_tsc_khz(saved.tsc_khz).with_context(|| {
-            format!(
-                "this host cannot run the machine's clock at {} kHz",
-                saved.tsc_khz
-            )
-        })?;
-    }
+    count_as(vcpu, saved)?;
     vcpu.set_mp_state(read(&saved.mp_state, "processor state")?)?;
     vcpu.set_regs(&read(&saved.regs, "registers")?)?;
     vcpu.set_sregs(&read(&saved.sregs, "special registers")?)?;
@@ -363,6 +374,26 @@ mod tests {
         };
         assert_eq!(leaf(1).ebx >> 24, 1);
         assert_eq!(leaf(0xb).edx, 1);
+    }
+
+    #[test]
+    fn a_processor_given_after_a_restore_counts_time_at_processor_0_s_saved_rate_not_this_host_s() {
+        let first = saved::Processor {
+            tsc_khz: 2_100_000,
+            ..Default::default()
+        };
+        let other_host = Some(3_000_000);
+        assert_eq!(rate(first.tsc_khz, other_host), Some(2_100_000));
+        assert_eq!(
+            rate(first.tsc_khz, Some(2_100_000)),
+            None,
+            "a host that counts so already is left as it is"
+        );
+        assert_eq!(
+            rate(0, other_host),
+            None,
+            "a state of a vmm that kept no rate leaves the host's"
+        );
     }
 
     #[test]
