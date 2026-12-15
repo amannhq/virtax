@@ -5350,6 +5350,8 @@ dependencies = [
  "netgauze-parse-utils",
  "serde",
  "thiserror",
+ "tokio",
+ "tokio-stream",
  "tokio-util",
  "toml",
 ]
