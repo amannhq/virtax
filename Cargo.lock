@@ -1973,9 +1973,6 @@ name = "ipnet"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "is_executable"
@@ -2432,44 +2429,6 @@ name = "multimap"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
-
-[[package]]
-name = "netgauze-bgp-pkt"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9dbf9c74c1e13e9306151ce80263a61e58a91f6cd5c55947dd0216c449bc9960"
-dependencies = [
- "bytes",
- "ipnet",
- "netgauze-iana",
- "netgauze-parse-utils",
- "serde",
- "strum_macros",
- "thiserror",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "netgauze-iana"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e1ba065e09d00ba541213a5e8463e501c5e05ff48cece216f246094d4760a8c"
-dependencies = [
- "serde",
- "strum_macros",
-]
-
-[[package]]
-name = "netgauze-parse-utils"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42ae850ad30eb4d84ea0135ca3fef1c02abb343a4ba6d3701ee0c3192966eacf"
-dependencies = [
- "ipnet",
- "serde",
- "thiserror",
-]
 
 [[package]]
 name = "netlink-packet-core"
@@ -4446,18 +4405,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
-name = "strum_macros"
-version = "0.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab85eea0270ee17587ed4156089e10b9e6880ee688791d45a905f5b1ca36f664"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5345,9 +5292,6 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "ipnet",
- "netgauze-bgp-pkt",
- "netgauze-iana",
- "netgauze-parse-utils",
  "serde",
  "thiserror",
  "tokio",
