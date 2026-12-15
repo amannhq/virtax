@@ -5,6 +5,29 @@ use crate::state::{MemberTakingMachines, Members, Pool, Pools, State};
 pub struct Need {
     pub cpus: u32,
     pub memory: u64,
+    pub reach: Reach,
+}
+
+/// What a machine's nets need of the worker it goes on: nothing, or an
+/// endpoint in a fabric with a session up, for a net of a connected network.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Reach {
+    #[default]
+    Anywhere,
+    Fabric,
+}
+
+impl Reach {
+    pub fn of<'a>(devices: impl IntoIterator<Item = &'a model::device::Kind>) -> Self {
+        let connected = devices.into_iter().any(|kind| match kind {
+            model::device::Kind::Net(net) => net.scope.is_some(),
+            model::device::Kind::Block(_) => false,
+        });
+        match connected {
+            true => Self::Fabric,
+            false => Self::Anywhere,
+        }
+    }
 }
 
 impl Need {
@@ -12,8 +35,31 @@ impl Need {
         shape.map_or_else(Self::default, |shape| Self {
             cpus: shape.cpus,
             memory: shape.memory,
+            reach: Reach::of(
+                shape
+                    .devices
+                    .iter()
+                    .filter_map(|device| device.kind.as_ref()),
+            ),
         })
     }
+
+    fn anywhere(self) -> Self {
+        Self {
+            reach: Reach::Anywhere,
+            ..self
+        }
+    }
+}
+
+/// The answer when only the fabric keeps a machine off every worker that
+/// could take it.
+fn no_session() -> Refusal {
+    let mut refusal: Refusal = model::NoRoom {}.into();
+    refusal.reason = String::from(
+        "no worker that could take the machine has an endpoint in the fabric with a session up",
+    );
+    refusal
 }
 
 pub use crate::state::takes_machines;
@@ -85,6 +131,9 @@ fn room(state: &State, member: &proto::Member, need: Need) -> Option<Room> {
     if !takes_machines(member) || !takes(state, name, member, need.cpus, need.memory) {
         return None;
     }
+    if need.reach == Reach::Fabric && !super::fabric::session_up(member) {
+        return None;
+    }
     Some(match member.memory_total {
         Some(total) => Room::Given {
             given: given_to(state, name),
@@ -118,22 +167,38 @@ pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refu
     let taking = state
         .table::<Members>()
         .by_in_order::<MemberTakingMachines>(true..=true);
-    state
+    let candidates: Vec<(usize, &proto::Member)> = state
         .in_taken_order::<Members>(taking)
         .into_iter()
         .enumerate()
         .filter(|(_, member)| member_name(member) != not)
-        .filter_map(|(at, member)| Some((at, member, room(state, member, need)?)))
+        .collect();
+    let picked = candidates
+        .iter()
+        .filter_map(|(at, member)| Some((*at, *member, room(state, member, need)?)))
         .min_by(|(a, _, one), (b, _, other)| before(*one, *other).then(a.cmp(b)))
-        .and_then(|(_, member, _)| member_name(member).map(String::from))
-        .ok_or_else(|| model::NoRoom {}.into())
+        .and_then(|(_, member, _)| member_name(member).map(String::from));
+    picked.ok_or_else(|| {
+        let only_the_fabric = need.reach == Reach::Fabric
+            && candidates
+                .iter()
+                .any(|(_, member)| room(state, member, need.anywhere()).is_some());
+        match only_the_fabric {
+            true => no_session(),
+            false => model::NoRoom {}.into(),
+        }
+    })
 }
 
 pub fn check(state: &State, worker: &str, need: Need) -> Result<(), Refusal> {
     let member = worker_at(state, worker)?;
-    match room(state, member, need) {
-        Some(_) => Ok(()),
-        None => Err(model::NoRoom {}.into()),
+    match (
+        room(state, member, need),
+        room(state, member, need.anywhere()),
+    ) {
+        (Some(_), _) => Ok(()),
+        (None, Some(_)) => Err(no_session()),
+        (None, None) => Err(model::NoRoom {}.into()),
     }
 }
 

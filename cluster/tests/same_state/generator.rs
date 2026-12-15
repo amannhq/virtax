@@ -2515,7 +2515,7 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
 pub const NOT_MADE: &[(&str, &str)] = &[
     (
         "EndpointSaid",
-        "of the seventh rules, which this build does not apply yet: below them it is refused as an empty change",
+        "of the seventh rules, and the fixtures are logs at rules 5: below them it is refused as an empty change; seventh_rules.rs mixes it into logs at 6 and apply's fabric_tests apply it at 7",
     ),
     (
         "Identify",

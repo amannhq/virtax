@@ -1,0 +1,484 @@
+use super::*;
+
+const BLOCK: &str = "10.64.0.0/10";
+
+fn change(change: Change) -> proto::Change {
+    proto::Change {
+        change: Some(change),
+    }
+}
+
+fn at(rules: u32) -> State {
+    State::from(proto::State {
+        rules,
+        ..Default::default()
+    })
+}
+
+fn evpn(vni: u32, import: &[&str], export: &[&str]) -> model::Extern {
+    model::Extern {
+        kind: Some(model::extern_::Kind::Evpn(model::Evpn {
+            vni,
+            import: import.iter().map(|target| String::from(*target)).collect(),
+            export: export.iter().map(|target| String::from(*target)).collect(),
+        })),
+    }
+}
+
+fn connected(state: &mut State, id: &str, range: Option<&str>, vni: u32) -> Outcome {
+    apply_to(
+        state,
+        change(Change::CreateNetwork(proto::CreateNetwork {
+            id: String::from(id),
+            range: range.map(String::from),
+            extern_: Some(evpn(vni, &["65000:1"], &["65000:2"])),
+            own: Some(String::from(BLOCK)),
+            ..Default::default()
+        })),
+    )
+}
+
+fn own(state: &mut State, id: &str, range: Option<&str>) -> Outcome {
+    apply_to(
+        state,
+        change(Change::CreateNetwork(proto::CreateNetwork {
+            id: String::from(id),
+            range: range.map(String::from),
+            ..Default::default()
+        })),
+    )
+}
+
+fn refused(outcome: &Outcome) -> &Refusal {
+    match outcome {
+        Outcome::Refused(refusal) => refusal,
+        Outcome::Done(_) => panic!("done: {outcome:?}"),
+    }
+}
+
+fn done<M: Message + Default>(outcome: &Outcome) -> M {
+    match outcome {
+        Outcome::Done(answer) => answer.decode().expect("the answer reads"),
+        Outcome::Refused(refusal) => panic!("refused: {refusal:?}"),
+    }
+}
+
+fn worker(state: &mut State, name: &str) {
+    done::<proto::Member>(&apply_to(
+        state,
+        change(Change::Join(proto::JoinNode {
+            name: String::from(name),
+            at: String::from("10.0.0.9"),
+            kind: proto::NodeKind::Worker as i32,
+            applies: Some(crate::proto::Applies { from: 5, to: 7 }),
+        })),
+    ));
+    done::<proto::Member>(&apply_to(
+        state,
+        change(Change::Capacity(proto::Capacity {
+            node: String::from(name),
+            cpus: 8,
+            memory_total: 16 << 30,
+            ..Default::default()
+        })),
+    ));
+}
+
+fn endpoint(state: &mut State, name: &str, up: bool) -> Outcome {
+    apply_to(
+        state,
+        change(Change::EndpointSaid(proto::EndpointSaid {
+            node: String::from(name),
+            endpoint: Some(proto::EndpointSeen {
+                r#as: 4_200_001_021,
+                endpoint: String::from("192.0.2.21"),
+                links: vec![
+                    proto::LinkSeen {
+                        link: String::from("ens6f0np0"),
+                        up: false,
+                    },
+                    proto::LinkSeen {
+                        link: String::from("ens6f1np1"),
+                        up,
+                    },
+                ],
+            }),
+        })),
+    )
+}
+
+fn disk(state: &mut State, id: &str) {
+    done::<model::Disk>(&apply_to(
+        state,
+        change(Change::CreateDisk(proto::CreateDisk {
+            id: String::from(id),
+            size: 1 << 30,
+            live: format!("{id}-live"),
+            base: format!("{id}-base"),
+            ..Default::default()
+        })),
+    ));
+    let _ = apply_to(
+        state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(proto::reported::Reported::Ready(proto::ReadyDisk {
+                disk: String::from(id),
+                size: 0,
+                says: None,
+            })),
+            ..Default::default()
+        })),
+    );
+}
+
+fn net(network: &str, address: &str) -> proto::NewDevice {
+    proto::NewDevice {
+        kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+            name: format!("eth-{network}"),
+            network: String::from(network),
+            address: String::from(address),
+            pick_from: String::from(BLOCK),
+            ..Default::default()
+        })),
+    }
+}
+
+fn machine(state: &mut State, id: &str, nets: Vec<proto::NewDevice>, on: &str) -> Outcome {
+    disk(state, &format!("{id}-disk"));
+    apply_to(
+        state,
+        change(Change::CreateMachine(proto::CreateMachine {
+            id: String::from(id),
+            start: Some(model::Start {
+                from: Some(model::start::From::Efi(model::FromEfi {
+                    disk: format!("{id}-disk"),
+                    size: Some(model::Size {
+                        cpus: 1,
+                        memory: 1 << 28,
+                        most: None,
+                    }),
+                })),
+            }),
+            devices: nets,
+            on: String::from(on),
+            ..Default::default()
+        })),
+    )
+}
+
+fn addresses(placed: &proto::Placed) -> Vec<(Option<u32>, String)> {
+    nets(placed.shape.as_ref())
+        .map(|net| (net.scope, net.address.clone().unwrap_or_default()))
+        .collect()
+}
+
+#[test]
+fn below_the_seventh_rules_a_network_is_made_as_before_whatever_the_change_says_of_a_fabric() {
+    for rules in [5, 6] {
+        let mut state = at(rules);
+        let made: model::Network = done(&connected(&mut state, "n-1", None, 10042));
+        assert_eq!(made.extern_, None, "rules {rules}");
+        let kept = state.table::<Networks>().get(&String::from("n-1")).cloned();
+        assert_eq!(kept.and_then(|kept| kept.extern_), None, "rules {rules}");
+        let said = endpoint(&mut state, "w-1", true);
+        assert_eq!(
+            refused(&said).detail_type,
+            "virtax.cluster.Malformed",
+            "rules {rules}: an endpoint is a change of the seventh rules"
+        );
+    }
+}
+
+#[test]
+fn a_connected_network_needs_a_range_outside_the_cluster_s_own_addresses() {
+    let mut state = at(7);
+    assert_eq!(
+        refused(&connected(&mut state, "n-1", None, 10042)).detail_type,
+        "virtax.machine.NoRangeGiven"
+    );
+    let inside = connected(&mut state, "n-1", Some("10.64.4.0/24"), 10042);
+    assert_eq!(
+        refused(&inside).detail_type,
+        "virtax.machine.InOwnAddresses"
+    );
+    let detail: model::InOwnAddresses = refused(&inside).decode().expect("its detail");
+    assert_eq!(detail.addresses, BLOCK);
+    let made: model::Network = done(&connected(&mut state, "n-1", Some("172.16.4.0/24"), 10042));
+    let Some(model::extern_seen::Kind::Evpn(seen)) = made.extern_.and_then(|extern_| extern_.kind)
+    else {
+        panic!("answered as connected");
+    };
+    assert_eq!(
+        (seen.vni, seen.import, seen.export),
+        (
+            10042,
+            vec![String::from("65000:1")],
+            vec![String::from("65000:2")]
+        )
+    );
+    assert_eq!(seen.routes, None, "nothing seen is ever in what is agreed");
+}
+
+#[test]
+fn what_a_caller_says_of_the_fabric_is_judged_for_its_form() {
+    let mut state = at(7);
+    let try_with = |state: &mut State, extern_: model::Extern| {
+        apply_to(
+            state,
+            change(Change::CreateNetwork(proto::CreateNetwork {
+                id: String::from("n-x"),
+                range: Some(String::from("172.16.0.0/24")),
+                extern_: Some(extern_),
+                own: Some(String::from(BLOCK)),
+                ..Default::default()
+            })),
+        )
+    };
+    for (extern_, failure) in [
+        (evpn(0, &["1:1"], &["1:1"]), "virtax.machine.NotAVni"),
+        (
+            evpn(16_777_216, &["1:1"], &["1:1"]),
+            "virtax.machine.NotAVni",
+        ),
+        (evpn(1, &[], &["1:1"]), "virtax.machine.NoTargets"),
+        (evpn(1, &["1:1"], &[]), "virtax.machine.NoTargets"),
+        (
+            evpn(1, &["70000:70000"], &["1:1"]),
+            "virtax.machine.NotATarget",
+        ),
+        (evpn(1, &["1:1"], &["a:1"]), "virtax.machine.NotATarget"),
+        (evpn(1, &["1"], &["1:1"]), "virtax.machine.NotATarget"),
+        (evpn(1, &["1:1"; 17], &["1:1"]), "virtax.machine.OverLimit"),
+    ] {
+        assert_eq!(
+            refused(&try_with(&mut state, extern_.clone())).detail_type,
+            failure,
+            "{extern_:?}"
+        );
+    }
+    for target in ["65535:4294967295", "4294967295:65535", "0:0"] {
+        assert!(fabric::is_target(target), "{target}");
+    }
+    for target in ["65536:65536", "4294967296:1", ":1", "1:", "+1:1", "1:1:1"] {
+        assert!(!fabric::is_target(target), "{target}");
+    }
+}
+
+#[test]
+fn a_range_and_an_address_are_one_network_s_and_one_net_s_within_their_scope_alone() {
+    let mut state = at(7);
+    worker(&mut state, "w-1");
+    done::<proto::Noted>(&endpoint(&mut state, "w-1", true));
+    done::<model::Network>(&connected(&mut state, "a", Some("172.16.4.0/24"), 10042));
+    done::<model::Network>(&connected(&mut state, "b", Some("172.16.4.0/24"), 10043));
+    assert_eq!(
+        refused(&connected(&mut state, "c", Some("172.16.4.128/25"), 10042)).detail_type,
+        "virtax.machine.RangeTaken",
+        "within one routed network, as within the cluster"
+    );
+    done::<model::Network>(&own(&mut state, "mine", None));
+    done::<model::Network>(&connected(&mut state, "d", Some("172.16.9.0/24"), 10044));
+    let one: proto::Placed = done(&machine(&mut state, "m-1", vec![net("a", "")], ""));
+    let two: proto::Placed = done(&machine(&mut state, "m-2", vec![net("b", "")], ""));
+    assert_eq!(addresses(&one), [(Some(10042), String::from("172.16.4.0"))]);
+    assert_eq!(
+        addresses(&two),
+        [(Some(10043), String::from("172.16.4.0"))],
+        "the same address in another scope is no hindrance"
+    );
+    let taken = machine(&mut state, "m-3", vec![net("a", "172.16.4.0")], "");
+    assert_eq!(refused(&taken).detail_type, "virtax.machine.AddressTaken");
+    let mine: proto::Placed = done(&machine(&mut state, "m-4", vec![net("mine", "")], ""));
+    assert_eq!(addresses(&mine), [(None, String::from("10.64.0.2"))]);
+    let both: proto::Placed = done(&machine(
+        &mut state,
+        "m-5",
+        vec![net("d", "172.16.9.9"), net("mine", "172.16.9.9")],
+        "",
+    ));
+    assert_eq!(
+        addresses(&both),
+        [
+            (Some(10044), String::from("172.16.9.9")),
+            (None, String::from("172.16.9.9"))
+        ],
+        "one machine may have one address in two scopes"
+    );
+}
+
+#[test]
+fn a_connected_network_s_targets_change_whole_and_a_network_of_the_cluster_s_own_never_connects() {
+    let mut state = at(7);
+    done::<model::Network>(&connected(&mut state, "a", Some("172.16.4.0/24"), 10042));
+    done::<model::Network>(&own(&mut state, "mine", None));
+    let update = |state: &mut State, network: &str, import: Option<&[&str]>| {
+        apply_to(
+            state,
+            change(Change::UpdateNetwork(proto::UpdateNetwork {
+                network: String::from(network),
+                described: None,
+                extern_: Some(model::ExternChange {
+                    kind: Some(model::extern_change::Kind::Evpn(model::EvpnChange {
+                        import: import.map(|targets| model::Targets {
+                            targets: targets.iter().map(|target| String::from(*target)).collect(),
+                        }),
+                        export: None,
+                    })),
+                }),
+            })),
+        )
+    };
+    assert_eq!(
+        refused(&update(&mut state, "mine", Some(&["1:1"]))).detail_type,
+        "virtax.machine.NotConnected"
+    );
+    assert_eq!(
+        refused(&update(&mut state, "a", Some(&[]))).detail_type,
+        "virtax.machine.NoTargets"
+    );
+    let changed: model::Network = done(&update(&mut state, "a", Some(&["65000:9", "65000:8"])));
+    let Some(model::extern_seen::Kind::Evpn(seen)) =
+        changed.extern_.and_then(|extern_| extern_.kind)
+    else {
+        panic!("still connected");
+    };
+    assert_eq!(seen.import, ["65000:9", "65000:8"]);
+    assert_eq!(seen.export, ["65000:2"], "a list not given stays as it was");
+    assert_eq!(seen.vni, 10042);
+}
+
+#[test]
+fn a_machine_of_a_connected_network_goes_only_on_a_worker_whose_endpoint_has_a_session_up() {
+    let mut state = at(7);
+    worker(&mut state, "w-1");
+    worker(&mut state, "w-2");
+    done::<model::Network>(&connected(&mut state, "a", Some("172.16.4.0/24"), 10042));
+    let nowhere = machine(&mut state, "m-1", vec![net("a", "")], "w-1");
+    assert_eq!(refused(&nowhere).detail_type, "virtax.machine.NoRoom");
+    assert_eq!(
+        refused(&nowhere).reason,
+        "no worker that could take the machine has an endpoint in the fabric with a session up"
+    );
+    done::<proto::Noted>(&endpoint(&mut state, "w-2", false));
+    let down = machine(&mut state, "m-2", vec![net("a", "")], "");
+    assert_eq!(
+        refused(&down).reason,
+        "no worker that could take the machine has an endpoint in the fabric with a session up",
+        "an endpoint whose sessions are all down takes nothing"
+    );
+    done::<proto::Noted>(&endpoint(&mut state, "w-2", true));
+    let placed: proto::Placed = done(&machine(&mut state, "m-3", vec![net("a", "")], ""));
+    assert_eq!(placed.on.as_deref(), Some("w-2"));
+    let plain: proto::Placed = done(&machine(&mut state, "m-4", Vec::new(), "w-1"));
+    assert_eq!(
+        plain.on.as_deref(),
+        Some("w-1"),
+        "a machine of no fabric goes anywhere"
+    );
+}
+
+#[test]
+fn a_running_machine_on_a_worker_with_no_session_up_is_not_given_a_connected_net() {
+    let mut state = at(7);
+    worker(&mut state, "w-1");
+    done::<model::Network>(&connected(&mut state, "a", Some("172.16.4.0/24"), 10042));
+    done::<proto::Placed>(&machine(&mut state, "m-1", Vec::new(), "w-1"));
+    let plugged = apply_to(
+        &mut state,
+        change(Change::PlugDevice(proto::PlugDevice {
+            machine: String::from("m-1"),
+            device: Some(net("a", "")),
+        })),
+    );
+    let refusal = refused(&plugged);
+    assert_eq!(refusal.detail_type, "virtax.machine.NoEndpointThere");
+    let detail: model::NoEndpointThere = refusal.decode().expect("its detail");
+    assert_eq!(detail.node, "w-1");
+    done::<proto::Noted>(&endpoint(&mut state, "w-1", true));
+    let plugged: proto::Placed = done(&apply_to(
+        &mut state,
+        change(Change::PlugDevice(proto::PlugDevice {
+            machine: String::from("m-1"),
+            device: Some(net("a", "")),
+        })),
+    ));
+    assert_eq!(
+        addresses(&plugged),
+        [(Some(10042), String::from("172.16.4.0"))]
+    );
+}
+
+#[test]
+fn a_worker_s_endpoint_is_kept_as_it_last_said_and_none_takes_it_away() {
+    let mut state = at(7);
+    worker(&mut state, "w-1");
+    done::<proto::Noted>(&endpoint(&mut state, "w-1", true));
+    let member = |state: &State| {
+        state
+            .table::<Members>()
+            .get(&String::from("w-1"))
+            .and_then(|member| member.endpoint.clone())
+    };
+    assert!(member(&state).is_some_and(|endpoint| endpoint.links[1].up));
+    done::<proto::Noted>(&apply_to(
+        &mut state,
+        change(Change::EndpointSaid(proto::EndpointSaid {
+            node: String::from("w-1"),
+            endpoint: None,
+        })),
+    ));
+    assert_eq!(member(&state), None);
+    assert_eq!(
+        refused(&endpoint(&mut state, "nobody", true)).detail_type,
+        "virtax.cluster.NoSuchNode"
+    );
+}
+
+#[test]
+fn no_port_host_or_gateway_is_pointed_at_a_net_of_a_connected_network() {
+    let mut state = at(7);
+    worker(&mut state, "w-1");
+    done::<proto::Noted>(&endpoint(&mut state, "w-1", true));
+    done::<model::Network>(&connected(&mut state, "a", Some("172.16.4.0/24"), 10042));
+    done::<model::Network>(&own(&mut state, "mine", None));
+    done::<proto::Placed>(&machine(
+        &mut state,
+        "m-1",
+        vec![net("a", ""), net("mine", "")],
+        "",
+    ));
+    done::<proto::Placed>(&machine(&mut state, "m-2", vec![net("mine", "")], ""));
+    let port = |machine: &str, net: &str| proto::Target {
+        machine: String::from(machine),
+        net: String::from(net),
+        port: 80,
+    };
+    let connected = public::target(&state, Some(&port("m-1", "eth-a"))).expect_err("refused");
+    assert_eq!(connected.detail_type, "virtax.machine.NetConnected");
+    let detail: model::NetConnected = connected.decode().expect("its detail");
+    assert_eq!(
+        (detail.machine.as_str(), detail.net.as_str()),
+        ("m-1", "eth-a")
+    );
+    assert!(
+        public::target(&state, Some(&port("m-1", "eth-mine"))).is_ok(),
+        "the machine's net on a network of the cluster's own is reached as ever"
+    );
+    let host = |machine: &str| proto::HostTarget {
+        machine: String::from(machine),
+        port: 80,
+    };
+    assert_eq!(
+        public::host_target(&state, Some(&host("m-1")))
+            .expect_err("a host reaches a machine by its first net")
+            .detail_type,
+        "virtax.machine.NetConnected"
+    );
+    assert!(public::host_target(&state, Some(&host("m-2"))).is_ok());
+    assert_eq!(
+        public::landing(&state, Some(&String::from("m-1")))
+            .expect_err("so does an SSH gateway")
+            .detail_type,
+        "virtax.machine.NetConnected"
+    );
+}
