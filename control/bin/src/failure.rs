@@ -147,7 +147,33 @@ pub fn not_proposed(error: &virtax_cluster::NotProposed) -> Status {
                 most: u64::try_from(*most).unwrap_or(u64::MAX),
             },
         ),
+        virtax_cluster::NotProposed::KeyTooLong { kind, length, most } => failure(
+            Code::InvalidArgument,
+            "the change makes something whose key is longer than a node can keep",
+            "virtax.cluster.KeyTooLong",
+            &virtax_cluster::proto::KeyTooLong {
+                kind: kind.clone(),
+                length: u64::try_from(*length).unwrap_or(u64::MAX),
+                most: u64::try_from(*most).unwrap_or(u64::MAX),
+            },
+        ),
     }
+}
+
+/// The longest name a node joins under, in bytes, as a name in DNS is.
+pub const LONGEST_NODE_NAME: usize = 253;
+
+/// The refusal of a join under a name longer than [`LONGEST_NODE_NAME`].
+pub fn node_name_too_long(length: usize) -> Status {
+    failure(
+        Code::InvalidArgument,
+        "a node's name is at most 253 bytes",
+        "virtax.cluster.NodeNameTooLong",
+        &virtax_cluster::proto::NodeNameTooLong {
+            length: u64::try_from(length).unwrap_or(u64::MAX),
+            most: LONGEST_NODE_NAME as u64,
+        },
+    )
 }
 
 pub fn refused<F: virtax_cluster::apply::Failure>(failure: &F) -> Status {

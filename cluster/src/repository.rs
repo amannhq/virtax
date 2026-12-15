@@ -216,6 +216,14 @@ impl Repository {
         self.shared.as_ref().and_then(|shared| shared.held())
     }
 
+    /// What this node says where a node's held is shown: what holds it up,
+    /// else why it cannot keep its state, which holds nothing up.
+    pub fn said_held(&self) -> Option<String> {
+        self.shared
+            .as_ref()
+            .and_then(|shared| shared.held().or_else(|| shared.unkept()))
+    }
+
     /// Follows what holds this node up; none for a repository without a
     /// state machine.
     pub fn watch_held(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {

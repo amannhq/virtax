@@ -66,6 +66,9 @@ pub struct Shared {
     agreed: crate::agreed::Sender,
     /// Whether the state machine has stopped, its state kept.
     stopped: watch::Sender<bool>,
+    /// Why this node cannot keep its state, while it cannot: it says so, and
+    /// goes on applying.
+    unkept: watch::Sender<Option<String>>,
     /// What each node's newest stamped reports came to, as this node applied
     /// them: beside the state, for the answers to reports sent again.
     told: crate::told::Told,
@@ -86,6 +89,7 @@ impl Shared {
             }),
             agreed: crate::agreed::Sender::new(),
             stopped: watch::Sender::new(false),
+            unkept: watch::Sender::new(None),
             told: crate::told::Told::default(),
             held: watch::Sender::new(None),
             installed: std::sync::atomic::AtomicU64::new(0),
@@ -123,6 +127,30 @@ impl Shared {
     /// what the cluster agreed; none while nothing does.
     pub fn held(&self) -> Option<String> {
         self.held.borrow().clone()
+    }
+
+    /// Why this node cannot keep its state, in plain words; none while it
+    /// keeps it. Nothing waits for it.
+    pub fn unkept(&self) -> Option<String> {
+        self.unkept.borrow().clone()
+    }
+
+    /// Says `why` what is applied is not kept, or that it is kept again,
+    /// when that changed.
+    pub(super) fn say_unkept(&self, why: Option<String>) {
+        let words = why.map(|why| format!("this node cannot keep its state: {why}"));
+        if *self.unkept.borrow() == words {
+            return;
+        }
+        match &words {
+            Some(words) => {
+                tracing::error!(
+                    "{words}; it goes on applying, and its log is kept from its last keep"
+                );
+            }
+            None => tracing::info!("this node keeps its state again"),
+        }
+        self.unkept.send_replace(words);
     }
 
     /// What each node's newest stamped reports came to, as this node applied
@@ -184,6 +212,12 @@ pub(super) fn store_place(at: &Path) -> PathBuf {
 
 /// How many entries a node applies before it keeps its state again, at most.
 const KEEP_AFTER_ENTRIES: usize = 500;
+
+/// How long after a keep of the state whole failed it is tried first again,
+/// doubled after each that fails, up to [`WHOLE_AGAIN_MOST`].
+const WHOLE_AGAIN_FIRST: Duration = Duration::from_millis(250);
+const WHOLE_AGAIN_MOST: Duration = Duration::from_secs(10);
+
 /// How many entries apart the replay bases are taken. The first keep takes
 /// the base; a kept state this far past the base becomes the next base, and
 /// one this far past the next base moves the next base to the base and
@@ -232,8 +266,13 @@ pub struct Machine {
     /// then on the state is kept there alone.
     store: Option<Keeper>,
     /// Whether the next keep puts a store filled anew in place of the one
-    /// there, as after a snapshot installed: never one write of it all.
+    /// there, as after a snapshot installed or once a keeper's thread has
+    /// ended: never one write of it all. While it is due, nothing is handed
+    /// to a keeper.
     store_anew: bool,
+    /// When a keep of the state whole that failed is tried again, and the
+    /// back-off it was given.
+    whole_again: Option<(std::time::Instant, Duration)>,
     /// The state as applied, which is kept on disk only now and then: held
     /// apart, so that the futures that carry the machine stay small.
     kept: Box<Kept>,
@@ -627,11 +666,13 @@ impl Machine {
             store_at,
             store,
             store_anew: false,
+            whole_again: None,
             kept: Box::new(kept),
             shared: Arc::new(Shared {
                 current,
                 agreed: crate::agreed::Sender::new(),
                 stopped: watch::Sender::new(false),
+                unkept: watch::Sender::new(None),
                 held: watch::Sender::new(held.clone()),
                 told,
                 installed: std::sync::atomic::AtomicU64::new(0),
@@ -703,12 +744,16 @@ impl Machine {
                 match store.replaced(&self.store_at, &at, &self.kept.state) {
                     Ok(store) => self.store = Some(store),
                     Err(error) => {
+                        let after = self.whole_again.map_or(WHOLE_AGAIN_FIRST, |(_, after)| {
+                            (after * 2).min(WHOLE_AGAIN_MOST)
+                        });
+                        self.whole_again = Some((std::time::Instant::now() + after, after));
                         Keeper::recovered(&self.store_at)?;
                         self.store = Some(Keeper::open(&self.store_at)?);
-                        self.start_keeping()?;
                         return Err(error);
                     }
                 }
+                self.whole_again = None;
                 self.store_anew = false;
                 self.kept.touched = Touched::default();
                 self.kept_on_disk();
@@ -813,6 +858,48 @@ impl Machine {
         Ok(())
     }
 
+    /// Says whether what is applied is kept, where a node's trouble is
+    /// shown: "this node cannot keep its state: …" while the last keep
+    /// failed or the keeper's thread has ended. Nothing waits for it: every
+    /// change applied is in the log, which is not let go of past the last
+    /// keep, and a node that starts again applies it again. A keeper whose
+    /// thread ended is replaced by a keep of the state whole into a store
+    /// opened anew, tried again with a back-off up to [`WHOLE_AGAIN_MOST`].
+    fn say_kept(&mut self) {
+        if self
+            .keeping
+            .as_ref()
+            .is_some_and(|keeping| !keeping.running())
+        {
+            let why = self.keeping.as_mut().and_then(keeping::Keeping::trouble);
+            if let Some(mut ended) = self.keeping.take() {
+                ended.stop();
+            }
+            self.store_anew = true;
+            self.say_unkept(why);
+        }
+        let trouble = match self.store_anew && crate::rules::fifth(&self.kept.state) {
+            true => {
+                let due = self
+                    .whole_again
+                    .is_none_or(|(when, _)| std::time::Instant::now() >= when);
+                if !due {
+                    return;
+                }
+                match self.keep() {
+                    Ok(()) => None,
+                    Err(error) => Some(error.to_string()),
+                }
+            }
+            false => self.keeping.as_mut().and_then(keeping::Keeping::trouble),
+        };
+        self.say_unkept(trouble);
+    }
+
+    fn say_unkept(&self, why: Option<String>) {
+        self.shared.say_unkept(why);
+    }
+
     /// Starts keeping the state in its store on the keeper's thread: from
     /// now on a keep is handed there, and applying never waits for one.
     fn start_keeping(&mut self) -> io::Result<()> {
@@ -824,6 +911,7 @@ impl Machine {
             store,
             durable,
             Arc::clone(&self.kept_at),
+            Arc::clone(&self.shared),
         )?);
         Ok(())
     }
@@ -1149,6 +1237,7 @@ impl RaftStateMachine<Types> for Machine {
             + openraft::OptionalSend,
     {
         self.ready();
+        self.say_kept();
         let mut answers = Vec::new();
         let mut agreed = Vec::new();
         while let Some(next) = entries.next().await {
@@ -1184,7 +1273,8 @@ impl RaftStateMachine<Types> for Machine {
             }
         }
         self.hand_over();
-        if self.keeping.is_none() && self.store.is_some() && self.held.is_none() {
+        if self.keeping.is_none() && self.store.is_some() && self.held.is_none() && !self.store_anew
+        {
             self.start_keeping()?;
         }
         self.hand();
@@ -1197,10 +1287,12 @@ impl RaftStateMachine<Types> for Machine {
         tokio::task::yield_now().await;
         self.ready();
         if self.keeping.is_none()
+            && !self.store_anew
             && (self.since_kept >= self.keep_after_entries
                 || self.kept_when.elapsed() >= KEEP_AFTER)
+            && let Err(error) = self.keep()
         {
-            self.keep()?;
+            tracing::warn!(%error, "the state could not be kept: the node goes on applying, and its log is kept from its last keep");
         }
         Ok(())
     }
@@ -1260,7 +1352,11 @@ impl RaftStateMachine<Types> for Machine {
                     self.start_keeping()?;
                 }
             }
-            false => self.keep()?,
+            false => {
+                if let Err(error) = self.keep() {
+                    tracing::warn!(%error, at = ?meta.last_log_id, "the snapshot installed could not be kept: the node goes on, and keeps it again");
+                }
+            }
         }
         self.shared.installed.fetch_add(1, Ordering::AcqRel);
         self.publish();
@@ -1271,8 +1367,10 @@ impl RaftStateMachine<Types> for Machine {
         &mut self,
     ) -> Result<Option<SnapshotOf<Types, Snapshot>>, io::Error> {
         self.ready();
-        if self.unkept() {
-            self.keep()?;
+        if self.unkept()
+            && let Err(error) = self.keep()
+        {
+            tracing::warn!(%error, "the state could not be kept before a snapshot of it: the snapshot is sent from memory");
         }
         Ok(self.kept.applied.is_some().then(|| self.snapshot()))
     }
