@@ -390,7 +390,6 @@ pub mod most {
     pub const WIDE: u32 = 1_024;
     pub const SCOPES: u32 = 4_096;
     pub const RANGES: u32 = 4_096;
-    pub const LEARNED: u32 = 262_144;
 }
 
 pub mod reason {
