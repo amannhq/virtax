@@ -1,7 +1,7 @@
 use aya_ebpf::bindings::TC_ACT_REDIRECT;
 use aya_ebpf::programs::TcContext;
 use virtax_network_maps::{
-    Address, Config, Hardware, Trace, hardware, host, node, protocol, reason, wrapped,
+    Address, Config, Hardware, Trace, hardware, host, node, protocol, reason, scope, wrapped,
 };
 
 use crate::answer::{self, NotSent};
@@ -54,7 +54,7 @@ pub fn at_the_machine(mut ctx: TcContext, config: &Config) -> i32 {
     decision.conclude(&ctx, config)
 }
 
-fn asks_settings(packet: &Packet) -> bool {
+pub fn asks_settings(packet: &Packet) -> bool {
     packet.ip.protocol == protocol::UDP
         && packet.ports().is_some_and(|ports| {
             same(&ports.source, &DHCP_CLIENT) && same(&ports.destination, &DHCP_SERVER)
@@ -112,7 +112,14 @@ fn route(
         if !one_network {
             return Decision::Drop(Reason::OtherNetwork);
         }
-        return deliver::to_net(frame, config, &net, destination, wrapped::NORMAL);
+        return deliver::to_net(
+            frame,
+            config,
+            &net,
+            scope::CLUSTER,
+            destination,
+            wrapped::NORMAL,
+        );
     }
     if same(&destination, &config.gateway) {
         return if nodes::asks_names(packet) || nodes::answers_what_this_node_opened(packet) {

@@ -9,8 +9,8 @@ use aya::{Ebpf, EbpfLoader, Pod};
 use tempfile::TempDir;
 use virtax_network_maps::{
     Address, Block, Config, Egress, FlowKey, Hardware, Host, Left, MOST_NAME_SERVERS, MOST_RULES,
-    Net, Rule, Tap, Trace, flags, hardware, host, names, node, place, protocol, reason, verdict,
-    wrapped,
+    Net, Rule, Scoped, Tap, Trace, flags, hardware, host, names, node, place, protocol, reason,
+    scope, verdict, wrapped,
 };
 
 // The TC actions of linux/pkt_cls.h.
@@ -64,16 +64,23 @@ const UNTOUCHED: Trace = Trace {
 #[derive(Clone, Copy)]
 enum Program {
     AtTheMachine,
+    AtTheConnectedMachine,
     FromOtherHosts,
     FromThisHost,
 }
 
 impl Program {
-    const ALL: [Self; 3] = [Self::AtTheMachine, Self::FromOtherHosts, Self::FromThisHost];
+    const ALL: [Self; 4] = [
+        Self::AtTheMachine,
+        Self::AtTheConnectedMachine,
+        Self::FromOtherHosts,
+        Self::FromThisHost,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             Self::AtTheMachine => "at_the_machine",
+            Self::AtTheConnectedMachine => "at_the_connected_machine",
             Self::FromOtherHosts => "from_other_hosts",
             Self::FromThisHost => "from_this_host",
         }
@@ -2644,4 +2651,306 @@ fn a_flow_put_out_of_the_record_is_recorded_again_by_the_nodes_next_segment() {
     dropped(&answered(&mut kernel, ACK), reason::NODE);
     node_sends(&mut kernel, ACK | PSH);
     into_the_host(&answered(&mut kernel, ACK));
+}
+
+const VNI: u32 = 10042;
+const CONNECTED: u64 = 3;
+const CONNECTED_OTHER: u64 = 4;
+const SCOPED_NEIGHBOUR_TAP: u32 = 46;
+const OWN_SENDER_TAP: u32 = 47;
+
+fn scoped(address: Address) -> Scoped {
+    Scoped { vni: VNI, address }
+}
+
+impl Kernel {
+    /// The machine at [`LOOPBACK`] on a net of a connected network with the
+    /// address [`SENDER`] in [`VNI`], beside the nets of the cluster's own
+    /// that have the same addresses: [`NEIGHBOUR`] of its network here,
+    /// [`REMOTE`] on another worker, [`MOVED`] gone to a new one and
+    /// [`FOREIGN`] of another network connected to the same routed network.
+    fn connected() -> Self {
+        let mut kernel = Self::new();
+        kernel
+            .hash::<u32, Tap>(names::TAPS)
+            .remove(&LOOPBACK)
+            .expect("the tap was the cluster's");
+        kernel
+            .hash::<u32, Scoped>(names::SCOPED_TAPS)
+            .insert(&LOOPBACK, &scoped(SENDER), 0)
+            .expect("tap");
+        kernel
+            .hash::<u32, Tap>(names::TAPS)
+            .insert(&OWN_SENDER_TAP, &Tap { address: SENDER }, 0)
+            .expect("tap");
+        kernel
+            .hash::<Address, Net>(names::NETS)
+            .insert(&SENDER, &here(NETWORK, OWN_SENDER_TAP), 0)
+            .expect("net");
+        let mut nets = kernel.hash::<Scoped, Net>(names::SCOPED_NETS);
+        for (address, net) in [
+            (SENDER, here(CONNECTED, LOOPBACK)),
+            (NEIGHBOUR, here(CONNECTED, SCOPED_NEIGHBOUR_TAP)),
+            (REMOTE, there(CONNECTED, OTHER_WORKER, false)),
+            (MOVED, there(CONNECTED, NEW_WORKER, true)),
+            (FOREIGN, here(CONNECTED_OTHER, OTHER_NETWORK_TAP)),
+        ] {
+            nets.insert(&scoped(address), &net, 0).expect("net");
+        }
+        kernel
+    }
+
+    fn sent_by_the_connected_machine(&mut self, packet: &[u8]) -> Run {
+        let context = SkBuff {
+            ifindex: LOOPBACK,
+            ..SkBuff::default()
+        };
+        self.run(Program::AtTheConnectedMachine, packet, &context)
+    }
+
+    fn scoped_seen(&mut self, address: Address) -> Option<u64> {
+        self.hash::<Scoped, u64>(names::SCOPED_SEEN)
+            .get(&scoped(address), 0)
+            .ok()
+    }
+}
+
+/// A packet another worker wrapped for the net at `destination` in the
+/// connected scope `vni`.
+fn wrapped_in(vni: u32, source: Address, destination: Address) -> Vec<u8> {
+    let mut packet = wrapped_packet(source, destination);
+    packet[..6].copy_from_slice(&scope::hardware(vni));
+    packet
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machine_of_a_connected_network_reaches_the_net_of_its_scope_and_not_the_one_with_its_address()
+{
+    let mut kernel = Kernel::connected();
+    let packet = tcp_from_sender(NEIGHBOUR, 22);
+    let run = kernel.sent_by_the_connected_machine(&packet);
+    redirected(&run, SCOPED_NEIGHBOUR_TAP);
+    delivered_as_from_the_gateway(&run, &packet, NEIGHBOUR);
+    assert!(kernel.scoped_seen(SENDER).is_some());
+    assert!(kernel.scoped_seen(NEIGHBOUR).is_some());
+    assert_eq!(kernel.seen(SENDER), None);
+    assert_eq!(kernel.seen(NEIGHBOUR), None);
+
+    kernel
+        .hash::<Scoped, Net>(names::SCOPED_NETS)
+        .remove(&scoped(NEIGHBOUR))
+        .expect("the net was there");
+    dropped(
+        &kernel.sent_by_the_connected_machine(&packet),
+        reason::NO_ROUTE,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_net_of_a_connected_network_on_another_worker_is_wrapped_naming_its_scope() {
+    let mut kernel = Kernel::connected();
+    let packet = tcp_from_sender(REMOTE, 22);
+    let run = kernel.sent_by_the_connected_machine(&packet);
+    wrapped_to(&run, OTHER_WORKER, wrapped::SCOPED);
+    assert_eq!(run.packet[..6], scope::hardware(VNI));
+    assert_eq!(run.packet[6..], packet[6..]);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machine_of_a_connected_network_reaches_nothing_of_the_clusters_own() {
+    let mut kernel = Kernel::connected();
+    for destination in [
+        SERVICE,
+        CONTROL,
+        OTHER_WORKER,
+        THIS_HOST,
+        CARD_ADDRESS,
+        OUTSIDE,
+    ] {
+        let run = kernel.sent_by_the_connected_machine(&tcp_from_sender(destination, 443));
+        assert_eq!(run.action, DROPPED, "to {destination:?}");
+    }
+    dropped(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender(GATEWAY, 80)),
+        reason::NODE,
+    );
+    for names in [
+        from_machine(SENDER, GATEWAY, protocol::UDP, &udp(5353, 53, &[0; 12])),
+        from_machine(SENDER, GATEWAY, protocol::TCP, &tcp(40000, 53)),
+    ] {
+        dropped(&kernel.sent_by_the_connected_machine(&names), reason::NODE);
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machine_of_a_connected_network_reaches_no_other_network_of_its_scope_this_way() {
+    let mut kernel = Kernel::connected();
+    dropped(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender(FOREIGN, 22)),
+        reason::OTHER_NETWORK,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machine_of_a_connected_network_sends_under_no_other_address() {
+    let mut kernel = Kernel::connected();
+    dropped(
+        &kernel.sent_by_the_connected_machine(&from_machine(
+            NEIGHBOUR,
+            REMOTE,
+            protocol::TCP,
+            &tcp(40000, 22),
+        )),
+        reason::SPOOFED,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_another_worker_wraps_in_a_scope_reaches_the_net_of_that_scope_alone() {
+    let mut kernel = Kernel::connected();
+    let packet = wrapped_in(VNI, REMOTE, NEIGHBOUR);
+    let run = kernel.sent_by_another_host(&packet, OTHER_WORKER, wrapped::SCOPED);
+    redirected(&run, SCOPED_NEIGHBOUR_TAP);
+    delivered_as_from_the_gateway(&run, &packet, NEIGHBOUR);
+
+    let elsewhere = wrapped_in(VNI + 1, REMOTE, NEIGHBOUR);
+    dropped(
+        &kernel.sent_by_another_host(&elsewhere, OTHER_WORKER, wrapped::SCOPED),
+        reason::NO_ROUTE,
+    );
+    let foreign = wrapped_in(VNI, FOREIGN, NEIGHBOUR);
+    dropped(
+        &kernel.sent_by_another_host(&foreign, OTHER_WORKER, wrapped::SCOPED),
+        reason::OTHER_NETWORK,
+    );
+    dropped(
+        &kernel.sent_by_another_host(&packet, INGRESS, wrapped::SCOPED),
+        reason::UNKNOWN_SOURCE,
+    );
+    dropped(
+        &kernel.sent_by_another_host(&packet, NEW_WORKER, wrapped::SCOPED),
+        reason::UNKNOWN_SOURCE,
+    );
+    let unmarked = wrapped_packet(REMOTE, NEIGHBOUR);
+    dropped(
+        &kernel.sent_by_another_host(&unmarked, OTHER_WORKER, wrapped::SCOPED),
+        reason::UNKNOWN_SOURCE,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_another_worker_wraps_without_a_scope_reaches_the_clusters_net() {
+    let mut kernel = Kernel::connected();
+    let packet = wrapped_packet(REMOTE, NEIGHBOUR);
+    let run = kernel.sent_by_another_host(&packet, OTHER_WORKER, wrapped::NORMAL);
+    redirected(&run, ELSEWHERE_TAP);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_packet_of_a_scope_for_a_machine_that_moved_is_sent_on_once_naming_its_scope() {
+    let mut kernel = Kernel::connected();
+    let packet = wrapped_in(VNI, REMOTE, MOVED);
+    let run = kernel.sent_by_another_host(&packet, OTHER_WORKER, wrapped::SCOPED);
+    wrapped_to(&run, NEW_WORKER, wrapped::SCOPED_SENT_ON);
+    assert_eq!(run.packet, packet);
+    dropped(
+        &kernel.sent_by_another_host(&packet, OTHER_WORKER, wrapped::SCOPED_SENT_ON),
+        reason::SENT_ON_TWICE,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_frame_wrapped_as_before_is_read_as_before_whatever_its_inner_destination() {
+    for mut kernel in [Kernel::new(), Kernel::connected()] {
+        let marked = wrapped_in(VNI, REMOTE, NEIGHBOUR);
+        let run = kernel.sent_by_another_host(&marked, OTHER_WORKER, wrapped::NORMAL);
+        redirected(&run, ELSEWHERE_TAP);
+        let moved = wrapped_in(VNI, REMOTE, MOVED);
+        let run = kernel.sent_by_another_host(&moved, OTHER_WORKER, wrapped::NORMAL);
+        wrapped_to(&run, NEW_WORKER, wrapped::SENT_ON);
+        assert_eq!(run.packet, moved);
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machine_of_the_clusters_own_is_wrapped_as_before_whatever_its_frame_says() {
+    let mut kernel = Kernel::new();
+    let mut packet = tcp_from_sender(REMOTE, 22);
+    packet[..6].copy_from_slice(&scope::hardware(VNI));
+    let run = kernel.sent_by_the_machine(&packet);
+    wrapped_to(&run, OTHER_WORKER, wrapped::NORMAL);
+    assert_eq!(run.packet, packet);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_this_host_sends_never_reaches_a_net_of_a_connected_network() {
+    let answer = frame(
+        hardware(GATEWAY),
+        hardware(GATEWAY),
+        ETHERNET_IPV4,
+        &ipv4(GATEWAY, SENDER, protocol::UDP, &udp(53, 5353, &[0; 12])),
+    );
+    let mut kernel = Kernel::connected();
+    redirected(&kernel.sent_by_this_host(&answer), OWN_SENDER_TAP);
+    let mut only = Kernel::connected();
+    only.hash::<Address, Net>(names::NETS)
+        .remove(&SENDER)
+        .expect("the cluster's net");
+    dropped(&only.sent_by_this_host(&answer), reason::NO_ROUTE);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machine_of_a_connected_network_is_answered_where_an_address_is_and_its_settings() {
+    let mut kernel = Kernel::connected();
+    let run =
+        kernel.sent_by_the_connected_machine(&arp_request(hardware(SENDER), SENDER, NEIGHBOUR));
+    redirected(&run, LOOPBACK);
+    let mut answer = vec![0, 1, 0x08, 0, 6, 4, 0, 2];
+    answer.extend_from_slice(&hardware(GATEWAY));
+    answer.extend_from_slice(&NEIGHBOUR);
+    answer.extend_from_slice(&hardware(SENDER));
+    answer.extend_from_slice(&SENDER);
+    assert_eq!(
+        run.packet,
+        frame(hardware(SENDER), hardware(GATEWAY), ETHERNET_ARP, &answer)
+    );
+    dropped(
+        &kernel.sent_by_the_connected_machine(&arp_request(hardware(NEIGHBOUR), NEIGHBOUR, SENDER)),
+        reason::SPOOFED,
+    );
+    let settings = frame(
+        [0xff; 6],
+        hardware(SENDER),
+        ETHERNET_IPV4,
+        &ipv4(
+            UNSPECIFIED,
+            [255; 4],
+            protocol::UDP,
+            &udp(68, 67, &[1; 240]),
+        ),
+    );
+    let run = kernel.sent_by_the_connected_machine(&settings);
+    assert_eq!(run.trace.reason, reason::DHCP);
+    assert_eq!(run.trace.action, run.action as u32);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_an_ingress_node_wraps_is_of_the_clusters_scope_whatever_its_inner_destination() {
+    let mut kernel = Kernel::connected();
+    let packet = wrapped_in(VNI, OUTSIDE, NEIGHBOUR);
+    let run = kernel.sent_by_another_host(&packet, INGRESS, wrapped::PUBLIC);
+    redirected(&run, ELSEWHERE_TAP);
 }
