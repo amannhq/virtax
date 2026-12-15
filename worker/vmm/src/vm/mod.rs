@@ -780,13 +780,19 @@ impl Built {
             match saved.iter().find(|(at, _)| *at == id) {
                 Some((_, saved)) => arch::restore_processor(vcpu, saved, &self.host)
                     .with_context(|| format!("processor {id}"))?,
-                None => arch::processor(
-                    &self.kvm,
-                    vcpu,
-                    u8::try_from(id)?,
-                    self.room.cpus,
-                    arch::Entry::Later,
-                )?,
+                None => match saved.first() {
+                    Some((_, first)) => {
+                        arch::processor_as(vcpu, first, u8::try_from(id)?, self.room.cpus)
+                            .with_context(|| format!("processor {id}"))?;
+                    }
+                    None => arch::processor(
+                        &self.kvm,
+                        vcpu,
+                        u8::try_from(id)?,
+                        self.room.cpus,
+                        arch::Entry::Later,
+                    )?,
+                },
             }
         }
         lock(&self.root).announce();

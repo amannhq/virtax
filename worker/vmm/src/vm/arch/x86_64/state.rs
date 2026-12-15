@@ -156,6 +156,29 @@ pub fn shown_here(kvm: &Kvm, count: u8) -> anyhow::Result<Shown> {
     ))
 }
 
+/// The CPUID of processor `id` of `count` of the machine whose processor 0
+/// is `first`: what `first` shows it, wherever it now runs.
+fn placed_as(first: &saved::Processor, id: u8, count: u8) -> anyhow::Result<CpuId> {
+    let mut entries = entries(first)?;
+    cpu::place(&mut entries, u32::from(id), u32::from(count));
+    CpuId::from_entries(&entries).map_err(|error| anyhow::anyhow!("{error:?}"))
+}
+
+/// Sets processor `id` of `count`, which the saved state does not hold, to
+/// show the machine what `first`, its processor 0, shows it, so that it
+/// shows no more when it is plugged in on a host that has more.
+pub fn processor_as(
+    vcpu: &VcpuFd,
+    first: &saved::Processor,
+    id: u8,
+    count: u8,
+) -> anyhow::Result<()> {
+    vcpu.set_cpuid2(&placed_as(first, id, count)?)
+        .context("this host does not take the machine's CPUID")?;
+    cpu::msrs(vcpu)?;
+    cpu::local_interrupts(vcpu)
+}
+
 fn check_features(saved: &[kvm_cpuid_entry2], host: &CpuId) -> anyhow::Result<()> {
     let missing = Shown::of_machine(saved).lacks(&Shown::of_host(host));
     anyhow::ensure!(
@@ -296,6 +319,43 @@ mod tests {
         assert_eq!(kept, Shown::of_machine(&older));
         assert_ne!(kept, Shown::of_machine(host.as_slice()));
         assert!(kept.lacks(&Shown::of_host(&host)).is_empty());
+    }
+
+    #[test]
+    fn a_processor_given_after_a_restore_shows_what_processor_0_was_shown_not_what_this_host_shows()
+    {
+        let older = [
+            kvm_cpuid_entry2 {
+                function: 1,
+                ebx: 2 << 16,
+                ecx: 0b0010,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: 0xb,
+                index: 1,
+                ..Default::default()
+            },
+        ];
+        let first = saved::Processor {
+            cpuid: older.iter().map(bytes).collect(),
+            ..Default::default()
+        };
+        let host = CpuId::from_entries(&[entry(1, 0b0110, 0b1)]).expect("a CPUID fits");
+        let given = placed_as(&first, 1, 2).expect("its CPUID reads");
+        let shown = Shown::of_machine(given.as_slice());
+        assert_eq!(shown, shown_saved(&first).expect("its CPUID reads"));
+        assert_ne!(shown, Shown::of_machine(host.as_slice()));
+        let leaf = |function| {
+            given
+                .as_slice()
+                .iter()
+                .find(|entry| entry.function == function)
+                .copied()
+                .expect("the leaf is kept")
+        };
+        assert_eq!(leaf(1).ebx >> 24, 1);
+        assert_eq!(leaf(0xb).edx, 1);
     }
 
     #[test]
