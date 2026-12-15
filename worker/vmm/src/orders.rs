@@ -295,12 +295,6 @@ fn cannot_show(lacks: Vec<String>) -> Status {
     )
 }
 
-fn read_shown(shown: &str) -> Result<crate::vm::arch::Shown, Status> {
-    shown
-        .parse()
-        .map_err(|error: crate::vm::arch::NotShown| Status::invalid_argument(error.to_string()))
-}
-
 /// Whether a host that can show a machine `host` can show it `shown`, the
 /// machine's own from where it started.
 fn shows(shown: &crate::vm::arch::Shown, host: &crate::vm::arch::Shown) -> Result<(), Status> {
@@ -310,10 +304,20 @@ fn shows(shown: &crate::vm::arch::Shown, host: &crate::vm::arch::Shown) -> Resul
     }
 }
 
-/// [`shows`] on this host; a host whose KVM cannot be asked is left to fail
-/// building the machine, in its own words.
+/// [`shows`] on this host; what this build cannot read, and a host whose KVM
+/// cannot be asked, are not compared and left to the restore, in its own
+/// words.
 fn shows_here(shown: &str) -> Result<(), Status> {
-    let shown = read_shown(shown)?;
+    let shown: crate::vm::arch::Shown = match shown.parse() {
+        Ok(shown) => shown,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "what the machine is shown is not compared with this host before it is built: its restore decides whether it can run here"
+            );
+            return Ok(());
+        }
+    };
     match crate::vm::arch::Shown::here() {
         Ok(host) => shows(&shown, &host),
         Err(error) => {

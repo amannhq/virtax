@@ -136,6 +136,22 @@ async fn a_machine_whose_worker_does_not_say_what_it_is_shown_moves_as_before() 
     );
 }
 
+/// A worker of a later build may say what the machine is shown in a form this
+/// one cannot read: it is not compared, and the restore decides.
+#[tokio::test]
+async fn a_machine_whose_shown_this_worker_cannot_read_moves_and_its_restore_decides() {
+    let Handed { expected, .. } = hand_over_named(
+        "shows-less-unread",
+        Some(built("leaf 0x7.0 Ecx 0x80 avx512f")),
+    )
+    .await;
+    assert_eq!(
+        expected.len(),
+        1,
+        "worker-1 expects it though its processors show less: {expected:?}"
+    );
+}
+
 /// A worker of a build before reads an expect that says what the machine is
 /// shown as one that does not: the field is new, and skipped by it.
 #[test]
