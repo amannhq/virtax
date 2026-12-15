@@ -4,7 +4,8 @@ use bytes::BytesMut;
 use netgauze_bgp_pkt::iana::RouteRefreshSubcode;
 use netgauze_bgp_pkt::route_refresh::BgpRouteRefreshMessage;
 use netgauze_iana::address_family::AddressType;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::time::timeout;
 use tokio_util::codec::Decoder;
 
 use super::*;
@@ -15,39 +16,82 @@ fn number(n: u32) -> AsNumber {
     AsNumber::new(NonZeroU32::new(n).expect("not zero"))
 }
 
+fn hold(seconds: u16) -> HoldTime {
+    HoldTime::new(seconds).expect("a hold time")
+}
+
 fn settings() -> Settings {
     Settings {
         as_number: number(65012),
         router_id: Ipv4Addr::new(10, 255, 0, 12),
-        hold: 9,
+        hold: hold(9),
         restart: Restart::Fresh,
         most_routes: 3,
     }
 }
 
-fn leaf_open(asn: u32, id: Ipv4Addr, hold: u16) -> BgpMessage {
-    let mut leaf = Session::new(Settings {
+const LEAF_ID: Ipv4Addr = Ipv4Addr::new(10, 255, 1, 1);
+
+fn leaf_capabilities(asn: u32) -> Vec<BgpCapability> {
+    let BgpMessage::Open(open) = Session::new(Settings {
         as_number: number(asn),
-        router_id: id,
-        hold,
         ..settings()
-    });
-    leaf.state = State::OpenSent;
-    leaf.open()
+    })
+    .open() else {
+        panic!("an OPEN")
+    };
+    open.capabilities().into_iter().cloned().collect()
 }
 
-struct Leaf {
-    io: DuplexStream,
+fn open_of(my_as: u16, hold: u16, capabilities: Vec<BgpCapability>) -> BgpMessage {
+    BgpMessage::Open(BgpOpenMessage::new(
+        my_as,
+        hold,
+        LEAF_ID,
+        vec![BgpOpenMessageParameter::Capabilities(capabilities.into())],
+    ))
+}
+
+fn leaf_open(asn: u32, hold: u16) -> BgpMessage {
+    open_of(
+        u16::try_from(asn).unwrap_or(AS_TRANS),
+        hold,
+        leaf_capabilities(asn),
+    )
+}
+
+fn encoded(message: BgpMessage) -> BytesMut {
+    let mut out = BytesMut::new();
+    BgpCodec::new(true)
+        .encode(message, &mut out)
+        .expect("written");
+    out
+}
+
+fn leaf_own(n: u8) -> Own {
+    Own {
+        as_number: number(65201),
+        endpoint: EndpointAddress::new(Ipv4Addr::new(10, 255, 0, n)).expect("an endpoint"),
+        router: RouterAddress::new([2, 0, 0, 0, 0, n]),
+    }
+}
+
+fn next_hop() -> Ipv6Addr {
+    "fe80::1".parse().expect("an address")
+}
+
+struct Leaf<S = DuplexStream> {
+    io: S,
     buffer: BytesMut,
 }
 
-impl Leaf {
+impl<S: AsyncRead + AsyncWrite + Unpin> Leaf<S> {
     async fn send(&mut self, message: BgpMessage) {
-        let mut out = BytesMut::new();
-        BgpCodec::new(true)
-            .encode(message, &mut out)
-            .expect("written");
-        self.io.write_all(&out).await.expect("sent");
+        self.send_bytes(&encoded(message)).await;
+    }
+
+    async fn send_bytes(&mut self, bytes: &[u8]) {
+        self.io.write_all(bytes).await.expect("sent");
     }
 
     async fn next(&mut self) -> Option<BgpMessage> {
@@ -66,18 +110,29 @@ impl Leaf {
             self.buffer.extend_from_slice(&chunk[..read]);
         }
     }
+
+    async fn next_but_keepalives(&mut self) -> Option<BgpMessage> {
+        loop {
+            match self.next().await {
+                Some(BgpMessage::KeepAlive) => {}
+                other => return other,
+            }
+        }
+    }
 }
 
 struct Speaker {
     commands: mpsc::UnboundedSender<Command>,
-    events: mpsc::UnboundedReceiver<Event>,
+    events: mpsc::Receiver<Event>,
     ended: tokio::task::JoinHandle<Ended>,
 }
 
-fn start(settings: Settings) -> (Speaker, Leaf) {
-    let (ours, theirs) = tokio::io::duplex(1 << 16);
+fn start_on<S>(settings: Settings, ours: S, theirs: S) -> (Speaker, Leaf<S>)
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
     let (commands, commands_in) = mpsc::unbounded_channel();
-    let (events_out, events) = mpsc::unbounded_channel();
+    let (events_out, events) = mpsc::channel(16);
     let ended = tokio::spawn(drive(ours, Session::new(settings), commands_in, events_out));
     (
         Speaker {
@@ -92,78 +147,123 @@ fn start(settings: Settings) -> (Speaker, Leaf) {
     )
 }
 
-async fn establish(settings: Settings) -> (Speaker, Leaf, Agreed) {
-    let (mut speaker, mut leaf) = start(settings);
+fn start_with(settings: Settings, carried: usize) -> (Speaker, Leaf) {
+    let (ours, theirs) = tokio::io::duplex(carried);
+    start_on(settings, ours, theirs)
+}
+
+fn start(settings: Settings) -> (Speaker, Leaf) {
+    start_with(settings, 1 << 16)
+}
+
+async fn opened<S: AsyncRead + AsyncWrite + Unpin>(leaf: &mut Leaf<S>) {
     let Some(BgpMessage::Open(_)) = leaf.next().await else {
         panic!("an OPEN first")
     };
-    leaf.send(leaf_open(65201, Ipv4Addr::new(10, 255, 1, 1), 3))
-        .await;
+}
+
+async fn establish_on<S: AsyncRead + AsyncWrite + Unpin>(
+    mut speaker: Speaker,
+    mut leaf: Leaf<S>,
+) -> (Speaker, Leaf<S>, Agreed) {
+    opened(&mut leaf).await;
+    leaf.send(leaf_open(65201, 3)).await;
     assert_eq!(leaf.next().await, Some(BgpMessage::KeepAlive));
     leaf.send(BgpMessage::KeepAlive).await;
     let Some(Event::Up(agreed)) = speaker.events.recv().await else {
         panic!("up")
     };
+    assert_eq!(agreed.peer_id, LEAF_ID);
     (speaker, leaf, agreed)
 }
 
-#[test]
-fn the_open_says_both_families_the_next_hop_four_octets_and_a_restart_of_two_minutes() {
-    let open = Session::new(Settings {
-        restart: Restart::KeptForwarding,
+async fn establish(settings: Settings) -> (Speaker, Leaf, Agreed) {
+    let (speaker, leaf) = start(settings);
+    establish_on(speaker, leaf).await
+}
+
+async fn refused(leaf: &mut Leaf, speaker: Speaker) -> BgpNotificationMessage {
+    let Some(BgpMessage::Notification(notification)) = leaf.next_but_keepalives().await else {
+        panic!("a NOTIFICATION")
+    };
+    assert_eq!(
+        speaker.ended.await.expect("ended"),
+        Ended::WeNotified(notification.clone())
+    );
+    notification
+}
+
+fn restart_bits(restart: Restart) -> (bool, Vec<bool>) {
+    let BgpMessage::Open(open) = Session::new(Settings {
+        restart,
         ..settings()
     })
-    .open();
-    let BgpMessage::Open(open) = open else {
+    .open() else {
         panic!("an OPEN")
     };
-    assert_eq!(open.hold_time(), 9);
     let capabilities = open.capabilities();
-    let restart = capabilities
+    let said = capabilities
         .iter()
         .find_map(|capability| match capability {
             BgpCapability::GracefulRestartCapability(restart) => Some(restart),
             _ => None,
         })
         .expect("graceful restart said");
-    assert!(
-        restart.restart(),
-        "the R bit: forwarding was kept over our restart"
-    );
-    assert_eq!(restart.time(), 120);
-    assert!(
-        restart
-            .address_families()
+    assert_eq!(said.time(), 120);
+    (
+        said.restart(),
+        said.address_families()
             .iter()
-            .all(GracefulRestartAddressFamily::forwarding_state)
+            .map(GracefulRestartAddressFamily::forwarding_state)
+            .collect(),
+    )
+}
+
+#[test]
+fn the_restart_bits_say_only_what_is_true() {
+    assert_eq!(restart_bits(Restart::Fresh), (false, vec![false, false]));
+    assert_eq!(
+        restart_bits(Restart::Restarted(Forwarding::Lost)),
+        (true, vec![false, false])
     );
-    let fresh = Session::new(settings()).open();
-    let BgpMessage::Open(fresh) = fresh else {
+    assert_eq!(
+        restart_bits(Restart::Restarted(Forwarding::Kept)),
+        (true, vec![true, true])
+    );
+}
+
+#[test]
+fn our_own_open_offers_all_that_is_asked_of_a_peer() {
+    let BgpMessage::Open(ours) = Session::new(settings()).open() else {
         panic!("an OPEN")
     };
+    assert_eq!(ours.hold_time(), 9);
     let probe = Session::new(Settings {
         as_number: number(65100),
         router_id: Ipv4Addr::new(1, 1, 1, 1),
         ..settings()
     });
-    assert!(
-        probe.agree(&fresh).is_ok(),
-        "our own OPEN offers all that is asked of a peer"
-    );
+    assert!(probe.agree(&ours).is_ok());
+}
+
+#[test]
+fn a_hold_time_under_three_seconds_is_not_one() {
+    assert_eq!(HoldTime::new(0), None);
+    assert_eq!(HoldTime::new(1), None);
+    assert_eq!(HoldTime::new(2), None);
+    assert_eq!(HoldTime::new(3).map(HoldTime::get), Some(3));
 }
 
 #[tokio::test]
 async fn a_session_comes_up_with_the_shorter_hold_and_hears_routes() {
     let (mut speaker, mut leaf, agreed) = establish(settings()).await;
     assert_eq!(agreed.peer_as, number(65201));
-    assert_eq!(agreed.hold, Some(Duration::from_secs(3)));
-    let next_hop: Ipv6Addr = "fe80::1".parse().expect("an address");
-    let leaf_own = Own {
-        as_number: number(65201),
-        endpoint: EndpointAddress::new(Ipv4Addr::new(10, 255, 0, 1)).expect("an endpoint"),
-        router: RouterAddress::new([2, 0, 0, 0, 0, 1]),
-    };
-    leaf.send(announce_endpoint(leaf_own, next_hop)).await;
+    assert_eq!(agreed.hold, Duration::from_secs(3));
+    let restart = agreed.peer_restart.expect("the peer's restart said");
+    assert!(!restart.restarted);
+    assert_eq!(restart.time, Duration::from_secs(120));
+    assert!(!restart.kept_forwarding(Family::Evpn));
+    leaf.send(announce_endpoint(leaf_own(1), next_hop())).await;
     let Some(Event::Heard(Heard::Changes(changes))) = speaker.events.recv().await else {
         panic!("heard")
     };
@@ -172,7 +272,7 @@ async fn a_session_comes_up_with_the_shorter_hold_and_hears_routes() {
         [Change::Endpoint {
             block: "10.255.0.1/32".parse().expect("a block"),
             way: Some(Way {
-                next_hop,
+                next_hop: next_hop(),
                 path_length: 1
             })
         }]
@@ -191,7 +291,112 @@ async fn a_session_comes_up_with_the_shorter_hold_and_hears_routes() {
         .commands
         .send(Command::Send(vec![end_of_rib(Family::Evpn)]))
         .expect("sent");
-    assert_eq!(leaf.next().await, Some(end_of_rib(Family::Evpn)));
+    assert_eq!(
+        leaf.next_but_keepalives().await,
+        Some(end_of_rib(Family::Evpn))
+    );
+}
+
+#[tokio::test]
+async fn the_peers_restart_is_said_with_what_it_kept() {
+    let (speaker, mut leaf) = start(settings());
+    opened(&mut leaf).await;
+    let BgpMessage::Open(theirs) = Session::new(Settings {
+        as_number: number(65201),
+        router_id: LEAF_ID,
+        restart: Restart::Restarted(Forwarding::Kept),
+        ..settings()
+    })
+    .open() else {
+        panic!("an OPEN")
+    };
+    leaf.send(BgpMessage::Open(theirs)).await;
+    leaf.send(BgpMessage::KeepAlive).await;
+    let mut speaker = speaker;
+    let Some(Event::Up(agreed)) = speaker.events.recv().await else {
+        panic!("up")
+    };
+    let restart = agreed.peer_restart.expect("said");
+    assert!(restart.restarted);
+    assert!(restart.kept_forwarding(Family::Ipv4) && restart.kept_forwarding(Family::Evpn));
+}
+
+#[tokio::test]
+async fn a_message_split_across_reads_is_read_whole() {
+    let (mut speaker, mut leaf, _) = establish(settings()).await;
+    let bytes = encoded(announce_endpoint(leaf_own(1), next_hop()));
+    leaf.send_bytes(&bytes[..10]).await;
+    tokio::task::yield_now().await;
+    leaf.send_bytes(&bytes[10..30]).await;
+    tokio::task::yield_now().await;
+    leaf.send_bytes(&bytes[30..]).await;
+    assert!(matches!(
+        speaker.events.recv().await,
+        Some(Event::Heard(Heard::Changes(_)))
+    ));
+}
+
+#[tokio::test]
+async fn a_message_longer_than_four_kilobytes_is_refused_for_its_length() {
+    let (speaker, mut leaf, _) = establish(settings()).await;
+    let mut header = vec![0xff; 16];
+    header.extend_from_slice(&5000u16.to_be_bytes());
+    header.push(2);
+    leaf.send_bytes(&header).await;
+    assert_eq!(
+        refused(&mut leaf, speaker).await,
+        BgpNotificationMessage::MessageHeaderError(MessageHeaderError::BadMessageLength {
+            value: 5000u16.to_be_bytes().into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_attribute_withdraws_the_routes_of_its_update_and_the_session_stays() {
+    let (mut speaker, mut leaf, _) = establish(settings()).await;
+    leaf.send(announce_endpoint(leaf_own(1), next_hop())).await;
+    let Some(Event::Heard(Heard::Changes(_))) = speaker.events.recv().await else {
+        panic!("heard")
+    };
+    let mut bytes = encoded(announce_endpoint(leaf_own(1), next_hop()));
+    assert_eq!(
+        (bytes[24], bytes[25]),
+        (1, 1),
+        "ORIGIN first, one byte long"
+    );
+    bytes[26] = 7;
+    leaf.send_bytes(&bytes).await;
+    assert_eq!(
+        speaker.events.recv().await,
+        Some(Event::Heard(Heard::Changes(vec![Change::Endpoint {
+            block: "10.255.0.1/32".parse().expect("a block"),
+            way: None,
+        }])))
+    );
+    assert!(matches!(
+        speaker.events.recv().await,
+        Some(Event::TreatedAsWithdrawn(_))
+    ));
+    speaker
+        .commands
+        .send(Command::Send(vec![end_of_rib(Family::Ipv4)]))
+        .expect("sent");
+    assert_eq!(
+        leaf.next_but_keepalives().await,
+        Some(end_of_rib(Family::Ipv4))
+    );
+}
+
+#[tokio::test]
+async fn an_update_whose_routes_cannot_be_found_ends_the_session() {
+    let (speaker, mut leaf, _) = establish(settings()).await;
+    let mut bytes = encoded(announce_endpoint(leaf_own(1), next_hop()));
+    bytes[21..23].copy_from_slice(&0x0fffu16.to_be_bytes());
+    leaf.send_bytes(&bytes).await;
+    assert!(matches!(
+        refused(&mut leaf, speaker).await,
+        BgpNotificationMessage::UpdateMessageError(_)
+    ));
 }
 
 #[tokio::test]
@@ -208,42 +413,162 @@ async fn a_route_refresh_asks_for_everything_again() {
 #[tokio::test]
 async fn a_peer_of_our_own_number_is_refused() {
     let (speaker, mut leaf) = start(settings());
-    let Some(BgpMessage::Open(_)) = leaf.next().await else {
-        panic!("an OPEN first")
-    };
-    leaf.send(leaf_open(65012, Ipv4Addr::new(10, 255, 1, 1), 9))
-        .await;
-    let Some(BgpMessage::Notification(BgpNotificationMessage::OpenMessageError(
-        OpenMessageError::BadPeerAs { .. },
-    ))) = leaf.next().await
-    else {
-        panic!("refused for its number")
-    };
+    opened(&mut leaf).await;
+    leaf.send(leaf_open(65012, 9)).await;
     assert!(matches!(
-        speaker.ended.await.expect("ended"),
-        Ended::WeNotified(_)
+        refused(&mut leaf, speaker).await,
+        BgpNotificationMessage::OpenMessageError(OpenMessageError::BadPeerAs { .. })
     ));
 }
 
 #[tokio::test]
-async fn a_peer_without_evpn_is_refused() {
+async fn a_peer_whose_two_numbers_disagree_is_refused() {
     let (speaker, mut leaf) = start(settings());
-    let Some(BgpMessage::Open(_)) = leaf.next().await else {
-        panic!("an OPEN first")
+    opened(&mut leaf).await;
+    leaf.send(open_of(65202, 9, leaf_capabilities(65201))).await;
+    assert!(matches!(
+        refused(&mut leaf, speaker).await,
+        BgpNotificationMessage::OpenMessageError(OpenMessageError::BadPeerAs { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_peer_with_a_four_octet_number_says_as_trans_in_the_two_octet_field() {
+    let (mut speaker, mut leaf) = start(settings());
+    opened(&mut leaf).await;
+    leaf.send(open_of(AS_TRANS, 9, leaf_capabilities(4_200_000_001)))
+        .await;
+    assert_eq!(leaf.next().await, Some(BgpMessage::KeepAlive));
+    leaf.send(BgpMessage::KeepAlive).await;
+    let Some(Event::Up(agreed)) = speaker.events.recv().await else {
+        panic!("up")
     };
-    leaf.send(BgpMessage::Open(BgpOpenMessage::new(
-        65201,
-        9,
-        Ipv4Addr::new(10, 255, 1, 1),
-        vec![],
-    )))
-    .await;
-    let Some(BgpMessage::Notification(BgpNotificationMessage::OpenMessageError(
-        OpenMessageError::UnsupportedCapability { .. },
-    ))) = leaf.next().await
+    assert_eq!(agreed.peer_as, number(4_200_000_001));
+}
+
+#[tokio::test]
+async fn a_peer_without_four_octet_numbers_is_refused_and_told_so() {
+    let (speaker, mut leaf) = start(settings());
+    opened(&mut leaf).await;
+    let without: Vec<BgpCapability> = leaf_capabilities(65201)
+        .into_iter()
+        .filter(|capability| !matches!(capability, BgpCapability::FourOctetAs(_)))
+        .collect();
+    leaf.send(open_of(65201, 9, without)).await;
+    let BgpNotificationMessage::OpenMessageError(OpenMessageError::UnsupportedCapability { value }) =
+        refused(&mut leaf, speaker).await
     else {
         panic!("refused for what it lacks")
     };
+    assert_eq!(&value[..], &[65, 4, 0, 0, 0xfd, 0xf4]);
+}
+
+#[tokio::test]
+async fn a_peer_without_evpn_is_refused_and_told_all_it_lacks() {
+    let (speaker, mut leaf) = start(settings());
+    opened(&mut leaf).await;
+    leaf.send(open_of(65201, 9, vec![])).await;
+    let BgpNotificationMessage::OpenMessageError(OpenMessageError::UnsupportedCapability { value }) =
+        refused(&mut leaf, speaker).await
+    else {
+        panic!("refused for what it lacks")
+    };
+    assert_eq!(value.len(), 6 + 6 + 8 + 6);
+}
+
+#[tokio::test]
+async fn a_peer_asking_for_no_hold_time_is_refused() {
+    let (speaker, mut leaf) = start(settings());
+    opened(&mut leaf).await;
+    leaf.send(leaf_open(65201, 0)).await;
+    assert!(matches!(
+        refused(&mut leaf, speaker).await,
+        BgpNotificationMessage::OpenMessageError(OpenMessageError::UnacceptableHoldTime { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_keepalive_before_the_open_is_refused() {
+    let (speaker, mut leaf) = start(settings());
+    opened(&mut leaf).await;
+    leaf.send(BgpMessage::KeepAlive).await;
+    assert!(matches!(
+        refused(&mut leaf, speaker).await,
+        BgpNotificationMessage::FiniteStateMachineError(
+            FiniteStateMachineError::ReceiveUnexpectedMessageInOpenSentState { .. }
+        )
+    ));
+}
+
+#[tokio::test]
+async fn an_update_before_the_open_is_refused() {
+    let (speaker, mut leaf) = start(settings());
+    opened(&mut leaf).await;
+    leaf.send(end_of_rib(Family::Ipv4)).await;
+    assert!(matches!(
+        refused(&mut leaf, speaker).await,
+        BgpNotificationMessage::FiniteStateMachineError(
+            FiniteStateMachineError::ReceiveUnexpectedMessageInOpenSentState { .. }
+        )
+    ));
+}
+
+#[tokio::test]
+async fn a_notification_before_the_open_ends_the_session() {
+    let (speaker, mut leaf) = start(settings());
+    opened(&mut leaf).await;
+    let notification = BgpNotificationMessage::CeaseError(CeaseError::AdministrativeReset {
+        value: Box::default(),
+    });
+    leaf.send(BgpMessage::Notification(notification.clone()))
+        .await;
+    assert_eq!(
+        speaker.ended.await.expect("ended"),
+        Ended::TheyNotified(notification)
+    );
+}
+
+#[tokio::test]
+async fn a_second_open_is_refused_before_and_after_the_session_is_up() {
+    let (speaker, mut leaf) = start(settings());
+    opened(&mut leaf).await;
+    leaf.send(leaf_open(65201, 3)).await;
+    assert_eq!(leaf.next().await, Some(BgpMessage::KeepAlive));
+    leaf.send(leaf_open(65201, 3)).await;
+    assert!(matches!(
+        refused(&mut leaf, speaker).await,
+        BgpNotificationMessage::FiniteStateMachineError(
+            FiniteStateMachineError::ReceiveUnexpectedMessageInOpenConfirmState { .. }
+        )
+    ));
+    let (speaker, mut leaf, _) = establish(settings()).await;
+    leaf.send(leaf_open(65201, 3)).await;
+    assert!(matches!(
+        refused(&mut leaf, speaker).await,
+        BgpNotificationMessage::FiniteStateMachineError(
+            FiniteStateMachineError::ReceiveUnexpectedMessageInEstablishedState { .. }
+        )
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_agreed_hold_time_runs_from_the_open_on() {
+    let (speaker, mut leaf) = start(settings());
+    opened(&mut leaf).await;
+    let began = Instant::now();
+    leaf.send(leaf_open(65201, 3)).await;
+    let mut keepalives = 0;
+    loop {
+        match leaf.next().await {
+            Some(BgpMessage::KeepAlive) => keepalives += 1,
+            Some(BgpMessage::Notification(BgpNotificationMessage::HoldTimerExpiredError(_))) => {
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(keepalives >= 2, "keepalives in OpenConfirm: {keepalives}");
+    assert!(began.elapsed() < Duration::from_secs(5));
     assert!(matches!(
         speaker.ended.await.expect("ended"),
         Ended::WeNotified(_)
@@ -271,33 +596,70 @@ async fn a_silent_peer_ends_the_session_when_the_hold_time_runs_out() {
     ));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_keepalive_read_late_by_a_starved_task_still_counts() {
+    let (ours, theirs) = tokio::net::UnixStream::pair().expect("a pair");
+    let (speaker, leaf) = start_on(settings(), ours, theirs);
+    let (speaker, mut leaf, _) = establish_on(speaker, leaf).await;
+    leaf.send(BgpMessage::KeepAlive).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(leaf.next().await, Some(BgpMessage::KeepAlive));
+    assert!(!speaker.ended.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_stops_reading_ends_the_session_within_the_hold_time() {
+    let (speaker, leaf) = start_with(settings(), 4096);
+    let (speaker, leaf, _) = establish_on(speaker, leaf).await;
+    let (_reading, mut writing) = tokio::io::split(leaf.io);
+    let alive = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if writing
+                .write_all(&encoded(BgpMessage::KeepAlive))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    let many = (0..2000u16)
+        .map(|n| {
+            let [high, low] = n.to_be_bytes();
+            announce_endpoint(
+                Own {
+                    endpoint: EndpointAddress::new(Ipv4Addr::new(10, 254, high, low))
+                        .expect("an endpoint"),
+                    ..leaf_own(1)
+                },
+                next_hop(),
+            )
+        })
+        .collect();
+    let began = Instant::now();
+    speaker.commands.send(Command::Send(many)).expect("sent");
+    let ended = timeout(Duration::from_secs(30), speaker.ended)
+        .await
+        .expect("ended within the hold time")
+        .expect("ended");
+    assert!(matches!(
+        ended,
+        Ended::WeNotified(BgpNotificationMessage::HoldTimerExpiredError(_))
+    ));
+    assert!(began.elapsed() < Duration::from_secs(6));
+    alive.abort();
+}
+
 #[tokio::test]
 async fn more_routes_than_allowed_end_the_session() {
     let (speaker, mut leaf, _) = establish(settings()).await;
     for n in 1..=4u8 {
-        let own = Own {
-            as_number: number(65201),
-            endpoint: EndpointAddress::new(Ipv4Addr::new(10, 255, 0, n)).expect("an endpoint"),
-            router: RouterAddress::new([2, 0, 0, 0, 0, n]),
-        };
-        leaf.send(announce_endpoint(
-            own,
-            "fe80::1".parse().expect("an address"),
-        ))
-        .await;
-    }
-    loop {
-        match leaf.next().await {
-            Some(BgpMessage::Notification(BgpNotificationMessage::CeaseError(
-                CeaseError::MaximumNumberOfPrefixesReached { .. },
-            ))) => break,
-            Some(BgpMessage::KeepAlive) => {}
-            other => panic!("expected the end for too many routes: {other:?}"),
-        }
+        leaf.send(announce_endpoint(leaf_own(n), next_hop())).await;
     }
     assert!(matches!(
-        speaker.ended.await.expect("ended"),
-        Ended::WeNotified(_)
+        refused(&mut leaf, speaker).await,
+        BgpNotificationMessage::CeaseError(CeaseError::MaximumNumberOfPrefixesReached { .. })
     ));
 }
 
@@ -319,36 +681,13 @@ async fn a_notification_from_the_peer_ends_the_session() {
 async fn closing_says_so_to_the_peer() {
     let (speaker, mut leaf, _) = establish(settings()).await;
     speaker.commands.send(Command::Close).expect("sent");
-    loop {
-        match leaf.next().await {
-            Some(BgpMessage::Notification(BgpNotificationMessage::CeaseError(
-                CeaseError::AdministrativeShutdown { .. },
-            ))) => {
-                break;
-            }
-            Some(BgpMessage::KeepAlive) => {}
-            other => panic!("expected a shutdown: {other:?}"),
-        }
-    }
-    assert_eq!(speaker.ended.await.expect("ended"), Ended::Asked);
-}
-
-#[tokio::test]
-async fn an_update_before_the_open_is_refused() {
-    let (speaker, mut leaf) = start(settings());
-    let Some(BgpMessage::Open(_)) = leaf.next().await else {
-        panic!("an OPEN first")
-    };
-    leaf.send(end_of_rib(Family::Ipv4)).await;
-    let Some(BgpMessage::Notification(BgpNotificationMessage::FiniteStateMachineError(_))) =
-        leaf.next().await
-    else {
-        panic!("refused")
-    };
     assert!(matches!(
-        speaker.ended.await.expect("ended"),
-        Ended::WeNotified(_)
+        leaf.next_but_keepalives().await,
+        Some(BgpMessage::Notification(
+            BgpNotificationMessage::CeaseError(CeaseError::AdministrativeShutdown { .. })
+        ))
     ));
+    assert_eq!(speaker.ended.await.expect("ended"), Ended::Asked);
 }
 
 #[test]
