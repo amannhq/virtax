@@ -10,7 +10,7 @@ use crate::apply::public::Block;
 
 mod endpoint;
 use crate::node::{Control, NodeAddress, NodeName};
-pub use endpoint::{AsNumber, EvpnConfig, EvpnSaid, Link, NotAnEndpoint};
+pub use endpoint::{AsNumber, Endpoint, EvpnSaid, EvpnUnusable, Link, NotAnEndpoint};
 
 macro_rules! name {
     ($($name:ident),* $(,)?) => {$(
@@ -881,8 +881,13 @@ pub enum Unreadable {
     NotAnEndpoint {
         path: PathBuf,
         #[source]
-        source: NotAnEndpoint,
+        source: EvpnUnusable,
     },
+    #[error(
+        "{} gives an endpoint in a fabric under [own.evpn], which only a worker's configuration has",
+        path.display()
+    )]
+    OnlyAWorker { path: PathBuf },
     #[error("invalid telemetry configuration in {}", path.display())]
     Telemetry {
         path: PathBuf,
@@ -982,7 +987,32 @@ impl Configuration {
         })
     }
 
+    /// A control node's configuration, or any but a worker's: one that gives
+    /// an endpoint in a fabric is refused, as a key it does not know is.
     pub fn load(path: &Path) -> Result<Self, Unreadable> {
+        let configuration = Self::loaded(path)?;
+        if configuration.gives_an_endpoint() {
+            return Err(Unreadable::OnlyAWorker {
+                path: path.to_owned(),
+            });
+        }
+        Ok(configuration)
+    }
+
+    /// A worker's configuration, which may give its host's endpoint in a
+    /// fabric: judged here, and the configuration refused when it cannot be.
+    pub fn load_worker(path: &Path) -> Result<Self, Unreadable> {
+        let configuration = Self::loaded(path)?;
+        configuration
+            .evpn()
+            .map_err(|source| Unreadable::NotAnEndpoint {
+                path: path.to_owned(),
+                source,
+            })?;
+        Ok(configuration)
+    }
+
+    fn loaded(path: &Path) -> Result<Self, Unreadable> {
         let text = std::fs::read_to_string(path).map_err(|source| Unreadable::Read {
             path: path.to_owned(),
             source,
@@ -1002,18 +1032,17 @@ impl Configuration {
                 path: path.to_owned(),
                 source,
             })?;
-        configuration
-            .evpn()
-            .map_err(|source| Unreadable::NotAnEndpoint {
-                path: path.to_owned(),
-                source,
-            })?;
         Ok(configuration)
+    }
+
+    /// Whether the file gives an endpoint in a fabric: only a worker's may.
+    pub fn gives_an_endpoint(&self) -> bool {
+        self.own.evpn.is_some()
     }
 
     /// The endpoint of this node's host in a fabric, when its configuration
     /// gives one, judged by everything the configuration alone tells.
-    pub fn evpn(&self) -> Result<Option<EvpnConfig>, NotAnEndpoint> {
+    pub fn evpn(&self) -> Result<Option<Endpoint>, EvpnUnusable> {
         self.own
             .evpn
             .as_ref()
