@@ -912,3 +912,61 @@ fn a_link_renamed_while_its_rules_stand_passes_nothing_on() {
         assert!(hears(&own), "without the rules it would have");
     });
 }
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_machine_at_an_address_this_host_routes_is_never_taken_while_the_rules_stand_even_as_an_endpoint()
+ {
+    isolated("routed-admitted", |settings| {
+        let pins = settings.pins.clone();
+        let world = World::new("routed-admitted");
+        sh(&format!(
+            "ip netns exec {} ip address add {OWN}/32 dev lo",
+            world.far
+        ));
+        let (_network, _own, machine) = opened(settings, &[FAR]);
+        admit(&pins, OWN);
+        let wrapped = wrapped_for_the_machine(b"from a routed address");
+        let sent = || send_from(&world.far, OWN, ENDPOINT, maps::VXLAN_PORT, &wrapped);
+        assert!(
+            !the_machine_hears(&machine, b"from a routed address", sent),
+            "an address this host routes to its own machines is reached by no link, whatever the map says"
+        );
+        without_the_rules();
+        assert!(
+            the_machine_hears(&machine, b"from a routed address", sent),
+            "without the rules it would have"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_endpoint_taken_out_of_the_map_is_refused_at_the_next_packet_and_taken_once_it_is_back() {
+    isolated("endpoint-out", |settings| {
+        let pins = settings.pins.clone();
+        let world = World::new("endpoint-out");
+        let (_network, _own, machine) = opened(settings, &[FAR]);
+        let wrapped = wrapped_for_the_machine(b"from the far endpoint");
+        let sent = || send_from(&world.far, FAR, ENDPOINT, maps::VXLAN_PORT, &wrapped);
+        assert!(the_machine_hears(&machine, b"from the far endpoint", sent));
+        forget_endpoint(&pins, FAR);
+        sent();
+        assert!(
+            receive(&machine, Duration::from_millis(300), |seen| {
+                seen.payload == b"from the far endpoint"
+            })
+            .is_none(),
+            "the very next packet is refused"
+        );
+        admit(&pins, FAR);
+        sent();
+        assert!(
+            receive(&machine, Duration::from_millis(500), |seen| {
+                seen.payload == b"from the far endpoint"
+            })
+            .is_some(),
+            "and the next is taken once it is back"
+        );
+    });
+}

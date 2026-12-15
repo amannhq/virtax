@@ -730,7 +730,9 @@ impl Network {
     }
 
     pub fn apply(&mut self, routes: &Routes) -> Result<(), Error> {
-        self.keep_the_links()?;
+        if let Err(error) = self.keep_the_links() {
+            error!(error = %error, "the rules for the links to the fabric are not written again: they stand as they were, closed to the cards they were written for, and the routes are applied all the same");
+        }
         if self.edge.is_none() && !routes.public.is_empty() {
             return Err(Error::NoEdge);
         }
