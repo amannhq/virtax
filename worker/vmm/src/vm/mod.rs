@@ -773,8 +773,8 @@ impl Built {
             .into_iter()
             .zip(&state.processors)
             .collect();
-        if let Some((_, first)) = saved.first() {
-            self.shown = arch::shown_saved(first)?;
+        if !saved.is_empty() {
+            self.shown = arch::shown_saved(saved.iter().map(|(_, processor)| *processor))?;
         }
         for (id, vcpu) in self.vcpus.iter().enumerate() {
             match saved.iter().find(|(at, _)| *at == id) {

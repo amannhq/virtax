@@ -143,10 +143,17 @@ fn entries(saved: &saved::Processor) -> anyhow::Result<Vec<kvm_cpuid_entry2>> {
         .collect()
 }
 
-/// What the machine whose processor `saved` is was shown, kept by it for
-/// life: on whichever host it is restored, it is shown this again.
-pub fn shown_saved(saved: &saved::Processor) -> anyhow::Result<Shown> {
-    Ok(Shown::of_machine(&entries(saved)?))
+/// What the machine whose processors are `saved` was shown, by any of them,
+/// kept by it for life: on whichever host it is restored, it is shown this
+/// again, and the restore asks the host for no more than this.
+pub fn shown_saved<'a>(
+    saved: impl IntoIterator<Item = &'a saved::Processor>,
+) -> anyhow::Result<Shown> {
+    let mut all = Vec::new();
+    for processor in saved {
+        all.extend(entries(processor)?);
+    }
+    Ok(Shown::of_machine(&all))
 }
 
 /// What a machine started here with `count` processors is shown.
@@ -315,7 +322,7 @@ mod tests {
             ..Default::default()
         };
         let host = CpuId::from_entries(&[entry(1, 0b0110, 0b1)]).expect("a CPUID fits");
-        let kept = shown_saved(&saved).expect("its CPUID reads");
+        let kept = shown_saved([&saved]).expect("its CPUID reads");
         assert_eq!(kept, Shown::of_machine(&older));
         assert_ne!(kept, Shown::of_machine(host.as_slice()));
         assert!(kept.lacks(&Shown::of_host(&host)).is_empty());
@@ -344,7 +351,7 @@ mod tests {
         let host = CpuId::from_entries(&[entry(1, 0b0110, 0b1)]).expect("a CPUID fits");
         let given = placed_as(&first, 1, 2).expect("its CPUID reads");
         let shown = Shown::of_machine(given.as_slice());
-        assert_eq!(shown, shown_saved(&first).expect("its CPUID reads"));
+        assert_eq!(shown, shown_saved([&first]).expect("its CPUID reads"));
         assert_ne!(shown, Shown::of_machine(host.as_slice()));
         let leaf = |function| {
             given
@@ -356,6 +363,22 @@ mod tests {
         };
         assert_eq!(leaf(1).ebx >> 24, 1);
         assert_eq!(leaf(0xb).edx, 1);
+    }
+
+    #[test]
+    fn a_machine_is_shown_what_any_of_its_saved_processors_shows_it() {
+        let processor = |ecx| saved::Processor {
+            cpuid: vec![bytes(&entry(1, ecx, 0))],
+            ..Default::default()
+        };
+        let (first, second) = (processor(0b0010), processor(0b1000));
+        let shown = shown_saved([&first, &second]).expect("their CPUIDs read");
+        assert_eq!(shown, Shown::of_machine(&[entry(1, 0b1010, 0)]));
+        let host = CpuId::from_entries(&[entry(1, 0b0010, 0)]).expect("a CPUID fits");
+        assert!(
+            !shown.lacks(&Shown::of_host(&host)).is_empty(),
+            "a host that lacks what only the second processor shows is found lacking early, as its restore would find it"
+        );
     }
 
     #[test]
