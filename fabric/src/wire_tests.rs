@@ -1,11 +1,7 @@
 use std::num::NonZeroU32;
 
-use bytes::BytesMut;
-use netgauze_bgp_pkt::codec::BgpCodec;
-use netgauze_bgp_pkt::nlri::MacIpAdvertisement;
-use tokio_util::codec::{Decoder, Encoder};
-
 use super::*;
+use crate::codec::{Decoded, HostRoute, UpdateFault, decode};
 
 fn own() -> Own {
     Own {
@@ -15,21 +11,15 @@ fn own() -> Own {
     }
 }
 
-fn bytes(message: BgpMessage) -> Vec<u8> {
-    let mut buffer = BytesMut::new();
-    BgpCodec::new(true)
-        .encode(message, &mut buffer)
-        .expect("written");
-    buffer.to_vec()
+fn bytes(message: Message) -> Vec<u8> {
+    encoded(&message)
 }
 
-fn read(wire: &[u8]) -> BgpMessage {
-    let mut buffer = BytesMut::from(wire);
-    codec()
-        .decode(&mut buffer)
-        .expect("readable")
-        .expect("whole")
-        .0
+fn read(wire: &[u8]) -> Message {
+    match decode(wire) {
+        Ok(Decoded::Message(message)) => message,
+        other => panic!("not read whole: {other:?}"),
+    }
 }
 
 fn hex(text: &str) -> Vec<u8> {
@@ -83,61 +73,47 @@ fn a_vni_is_never_zero_and_never_wider_than_24_bits() {
     assert_eq!(Vni::new(0x00FF_FFFF).map(Vni::get), Ok(0x00FF_FFFF));
 }
 
-fn update_of(message: BgpMessage) -> BgpUpdateMessage {
+fn update_of(message: Message) -> Update {
     match read(&bytes(message)) {
-        BgpMessage::Update(update) => update,
+        Message::Update(update) => update,
         other => panic!("not an update: {other:?}"),
     }
 }
 
-fn leaf_route(route: L2EvpnRoute, path: Vec<u32>, targets: &[&str]) -> BgpMessage {
-    let mut communities: Vec<ExtendedCommunity> = targets
+fn leaf_route(route: EvpnRoute, path: Vec<u32>, targets: &[&str]) -> Message {
+    let mut communities: Vec<Community> = targets
         .iter()
-        .map(|target| target.parse::<RouteTarget>().expect("a target").community())
+        .map(|target| Community::Target(target.parse().expect("a target")))
         .collect();
-    communities.push(ExtendedCommunity::Evpn(
-        EvpnExtendedCommunity::EvpnRoutersMac {
-            mac: MacAddress::new([0xa6, 0x51, 0x0a, 0xb2, 0x33, 0xe2]),
-        },
-    ));
-    update(vec![
-        attribute(false, true, PathAttributeValue::Origin(Origin::IGP)),
-        attribute(
-            false,
-            true,
-            PathAttributeValue::AsPath(AsPath::As4PathSegments(
-                vec![As4PathSegment::new(AsPathSegmentType::AsSequence, path)].into(),
-            )),
-        ),
-        attribute(
-            true,
-            false,
-            PathAttributeValue::MpReach(MpReach::L2Evpn {
-                next_hop: IpAddr::V4(Ipv4Addr::new(10, 255, 0, 1)),
-                nlri: vec![L2EvpnAddress::new(None, route)].into(),
-            }),
-        ),
-        attribute(
-            true,
-            true,
-            PathAttributeValue::ExtendedCommunities(ExtendedCommunities::new(communities)),
-        ),
-    ])
+    communities.push(Community::RouterMac([0xa6, 0x51, 0x0a, 0xb2, 0x33, 0xe2]));
+    Message::Update(Update {
+        origin: Some(Origin::Igp),
+        path: Some(vec![Segment {
+            kind: SegmentKind::Sequence,
+            numbers: path,
+        }]),
+        reach: Some(MpReach::Evpn {
+            next_hop: IpAddr::V4(Ipv4Addr::new(10, 255, 0, 1)),
+            routes: vec![route],
+        }),
+        communities,
+        ..Update::default()
+    })
 }
 
-fn host_route(label2: Option<u32>) -> L2EvpnRoute {
-    L2EvpnRoute::MacIpAdvertisement(MacIpAdvertisement::new(
-        RouteDistinguisher::Ipv4Administrator {
-            ip: Ipv4Addr::new(10, 255, 0, 1),
+fn host_route(label2: Option<u32>) -> EvpnRoute {
+    EvpnRoute::Host(HostRoute {
+        distinguisher: Distinguisher::Ipv4 {
+            address: Ipv4Addr::new(10, 255, 0, 1),
             number: 3,
         },
-        EthernetSegmentIdentifier::new([0; 10]),
-        EthernetTag::new(0),
-        MacAddress::new([0x02, 0xb5, 0x3a, 0xe7, 0xd1, 0xc7]),
-        Some(IpAddr::V4(Ipv4Addr::new(10, 60, 1, 10))),
-        Vni::new(2001).expect("a VNI").label(),
-        label2.map(|vni| Vni::new(vni).expect("a VNI").label()),
-    ))
+        segment: [0; 10],
+        tag: 0,
+        mac: [0x02, 0xb5, 0x3a, 0xe7, 0xd1, 0xc7],
+        address: Some(IpAddr::V4(Ipv4Addr::new(10, 60, 1, 10))),
+        label: Vni::new(2001).expect("a VNI").label(),
+        second: label2.map(|vni| Vni::new(vni).expect("a VNI").label()),
+    })
 }
 
 #[test]
@@ -202,17 +178,7 @@ fn a_host_route_with_one_number_is_passed_over() {
 
 #[test]
 fn a_route_whose_path_holds_our_own_number_is_not_taken() {
-    let route = L2EvpnRoute::IpPrefixRoute(L2EvpnIpPrefixRoute::V4(L2EvpnIpv4PrefixRoute::new(
-        RouteDistinguisher::Ipv4Administrator {
-            ip: Ipv4Addr::new(10, 255, 0, 1),
-            number: 2,
-        },
-        EthernetSegmentIdentifier::new([0; 10]),
-        EthernetTag::new(0),
-        "10.60.1.0/24".parse().expect("a block"),
-        Ipv4Addr::UNSPECIFIED,
-        Vni::new(1001).expect("a VNI").label(),
-    )));
+    let route = prefix_route(Ipv4Addr::UNSPECIFIED, [0; 10]);
     let heard = hear(
         &update_of(leaf_route(
             route,
@@ -282,7 +248,7 @@ fn a_withdrawn_prefix_route_is_heard_as_gone() {
         own().endpoint,
         &[prefix("10.50.8.20/32", 1001, 1, &["65100:1001"])],
     );
-    let [message] = <[BgpMessage; 1]>::try_from(withdrawn).expect("one update");
+    let [message] = <[Message; 1]>::try_from(withdrawn).expect("one update");
     let heard = hear(
         &update_of(message),
         AsNumber::new(NonZeroU32::new(65100).expect("not zero")),
@@ -313,8 +279,11 @@ fn captured() -> Vec<Vec<u8>> {
 }
 
 fn heard_from(wire: &[u8]) -> Heard {
-    match read(wire) {
-        BgpMessage::Update(update) => hear(&update, own().as_number, leaf_number()),
+    match decode(wire) {
+        Ok(Decoded::Message(Message::Update(update))) => {
+            hear(&update, own().as_number, leaf_number())
+        }
+        Ok(Decoded::Withdrawn { update, .. }) => Heard::Changes(withdrawn(&update)),
         other => panic!("not an update: {other:?}"),
     }
 }
@@ -407,7 +376,7 @@ fn a_prefix_route_is_written_as_a_switch_writes_its_own() {
         endpoint: EndpointAddress::new(Ipv4Addr::new(10, 255, 0, 1)).expect("an endpoint"),
         router: RouterAddress::new([0x1a, 0xce, 0x24, 0x09, 0xa8, 0x76]),
     };
-    let [ours] = <[BgpMessage; 1]>::try_from(announce(
+    let [ours] = <[Message; 1]>::try_from(announce(
         far,
         &[prefix("10.60.1.0/24", 1001, 2, &["65100:1001"])],
     ))
@@ -537,10 +506,10 @@ fn a_route_without_its_path_or_origin_is_taken_as_withdrawn() {
 }
 
 #[test]
-fn a_malformed_path_refuses_the_message() {
+fn a_malformed_path_withdraws_every_route_of_its_update() {
     let mut wire = captured()[18].clone();
-    let withdrawn = usize::from(u16::from_be_bytes([wire[19], wire[20]]));
-    let mut at = 23 + withdrawn;
+    let withdrawn_length = usize::from(u16::from_be_bytes([wire[19], wire[20]]));
+    let mut at = 23 + withdrawn_length;
     loop {
         let (flags, kind) = (wire[at], wire[at + 1]);
         let start = if flags & 0x10 == 0 { at + 3 } else { at + 4 };
@@ -555,8 +524,14 @@ fn a_malformed_path_refuses_the_message() {
         };
         at = start + length;
     }
-    let mut buffer = BytesMut::from(&wire[..]);
-    assert!(codec().decode(&mut buffer).is_err());
+    let Ok(Decoded::Withdrawn { update, why }) = decode(&wire) else {
+        panic!("taken as withdrawn")
+    };
+    assert_eq!(why, UpdateFault::MalformedAsPath);
+    assert!(matches!(
+        withdrawn(&update).as_slice(),
+        [Change::Evpn { reach: None, .. }]
+    ));
 }
 
 #[test]
@@ -573,50 +548,37 @@ fn a_classic_withdrawal_takes_an_endpoint_back() {
     );
 }
 
-fn reaching(reach: MpReach) -> BgpMessage {
-    update(vec![
-        attribute(false, true, PathAttributeValue::Origin(Origin::IGP)),
-        attribute(
-            false,
-            true,
-            PathAttributeValue::AsPath(AsPath::As4PathSegments(
-                vec![As4PathSegment::new(
-                    AsPathSegmentType::AsSequence,
-                    vec![65201],
-                )]
-                .into(),
-            )),
-        ),
-        attribute(true, false, PathAttributeValue::MpReach(reach)),
-    ])
+fn reaching(reach: MpReach) -> Message {
+    Message::Update(Update {
+        origin: Some(Origin::Igp),
+        path: Some(vec![Segment {
+            kind: SegmentKind::Sequence,
+            numbers: vec![65201],
+        }]),
+        reach: Some(reach),
+        ..Update::default()
+    })
 }
 
-fn prefix_route(gateway: Ipv4Addr, segment: [u8; 10]) -> L2EvpnAddress {
-    L2EvpnAddress::new(
-        None,
-        L2EvpnRoute::IpPrefixRoute(L2EvpnIpPrefixRoute::V4(L2EvpnIpv4PrefixRoute::new(
-            RouteDistinguisher::Ipv4Administrator {
-                ip: Ipv4Addr::new(10, 255, 0, 1),
-                number: 2,
-            },
-            EthernetSegmentIdentifier::new(segment),
-            EthernetTag::new(0),
-            "10.60.1.0/24".parse().expect("a block"),
-            gateway,
-            Vni::new(1001).expect("a VNI").label(),
-        ))),
-    )
+fn prefix_route(gateway: Ipv4Addr, segment: [u8; 10]) -> EvpnRoute {
+    EvpnRoute::Prefix(PrefixRoute {
+        distinguisher: Distinguisher::Ipv4 {
+            address: Ipv4Addr::new(10, 255, 0, 1),
+            number: 2,
+        },
+        segment,
+        tag: 0,
+        block: "10.60.1.0/24".parse().expect("a block"),
+        gateway,
+        label: Vni::new(1001).expect("a VNI").label(),
+    })
 }
 
 #[test]
 fn a_route_whose_next_hop_cannot_be_used_replaces_the_one_before_as_withdrawn() {
-    let ipv4_by_ipv4 = reaching(MpReach::Ipv4Unicast {
-        next_hop: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-        next_hop_local: None,
-        nlri: vec![endpoint_nlri(
-            EndpointAddress::new(Ipv4Addr::new(10, 255, 0, 11)).expect("an endpoint"),
-        )]
-        .into(),
+    let ipv4_by_ipv4 = reaching(MpReach::Ipv4 {
+        next_hop: Ipv4NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        routes: vec!["10.255.0.11/32".parse().expect("a block")],
     });
     assert_eq!(
         changes_from(&bytes(ipv4_by_ipv4)),
@@ -625,9 +587,9 @@ fn a_route_whose_next_hop_cannot_be_used_replaces_the_one_before_as_withdrawn() 
             way: None
         }]
     );
-    let evpn_by_ipv6 = reaching(MpReach::L2Evpn {
+    let evpn_by_ipv6 = reaching(MpReach::Evpn {
         next_hop: IpAddr::V6(switch_link()),
-        nlri: vec![prefix_route(Ipv4Addr::UNSPECIFIED, [0; 10])].into(),
+        routes: vec![prefix_route(Ipv4Addr::UNSPECIFIED, [0; 10])],
     });
     assert!(matches!(
         changes_from(&bytes(evpn_by_ipv6)).as_slice(),
@@ -641,9 +603,9 @@ fn a_prefix_route_through_a_gateway_or_a_segment_is_passed_over() {
         prefix_route(Ipv4Addr::new(10, 60, 1, 1), [0; 10]),
         prefix_route(Ipv4Addr::UNSPECIFIED, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
     ] {
-        let message = reaching(MpReach::L2Evpn {
+        let message = reaching(MpReach::Evpn {
             next_hop: IpAddr::V4(Ipv4Addr::new(10, 255, 0, 1)),
-            nlri: vec![route].into(),
+            routes: vec![route],
         });
         assert!(matches!(
             changes_from(&bytes(message)).as_slice(),
@@ -654,51 +616,42 @@ fn a_prefix_route_through_a_gateway_or_a_segment_is_passed_over() {
 
 #[test]
 fn an_empty_withdrawal_beside_routes_is_no_end_of_rib() {
-    let BgpMessage::Update(reach) = reaching(MpReach::L2Evpn {
+    let Message::Update(reach) = reaching(MpReach::Evpn {
         next_hop: IpAddr::V4(Ipv4Addr::new(10, 255, 0, 1)),
-        nlri: vec![prefix_route(Ipv4Addr::UNSPECIFIED, [0; 10])].into(),
+        routes: vec![prefix_route(Ipv4Addr::UNSPECIFIED, [0; 10])],
     }) else {
         panic!("an update")
     };
-    let mut attributes = reach.path_attributes().to_vec();
-    attributes.push(attribute(
-        true,
-        false,
-        PathAttributeValue::MpUnreach(MpUnreach::L2Evpn {
-            nlri: vec![].into(),
-        }),
-    ));
-    assert_eq!(changes_from(&bytes(update(attributes))).len(), 1);
+    let both = Update {
+        unreach: Some(MpUnreach::Evpn(vec![])),
+        ..reach
+    };
+    assert_eq!(changes_from(&bytes(Message::Update(both))).len(), 1);
 }
 
 #[test]
 fn a_set_in_the_path_counts_one() {
-    let message = update(vec![
-        attribute(false, true, PathAttributeValue::Origin(Origin::IGP)),
-        attribute(
-            false,
-            true,
-            PathAttributeValue::AsPath(AsPath::As4PathSegments(
-                vec![
-                    As4PathSegment::new(AsPathSegmentType::AsSequence, vec![65201, 65100]),
-                    As4PathSegment::new(AsPathSegmentType::AsSet, vec![65300, 65301, 65302]),
-                ]
-                .into(),
-            )),
-        ),
-        attribute(
-            true,
-            false,
-            PathAttributeValue::MpReach(MpReach::Ipv4Unicast {
-                next_hop: IpAddr::V6(switch_link()),
-                next_hop_local: Some(switch_link()),
-                nlri: vec![endpoint_nlri(
-                    EndpointAddress::new(Ipv4Addr::new(10, 255, 0, 11)).expect("an endpoint"),
-                )]
-                .into(),
-            }),
-        ),
-    ]);
+    let message = Message::Update(Update {
+        origin: Some(Origin::Igp),
+        path: Some(vec![
+            Segment {
+                kind: SegmentKind::Sequence,
+                numbers: vec![65201, 65100],
+            },
+            Segment {
+                kind: SegmentKind::Set,
+                numbers: vec![65300, 65301, 65302],
+            },
+        ]),
+        reach: Some(MpReach::Ipv4 {
+            next_hop: Ipv4NextHop::V6 {
+                global: switch_link(),
+                link_local: Some(switch_link()),
+            },
+            routes: vec!["10.255.0.11/32".parse().expect("a block")],
+        }),
+        ..Update::default()
+    });
     let ways = changes_from(&bytes(message));
     let [Change::Endpoint { way: Some(way), .. }] = ways.as_slice() else {
         panic!("one way")
@@ -719,12 +672,11 @@ fn many(count: u32, vni: u32, targets: usize) -> Vec<Prefix> {
         .collect()
 }
 
-fn round_trip(written: Vec<BgpMessage>) -> usize {
+fn round_trip(written: Vec<Message>) -> usize {
     let mut routes = 0;
     for message in written {
         let wire = bytes(message.clone());
         assert!(wire.len() <= LONGEST, "{} bytes", wire.len());
-        assert_eq!(wire.len(), WritablePdu::len(&message));
         for laid in attributes_in(&wire) {
             assert_eq!(
                 laid.flags & 0x10 != 0,
@@ -778,7 +730,10 @@ fn updates_are_packed_by_their_bytes() {
     let mut prefixes = many(250, 1001, 1);
     prefixes.extend(many(3, 1002, 2));
     let written = announce(own(), &prefixes);
-    let sizes: Vec<usize> = written.iter().map(WritablePdu::len).collect();
+    let sizes: Vec<usize> = written
+        .iter()
+        .map(|message| encoded(message).len())
+        .collect();
     assert_eq!(written.len(), 4, "{sizes:?}");
     assert!(
         sizes[..2].iter().all(|size| *size > LONGEST - 40),
@@ -804,7 +759,7 @@ fn a_network_has_at_most_four_hundred_targets() {
 fn a_route_whose_path_does_not_begin_with_the_peer_is_taken_as_withdrawn() {
     let captured = captured();
     let somebody_else = AsNumber::new(NonZeroU32::new(65202).expect("not zero"));
-    let BgpMessage::Update(update) = read(&captured[0]) else {
+    let Message::Update(update) = read(&captured[0]) else {
         panic!("an update")
     };
     assert_eq!(
@@ -814,7 +769,7 @@ fn a_route_whose_path_does_not_begin_with_the_peer_is_taken_as_withdrawn() {
             way: None,
         }])
     );
-    let BgpMessage::Update(update) = read(&captured[18]) else {
+    let Message::Update(update) = read(&captured[18]) else {
         panic!("an update")
     };
     let Heard::Changes(changes) = hear(&update, own().as_number, somebody_else) else {
@@ -829,24 +784,14 @@ fn a_route_whose_path_does_not_begin_with_the_peer_is_taken_as_withdrawn() {
 #[test]
 fn two_prefix_routes_that_differ_only_in_their_tag_are_two_routes() {
     let tagged = |tag: u32| {
-        L2EvpnAddress::new(
-            None,
-            L2EvpnRoute::IpPrefixRoute(L2EvpnIpPrefixRoute::V4(L2EvpnIpv4PrefixRoute::new(
-                RouteDistinguisher::Ipv4Administrator {
-                    ip: Ipv4Addr::new(10, 255, 0, 1),
-                    number: 2,
-                },
-                EthernetSegmentIdentifier::new([0; 10]),
-                EthernetTag::new(tag),
-                "10.60.1.0/24".parse().expect("a block"),
-                Ipv4Addr::UNSPECIFIED,
-                Vni::new(1001).expect("a VNI").label(),
-            ))),
-        )
+        let EvpnRoute::Prefix(route) = prefix_route(Ipv4Addr::UNSPECIFIED, [0; 10]) else {
+            unreachable!("a prefix route")
+        };
+        EvpnRoute::Prefix(PrefixRoute { tag, ..route })
     };
-    let message = reaching(MpReach::L2Evpn {
+    let message = reaching(MpReach::Evpn {
         next_hop: IpAddr::V4(Ipv4Addr::new(10, 255, 0, 1)),
-        nlri: vec![tagged(0), tagged(7)].into(),
+        routes: vec![tagged(0), tagged(7)],
     });
     let keys: BTreeSet<EvpnKey> = changes_from(&bytes(message))
         .into_iter()

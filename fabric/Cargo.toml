@@ -8,9 +8,6 @@ publish.workspace = true
 [dependencies]
 bytes.workspace = true
 ipnet.workspace = true
-netgauze-bgp-pkt.workspace = true
-netgauze-iana.workspace = true
-netgauze-parse-utils.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync"] }

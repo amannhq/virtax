@@ -1,49 +1,29 @@
 use std::collections::{BTreeSet, VecDeque};
-use std::io;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
 use ipnet::Ipv4Net;
-use netgauze_bgp_pkt::BgpMessage;
-use netgauze_bgp_pkt::capabilities::{
-    BgpCapability, ExtendedNextHopEncoding, ExtendedNextHopEncodingCapability,
-    FourOctetAsCapability, GracefulRestartAddressFamily, GracefulRestartCapability,
-    MultiProtocolExtensionsCapability,
-};
-use netgauze_bgp_pkt::codec::{BgpCodec, BgpCodecDecoderError};
-use netgauze_bgp_pkt::notification::{
-    BgpNotificationMessage, CeaseError, FiniteStateMachineError, HoldTimerExpiredError,
-    MessageHeaderError, OpenMessageError, UpdateMessageError,
-};
-use netgauze_bgp_pkt::open::{BgpOpenMessage, BgpOpenMessageParameter};
-use netgauze_bgp_pkt::path_attribute::PathAttributeValue;
-use netgauze_bgp_pkt::wire::deserializer::BgpMessageParsingError;
-use netgauze_iana::address_family::{AddressFamily, AddressType};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_stream::StreamExt;
-use tokio_util::codec::{Decoder, Encoder, FramedRead};
+use tokio_util::codec::{Decoder, FramedRead};
 
+use crate::codec::{
+    AfiSafi, Capability, Cease, Decoded, Fault, GracefulRestart, LONGEST, Message, NextHopEncoding,
+    Notification, Open, OpenFault, StateFault, Update, UpdateFault, capability_bytes, decode,
+    encoded, frame_length,
+};
 use crate::config::AsNumber;
-use crate::salvage::as_withdrawn;
-use crate::wire::{Change, EvpnKey, Family, Heard, codec, hear};
+use crate::wire::{Change, EvpnKey, Family, Heard, hear, withdrawn};
 
 const AS_TRANS: u16 = 23456;
 pub const RESTART_TIME: u16 = 120;
 const HOLD_BEFORE_OPEN: Duration = Duration::from_secs(240);
-const HEADER: usize = 19;
-const LONGEST: usize = 4096;
 const LAST_WORDS: Duration = Duration::from_secs(1);
 const MOST_WAITING: usize = 8 << 20;
-// RFC 5492 capability TLVs said back when missing: multiprotocol IPv4 unicast and
-// L2VPN EVPN (1), extended next hop for IPv4 over IPv6 (5), four-octet AS (65).
-const MULTIPROTOCOL_IPV4: [u8; 6] = [1, 4, 0, 1, 0, 1];
-const MULTIPROTOCOL_EVPN: [u8; 6] = [1, 4, 0, 25, 0, 70];
-const NEXT_HOP_IPV6: [u8; 8] = [5, 6, 0, 1, 0, 1, 0, 2];
-const FOUR_OCTET: u8 = 65;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct HoldTime(u16);
@@ -93,18 +73,18 @@ pub struct PeerRestart {
 }
 
 impl PeerRestart {
-    fn from(capability: &GracefulRestartCapability) -> Self {
-        let kept = |wanted: AddressType| {
+    fn from(capability: &GracefulRestart) -> Self {
+        let kept = |wanted: AfiSafi| {
             capability
-                .address_families()
+                .families
                 .iter()
-                .any(|family| family.address_type() == wanted && family.forwarding_state())
+                .any(|(family, forwarding)| *family == wanted && *forwarding)
         };
         Self {
-            restarted: capability.restart(),
-            time: Duration::from_secs(u64::from(capability.time())),
-            ipv4_kept: kept(AddressType::Ipv4Unicast),
-            evpn_kept: kept(AddressType::L2VpnBgpEvpn),
+            restarted: capability.restarted,
+            time: Duration::from_secs(u64::from(capability.time)),
+            ipv4_kept: kept(AfiSafi::IPV4_UNICAST),
+            evpn_kept: kept(AfiSafi::EVPN),
         }
     }
 
@@ -127,16 +107,15 @@ pub struct Agreed {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ended {
-    WeNotified(BgpNotificationMessage),
-    TheyNotified(BgpNotificationMessage),
+    WeNotified(Notification),
+    TheyNotified(Notification),
     Closed,
-    Unreadable(String),
     Asked,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
-    Send(BgpMessage),
+    Send(Message),
     Agreed(Agreed),
     Up(Agreed),
     Heard(Heard),
@@ -168,26 +147,28 @@ pub struct Session {
     state: State,
 }
 
-fn notify(notification: BgpNotificationMessage) -> Vec<Step> {
+fn notify(notification: Notification) -> Vec<Step> {
     vec![
-        Step::Send(BgpMessage::Notification(notification.clone())),
+        Step::Send(Message::Notification(notification.clone())),
         Step::End(Ended::WeNotified(notification)),
     ]
 }
 
-fn unexpected(state: &State) -> BgpNotificationMessage {
-    let value = Box::default();
-    BgpNotificationMessage::FiniteStateMachineError(match state {
-        State::OpenSent => {
-            FiniteStateMachineError::ReceiveUnexpectedMessageInOpenSentState { value }
-        }
-        State::OpenConfirm(_) => {
-            FiniteStateMachineError::ReceiveUnexpectedMessageInOpenConfirmState { value }
-        }
-        State::Established { .. } | State::Ended => {
-            FiniteStateMachineError::ReceiveUnexpectedMessageInEstablishedState { value }
-        }
-    })
+fn unexpected(state: &State) -> Notification {
+    Notification::of(Fault::State(match state {
+        State::OpenSent => StateFault::InOpenSent,
+        State::OpenConfirm(_) => StateFault::InOpenConfirm,
+        State::Established { .. } | State::Ended => StateFault::InEstablished,
+    }))
+}
+
+fn wanted(own: AsNumber) -> [Capability; 4] {
+    [
+        Capability::Multiprotocol(AfiSafi::IPV4_UNICAST),
+        Capability::Multiprotocol(AfiSafi::EVPN),
+        Capability::ExtendedNextHop(vec![NextHopEncoding::IPV4_OVER_IPV6]),
+        Capability::FourOctetAs(own.get()),
+    ]
 }
 
 impl Session {
@@ -200,106 +181,87 @@ impl Session {
     }
 
     #[must_use]
-    pub fn open(&self) -> BgpMessage {
+    pub fn open(&self) -> Message {
         let settings = &self.settings;
         let restarted = matches!(settings.restart, Restart::Restarted(_));
         let kept = settings.restart == Restart::Restarted(Forwarding::Kept);
-        let capabilities = vec![
-            BgpCapability::MultiProtocolExtensions(MultiProtocolExtensionsCapability::new(
-                AddressType::Ipv4Unicast,
-            )),
-            BgpCapability::MultiProtocolExtensions(MultiProtocolExtensionsCapability::new(
-                AddressType::L2VpnBgpEvpn,
-            )),
-            BgpCapability::FourOctetAs(FourOctetAsCapability::new(settings.as_number.get())),
-            BgpCapability::ExtendedNextHopEncoding(ExtendedNextHopEncodingCapability::new(vec![
-                ExtendedNextHopEncoding::new(AddressType::Ipv4Unicast, AddressFamily::IPv6),
-            ])),
-            BgpCapability::RouteRefresh,
-            BgpCapability::GracefulRestartCapability(GracefulRestartCapability::new(
-                restarted,
-                false,
-                RESTART_TIME,
-                vec![
-                    GracefulRestartAddressFamily::new(kept, AddressType::Ipv4Unicast),
-                    GracefulRestartAddressFamily::new(kept, AddressType::L2VpnBgpEvpn),
-                ],
-            )),
-        ];
-        BgpMessage::Open(BgpOpenMessage::new(
-            u16::try_from(settings.as_number.get()).unwrap_or(AS_TRANS),
-            settings.hold.get(),
-            settings.router_id,
-            vec![BgpOpenMessageParameter::Capabilities(capabilities.into())],
-        ))
+        let mut capabilities = Vec::from(wanted(settings.as_number));
+        capabilities.push(Capability::RouteRefresh);
+        capabilities.push(Capability::GracefulRestart(GracefulRestart {
+            restarted,
+            time: RESTART_TIME,
+            families: vec![(AfiSafi::IPV4_UNICAST, kept), (AfiSafi::EVPN, kept)],
+        }));
+        Message::Open(Open {
+            my_as: u16::try_from(settings.as_number.get()).unwrap_or(AS_TRANS),
+            hold: settings.hold.get(),
+            id: settings.router_id,
+            capabilities,
+        })
     }
 
-    fn agree(&self, theirs: &BgpOpenMessage) -> Result<Agreed, OpenMessageError> {
-        let value = Box::default;
-        let capabilities = theirs.capabilities();
-        let offers = |wanted: AddressType| {
-            capabilities.iter().any(|capability| {
-                matches!(capability, BgpCapability::MultiProtocolExtensions(mp) if mp.address_type() == wanted)
-            })
+    fn agree(&self, theirs: &Open) -> Result<Agreed, Notification> {
+        let refused = |fault: OpenFault| Notification::of(Fault::Open(fault));
+        let offers = |wanted: &Capability| {
+            match wanted {
+            Capability::ExtendedNextHop(encodings) => theirs.capabilities.iter().any(|offered| {
+                matches!(offered, Capability::ExtendedNextHop(offered) if encodings.iter().all(|one| offered.contains(one)))
+            }),
+            Capability::FourOctetAs(_) => theirs
+                .capabilities
+                .iter()
+                .any(|offered| matches!(offered, Capability::FourOctetAs(_))),
+            wanted => theirs.capabilities.contains(wanted),
+        }
         };
-        let next_hop = capabilities.iter().any(|capability| match capability {
-            BgpCapability::ExtendedNextHopEncoding(encoding) => {
-                encoding.encodings().iter().any(|one| {
-                    one.address_type() == AddressType::Ipv4Unicast
-                        && one.next_hop_afi() == AddressFamily::IPv6
-                })
-            }
-            _ => false,
-        });
-        let four_octet = capabilities.iter().find_map(|capability| match capability {
-            BgpCapability::FourOctetAs(four) => Some(four.asn4()),
-            _ => None,
-        });
-        let mut missing = Vec::new();
-        if !offers(AddressType::Ipv4Unicast) {
-            missing.extend_from_slice(&MULTIPROTOCOL_IPV4);
-        }
-        if !offers(AddressType::L2VpnBgpEvpn) {
-            missing.extend_from_slice(&MULTIPROTOCOL_EVPN);
-        }
-        if !next_hop {
-            missing.extend_from_slice(&NEXT_HOP_IPV6);
-        }
-        if four_octet.is_none() {
-            missing.extend_from_slice(&[FOUR_OCTET, 4]);
-            missing.extend_from_slice(&self.settings.as_number.get().to_be_bytes());
-        }
-        let Some(number) = four_octet.filter(|_| missing.is_empty()) else {
-            return Err(OpenMessageError::UnsupportedCapability {
-                value: missing.into(),
+        let missing: Vec<u8> = wanted(self.settings.as_number)
+            .iter()
+            .filter(|wanted| !offers(wanted))
+            .flat_map(capability_bytes)
+            .collect();
+        if !missing.is_empty() {
+            return Err(Notification {
+                fault: Fault::Open(OpenFault::UnsupportedCapability),
+                data: missing,
             });
-        };
+        }
+        let number = theirs
+            .capabilities
+            .iter()
+            .find_map(|capability| match capability {
+                Capability::FourOctetAs(number) => Some(*number),
+                _ => None,
+            })
+            .unwrap_or(0);
         let two_octet = u16::try_from(number).unwrap_or(AS_TRANS);
         let peer_as = NonZeroU32::new(number)
-            .filter(|_| theirs.my_as() == two_octet)
+            .filter(|_| theirs.my_as == two_octet)
             .map(AsNumber::new)
-            .ok_or(OpenMessageError::BadPeerAs { value: value() })?;
+            .ok_or_else(|| refused(OpenFault::BadPeerAs))?;
         if peer_as == self.settings.as_number {
-            return Err(OpenMessageError::BadPeerAs { value: value() });
+            return Err(refused(OpenFault::BadPeerAs));
         }
-        if theirs.bgp_id() == self.settings.router_id || theirs.bgp_id().is_unspecified() {
-            return Err(OpenMessageError::BadBgpIdentifier { value: value() });
+        if theirs.id == self.settings.router_id || theirs.id.is_unspecified() {
+            return Err(refused(OpenFault::BadIdentifier));
         }
-        let hold = HoldTime::new(theirs.hold_time())
-            .ok_or(OpenMessageError::UnacceptableHoldTime { value: value() })?;
-        let peer_restart = capabilities.iter().find_map(|capability| match capability {
-            BgpCapability::GracefulRestartCapability(restart) => Some(PeerRestart::from(restart)),
-            _ => None,
-        });
+        let hold =
+            HoldTime::new(theirs.hold).ok_or_else(|| refused(OpenFault::UnacceptableHold))?;
+        let peer_restart = theirs
+            .capabilities
+            .iter()
+            .find_map(|capability| match capability {
+                Capability::GracefulRestart(restart) => Some(PeerRestart::from(restart)),
+                _ => None,
+            });
         Ok(Agreed {
             peer_as,
-            peer_id: theirs.bgp_id(),
+            peer_id: theirs.id,
             hold: Duration::from_secs(u64::from(hold.min(self.settings.hold).get())),
             peer_restart,
         })
     }
 
-    fn count(&mut self, heard: &Heard) -> Option<BgpNotificationMessage> {
+    fn count(&mut self, heard: &Heard) -> Option<Notification> {
         let State::Established { counted, .. } = &mut self.state else {
             return None;
         };
@@ -317,11 +279,8 @@ impl Session {
                 counted.remove(&key);
             }
         }
-        (counted.len() > self.settings.most_routes).then(|| {
-            BgpNotificationMessage::CeaseError(CeaseError::MaximumNumberOfPrefixesReached {
-                value: Box::default(),
-            })
-        })
+        (counted.len() > self.settings.most_routes)
+            .then(|| Notification::of(Fault::Cease(Cease::MaximumPrefixes)))
     }
 
     fn heard(&mut self, heard: Heard) -> Vec<Step> {
@@ -338,20 +297,20 @@ impl Session {
         steps
     }
 
-    pub fn received(&mut self, message: BgpMessage) -> Vec<Step> {
+    pub fn received(&mut self, message: Message) -> Vec<Step> {
         let steps = match (&self.state, message) {
             (State::Ended, _) => vec![],
-            (_, BgpMessage::Notification(notification)) => {
+            (_, Message::Notification(notification)) => {
                 vec![Step::End(Ended::TheyNotified(notification))]
             }
-            (State::OpenSent, BgpMessage::Open(theirs)) => match self.agree(&theirs) {
+            (State::OpenSent, Message::Open(theirs)) => match self.agree(&theirs) {
                 Ok(agreed) => {
                     self.state = State::OpenConfirm(agreed);
-                    vec![Step::Agreed(agreed), Step::Send(BgpMessage::KeepAlive)]
+                    vec![Step::Agreed(agreed), Step::Send(Message::KeepAlive)]
                 }
-                Err(error) => notify(BgpNotificationMessage::OpenMessageError(error)),
+                Err(refused) => notify(refused),
             },
-            (State::OpenConfirm(agreed), BgpMessage::KeepAlive) => {
+            (State::OpenConfirm(agreed), Message::KeepAlive) => {
                 let agreed = *agreed;
                 self.state = State::Established {
                     counted: BTreeSet::new(),
@@ -359,82 +318,38 @@ impl Session {
                 };
                 vec![Step::Up(agreed)]
             }
-            (State::Established { .. }, BgpMessage::KeepAlive) => vec![],
-            (State::Established { .. }, BgpMessage::RouteRefresh(_)) => vec![Step::Refresh],
-            (State::Established { peer, .. }, BgpMessage::Update(update)) => {
-                let count = |reach: bool| {
-                    update
-                        .path_attributes()
-                        .iter()
-                        .filter(|attribute| match attribute.value() {
-                            PathAttributeValue::MpReach(_) => reach,
-                            PathAttributeValue::MpUnreach(_) => !reach,
-                            _ => false,
-                        })
-                        .count()
-                };
-                if count(true) > 1 || count(false) > 1 {
-                    notify(BgpNotificationMessage::UpdateMessageError(
-                        UpdateMessageError::MalformedAttributeList {
-                            value: Box::default(),
-                        },
-                    ))
-                } else {
-                    let heard = hear(&update, self.settings.as_number, *peer);
-                    self.heard(heard)
-                }
+            (State::Established { .. }, Message::KeepAlive) => vec![],
+            (State::Established { .. }, Message::RouteRefresh(_)) => vec![Step::Refresh],
+            (State::Established { peer, .. }, Message::Update(update)) => {
+                let heard = hear(&update, self.settings.as_number, *peer);
+                self.heard(heard)
             }
             (state, _) => notify(unexpected(state)),
         };
         self.ended(steps)
     }
 
-    pub fn unreadable(&mut self, frame: &[u8], error: BgpMessageParsingError) -> Vec<Step> {
+    pub fn withdrawn(&mut self, update: &Update, why: UpdateFault) -> Vec<Step> {
         let steps = match &self.state {
             State::Ended => vec![],
-            State::Established { peer, .. }
-                if matches!(
-                    error,
-                    BgpMessageParsingError::BgpUpdateMessageParsingError(_)
-                ) =>
-            {
-                match self.withdrawing(frame, *peer) {
-                    Some(changes) => {
-                        let mut steps = self.heard(Heard::Changes(changes));
-                        steps.push(Step::TreatedAsWithdrawn(error.to_string()));
-                        steps
-                    }
-                    None => notify(BgpNotificationMessage::from(error)),
-                }
+            State::Established { .. } => {
+                let mut steps = self.heard(Heard::Changes(withdrawn(update)));
+                steps.push(Step::TreatedAsWithdrawn(format!("{why:?}")));
+                steps
             }
-            _ => notify(BgpNotificationMessage::from(error)),
+            state => notify(unexpected(state)),
         };
         self.ended(steps)
     }
 
-    fn withdrawing(&self, frame: &[u8], peer: AsNumber) -> Option<Vec<Change>> {
-        let mut changes = Vec::new();
-        for update in as_withdrawn(frame)? {
-            let Ok(Some((BgpMessage::Update(update), _))) =
-                codec().decode(&mut BytesMut::from(&update[..]))
-            else {
-                return None;
-            };
-            if let Heard::Changes(withdrawn) = hear(&update, self.settings.as_number, peer) {
-                changes.extend(withdrawn);
-            }
-        }
-        Some(changes)
+    fn refused(&mut self, notification: Notification) -> Vec<Step> {
+        self.state = State::Ended;
+        notify(notification)
     }
 
     pub fn hold_expired(&mut self) -> Vec<Step> {
         self.state = State::Ended;
-        notify(BgpNotificationMessage::HoldTimerExpiredError(
-            HoldTimerExpiredError::Unspecific {
-                sub_code: 0,
-                value: Box::default(),
-            },
-        ))
+        notify(Notification::of(Fault::HoldTimerExpired))
     }
 }
 
@@ -445,7 +360,7 @@ pub fn keeps_the_one_it_opened(own_id: Ipv4Addr, their_id: Ipv4Addr) -> bool {
 
 #[derive(Debug)]
 pub enum Command {
-    Send(Vec<BgpMessage>),
+    Send(Vec<Message>),
     Close,
 }
 
@@ -457,50 +372,20 @@ pub enum Event {
     Refresh,
 }
 
-enum Frame {
-    Message(BgpMessage),
-    Unreadable {
-        bytes: BytesMut,
-        error: BgpMessageParsingError,
-    },
-}
-
-#[derive(Debug, thiserror::Error)]
-enum Framing {
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error("a message of {0} bytes")]
-    Length(u16),
-    #[error("{0}")]
-    Codec(String),
-}
-
 struct Frames;
 
 impl Decoder for Frames {
-    type Item = Frame;
-    type Error = Framing;
+    type Item = Result<Decoded, Notification>;
+    type Error = std::io::Error;
 
-    fn decode(&mut self, buffer: &mut BytesMut) -> Result<Option<Frame>, Framing> {
-        let Some(&[high, low]) = buffer.get(HEADER - 3..HEADER - 1) else {
-            return Ok(None);
-        };
-        let length = u16::from_be_bytes([high, low]);
-        if !(HEADER..=LONGEST).contains(&usize::from(length)) {
-            return Err(Framing::Length(length));
-        }
-        if buffer.len() < usize::from(length) {
-            buffer.reserve(usize::from(length) - buffer.len());
-            return Ok(None);
-        }
-        let bytes = buffer.split_to(usize::from(length));
-        match codec().decode(&mut bytes.clone()) {
-            Ok(Some((message, _))) => Ok(Some(Frame::Message(message))),
-            Err(BgpCodecDecoderError::BgpMessageParsingError(error)) => {
-                Ok(Some(Frame::Unreadable { bytes, error }))
+    fn decode(&mut self, buffer: &mut BytesMut) -> std::io::Result<Option<Self::Item>> {
+        match frame_length(buffer) {
+            Ok(None) => Ok(None),
+            Ok(Some(length)) => Ok(Some(decode(&buffer.split_to(length)))),
+            Err(notification) => {
+                buffer.clear();
+                Ok(Some(Err(notification)))
             }
-            Ok(None) => Err(Framing::Codec("a whole message read as incomplete".into())),
-            Err(error) => Err(Framing::Codec(error.to_string())),
         }
     }
 }
@@ -513,12 +398,9 @@ struct Outgoing {
 }
 
 impl Outgoing {
-    fn push(&mut self, message: BgpMessage) -> Result<(), Ended> {
-        BgpCodec::new(true)
-            .encode(message, &mut self.bytes)
-            .map_err(|error| Ended::Unreadable(format!("{error:?}")))?;
+    fn push(&mut self, message: &Message) {
+        self.bytes.extend_from_slice(&encoded(message));
         self.stalled_since.get_or_insert_with(Instant::now);
-        Ok(())
     }
 
     fn wrote(&mut self, count: usize) {
@@ -547,36 +429,27 @@ impl Outgoing {
     }
 }
 
-fn out_of_resources() -> BgpNotificationMessage {
-    BgpNotificationMessage::CeaseError(CeaseError::OutOfResources {
-        value: Box::default(),
-    })
+fn out_of_resources() -> Notification {
+    Notification::of(Fault::Cease(Cease::OutOfResources))
 }
 
 async fn give_up<W: AsyncWrite + Unpin>(mut out: Outgoing, writer: &mut W) -> Ended {
     let notification = out_of_resources();
     out.bytes.clear();
-    let _ = out.push(BgpMessage::Notification(notification.clone()));
+    out.push(&Message::Notification(notification.clone()));
     out.finish(writer).await;
     Ended::WeNotified(notification)
 }
 
-fn read(session: &mut Session, read: Option<Result<Frame, Framing>>) -> Vec<Step> {
+fn read(
+    session: &mut Session,
+    read: Option<std::io::Result<Result<Decoded, Notification>>>,
+) -> Vec<Step> {
     match read {
-        Some(Ok(Frame::Message(message))) => session.received(message),
-        Some(Ok(Frame::Unreadable { bytes, error })) => session.unreadable(&bytes, error),
-        Some(Err(Framing::Length(length))) => {
-            session.state = State::Ended;
-            notify(BgpNotificationMessage::MessageHeaderError(
-                MessageHeaderError::BadMessageLength {
-                    value: length.to_be_bytes().into(),
-                },
-            ))
-        }
-        Some(Err(Framing::Io(_))) | None => vec![Step::End(Ended::Closed)],
-        Some(Err(error @ Framing::Codec(_))) => {
-            vec![Step::End(Ended::Unreadable(error.to_string()))]
-        }
+        Some(Ok(Ok(Decoded::Message(message)))) => session.received(message),
+        Some(Ok(Ok(Decoded::Withdrawn { update, why }))) => session.withdrawn(&update, why),
+        Some(Ok(Err(notification))) => session.refused(notification),
+        Some(Err(_)) | None => vec![Step::End(Ended::Closed)],
     }
 }
 
@@ -592,9 +465,7 @@ where
     let (reader, mut writer) = tokio::io::split(io);
     let mut reader = FramedRead::new(reader, Frames);
     let mut out = Outgoing::default();
-    if let Err(ended) = out.push(session.open()) {
-        return ended;
-    }
+    out.push(&session.open());
     let mut hold = HOLD_BEFORE_OPEN;
     let mut deadline = Instant::now() + hold;
     let mut keepalive_at: Option<Instant> = None;
@@ -608,7 +479,7 @@ where
             biased;
             () = sleep_until(keepalive_at.unwrap_or(deadline)), if keepalive_at.is_some() => {
                 keepalive_at = Some(Instant::now() + hold / 3);
-                vec![Step::Send(BgpMessage::KeepAlive)]
+                vec![Step::Send(Message::KeepAlive)]
             }
             written = writer.write(&out.bytes), if !out.bytes.is_empty() => match written {
                 Ok(0) | Err(_) => return Ended::Closed,
@@ -624,8 +495,7 @@ where
             command = commands.recv() => match command {
                 Some(Command::Send(messages)) => messages.into_iter().map(Step::Send).collect(),
                 Some(Command::Close) | None => {
-                    let notification = BgpNotificationMessage::CeaseError(CeaseError::AdministrativeShutdown { value: Box::default() });
-                    let _ = out.push(BgpMessage::Notification(notification));
+                    out.push(&Message::Notification(Notification::of(Fault::Cease(Cease::AdministrativeShutdown))));
                     out.finish(&mut writer).await;
                     return Ended::Asked;
                 }
@@ -653,9 +523,7 @@ where
         for step in steps {
             match step {
                 Step::Send(message) => {
-                    if let Err(ended) = out.push(message) {
-                        return ended;
-                    }
+                    out.push(&message);
                 }
                 Step::Agreed(agreed) => {
                     hold = agreed.hold;

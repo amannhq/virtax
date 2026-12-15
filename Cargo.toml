@@ -98,9 +98,6 @@ linux-loader = { version = "0.14", features = ["bzimage", "elf"] }
 libloading = "0.9"
 mime_guess = "2"
 openraft = { version = "0.10", default-features = false, features = ["serde", "tokio-rt"] }
-netgauze-bgp-pkt = { version = "0.14", features = ["codec"] }
-netgauze-iana = "0.14"
-netgauze-parse-utils = "0.14"
 netlink-packet-core = "0.8"
 netlink-packet-route = "0.25"
 netlink-sys = "0.8"
