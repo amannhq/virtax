@@ -263,16 +263,16 @@ async fn an_ingress_node_learns_the_challenges_and_own_names_in_the_state_s_orde
                 .iter()
                 .map(|challenge| challenge.token.as_str())
                 .collect::<Vec<_>>(),
-            ["t2", "t1"],
-            "the challenges, in the state's order"
+            ["t1", "t2"],
+            "the challenges, in the state's order: their tokens' at rules 5"
         );
         assert_eq!(
             own_names
                 .iter()
                 .map(|own| own.hostname.to_string())
                 .collect::<Vec<_>>(),
-            ["z.example.com", "a.example.com"],
-            "the own names, in the state's order"
+            ["a.example.com", "z.example.com"],
+            "the own names, in the state's order: their names' at rules 5"
         );
         stop.cancel();
         node.stop.cancel();
@@ -403,8 +403,14 @@ async fn an_ingress_node_serves_the_ranges_ports_and_gateways_of_the_state_it_ho
             .map(|held| held.address.to_string())
             .collect();
         assert_eq!(held, ["203.0.113.7"], "the range's holder");
-        let ports: Vec<u32> = view.ports.iter().map(|port| u32::from(port.port)).collect();
-        assert_eq!(ports, allocated, "every port, in the order they were allocated");
+        let mut ports: Vec<u32> = view.ports.iter().map(|port| u32::from(port.port)).collect();
+        let mut allocated = allocated;
+        ports.sort_unstable();
+        allocated.sort_unstable();
+        assert_eq!(
+            ports, allocated,
+            "every port allocated: at rules 5 in the order of their ids, which are drawn at random"
+        );
         assert_eq!(view.gateways.len(), 1, "the gateway");
         assert_eq!(view.gateways[0].host_key, "HOST KEY PEM");
         stop.cancel();

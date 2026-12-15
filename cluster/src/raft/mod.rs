@@ -123,13 +123,40 @@ pub async fn start(
     start_applying(name, keep, network, crate::APPLIES).await
 }
 
-/// The store of a copy of a keep, opened; `None` when there is none.
-fn copied_store(keep: &Path) -> std::io::Result<Option<crate::state::Keeper>> {
-    let place = machine::store_place(&keep.join("state.sqlite"));
-    if !made::finished(&place)? {
+/// Why a node of a build that applies `applies` does not start on `keep`:
+/// it holds `state.sqlite`, the whole copy a build before rules 5 kept the
+/// state in, and no store of rows. Nothing is opened, written or removed
+/// to find it out.
+fn older_keep(keep: &Path, applies: crate::proto::Applies) -> std::io::Result<Option<String>> {
+    let whole = keep.join("state.sqlite");
+    if !whole.try_exists()? || made::finished(&machine::store_place(&whole))? {
         return Ok(None);
     }
-    crate::state::Keeper::open(&place).map(Some)
+    Ok(Some(format!(
+        "the state kept at {} is in state.sqlite alone, with no store of rows beside it: either a build before rules 5 kept it, and it is from rules older than {}, the oldest this node's build knows, or a node of rules 5 lost its state.rows, and its state.sqlite is the copy written at the raise. In the first case the cluster first runs a build that knows both those rules and newer ones, and raises its rules; in the second the node is given its state again (its keep emptied, it joins anew). Until then this node changes nothing in its keep and does not start",
+        keep.display(),
+        applies.from
+    )))
+}
+
+/// Why a node does not start on the store of rows in `keep`: a store made
+/// whole that cannot be read, such as one holding rows and no position. It
+/// is read before the log is opened or anything is made, so that a keep a
+/// node refuses is left as it was; a store being put in place of another (a
+/// snapshot installed when the node stopped) is left to the open, which
+/// finishes that first.
+fn unreadable_keep(keep: &Path) -> std::io::Result<Option<String>> {
+    let place = machine::store_place(&keep.join("state.sqlite"));
+    if !made::finished(&place)? || crate::state::Keeper::replacing(&place)? {
+        return Ok(None);
+    }
+    let keeper = crate::state::Keeper::open(&place)?;
+    Ok(keeper.read().err().map(|unreadable| {
+        format!(
+            "the state kept at {} cannot be read: {unreadable}; this node changes nothing in its keep and does not start, and a person must look at it",
+            place.display()
+        )
+    }))
 }
 
 /// What [`replay`] came to.
@@ -147,15 +174,12 @@ pub struct Replayed {
 }
 
 /// Brings a COPY of a node's keep from a snapshot it set aside (which this
-/// build installs, or is held up on), else from the row store (from rules 5,
-/// where the database beside it was written for the last time at the raise
-/// and the log is purged up to the store, so no replay base is kept), else
-/// from its replay base, else from the state kept there when the log no
-/// longer follows the base, to everything its log has committed (to `upto`
-/// when given), by this build's rules. It refuses a log that lacks an entry
-/// after the state it starts from (purged past it). A build held up on the
-/// copy stops where it is held, and says why. Never point it at a keep a
-/// node uses: it writes the base over the kept state.
+/// build installs, or is held up on), else from its store of rows, to
+/// everything its log has committed (to `upto` when given), by this build's
+/// rules. It refuses a log that lacks an entry after the state it starts
+/// from (purged past it), and a keep a build before rules 5 kept whole. A
+/// build held up on the copy stops where it is held, and says why. Never
+/// point it at a keep a node uses.
 pub async fn replay(keep: &Path, upto: Option<u64>) -> std::io::Result<Replayed> {
     replay_applying(keep, upto, crate::APPLIES).await
 }
@@ -168,74 +192,32 @@ pub(crate) async fn replay_applying(
 ) -> std::io::Result<Replayed> {
     use openraft::RaftLogReader;
     use openraft::storage::RaftLogStorage;
-    let index_of = |applied: String| {
-        serde_json::from_str::<Option<openraft::type_config::alias::LogIdOf<Types>>>(&applied)
-            .ok()
-            .flatten()
-            .map(|id| id.index)
-    };
+    if let Some(why) = older_keep(keep, applies)? {
+        return Err(std::io::Error::other(why));
+    }
     let mut log = Log::open(&keep.join("log"))?;
     let purged = log
         .get_log_state()
         .await?
         .last_purged_log_id
         .map(|id| id.index);
-    let rows: Option<Option<u64>> = match copied_store(keep)? {
-        Some(keeper) => Some(
-            keeper
-                .position()
-                .map_err(std::io::Error::from)?
-                .and_then(|at| at.applied)
-                .map(|id| id.index),
-        ),
-        None => None,
+    let kept: Option<u64> = {
+        let keeper = crate::state::Keeper::open(&machine::store_place(&keep.join("state.sqlite")))?;
+        let aside = keeper
+            .aside()?
+            .and_then(|(meta, _)| {
+                serde_json::from_slice::<openraft::type_config::alias::SnapshotMetaOf<Types>>(&meta)
+                    .ok()
+            })
+            .and_then(|meta| meta.last_log_id)
+            .map(|id| id.index);
+        let rows = keeper
+            .position()
+            .map_err(std::io::Error::from)?
+            .and_then(|at| at.applied)
+            .map(|id| id.index);
+        aside.or(rows)
     };
-    let connection =
-        rusqlite::Connection::open(keep.join("state.sqlite")).map_err(std::io::Error::other)?;
-    let aside: Option<u64> = connection
-        .query_row("SELECT meta FROM set_aside", [], |row| {
-            row.get::<_, String>(0)
-        })
-        .ok()
-        .and_then(|meta| {
-            serde_json::from_str::<openraft::type_config::alias::SnapshotMetaOf<Types>>(&meta).ok()
-        })
-        .and_then(|meta| meta.last_log_id)
-        .map(|id| id.index);
-    let kept = match (aside, rows) {
-        (Some(aside), _) => Some(aside),
-        (None, Some(rows)) => rows,
-        (None, None) => {
-            let kept: Option<u64> = connection
-                .query_row("SELECT applied FROM kept", [], |row| {
-                    row.get::<_, String>(0)
-                })
-                .ok()
-                .and_then(index_of);
-            let base: Option<u64> = connection
-                .query_row("SELECT applied FROM replay_base", [], |row| {
-                    row.get::<_, String>(0)
-                })
-                .ok()
-                .and_then(index_of)
-                .filter(|base| purged.is_none_or(|purged| purged <= *base))
-                .filter(|base| kept.is_some_and(|kept| *base <= kept));
-            match base {
-                Some(base) => {
-                    connection
-                        .execute(
-                            "UPDATE kept SET applied = b.applied, membership = b.membership, state = b.state
-                             FROM (SELECT applied, membership, state FROM replay_base) AS b",
-                            [],
-                        )
-                        .map_err(std::io::Error::other)?;
-                    Some(base)
-                }
-                None => kept,
-            }
-        }
-    };
-    drop(connection);
     if let Some(purged) = purged
         && kept.is_none_or(|kept| purged > kept)
     {
@@ -297,6 +279,12 @@ async fn started(
     network: Network,
     applies: crate::proto::Applies,
 ) -> Result<(Raft, Arc<Shared>), Unstarted> {
+    if let Some(why) = older_keep(keep, applies).map_err(Unstarted::State)? {
+        return Err(Unstarted::State(std::io::Error::other(why)));
+    }
+    if let Some(why) = unreadable_keep(keep).map_err(Unstarted::State)? {
+        return Err(Unstarted::State(std::io::Error::other(why)));
+    }
     std::fs::create_dir_all(keep).map_err(Unstarted::Log)?;
     let mut log = Log::open(&keep.join("log")).map_err(Unstarted::Log)?;
     let machine = Box::pin(Machine::open_applying(

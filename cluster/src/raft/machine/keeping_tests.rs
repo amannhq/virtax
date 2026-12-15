@@ -7,7 +7,7 @@
 
 use openraft::storage::IOFlushed;
 
-use super::fourth_tests::{applied, entries, generated, raise};
+use super::logged::{applied, entries, generated, raise};
 use super::*;
 use crate::proto::{self, change::Change as Kind};
 use keeping::Keeping;
@@ -76,9 +76,19 @@ async fn a_keeper_that_falls_behind_never_holds_applying_up_and_the_log_waits_fo
         .as_ref()
         .expect("kept by rows from the raise");
     keeping.stall();
+    let mut told = machine.shared().agreed();
     for batch in all[raised..].chunks(3) {
         applying(&mut machine, batch).await;
     }
+    let mut last_told = None;
+    while let Ok(agreed) = told.try_recv() {
+        last_told = Some(agreed.at);
+    }
+    assert_eq!(
+        last_told,
+        Some(Position(changes.len() as u64)),
+        "every change was told as agreed before it was kept"
+    );
     let keeping = machine.keeping.as_ref().expect("still kept by rows");
     assert!(
         keeping.holds_back(),
