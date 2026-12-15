@@ -1,15 +1,23 @@
 #!/bin/bash
 # The speaker against two switches of a stand-in fabric, all on this host: two leaves running FRR (bgpd, bfdd)
-# and two nodes running the worker's speaker, each node cabled to both leaves by a link of its own, eBGP unnumbered
-# on each link. Each node has its endpoint on lo and its learned map pinned in a bpffs of the script's own.
+# and two nodes running the worker's speaker, eBGP unnumbered on each link. Each node is a host of two cards:
+# a bond of the first card's two ports carries the node's address and its default route to a management
+# switch, untouched by the speaker; the second card's two ports are its links, one to each leaf. Each node has
+# its endpoint on lo, and the speaker makes its learned map in a bpffs of the script's own.
 #
-#     fab-n1 (AS 65011, endpoint 10.255.0.11) --n1-up-- fab-l1 (AS 65201) --n2-up-- fab-n2 (AS 65012, 10.255.0.12)
-#                                             --n1-up2- fab-l2 (AS 65202) --n2-up2-
+#                 fab-mg (192.0.2.1, the management switch)
+#                  |  bond0 (eth0, eth1)          |  bond0 (eth0, eth1)
+#     fab-n1 (AS 65011, endpoint 10.255.0.11)    fab-n2 (AS 65012, endpoint 10.255.0.12)
+#        n1-up -- fab-l1 (AS 65201) -- n2-up
+#        n1-up2 - fab-l2 (AS 65202) - n2-up2
 #
-# Both nodes connect one network (VNI 1001, 10.50.8.0/24); n1 holds 10.50.8.6 and n2 holds 10.50.8.5. The cases:
-# sessions and BFD come up, each node routes to the other's endpoint over both links, each learns the other's
-# address, a release is unlearned, a link without carrier is left out, and a speaker killed and started again keeps
-# its routes and learns again what it had learned.
+# The cases: the configuration's fits refuses the bond and each of its members as a link; sessions and BFD come
+# up; each node routes to the other's endpoint over both links, and reaches it by either link alone; what the
+# host sends for itself still leaves by the bond; n1 connects net-a (10.50.8.0/24) and n2 net-b (10.60.8.0/24),
+# two networks of one routed network (VNI 1001, one target), n1 holds 10.50.8.6 and n2 10.60.8.5, and each
+# learns the other's and never its own; a release is unlearned; a link without carrier is
+# left out; a speaker killed and started again keeps its routes and learns again; and the bond, its members, its
+# addresses and its routes are the same at the end as at the start.
 #
 # usage: stand-in [WORKER] [SPEAKER_ASK]     as root; prints one line per case, then PASS or FAIL
 #   WORKER defaults to target/debug/virtax-worker, SPEAKER_ASK to target/debug/speaker-ask (cargo build first).
@@ -27,9 +35,14 @@ command -v jq >/dev/null || { echo "stand-in: jq is missing"; exit 2; }
 here=$(mktemp -d)
 nodes=(fab-n1 fab-n2)
 leaves=(fab-l1 fab-l2)
+switch=fab-mg
 ns() { ip netns exec "$@"; }
 
 end() {
+    if [ -n "${STAND_IN_KEEP:-}" ]; then
+        echo "kept for a look: $here; the namespaces are ${nodes[*]} ${leaves[*]} $switch"
+        return
+    fi
     for node in "${nodes[@]}"; do
         [ -f "$here/$node.pid" ] && kill -9 "$(cat "$here/$node.pid")" 2>/dev/null
     done
@@ -37,7 +50,7 @@ end() {
         for pid in "/run/frr/$leaf"/*.pid; do [ -f "$pid" ] && kill -9 "$(cat "$pid")" 2>/dev/null; done
         rm -rf "/run/frr/$leaf" "/etc/frr/$leaf"
     done
-    for name in "${nodes[@]}" "${leaves[@]}"; do ip netns del "$name" 2>/dev/null; done
+    for name in "${nodes[@]}" "${leaves[@]}" "$switch"; do ip netns del "$name" 2>/dev/null; done
     umount "$here/bpf" 2>/dev/null
     rm -rf "$here"
 }
@@ -59,15 +72,33 @@ case_() { # case_ NAME SECONDS COMMAND...: COMMAND must succeed within SECONDS
     echo "ok   $name"
 }
 
-for name in "${nodes[@]}" "${leaves[@]}"; do
+for name in "${nodes[@]}" "${leaves[@]}" "$switch"; do
     ip netns add "$name"
     ns "$name" ip link set lo up
+done
+ns "$switch" ip link add mg0 type bridge
+ns "$switch" ip link set mg0 up
+ns "$switch" ip addr add 192.0.2.1/24 dev mg0
+for i in 1 2; do
+    node=fab-n$i
+    ns "$node" ip link add bond0 type bond mode active-backup miimon 100
+    for port in 0 1; do
+        ip link add "n$i-p$port" netns "$switch" type veth peer name "eth$port" netns "$node"
+        ns "$switch" ip link set "n$i-p$port" master mg0 up
+        ns "$node" ip link set "eth$port" master bond0
+    done
+    ns "$node" ip link set bond0 up
+    ns "$node" ip addr add "192.0.2.1$i/24" dev bond0
+    ns "$node" ip route add default via 192.0.2.1 dev bond0
 done
 for leaf in "${leaves[@]}"; do
     ns "$leaf" sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 done
 cable() { # cable LEAF LEAF_SIDE NODE NODE_SIDE
     ip link add "$2" netns "$1" mtu 9216 type veth peer name "$4" netns "$3" mtu 9216
+    # As the installer sets a host's links: the switches' RAs give no default route, which would send the
+    # host's own IPv6 traffic into the fabric (the RAs are still read, for the switch's router flag).
+    ns "$3" sysctl -qw "net.ipv6.conf.$4.accept_ra_defrtr=0"
     ns "$1" ip link set "$2" up
     ns "$3" ip link set "$4" up
 }
@@ -120,11 +151,24 @@ leaf fab-l2 65202 10.255.1.2
 
 mkdir -p "$here/bpf"
 mount -t bpf bpf "$here/bpf"
-node_up() { # node_up NODE: its speaker, started in the background
+node_up() { # node_up NODE: its speaker, started in the background; ip netns exec becomes it, so $! is its pid
     local node=$1
-    ns "$node" "$worker" speaker --config "$here/$node.toml" --at "$here/$node/speaker.sock" --pins "$here/bpf/$node" \
-        </dev/null >>"$here/$node.log" 2>&1 &
+    ip netns exec "$node" "$worker" speaker --config "$here/$node.toml" --at "$here/$node/speaker.sock" \
+        --pins "$here/bpf/$node" </dev/null >>"$here/$node.log" 2>&1 &
     echo $! >"$here/$node.pid"
+}
+bond_state() { # bond_state NODE: the bond's members, mode, addresses and routes, one per line
+    ns "$1" ip -o link show master bond0 | awk '{print $2}' | sort
+    ns "$1" ip -d link show bond0 | grep -o 'bond mode [a-z-]*'
+    ns "$1" ip -o addr show dev bond0 | awk '{print $3, $4}' | sort
+    ns "$1" ip route show table all | grep 'dev bond0' | grep -v 'proto 158' | sort
+}
+refused_as_link() { # refused_as_link NODE LINK: begin refuses the link, saying link-in-use for it
+    local node=$1 link=$2
+    sed "s/^links = .*/links = [\"$link\"]/" "$here/$node.toml" >"$here/$node-$link.toml"
+    ! timeout 10 ip netns exec "$node" "$worker" speaker --config "$here/$node-$link.toml" \
+        --at "$here/$node-$link.sock" --pins "$here/bpf/$node-$link" >"$here/$node-$link.log" 2>&1 &&
+        grep -q "link-in-use ($link)" "$here/$node-$link.log"
 }
 for i in 1 2; do
     node=fab-n$i
@@ -132,8 +176,6 @@ for i in 1 2; do
     ns "$node" sysctl -qw net.ipv4.fib_multipath_hash_policy=1 net.ipv4.conf.all.ignore_routes_with_linkdown=1 \
         "net.ipv4.conf.n$i-up.ignore_routes_with_linkdown=1" "net.ipv4.conf.n$i-up2.ignore_routes_with_linkdown=1"
     mkdir -p "$here/bpf/$node" "$here/$node.keep"
-    bpftool map create "$here/bpf/$node/fabric_learned" type lpm_trie key 12 value 100 entries 4096 \
-        name fabric_learned flags 1
     cat >"$here/$node.toml" <<EOF
 [common]
 addresses = "10.64.0.0/10"
@@ -148,8 +190,12 @@ as = 6501$i
 endpoint = "10.255.0.1$i"
 links = ["n$i-up", "n$i-up2"]
 EOF
-    node_up "$node"
+    bond_state "$node" >"$here/$node.bond-before"
 done
+for link in bond0 eth0 eth1; do
+    case_ "fits refuses $link of n1 as a link: link-in-use" 1 refused_as_link fab-n1 "$link"
+done
+for node in "${nodes[@]}"; do node_up "$node"; done
 
 ask() { # ask NODE ARGS...
     local node=$1
@@ -157,6 +203,14 @@ ask() { # ask NODE ARGS...
     ns "$node" "$ask_bin" --at "$here/$node/speaker.sock" "$@"
 }
 both_links_up() { ask "$1" seen | grep -q 'up: true }, LinkSeen { link: "[^"]*", up: true'; }
+map_made() { bpftool map show pinned "$here/bpf/$1/fabric_learned" | grep -q lpm_trie; }
+reached() { ns "$1" ping -c1 -W1 -I "$2" "$3"; } # reached NODE FROM TO: TO answers FROM
+by_bond() { # by_bond NODE: the host's own traffic, to the switch and beyond it, leaves by the bond
+    ns "$1" ip route get 198.51.100.7 | grep -q 'dev bond0' &&
+        ns "$1" ip route get 192.0.2.1 | grep -q 'dev bond0' && ns "$1" ping -c1 -W1 192.0.2.1
+}
+same_bond() { bond_state "$1" | diff -q - "$here/$1.bond-before"; }
+no_default_by_a_link() { ! ns "$1" ip -4 route show default | grep -vq 'dev bond0' && ! ns "$1" ip -6 route show default | grep -q .; }
 bfd_up() { [ "$(vtysh -N "$1" -c 'show bfd peers brief' | grep -c ' up ')" = 2 ]; }
 multipath_to() { # multipath_to NODE ENDPOINT: a route of the speaker's own, by both links
     [ "$(ip -n "$1" route show "$2" proto 158 | grep -c 'nexthop via inet6')" = 2 ]
@@ -184,16 +238,30 @@ case_ "each leaf checks both nodes with BFD" 30 bfd_up fab-l1
 case_ "  and the other leaf too" 10 bfd_up fab-l2
 case_ "n2 reaches n1's endpoint by both links" 30 multipath_to fab-n2 10.255.0.11
 case_ "n1 reaches n2's endpoint by both links" 30 multipath_to fab-n1 10.255.0.12
+case_ "each speaker made its learned map, none was pinned" 5 map_made fab-n1
+case_ "  and n2's too" 1 map_made fab-n2
+for link in n2-up n2-up2; do
+    ns fab-n2 ip link set "$link" down
+    case_ "n1's endpoint answers n2's with $link down" 30 reached fab-n2 10.255.0.12 10.255.0.11
+    ns fab-n2 ip link set "$link" up
+    case_ "  and by both links again" 60 multipath_to fab-n2 10.255.0.11
+done
+for node in "${nodes[@]}"; do
+    case_ "what $node sends for itself leaves by its bond" 5 by_bond "$node"
+    case_ "  and no default route of $node goes by a link" 1 no_default_by_a_link "$node"
+done
+[ -n "${STAND_IN_STOP:-}" ] && exit 1
 
-net=(net-a --vni 1001 --import 65100:1001 --export 65100:1001 --range 10.50.8.0/24)
-ask fab-n1 connect "${net[@]}" >/dev/null
-ask fab-n2 connect "${net[@]}" >/dev/null
+targets=(--vni 1001 --import 65100:1001 --export 65100:1001)
+ask fab-n1 connect net-a "${targets[@]}" --range 10.50.8.0/24 >/dev/null
+ask fab-n2 connect net-b "${targets[@]}" --range 10.60.8.0/24 >/dev/null
 ask fab-n1 hold net-a 10.50.8.6 >/dev/null
-ask fab-n2 hold net-a 10.50.8.5 >/dev/null
+ask fab-n2 hold net-b 10.60.8.5 >/dev/null
 case_ "n2 learns n1's machine" 30 learned fab-n2 10.50.8.6/32 10.255.0.11
-case_ "n1 learns n2's machine" 30 learned fab-n1 10.50.8.5/32 10.255.0.12
-case_ "n1 learns n2's range" 30 learned fab-n1 10.50.8.0/24 10.255.0.12
+case_ "n1 learns n2's machine" 30 learned fab-n1 10.60.8.5/32 10.255.0.12
+case_ "n1 learns n2's range" 30 learned fab-n1 10.60.8.0/24 10.255.0.12
 case_ "n1 never learns its own machine" 1 not_learned fab-n1 10.50.8.6/32 10.255.0.11
+case_ "n1 never learns its own network's range" 1 not_learned fab-n1 10.50.8.0/24 10.255.0.11
 
 ask fab-n1 release net-a 10.50.8.6 >/dev/null
 case_ "n2 forgets what n1 released" 30 not_learned fab-n2 10.50.8.6/32 10.255.0.11
@@ -210,9 +278,14 @@ case_ "n2's routes stay while its speaker is down" 1 multipath_to fab-n2 10.255.
 case_ "  and so does what it learned" 1 learned fab-n2 10.50.8.6/32 10.255.0.11
 node_up fab-n2
 case_ "n2's speaker comes back on both links" 60 both_links_up fab-n2
-case_ "  says that it kept its routes from before" 1 grep -q kept_from_before=true "$here/fab-n2.log"
+said() { sed 's/\x1b\[[0-9;]*m//g' "$here/$1.log" | grep -q "$2"; } # said NODE TEXT: the speaker's log says it
+case_ "  says that it kept its routes from before" 1 said fab-n2 kept_from_before=true
 case_ "  still learns n1's machine" 30 learned fab-n2 10.50.8.6/32 10.255.0.11
-case_ "  and n1 learns from n2's record, told nothing again" 30 learned fab-n1 10.50.8.5/32 10.255.0.12
+case_ "  and n1 learns from n2's record, told nothing again" 30 learned fab-n1 10.60.8.5/32 10.255.0.12
+
+for node in "${nodes[@]}"; do
+    case_ "$node's bond, members, addresses and routes are as they were" 1 same_bond "$node"
+done
 
 if [ "$failed" = 0 ]; then
     echo PASS
