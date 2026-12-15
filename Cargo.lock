@@ -5290,8 +5290,10 @@ dependencies = [
 name = "virtax-fabric"
 version = "0.0.0"
 dependencies = [
+ "aya",
  "bytes",
  "ipnet",
+ "libc",
  "netlink-packet-core",
  "netlink-packet-route",
  "netlink-sys",
@@ -5304,6 +5306,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "virtax-fabric-maps",
 ]
 
 [[package]]

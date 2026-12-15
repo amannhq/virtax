@@ -1,0 +1,191 @@
+use std::cell::RefCell;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::rc::Rc;
+
+use super::*;
+use crate::wire::RouterAddress;
+
+#[derive(Clone)]
+struct Fake<K: Ord + Clone, V: Clone> {
+    held: Rc<RefCell<BTreeMap<K, V>>>,
+    refused: Rc<RefCell<BTreeSet<K>>>,
+}
+
+impl<K: Ord + Clone, V: Clone> Default for Fake<K, V> {
+    fn default() -> Self {
+        Self {
+            held: Rc::default(),
+            refused: Rc::default(),
+        }
+    }
+}
+
+impl Table for Fake<Ipv4Net, Hops> {
+    fn read(&mut self) -> io::Result<BTreeMap<Ipv4Net, Hops>> {
+        Ok(self.held.borrow().clone())
+    }
+    fn put(&mut self, block: Ipv4Net, hops: &Hops) -> io::Result<()> {
+        if self.refused.borrow().contains(&block) {
+            return Err(io::Error::other("refused"));
+        }
+        self.held.borrow_mut().insert(block, hops.clone());
+        Ok(())
+    }
+    fn take(&mut self, block: Ipv4Net) -> io::Result<()> {
+        self.held.borrow_mut().remove(&block);
+        Ok(())
+    }
+}
+
+impl Learned for Fake<(Vni, Ipv4Net), BTreeSet<Reaching>> {
+    fn read(&mut self) -> io::Result<BTreeMap<(Vni, Ipv4Net), BTreeSet<Reaching>>> {
+        Ok(self.held.borrow().clone())
+    }
+    fn put(&mut self, key: (Vni, Ipv4Net), ways: &BTreeSet<Reaching>) -> io::Result<()> {
+        self.held.borrow_mut().insert(key, ways.clone());
+        Ok(())
+    }
+    fn take(&mut self, key: (Vni, Ipv4Net)) -> io::Result<()> {
+        self.held.borrow_mut().remove(&key);
+        Ok(())
+    }
+}
+
+fn block(text: &str) -> Ipv4Net {
+    text.parse().expect("a block")
+}
+
+fn hops(index: u32) -> Hops {
+    Hops::from([(index, Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))])
+}
+
+fn ways(last: u8) -> BTreeSet<Reaching> {
+    BTreeSet::from([Reaching {
+        endpoint: Ipv4Addr::new(10, 255, 0, last),
+        router: RouterAddress::new([2, 0, 0, 0, 0, last]),
+    }])
+}
+
+fn vni() -> Vni {
+    Vni::new(1001).expect("a VNI")
+}
+
+#[test]
+fn what_the_last_run_left_is_read_back_and_kept_until_removing_is_allowed() {
+    let table = Fake::<Ipv4Net, Hops>::default();
+    let learned = Fake::<(Vni, Ipv4Net), BTreeSet<Reaching>>::default();
+    table
+        .held
+        .borrow_mut()
+        .insert(block("10.255.0.1/32"), hops(4));
+    table
+        .held
+        .borrow_mut()
+        .insert(block("10.255.0.99/32"), hops(4));
+    learned
+        .held
+        .borrow_mut()
+        .insert((vni(), block("10.60.1.0/24")), ways(1));
+    let mut reconciler = Reconciler::new(table.clone(), learned.clone()).expect("read back");
+    assert!(reconciler.found_from_before());
+    let wanted = Wanted {
+        endpoints: BTreeMap::from([
+            (block("10.255.0.1/32"), hops(4)),
+            (block("10.255.0.11/32"), hops(5)),
+        ]),
+        learned: BTreeMap::new(),
+    };
+    let applied = reconciler.apply(&wanted, Removing::Held);
+    assert_eq!(
+        applied,
+        Applied {
+            put: 1,
+            taken: 0,
+            failed: 0
+        },
+        "only what is missing is put; nothing is taken"
+    );
+    assert!(
+        table.held.borrow().contains_key(&block("10.255.0.99/32")),
+        "kept while removing is held"
+    );
+    assert_eq!(learned.held.borrow().len(), 1, "learned kept too");
+    let applied = reconciler.apply(&wanted, Removing::Allowed);
+    assert_eq!(
+        applied,
+        Applied {
+            put: 0,
+            taken: 2,
+            failed: 0
+        }
+    );
+    assert_eq!(
+        table.held.borrow().keys().copied().collect::<Vec<_>>(),
+        [block("10.255.0.1/32"), block("10.255.0.11/32")]
+    );
+    assert!(learned.held.borrow().is_empty());
+}
+
+#[test]
+fn one_refused_entry_neither_stops_the_others_nor_is_forgotten() {
+    let table = Fake::<Ipv4Net, Hops>::default();
+    let learned = Fake::<(Vni, Ipv4Net), BTreeSet<Reaching>>::default();
+    table.refused.borrow_mut().insert(block("10.255.0.1/32"));
+    let mut reconciler = Reconciler::new(table.clone(), learned.clone()).expect("read back");
+    assert!(!reconciler.found_from_before());
+    let wanted = Wanted {
+        endpoints: BTreeMap::from([
+            (block("10.255.0.1/32"), hops(4)),
+            (block("10.255.0.11/32"), hops(4)),
+        ]),
+        learned: BTreeMap::from([((vni(), block("10.60.1.0/24")), ways(1))]),
+    };
+    assert_eq!(
+        reconciler.apply(&wanted, Removing::Allowed),
+        Applied {
+            put: 2,
+            taken: 0,
+            failed: 1
+        }
+    );
+    table.refused.borrow_mut().clear();
+    assert_eq!(
+        reconciler.apply(&wanted, Removing::Allowed),
+        Applied {
+            put: 1,
+            taken: 0,
+            failed: 0
+        },
+        "tried again"
+    );
+}
+
+#[test]
+fn after_a_restart_removing_waits_for_every_switch_or_the_time_asked_for() {
+    let now = Instant::now();
+    let patience = Duration::from_secs(120);
+    let mut fresh = Gate::new(false, now, patience);
+    assert_eq!(fresh.removing(now, false), Removing::Allowed);
+    let mut restarted = Gate::new(true, now, patience);
+    assert_eq!(restarted.removing(now, false), Removing::Held);
+    assert_eq!(
+        restarted.removing(now + Duration::from_secs(10), true),
+        Removing::Allowed,
+        "every switch said all"
+    );
+    assert_eq!(
+        restarted.removing(now + Duration::from_secs(11), false),
+        Removing::Allowed,
+        "and stays open"
+    );
+    let mut silent = Gate::new(true, now, patience);
+    assert_eq!(
+        silent.removing(now + Duration::from_secs(119), false),
+        Removing::Held
+    );
+    assert_eq!(
+        silent.removing(now + patience, false),
+        Removing::Allowed,
+        "a link that never comes back"
+    );
+}
