@@ -1,0 +1,21 @@
+[package]
+name = "virtax-fabric"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ipnet.workspace = true
+netgauze-bgp-pkt.workspace = true
+netgauze-iana.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+tokio-util = { workspace = true, features = ["codec"] }
+toml.workspace = true
+
+[lints]
+workspace = true
