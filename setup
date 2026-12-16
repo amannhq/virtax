@@ -155,4 +155,7 @@ if ! grep -qxF "$profile_line" "$HOME/.profile" 2>/dev/null; then
     echo "$profile_line" >>"$HOME/.profile"
 fi
 
+say "the kinds of link the installer's root tests make"
+installer/try/link-kinds || say "./check stops before the installer's root tests on this machine (above)"
+
 say "done; ./check can run in a new login shell"
