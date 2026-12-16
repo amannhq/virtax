@@ -409,3 +409,190 @@ async fn a_failed_point_says_why_and_its_wait_ends() {
     let output = fake.vx(&["point", "get", "p-1"]).await;
     assert!(!text(&output.stdout).contains("Failed"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connected_network_shows_what_it_is_connected_to_and_what_its_hosts_said() {
+    let fake = serve("127.41.0.21").await;
+    let output = fake.vx(&["network", "get", "n-c"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "              ID: n-c\n            Name: fabric\n           Range: 10.200.0.0/24\n    Connected to: evpn 10042\n         Imports: 65000:10042, 65000:1\n         Exports: 65000:10042\n  Routes learned: 12\nRoutes announced: 3\n Fabric sessions: 3 of 4 up\n       Last said: 2027-01-15 08:00:00Z\n\n"
+    );
+    let output = fake.vx(&["network", "get", "n-1"]).await;
+    assert_eq!(
+        text(&output.stdout),
+        "  ID: n-1\nName: office\n\n",
+        "a network of the cluster's own has none of those lines"
+    );
+    let output = fake.vx(&["network", "list"]).await;
+    let listed = text(&output.stdout);
+    let lines: Vec<&str> = listed.lines().map(str::trim_end).collect();
+    assert_eq!(
+        lines,
+        [
+            "ID   NAME    CONNECTED   LEARNED",
+            "n-1  office",
+            "n-c  fabric  evpn 10042  12",
+        ]
+    );
+    let output = fake.vx(&["network", "get", "n-c", "--json"]).await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(
+        answer["extern"],
+        serde_json::json!({
+            "kind": "evpn",
+            "evpn": {
+                "vni": 10042,
+                "import": ["65000:10042", "65000:1"],
+                "export": ["65000:10042"],
+                "routes": { "learned": 12, "announced": 3 },
+                "sessions": { "up": 3, "of": 4 },
+                "said": "2027-01-15T08:00:00Z"
+            }
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_is_connected_when_it_is_made_with_all_three_flags() {
+    let fake = serve("127.41.0.22").await;
+    let output = fake
+        .vx(&[
+            "network",
+            "create",
+            "--range",
+            "10.200.0.0/24",
+            "--evpn-vni",
+            "10042",
+            "--evpn-import",
+            "65000:10042",
+            "--evpn-import",
+            "65000:1",
+            "--evpn-export",
+            "65000:10042",
+        ])
+        .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "              ID: n-new\n            Name: office\n           Range: 10.200.0.0/24\n    Connected to: evpn 10042\n         Imports: 65000:10042, 65000:1\n         Exports: 65000:10042\n  Routes learned: 0\nRoutes announced: 0\n Fabric sessions: 0 of 0 up\n\n",
+        "no host has spoken of it yet: 0 routes and no line for when"
+    );
+    let output = fake
+        .vx(&[
+            "network",
+            "create",
+            "--range",
+            "10.200.0.0/24",
+            "--evpn-vni",
+            "10042",
+            "--evpn-import",
+            "65000:10042",
+            "--evpn-export",
+            "65000:10042",
+            "--json",
+        ])
+        .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(
+        answer["extern"],
+        serde_json::json!({
+            "kind": "evpn",
+            "evpn": {
+                "vni": 10042,
+                "import": ["65000:10042"],
+                "export": ["65000:10042"],
+                "routes": { "learned": 0, "announced": 0 },
+                "sessions": { "up": 0, "of": 0 }
+            }
+        }),
+        "ExternSeen under the spec's names, and no said until a host has said it"
+    );
+    let heard = fake.heard();
+    assert!(
+        heard
+            .iter()
+            .any(|one| one.contains("network.create Some(\"10.200.0.0/24\")")
+                && one.contains("vni: 10042")
+                && one.contains("import: [\"65000:10042\", \"65000:1\"]")
+                && one.contains("export: [\"65000:10042\"]")),
+        "{heard:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn some_of_the_three_flags_without_the_others_is_refused_before_anything_is_asked() {
+    let fake = serve("127.41.0.23").await;
+    let output = fake
+        .vx(&[
+            "network",
+            "create",
+            "--range",
+            "10.200.0.0/24",
+            "--evpn-vni",
+            "10042",
+        ])
+        .await;
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        text(&output.stderr),
+        "error: a network is connected to an EVPN fabric with its number there and its targets together\n  lacks: --evpn-import, --evpn-export\n"
+    );
+    let output = fake
+        .vx(&["network", "create", "--evpn-export", "65000:1", "--json"])
+        .await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stderr).expect("JSON");
+    assert_eq!(answer["failure"], "invalid");
+    assert_eq!(
+        answer["lacks"],
+        serde_json::json!(["--evpn-vni", "--evpn-import"])
+    );
+    assert!(
+        fake.heard()
+            .iter()
+            .all(|one| !one.starts_with("network.create"))
+    );
+}
+
+#[test]
+fn a_route_target_is_two_numbers_with_a_colon_between() {
+    let reason = invalid(&["network", "create", "--evpn-import", "65000-1"]);
+    assert!(
+        reason.contains(
+            "'65000-1' is not a route target, written as two numbers with a colon between, such as 65000:10042"
+        ),
+        "{reason}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connected_networks_targets_are_changed_and_a_networks_of_the_clusters_own_are_refused() {
+    let fake = serve("127.41.0.24").await;
+    let output = fake
+        .vx(&["network", "update", "n-c", "--evpn-export", "65000:7"])
+        .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout)
+            .contains("         Imports: 65000:10042, 65000:1\n         Exports: 65000:7\n"),
+        "the list not given stays: {}",
+        text(&output.stdout)
+    );
+    let output = fake
+        .vx(&["network", "update", "n-1", "--evpn-import", "65000:7"])
+        .await;
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        text(&output.stderr),
+        "error: the network is not connected to anything outside the cluster\n  network: n-1\n"
+    );
+    let heard = fake.heard();
+    assert!(
+        heard.iter().any(|one| one.starts_with("network.update n-c")
+            && one.contains("import: None")
+            && one.contains("export: Some(Targets { targets: [\"65000:7\"] })")),
+        "{heard:?}"
+    );
+}
