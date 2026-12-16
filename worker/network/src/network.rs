@@ -442,6 +442,12 @@ impl Network {
         &self.settings
     }
 
+    /// Whether tap `name` carries a net here: from the moment it is set up
+    /// for its machine until it is taken away.
+    pub fn is_tapped(&self, name: &TapName) -> bool {
+        self.tapped.contains_key(name)
+    }
+
     fn configure(&mut self) -> Result<(), Error> {
         let mut name_servers = [[0; 4]; MOST_NAME_SERVERS];
         for (slot, server) in name_servers.iter_mut().zip(&self.settings.name_servers) {

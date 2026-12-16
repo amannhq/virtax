@@ -230,6 +230,31 @@ fn connected(state: &virtax_cluster::state::State) -> Vec<ConnectedRoute> {
         .collect()
 }
 
+/// Every network of the cluster connected to a routed network, as the
+/// host's speaker is told of it: its routed network, the targets it imports
+/// and exports, and its range; no nets yet.
+pub fn told(state: &virtax_cluster::state::State) -> crate::speaker::Told {
+    state
+        .table::<virtax_cluster::state::Networks>()
+        .in_order()
+        .filter_map(|network| {
+            let model::extern_::Kind::Evpn(evpn) = network.extern_.as_ref()?.kind.as_ref()?;
+            Some((
+                network.id.clone(),
+                crate::speaker::Network {
+                    evpn: crate::speaker::Evpn {
+                        vni: evpn.vni,
+                        import: evpn.import.clone(),
+                        export: evpn.export.clone(),
+                    },
+                    range: network.range.clone().unwrap_or_default(),
+                    nets: std::collections::BTreeSet::new(),
+                },
+            ))
+        })
+        .collect()
+}
+
 pub fn routes(
     state: &virtax_cluster::state::State,
     at: u64,

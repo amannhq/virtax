@@ -1,0 +1,396 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use tonic::{Request, Response, Status};
+use virtax_fabric::service::proto;
+use virtax_fabric::service::proto::speaker_server::{Speaker, SpeakerServer};
+
+use super::{Evpn, HELD, Network, Sessions, Step, Told, steps, wanted};
+
+fn network(vni: u32, nets: &[Ipv4Addr]) -> Network {
+    Network {
+        evpn: Evpn {
+            vni,
+            import: vec![String::from("65000:1")],
+            export: vec![String::from("65000:1")],
+        },
+        range: String::from("172.16.0.0/24"),
+        nets: nets.iter().copied().collect(),
+    }
+}
+
+const A: Ipv4Addr = Ipv4Addr::new(172, 16, 0, 2);
+const B: Ipv4Addr = Ipv4Addr::new(172, 16, 0, 3);
+
+fn told(networks: &[(&str, Network)]) -> Told {
+    networks
+        .iter()
+        .map(|(id, network)| (String::from(*id), network.clone()))
+        .collect()
+}
+
+#[test]
+fn a_new_network_is_connected_with_its_nets_and_a_gone_one_disconnected() {
+    let before = told(&[("old", network(1, &[A]))]);
+    let after = told(&[("new", network(2, &[B]))]);
+    assert_eq!(
+        steps(&before, &after),
+        [
+            Step::Connect(String::from("new"), network(2, &[B])),
+            Step::Disconnect(String::from("old")),
+        ]
+    );
+}
+
+#[test]
+fn nets_that_come_are_held_before_nets_that_go_are_released() {
+    let before = told(&[("n", network(1, &[A]))]);
+    let after = told(&[("n", network(1, &[B]))]);
+    assert_eq!(
+        steps(&before, &after),
+        [
+            Step::Hold(String::from("n"), B),
+            Step::Release(String::from("n"), A),
+        ]
+    );
+    assert_eq!(steps(&after, &after), []);
+}
+
+#[test]
+fn a_network_given_other_targets_or_another_range_is_connected_again_as_it_is() {
+    let before = told(&[("n", network(1, &[A]))]);
+    let mut changed = network(1, &[A]);
+    changed.evpn.export.push(String::from("65000:2"));
+    let after = told(&[("n", changed.clone())]);
+    assert_eq!(
+        steps(&before, &after),
+        [Step::Connect(String::from("n"), changed)]
+    );
+    let mut ranged = network(1, &[A]);
+    ranged.range = String::from("172.16.1.0/24");
+    assert_eq!(
+        steps(&before, &told(&[("n", ranged.clone())])),
+        [Step::Connect(String::from("n"), ranged)]
+    );
+}
+
+#[test]
+fn a_session_is_said_up_once_it_held_ten_seconds_and_down_at_once() {
+    let mut sessions = Sessions::default();
+    let start = Instant::now();
+    let up = [(String::from("l1"), true)];
+    let down = [(String::from("l1"), false)];
+    assert_eq!(
+        sessions.seen(&up, start),
+        [(String::from("l1"), false)],
+        "first seen, not yet held"
+    );
+    assert_eq!(
+        sessions.seen(&up, start + HELD - Duration::from_millis(1)),
+        []
+    );
+    assert_eq!(
+        sessions.seen(&up, start + HELD),
+        [(String::from("l1"), true)]
+    );
+    assert_eq!(
+        sessions.seen(&down, start + HELD + Duration::from_millis(1)),
+        [(String::from("l1"), false)]
+    );
+    let again = start + HELD * 2;
+    assert_eq!(sessions.seen(&up, again), []);
+    assert_eq!(
+        sessions.seen(&up, again + HELD),
+        [(String::from("l1"), true)],
+        "a session that dropped is held ten seconds again"
+    );
+    assert_eq!(
+        sessions.said(),
+        &BTreeMap::from([(String::from("l1"), true)])
+    );
+    assert_eq!(sessions.seen(&[], again + HELD), []);
+    assert!(
+        sessions.said().is_empty(),
+        "a link no longer seen is not said"
+    );
+}
+
+#[test]
+fn the_nets_told_are_those_of_connected_networks_whose_tap_carries_them_here() {
+    use virtax_network::{
+        Egress, NetRoute, NetworkId, Place, Position, Routes, Scope, TapName, Vni,
+    };
+    let route = |address: Ipv4Addr, network: &str, scope: Scope, place: Place| NetRoute {
+        scope,
+        address,
+        network: NetworkId::new(network),
+        place,
+        egress: Egress::Everything,
+        at: Position(1),
+        owner: String::new(),
+        name: String::new(),
+    };
+    let tap = |name: &str| name.parse::<TapName>().expect("a tap name");
+    let scope = Scope::Evpn(Vni::new(1).expect("a number"));
+    let routes = Routes {
+        nets: vec![
+            route(A, "n", scope, Place::Here { tap: tap("vx-a") }),
+            route(B, "n", scope, Place::Here { tap: tap("vx-b") }),
+            route(
+                Ipv4Addr::new(172, 16, 0, 4),
+                "n",
+                scope,
+                Place::On {
+                    worker: Ipv4Addr::new(192, 168, 0, 2),
+                },
+            ),
+            route(
+                Ipv4Addr::new(10, 64, 0, 9),
+                "n",
+                Scope::Cluster,
+                Place::Here { tap: tap("vx-c") },
+            ),
+            route(
+                Ipv4Addr::new(172, 16, 0, 5),
+                "unknown",
+                scope,
+                Place::Here { tap: tap("vx-d") },
+            ),
+        ],
+        ..Routes::default()
+    };
+    let carried = |name: &TapName| name.as_str() != "vx-b";
+    assert_eq!(
+        wanted(told(&[("n", network(1, &[]))]), &routes, &carried),
+        told(&[("n", network(1, &[A]))])
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Heard {
+    Know(Vec<(String, Vec<String>)>),
+    Connect(String),
+    Disconnect(String),
+    Hold(String, String),
+    Release(String, String),
+}
+
+#[derive(Clone, Default)]
+struct StandIn {
+    heard: Arc<Mutex<Vec<Heard>>>,
+    known: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl StandIn {
+    fn heard(&self) -> Vec<Heard> {
+        self.heard.lock().unwrap().clone()
+    }
+
+    fn says(&self, heard: Heard) {
+        self.heard.lock().unwrap().push(heard);
+    }
+}
+
+#[tonic::async_trait]
+impl Speaker for StandIn {
+    async fn know(
+        &self,
+        request: Request<proto::KnowRequest>,
+    ) -> Result<Response<proto::KnowAnswer>, Status> {
+        let request = request.into_inner();
+        *self.known.lock().unwrap() = request
+            .connected
+            .iter()
+            .map(|connected| connected.network.clone())
+            .collect();
+        let count = u32::try_from(request.connected.len()).unwrap();
+        self.says(Heard::Know(
+            request
+                .connected
+                .into_iter()
+                .map(|connected| (connected.network, connected.nets))
+                .collect(),
+        ));
+        Ok(Response::new(proto::KnowAnswer { connected: count }))
+    }
+
+    async fn connect(
+        &self,
+        request: Request<proto::ConnectRequest>,
+    ) -> Result<Response<proto::ConnectAnswer>, Status> {
+        let network = request.into_inner().network;
+        self.known.lock().unwrap().insert(network.clone());
+        self.says(Heard::Connect(network.clone()));
+        Ok(Response::new(proto::ConnectAnswer { connected: network }))
+    }
+
+    async fn disconnect(
+        &self,
+        request: Request<proto::DisconnectRequest>,
+    ) -> Result<Response<proto::DisconnectAnswer>, Status> {
+        let network = request.into_inner().network;
+        self.known.lock().unwrap().remove(&network);
+        self.says(Heard::Disconnect(network.clone()));
+        Ok(Response::new(proto::DisconnectAnswer {
+            disconnected: network,
+        }))
+    }
+
+    async fn hold(
+        &self,
+        request: Request<proto::HoldRequest>,
+    ) -> Result<Response<proto::HoldAnswer>, Status> {
+        let request = request.into_inner();
+        if !self.known.lock().unwrap().contains(&request.network) {
+            return Err(Status::not_found(
+                "the speaker was not told of this network",
+            ));
+        }
+        self.says(Heard::Hold(request.network, request.address.clone()));
+        Ok(Response::new(proto::HoldAnswer {
+            announced: request.address,
+        }))
+    }
+
+    async fn release(
+        &self,
+        request: Request<proto::ReleaseRequest>,
+    ) -> Result<Response<proto::ReleaseAnswer>, Status> {
+        let request = request.into_inner();
+        self.says(Heard::Release(request.network, request.address.clone()));
+        Ok(Response::new(proto::ReleaseAnswer {
+            withdrawn: request.address,
+        }))
+    }
+
+    async fn seen(
+        &self,
+        _: Request<proto::SeenRequest>,
+    ) -> Result<Response<proto::SpeakerSeen>, Status> {
+        Ok(Response::new(proto::SpeakerSeen {
+            endpoint: Some(proto::EndpointSeen {
+                r#as: 65001,
+                endpoint: String::from("192.0.2.50"),
+                links: vec![proto::LinkSeen {
+                    link: String::from("l1"),
+                    up: true,
+                }],
+            }),
+            connected: Vec::new(),
+            passed_over: vec![proto::PassedOver {
+                link: String::from("l1"),
+                blocks: 1,
+            }],
+        }))
+    }
+}
+
+struct Serving {
+    stop: CancellationToken,
+    served: tokio::task::JoinHandle<()>,
+}
+
+impl Serving {
+    async fn end(self) {
+        self.stop.cancel();
+        let _ = self.served.await;
+    }
+}
+
+fn serve(stand_in: &StandIn, at: &Path) -> Serving {
+    let stop = CancellationToken::new();
+    let router = virtax_program::server().add_service(SpeakerServer::new(stand_in.clone()));
+    let (at, stopping) = (at.to_owned(), stop.clone());
+    let served = tokio::spawn(async move {
+        let _ = virtax_program::serve_unix(router, &at, stopping).await;
+    });
+    Serving { stop, served }
+}
+
+async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !holds() {
+        assert!(started.elapsed() < Duration::from_secs(10), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn socket(directory: &tempfile::TempDir) -> PathBuf {
+    directory.path().join("speaker.sock")
+}
+
+#[tokio::test]
+async fn the_speaker_is_told_everything_at_its_start_then_what_changes_and_everything_again_when_started_anew()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let at = socket(&directory);
+    let (wanted, telling) = watch::channel(told(&[("n", network(1, &[A]))]));
+    let stop = CancellationToken::new();
+    let telling = tokio::spawn(super::tell(at.clone(), telling, stop.clone()));
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let first = StandIn::default();
+    let serving = serve(&first, &at);
+    until("the speaker is told everything", || {
+        first.heard().first() == Some(&Heard::Know(vec![(String::from("n"), vec![A.to_string()])]))
+    })
+    .await;
+
+    wanted.send_replace(told(&[("n", network(1, &[B])), ("m", network(2, &[]))]));
+    until("what changed is told", || first.heard().len() == 4).await;
+    assert_eq!(
+        first.heard()[1..],
+        [
+            Heard::Connect(String::from("m")),
+            Heard::Hold(String::from("n"), B.to_string()),
+            Heard::Release(String::from("n"), A.to_string()),
+        ]
+    );
+
+    serving.end().await;
+    let again = StandIn::default();
+    let serving = serve(&again, &at);
+    until("a speaker started anew is told everything", || {
+        again.heard().first().is_some_and(|heard| match heard {
+            Heard::Know(connected) => connected.len() == 2,
+            _ => false,
+        })
+    })
+    .await;
+    wanted.send_replace(told(&[("n", network(1, &[B]))]));
+    until("a network gone is disconnected", || {
+        again.heard().last() == Some(&Heard::Disconnect(String::from("m")))
+    })
+    .await;
+
+    stop.cancel();
+    telling.await.unwrap();
+    serving.end().await;
+}
+
+#[tokio::test]
+async fn a_speaker_that_forgot_a_network_is_told_everything_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let at = socket(&directory);
+    let stand_in = StandIn::default();
+    let serving = serve(&stand_in, &at);
+    let (wanted, telling) = watch::channel(told(&[("n", network(1, &[]))]));
+    let stop = CancellationToken::new();
+    let telling = tokio::spawn(super::tell(at.clone(), telling, stop.clone()));
+    until("told", || !stand_in.heard().is_empty()).await;
+    stand_in.known.lock().unwrap().clear();
+    wanted.send_replace(told(&[("n", network(1, &[A]))]));
+    until("told everything again", || {
+        stand_in.heard().last()
+            == Some(&Heard::Know(vec![(String::from("n"), vec![A.to_string()])]))
+    })
+    .await;
+    stop.cancel();
+    telling.await.unwrap();
+    serving.end().await;
+}
