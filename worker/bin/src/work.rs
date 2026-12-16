@@ -7331,8 +7331,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             entry.regions.extend(regions);
         }
         let began = Instant::now();
+        // The taps made for it as it was expected here are its own already:
+        // no network call, and no network lock, while it is held still.
+        let made: BTreeSet<String> = lock(&self.expecting)
+            .get(id)
+            .map(|expected| expected.nets.iter().map(|(tap, _)| tap.clone()).collect())
+            .unwrap_or_default();
         for net in &wanted.shape.nets {
-            self.tap(id, net)?;
+            let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
+            match made.contains(&tap) {
+                true => {
+                    let mut held = lock(&self.held);
+                    let taps = &mut held.0.entry(id.clone()).or_default().taps;
+                    if !taps.contains(&tap) {
+                        taps.push(tap);
+                    }
+                }
+                false => {
+                    self.tap(id, net)?;
+                }
+            }
         }
         waits.tap_us = began.elapsed().as_micros();
         let held = lock(&self.held).0.get(id).cloned().unwrap_or_default();
