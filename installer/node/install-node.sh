@@ -1388,12 +1388,15 @@ endpoint_networkmanager() {
 }
 
 # The speaker's unit: the worker's own program as the speaker, given the worker's configuration, started once the host
-# is as its endpoint needs and stopped and restarted with the worker.
+# is as its endpoint needs and stopped and restarted with the worker. It wants the endpoint's unit and starts after it,
+# and does not require it: the endpoint's unit is made again whenever the host's settings are (PartOf
+# systemd-sysctl.service), and a restart or a stop passed on through Requires would end every session with no drain.
+# A speaker on a host that is not brought to its endpoint refuses to begin, by itself.
 endpoint_speaker_unit() {
     cat <<'UNIT'
 [Unit]
 Description=Virtax fabric speaker
-Requires=virtax-endpoint.service
+Wants=virtax-endpoint.service
 After=network-online.target virtax-endpoint.service
 Wants=network-online.target
 PartOf=virtax-worker.service

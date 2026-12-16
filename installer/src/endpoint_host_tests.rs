@@ -836,8 +836,8 @@ fn as_root_the_speaker_begins_on_a_host_brought_to_its_endpoint_and_stops_when_t
         "it stops and restarts with the worker"
     );
     assert!(
-        unit.contains("Requires=virtax-endpoint.service\n"),
-        "it starts once the host is as its endpoint needs"
+        unit.contains("Wants=virtax-endpoint.service\n") && !unit.contains("Requires="),
+        "it starts once the host is as its endpoint needs, and nothing of the endpoint's unit is passed on to it"
     );
 }
 
@@ -886,6 +886,42 @@ fn as_root_what_the_speaker_refuses_at_a_host_the_installer_refuses_or_brings_ab
     assert!(
         refusal_of(&bare, "ens-a nope", "")
             .contains("the host has no card named nope (link-not-there)")
+    );
+
+    // A link left taking from its switch's advertisements: the speaker's own check of the link's settings and the
+    // installer's (endpoint_settings) must find the same, whichever of the two changes.
+    bare.inside("ip link set ens-b up; echo 1 > /proc/sys/net/ipv6/conf/ens-b/accept_ra");
+    let config = speaker_config(root.path(), "\"ens-a\", \"ens-b\"");
+    let (ended, said) = speaker(&bare, root.path(), &config, 10);
+    assert!(ended.starts_with("ended by itself with"), "{ended}: {said}");
+    assert!(said.contains("the link ens-b would take"), "{said}");
+    assert_eq!(
+        differs(&bare, "ens-a ens-b"),
+        "the link ens-b\n",
+        "the installer finds the same and brings it about"
+    );
+    bare.inside(&format!("{script}\nensure_endpoint"));
+    let (ended, said) = speaker(&bare, root.path(), &config, 10);
+    assert_eq!(
+        ended, "stopped",
+        "brought about again, the speaker begins: {said}"
+    );
+
+    // What the speaker refuses as a link in use, the installer refuses too: a bridge's port and the card with the
+    // node's address. The installer refuses more (a card with a device on it, one of a kind, one with routes, one a
+    // network manager configures): stricter is no drift, and a host it prepares is one the speaker begins on.
+    bare.inside("ip link add br9 type bridge; ip link set ens-b master br9");
+    let (_, said) = speaker(&bare, root.path(), &config, 10);
+    assert!(said.contains("link-in-use (ens-b)"), "{said}");
+    assert!(
+        refusal_of(&bare, "ens-a ens-b", "").contains("the card ens-b is a member or the master")
+    );
+    bare.inside("ip link set ens-b nomaster; ip link del br9");
+    let config = speaker_config(root.path(), "\"ens-a\", \"bond0\"");
+    let (_, said) = speaker(&bare, root.path(), &config, 10);
+    assert!(said.contains("link-in-use (bond0)"), "{said}");
+    assert!(
+        refusal_of(&bare, "ens-a bond0", "").contains("the card bond0 is a member or the master")
     );
 }
 
@@ -1093,4 +1129,120 @@ udevadm settle --timeout=10");
     );
     assert_eq!(sh("cat /sys/class/net/ens-r/mtu"), "9000\n");
     assert_eq!(sh("cat /proc/sys/net/ipv6/conf/ens-r/accept_ra"), "0\n");
+}
+
+/// The units as the installer writes them, under a systemd of the test's own
+/// (a user manager), each with a stand-in program: a restart or a stop of the
+/// host's settings (systemd-sysctl) runs the endpoint's settings again and
+/// never reaches the speaker.
+#[test]
+#[ignore = "needs a user systemd manager (systemctl --user): VIRTAX_USER_SYSTEMD=yes"]
+fn user_systemd_the_host_s_settings_applied_anew_redo_the_endpoint_and_leave_the_speaker_running() {
+    assert_eq!(
+        std::env::var("VIRTAX_USER_SYSTEMD").as_deref(),
+        Ok("yes"),
+        "this test starts units under the user's own systemd manager: VIRTAX_USER_SYSTEMD=yes"
+    );
+    let runtime = std::env::var("XDG_RUNTIME_DIR").expect("the user manager's XDG_RUNTIME_DIR");
+    let units = Path::new(&runtime).join("systemd/user");
+    std::fs::create_dir_all(&units).expect("the user's runtime unit directory");
+    let dir = TempDir::new().expect("a directory");
+    let ran = dir.path().join("ran");
+    let functions = format!(
+        "{}{}",
+        function("endpoint_unit"),
+        function("endpoint_speaker_unit")
+    );
+    let endpoint = sh(&format!("{functions}endpoint_unit")).replace(
+        "ExecStart=/usr/local/lib/virtax/virtax-endpoint",
+        &format!("ExecStart=/bin/sh -c 'echo ran >> {}'", ran.display()),
+    );
+    let speaker = sh(&format!("{functions}endpoint_speaker_unit")).replace(
+        "ExecStart=/usr/local/bin/virtax-worker speaker --config /etc/virtax/worker.toml",
+        "ExecStart=/bin/sleep infinity",
+    );
+    assert!(
+        endpoint.contains("PartOf=systemd-sysctl.service"),
+        "{endpoint}"
+    );
+    let written = [
+        (
+            "systemd-sysctl.service",
+            "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n".to_owned(),
+        ),
+        ("virtax-endpoint.service", endpoint),
+        (
+            "virtax-worker.service",
+            "[Service]\nExecStart=/bin/sleep infinity\n".to_owned(),
+        ),
+        ("virtax-speaker.service", speaker),
+    ];
+    for (name, text) in &written {
+        std::fs::write(units.join(name), text).expect("a unit");
+    }
+    let user = |what: &str| sh(&format!("systemctl --user {what}"));
+    let pid = || {
+        user("show -p MainPID --value virtax-speaker.service")
+            .trim()
+            .to_owned()
+    };
+    let runs = || {
+        std::fs::read_to_string(&ran)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let outcome = std::panic::catch_unwind(|| {
+        user("daemon-reload");
+        user(
+            "start systemd-sysctl.service virtax-endpoint.service virtax-worker.service virtax-speaker.service",
+        );
+        let speaking = pid();
+        assert_ne!(speaking, "0", "the speaker runs");
+        assert_eq!(runs(), 1);
+
+        user("restart systemd-sysctl.service");
+        for _ in 0..50 {
+            if runs() == 2 && user("is-active virtax-endpoint.service").trim() == "active" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(
+            runs(),
+            2,
+            "the endpoint's settings are made again after the host's are applied anew"
+        );
+        assert_eq!(
+            pid(),
+            speaking,
+            "the speaker's process is as it was: no session ended"
+        );
+        assert_eq!(user("is-active virtax-speaker.service").trim(), "active");
+
+        user("stop systemd-sysctl.service");
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        assert_eq!(
+            pid(),
+            speaking,
+            "a stop of the host's settings leaves the speaker running"
+        );
+        assert_eq!(user("is-active virtax-speaker.service").trim(), "active");
+    });
+    drop(sh(&format!(
+        "systemctl --user stop {} 2>/dev/null || true",
+        written
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join(" ")
+    )));
+    for (name, _) in &written {
+        drop(std::fs::remove_file(units.join(name)));
+    }
+    drop(sh("systemctl --user daemon-reload"));
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }
