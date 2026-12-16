@@ -28,6 +28,14 @@
 #   WORKER defaults to target/debug/virtax-worker, SPEAKER_ASK to target/debug/speaker-ask and MACHINE to
 #   target/debug/machine-stand-in (cargo build -p virtax-worker -p virtax-fabric-try first). It needs FRR's
 #   bgpd and bfdd, bpftool, jq and nft.
+#
+# From a clean machine (run so on Ubuntu 26.04, kernel 7.0, FRR 10.5.1 of Ubuntu's own archive):
+#   sudo apt-get install -y frr bpftool jq nftables iproute2     # the system's frr service need not run
+#   ./setup                                                       # the toolchains, the eBPF one included
+#   cargo build -p virtax-worker -p virtax-fabric-try
+#   sudo fabric/try/stand-in
+# The kernel needs veth, vxlan, dummy, tun and bonding, and a bpffs it can mount; the script makes its own
+# namespaces, bpffs and FRR directories and takes them all away at the end (STAND_IN_KEEP=1 keeps them).
 set -uo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 worker=$(realpath "${1:-$repo/target/debug/virtax-worker}")
