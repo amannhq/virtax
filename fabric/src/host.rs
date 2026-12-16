@@ -7,14 +7,16 @@ use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{MapData, MapError};
 use ipnet::Ipv4Net;
 use netlink_packet_core::{NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_REPLACE};
+use netlink_packet_route::address::{AddressAttribute, AddressMessage};
+use netlink_packet_route::link::{InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage};
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteMessage, RouteNextHop, RouteProtocol, RouteScope, RouteType,
     RouteVia,
 };
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
-use virtax_fabric_maps::{LEARNED, MOST_WAYS, Reached, Way, Ways};
+use virtax_fabric_maps::{LEARNED, LEARNED_ENTRIES, LEARNED_FLAGS, MOST_WAYS, Reached, Way, Ways};
 
-use crate::config::EndpointAddress;
+use crate::config::{Card, Cards, EndpointAddress, Link, Master};
 use crate::netlink::Netlink;
 use crate::reconcile::{Learned, Table};
 use crate::rib::{Hops, Reaching};
@@ -170,6 +172,7 @@ impl Table for KernelTable {
 
 pub struct LearnedMap {
     map: LpmTrie<MapData, Reached, Ways>,
+    id: u32,
 }
 
 fn not_open(error: MapError) -> io::Error {
@@ -181,11 +184,36 @@ impl LearnedMap {
     ///
     /// When the map is not pinned there yet, or is not of its shape.
     pub fn open(pins: &Path) -> io::Result<Self> {
-        let data = MapData::from_pin(pins.join(LEARNED)).map_err(not_open)?;
+        Self::of(MapData::from_pin(pins.join(LEARNED)).map_err(not_open)?)
+    }
+
+    fn of(data: MapData) -> io::Result<Self> {
+        let id = data.info().map_err(not_open)?.id();
         let map = LpmTrie::try_from(aya::maps::Map::LpmTrie(data)).map_err(not_open)?;
-        Ok(Self { map })
+        Ok(Self { map, id })
+    }
+
+    /// Makes the map in the crate's shape and pins it, for a loader that has not.
+    ///
+    /// # Errors
+    ///
+    /// When the kernel refuses the map or its pin.
+    pub fn make(pins: &Path) -> io::Result<Self> {
+        let shape = aya_obj::Map::new_from_params(
+            LPM_TRIE,
+            u32::try_from(size_of::<Key<Reached>>()).unwrap_or(u32::MAX),
+            u32::try_from(size_of::<Ways>()).unwrap_or(u32::MAX),
+            LEARNED_ENTRIES,
+            LEARNED_FLAGS,
+        );
+        let data = MapData::create(shape, LEARNED, None).map_err(not_open)?;
+        data.pin(pins.join(LEARNED)).map_err(io::Error::other)?;
+        Self::of(data)
     }
 }
+
+// The kernel's map type number for an LPM trie (BPF_MAP_TYPE_LPM_TRIE).
+const LPM_TRIE: u32 = 11;
 
 fn key(vni: Vni, block: Ipv4Net) -> Key<Reached> {
     Key::new(
@@ -252,6 +280,201 @@ impl Learned for LearnedMap {
         match self.map.remove(&key(vni, block)) {
             Err(MapError::KeyNotFound) | Ok(()) => Ok(()),
             Err(error) => Err(not_open(error)),
+        }
+    }
+    fn renewed(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HostCard {
+    name: String,
+    master: Option<u32>,
+    kind: Option<Master>,
+    up: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HostCards {
+    cards: BTreeMap<u32, HostCard>,
+    addresses: BTreeMap<u32, Vec<Ipv4Addr>>,
+}
+
+fn kind_of(link: &LinkMessage) -> Option<Master> {
+    link.attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            LinkAttribute::LinkInfo(infos) => infos.iter().find_map(|info| match info {
+                LinkInfo::Kind(InfoKind::Bond) => Some(Master::Bond),
+                LinkInfo::Kind(InfoKind::Bridge) => Some(Master::Bridge),
+                LinkInfo::Kind(_) => Some(Master::Other),
+                _ => None,
+            }),
+            _ => None,
+        })
+}
+
+impl HostCards {
+    /// # Errors
+    ///
+    /// When the host's cards or addresses cannot be read.
+    pub fn read() -> io::Result<Self> {
+        let mut netlink = Netlink::open()?;
+        let links = netlink.call(
+            RouteNetlinkMessage::GetLink(LinkMessage::default()),
+            NLM_F_DUMP,
+        )?;
+        let cards = links
+            .into_iter()
+            .filter_map(|answer| match answer {
+                RouteNetlinkMessage::NewLink(link) => {
+                    let name = link
+                        .attributes
+                        .iter()
+                        .find_map(|attribute| match attribute {
+                            LinkAttribute::IfName(name) => Some(name.clone()),
+                            _ => None,
+                        })?;
+                    let master = link
+                        .attributes
+                        .iter()
+                        .find_map(|attribute| match attribute {
+                            LinkAttribute::Controller(index) => Some(*index),
+                            _ => None,
+                        });
+                    let card = HostCard {
+                        name,
+                        master,
+                        kind: kind_of(&link),
+                        up: link.header.flags.contains(LinkFlags::Up),
+                    };
+                    Some((link.header.index, card))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut request = AddressMessage::default();
+        request.header.family = AddressFamily::Inet;
+        let mut addresses: BTreeMap<u32, Vec<Ipv4Addr>> = BTreeMap::new();
+        for answer in netlink.call(RouteNetlinkMessage::GetAddress(request), NLM_F_DUMP)? {
+            if let RouteNetlinkMessage::NewAddress(address) = answer {
+                for attribute in &address.attributes {
+                    if let AddressAttribute::Local(std::net::IpAddr::V4(local)) = attribute {
+                        addresses
+                            .entry(address.header.index)
+                            .or_default()
+                            .push(*local);
+                    }
+                }
+            }
+        }
+        Ok(Self { cards, addresses })
+    }
+
+    fn find(&self, link: &Link) -> Option<(u32, &HostCard)> {
+        self.cards
+            .iter()
+            .find(|(_, card)| card.name == link.as_str())
+            .map(|(index, card)| (*index, card))
+    }
+
+    #[must_use]
+    pub fn holds(&self, address: Ipv4Addr) -> bool {
+        self.addresses
+            .values()
+            .any(|addresses| addresses.contains(&address))
+    }
+
+    #[must_use]
+    pub fn is_up(&self, link: &Link) -> bool {
+        self.find(link).is_some_and(|(_, card)| card.up)
+    }
+}
+
+impl Cards for HostCards {
+    fn card(&self, link: &Link) -> Option<Card> {
+        let (index, card) = self.find(link)?;
+        let master = card.master.map(|master| {
+            self.cards
+                .get(&master)
+                .and_then(|master| master.kind)
+                .unwrap_or(Master::Other)
+        });
+        Some(Card {
+            master,
+            addresses: self.addresses.get(&index).cloned().unwrap_or_default(),
+        })
+    }
+}
+
+pub struct LazyLearned {
+    pins: std::path::PathBuf,
+    map: Option<LearnedMap>,
+}
+
+impl LazyLearned {
+    #[must_use]
+    pub fn new(pins: std::path::PathBuf) -> Self {
+        Self { pins, map: None }
+    }
+
+    fn map(&mut self) -> io::Result<&mut LearnedMap> {
+        if self.map.is_none() {
+            self.map = Some(LearnedMap::open(&self.pins)?);
+        }
+        self.map
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the learned map is not there"))
+    }
+}
+
+impl Learned for LazyLearned {
+    fn read(&mut self) -> io::Result<BTreeMap<(Vni, Ipv4Net), BTreeSet<Reaching>>> {
+        match self.map() {
+            Ok(map) => map.read(),
+            Err(_) => Ok(BTreeMap::new()),
+        }
+    }
+
+    fn put(&mut self, key: (Vni, Ipv4Net), ways: &BTreeSet<Reaching>) -> io::Result<()> {
+        self.map()?.put(key, ways)
+    }
+
+    fn take(&mut self, key: (Vni, Ipv4Net)) -> io::Result<()> {
+        self.map()?.take(key)
+    }
+
+    fn renewed(&mut self) -> io::Result<bool> {
+        let pin = self.pins.join(LEARNED);
+        let pinned = match MapData::from_pin(&pin) {
+            Ok(data) => data,
+            Err(_) if !pin.exists() && self.pins.exists() => {
+                self.map = Some(LearnedMap::make(&self.pins)?);
+                tracing::warn!(pin = %pin.display(), "the learned map was not pinned: the speaker made it");
+                return Ok(true);
+            }
+            Err(error) => {
+                self.map = None;
+                return Err(not_open(error));
+            }
+        };
+        let id = pinned.info().map_err(not_open)?.id();
+        if self.map.as_ref().is_some_and(|map| map.id == id) {
+            return Ok(false);
+        }
+        match LearnedMap::of(pinned) {
+            Ok(map) => {
+                self.map = Some(map);
+                Ok(true)
+            }
+            Err(error) => {
+                self.map = None;
+                Err(io::Error::other(format!(
+                    "the map pinned at {} is not of this build's shape: {error}",
+                    pin.display()
+                )))
+            }
         }
     }
 }

@@ -110,6 +110,26 @@ impl Netlink {
         }))
     }
 
+    /// The index of the link of that name in this network namespace, and whether
+    /// it has carrier now.
+    ///
+    /// # Errors
+    ///
+    /// When the links cannot be read.
+    pub fn link_state(&mut self, name: &str) -> io::Result<Option<(u32, bool)>> {
+        let answers = self.call(
+            RouteNetlinkMessage::GetLink(LinkMessage::default()),
+            NLM_F_DUMP,
+        )?;
+        Ok(answers.into_iter().find_map(|answer| match answer {
+            RouteNetlinkMessage::NewLink(link) => {
+                let carrier = carrier_of(&link);
+                (carrier.name.as_deref() == Some(name)).then_some((carrier.index, carrier.up))
+            }
+            _ => None,
+        }))
+    }
+
     /// The link-local address of the link, once it is no longer tentative.
     ///
     /// # Errors

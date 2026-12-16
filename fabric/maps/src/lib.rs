@@ -69,3 +69,9 @@ pub const ENDPOINTS: &str = "fabric_endpoints";
 // and the other keeps it.
 pub const ENDPOINTS_ENTRIES: u32 = 1 << 16;
 pub const ENDPOINTS_FLAGS: u32 = 1;
+
+#[must_use]
+pub const fn router_address(endpoint: [u8; 4]) -> [u8; 6] {
+    let [a, b, c, d] = endpoint;
+    [0x02, 0x00, a, b, c, d]
+}

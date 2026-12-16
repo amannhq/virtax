@@ -1,58 +1,9 @@
-use std::cell::RefCell;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::rc::Rc;
 
 use super::*;
 use crate::wire::RouterAddress;
 
-#[derive(Clone)]
-struct Fake<K: Ord + Clone, V: Clone> {
-    held: Rc<RefCell<BTreeMap<K, V>>>,
-    refused: Rc<RefCell<BTreeSet<K>>>,
-}
-
-impl<K: Ord + Clone, V: Clone> Default for Fake<K, V> {
-    fn default() -> Self {
-        Self {
-            held: Rc::default(),
-            refused: Rc::default(),
-        }
-    }
-}
-
-impl Table for Fake<Ipv4Net, Hops> {
-    fn read(&mut self) -> io::Result<BTreeMap<Ipv4Net, Hops>> {
-        Ok(self.held.borrow().clone())
-    }
-    fn put(&mut self, block: Ipv4Net, hops: &Hops) -> io::Result<()> {
-        if self.refused.borrow().contains(&block) {
-            return Err(io::Error::other("refused"));
-        }
-        self.held.borrow_mut().insert(block, hops.clone());
-        Ok(())
-    }
-    fn take(&mut self, block: Ipv4Net) -> io::Result<()> {
-        self.held.borrow_mut().remove(&block);
-        Ok(())
-    }
-}
-
-impl Learned for Fake<(Vni, Ipv4Net), BTreeSet<Reaching>> {
-    fn read(&mut self) -> io::Result<BTreeMap<(Vni, Ipv4Net), BTreeSet<Reaching>>> {
-        Ok(self.held.borrow().clone())
-    }
-    fn put(&mut self, key: (Vni, Ipv4Net), ways: &BTreeSet<Reaching>) -> io::Result<()> {
-        if self.refused.borrow().contains(&key) {
-            return Err(io::Error::other("the map is full"));
-        }
-        self.held.borrow_mut().insert(key, ways.clone());
-        Ok(())
-    }
-    fn take(&mut self, key: (Vni, Ipv4Net)) -> io::Result<()> {
-        self.held.borrow_mut().remove(&key);
-        Ok(())
-    }
-}
+use crate::testing::Fake;
 
 fn block(text: &str) -> Ipv4Net {
     text.parse().expect("a block")
@@ -345,4 +296,60 @@ fn more_endpoints_than_a_way_holds_keep_the_first_and_are_counted() {
         Applied::default(),
         "said once, not on every pass"
     );
+}
+
+#[test]
+fn a_learned_map_found_anew_is_written_whole_again() {
+    let learned = Fake::<(Vni, Ipv4Net), BTreeSet<Reaching>>::default();
+    let mut reconciler =
+        Reconciler::new(Fake::<Ipv4Net, Hops>::default(), learned.clone()).expect("read back");
+    let key = (vni(), block("10.60.1.0/24"));
+    let wanted = Wanted {
+        endpoints: BTreeMap::new(),
+        learned: BTreeMap::from([(key, ways(1))]),
+    };
+    reconciler.apply(&wanted, Removing::Allowed, &both());
+    learned.held.borrow_mut().clear();
+    learned.renew.set(crate::testing::Renew::Other);
+    reconciler.renew();
+    assert_eq!(reconciler.apply(&wanted, Removing::Allowed, &both()).put, 1);
+    assert_eq!(
+        learned.held.borrow()[&key],
+        ways(1),
+        "written to the new map"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_learned_map_of_another_shape_is_said_again_each_minute_while_it_lasts() {
+    let learned = Fake::<(Vni, Ipv4Net), BTreeSet<Reaching>>::default();
+    let mut reconciler =
+        Reconciler::new(Fake::<Ipv4Net, Hops>::default(), learned.clone()).expect("read back");
+    learned.renew.set(crate::testing::Renew::OfAnotherShape);
+    reconciler.renew();
+    reconciler.renew();
+    assert_eq!(reconciler.map_said, 1, "said once within the minute");
+    tokio::time::advance(Duration::from_secs(61)).await;
+    reconciler.renew();
+    assert_eq!(
+        reconciler.map_said, 2,
+        "and again a minute on, while it lasts"
+    );
+}
+
+#[test]
+fn a_learned_map_found_anew_that_cannot_be_read_is_written_whole() {
+    let learned = Fake::<(Vni, Ipv4Net), BTreeSet<Reaching>>::default();
+    let mut reconciler =
+        Reconciler::new(Fake::<Ipv4Net, Hops>::default(), learned.clone()).expect("read back");
+    let key = (vni(), block("10.60.1.0/24"));
+    let wanted = Wanted {
+        endpoints: BTreeMap::new(),
+        learned: BTreeMap::from([(key, ways(1))]),
+    };
+    reconciler.apply(&wanted, Removing::Allowed, &both());
+    learned.held.borrow_mut().clear();
+    learned.renew.set(crate::testing::Renew::OtherUnreadable);
+    reconciler.renew();
+    assert_eq!(reconciler.apply(&wanted, Removing::Allowed, &both()).put, 1);
 }
