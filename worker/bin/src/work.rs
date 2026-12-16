@@ -768,6 +768,9 @@ struct Expected {
     /// How the machine is built where it runs now, as its vmm there says.
     built: Option<vmm::AsBuilt>,
     nets: Vec<(String, std::net::Ipv4Addr)>,
+    /// The index each tap's device had as the network set it up for it, to
+    /// tell at the switch whether it is still that device.
+    tap_indexes: BTreeMap<String, u32>,
     vmm: Option<PathBuf>,
     /// The layers of its memory brought here ahead of it, kept for it.
     layers: BTreeSet<MemoryLayerName>,
@@ -1685,6 +1688,14 @@ fn fresh(of: &str) -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     format!("{of}.{nanos:x}")
+}
+
+/// The index of the network device named `name` now, if there is one.
+fn device_index(name: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: `name` is a NUL-terminated string that outlives the call, which reads it only.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (index != 0).then_some(index)
 }
 
 pub fn memory_name(id: &MachineId) -> String {
@@ -5952,6 +5963,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             true => self.unfollow_disks(&volumes),
         }
         let mut nets = Vec::new();
+        let mut tap_indexes = BTreeMap::new();
         for net in &machine.shape.nets {
             let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
             let address: std::net::Ipv4Addr = net
@@ -5962,7 +5974,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 Some(network) => {
                     let mut network = network.lock().expect("the network is not poisoned");
                     let name = tap.parse()?;
-                    network.tap(&name, address)?;
+                    tap_indexes.insert(tap.clone(), network.tap(&name, address)?);
                     network.lengthen(&name, redirect::COMING_QUEUE)?;
                 }
                 None => self.parts.processes.make_tap(&tap)?,
@@ -5998,6 +6010,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 attempt,
                 built,
                 nets,
+                tap_indexes,
                 vmm: Some(socket),
                 layers: BTreeSet::new(),
                 carried: None,
@@ -7336,15 +7349,29 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // taken away, whatever holds it. No network call and no network lock
         // for them while it is held still. A tap made for another address
         // than the net says now is made as any other.
-        let made: BTreeMap<String, std::net::Ipv4Addr> = lock(&self.expecting)
-            .get(id)
-            .map(|expected| expected.nets.iter().cloned().collect())
-            .unwrap_or_default();
+        // A tap whose device is gone since, or is another device now (one
+        // removed from outside and made again bare), is made as any other:
+        // the network sets it up again. Its index is read without the
+        // network's lock.
+        let (made, indexes): (BTreeMap<String, std::net::Ipv4Addr>, BTreeMap<String, u32>) =
+            lock(&self.expecting)
+                .get(id)
+                .map(|expected| {
+                    (
+                        expected.nets.iter().cloned().collect(),
+                        expected.tap_indexes.clone(),
+                    )
+                })
+                .unwrap_or_default();
         for net in &wanted.shape.nets {
             let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
-            let as_made = made
+            let same_device = indexes
                 .get(&tap)
-                .is_some_and(|address| net.address.parse() == Ok(*address));
+                .is_none_or(|index| device_index(&tap) == Some(*index));
+            let as_made = same_device
+                && made
+                    .get(&tap)
+                    .is_some_and(|address| net.address.parse() == Ok(*address));
             match as_made {
                 true => {
                     let mut held = lock(&self.held);
