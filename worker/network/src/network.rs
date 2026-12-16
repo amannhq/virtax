@@ -109,6 +109,11 @@ impl Carried {
     }
 }
 
+/// An apply longer than this says what it spent: whoever waited for the
+/// network's lock meanwhile, an arriving machine's tap among them, waited
+/// for it.
+const SLOW_APPLY: std::time::Duration = std::time::Duration::from_millis(5);
+
 pub struct Network {
     settings: Settings,
     pub(crate) ebpf: Ebpf,
@@ -487,6 +492,7 @@ impl Network {
     }
 
     pub fn apply(&mut self, routes: &Routes) -> Result<(), Error> {
+        let started = std::time::Instant::now();
         if self.edge.is_none() && !routes.public.is_empty() {
             return Err(Error::NoEdge);
         }
@@ -575,6 +581,7 @@ impl Network {
             bring(edge, names::PUBLIC, &public, entries::always)?;
         }
 
+        let mapped = started.elapsed();
         let routed: HashMap<Ipv4Addr, ()> = self
             .netlink
             .routes(self.device)?
@@ -619,6 +626,7 @@ impl Network {
             removed = changes.remove.len(),
             "addresses of the host services"
         );
+        let linked = started.elapsed();
         if self.settings.outside.is_some() {
             let nets: BTreeSet<Ipv4Addr> = routes.nets.iter().map(|net| net.address).collect();
             if self.translated.as_ref() != Some(&nets) {
@@ -627,6 +635,16 @@ impl Network {
                 outside::translate(nets.iter().copied())?;
                 self.translated = Some(nets);
             }
+        }
+        let took = started.elapsed();
+        if took > SLOW_APPLY {
+            info!(
+                took_us = took.as_micros(),
+                maps_us = mapped.as_micros(),
+                netlink_us = linked.saturating_sub(mapped).as_micros(),
+                nft_us = took.saturating_sub(linked).as_micros(),
+                "an apply took long, and held the network's lock as long: its maps, its routes and addresses, its nft"
+            );
         }
         match untapped {
             Some(tap) => Err(Error::NoTap(tap)),
