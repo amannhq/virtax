@@ -15,7 +15,7 @@ use tokio::time::{Instant, interval};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{EndpointAddress, Link, Node, NotAnEndpoint, Written, fits};
-use crate::host::{Advertised, Advertisements, HostCards, KernelTable, LazyLearned};
+use crate::host::{Advertised, Advertisements, HostCards, KernelTable, LazyEndpoints, LazyLearned};
 use crate::link::{self, Carried, LinkEvent};
 use crate::netlink;
 use crate::reconcile::{Gate, Reconciler};
@@ -163,8 +163,12 @@ pub async fn run(
         router: RouterAddress::new(virtax_fabric_maps::router_address(endpoint.get().octets())),
     };
     let table = KernelTable::open(endpoint).map_err(Begin::Host)?;
-    let reconciler =
-        Reconciler::new(table, LazyLearned::new(pins.to_owned())).map_err(Begin::ReadBack)?;
+    let reconciler = Reconciler::new(
+        table,
+        LazyLearned::new(pins.to_owned()),
+        LazyEndpoints::new(pins.to_owned()),
+    )
+    .map_err(Begin::ReadBack)?;
     let found = reconciler.found_from_before();
     let gate = Gate::new(found, Instant::now());
     let record_path = view

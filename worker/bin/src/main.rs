@@ -470,9 +470,9 @@ async fn main() -> ExitCode {
 
 fn check_config(flags: &CheckConfigFlags) -> ExitCode {
     match flags.read_as {
-        ReadAs::Worker => {
-            virtax_program::checked::config_checked(Configuration::load(&flags.config).map(drop))
-        }
+        ReadAs::Worker => virtax_program::checked::config_checked(
+            Configuration::load_worker(&flags.config).map(drop),
+        ),
         ReadAs::Storage => virtax_program::checked::config_checked(
             virtax_storage::Config::load(&flags.config).map(drop),
         ),
@@ -481,7 +481,7 @@ fn check_config(flags: &CheckConfigFlags) -> ExitCode {
 
 async fn typed(flags: TypeFlags) -> anyhow::Result<()> {
     let key = match &flags.config {
-        Some(config) => Configuration::load(config)?.common.node_key,
+        Some(config) => Configuration::load_worker(config)?.common.node_key,
         None => None,
     };
     let lines = console::typed(
@@ -652,7 +652,7 @@ async fn run(flags: NodeFlags) -> ExitCode {
         .config
         .clone()
         .context("the node's configuration")
-        .and_then(|config| Ok(Configuration::load(&config)?));
+        .and_then(|config| Ok(Configuration::load_worker(&config)?));
     let Configuration { common, own } = match loaded {
         Ok(loaded) => loaded,
         Err(error) => return refused(error),
