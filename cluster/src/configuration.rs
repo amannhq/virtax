@@ -9,8 +9,10 @@ use serde::Deserialize;
 use crate::apply::public::Block;
 
 mod endpoint;
+mod reserved;
 use crate::node::{Control, NodeAddress, NodeName};
 pub use endpoint::{AsNumber, Endpoint, EvpnSaid, EvpnUnusable, Link, NotAnEndpoint};
+pub use reserved::{Reserved, RouteTarget, Vni};
 
 macro_rules! name {
     ($($name:ident),* $(,)?) => {$(
@@ -468,6 +470,10 @@ pub struct Common {
     pub node_key: Option<NodeKey>,
     #[serde(default)]
     pub name_servers: Vec<String>,
+    /// The routed networks and route targets of a fabric that no network of
+    /// the cluster may name; none when not given.
+    #[serde(default)]
+    pub reserved: Reserved,
     pub api: Option<OwnName>,
     pub console: Option<OwnName>,
     #[serde(default)]
