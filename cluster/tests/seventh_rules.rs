@@ -224,7 +224,12 @@ fn a_cluster_with_no_connected_network_works_out_at_the_seventh_rules_what_it_di
     let pool = canonical::descriptors();
     let shape = canonical::Shape::of(&pool);
     in_runs(|seed| {
-        let changes = of_builds_of_the_seventh(generator::generated(seed, STEPS, 6));
+        let changes: Vec<proto::Change> =
+            of_builds_of_the_seventh(generator::generated(seed, STEPS, 6))
+                .iter()
+                .map(as_the_sixth_reads)
+                .filter(|change| change.change.is_some())
+                .collect();
         let mut sixth = adapter::hold_whole(&generator::start(6, seed));
         let mut seventh = adapter::hold_whole(&generator::start(7, seed));
         let mut done = 0;
