@@ -187,6 +187,10 @@ fn number(said: Option<Number>) -> Result<AsNumber, NotAnEndpoint> {
         .ok_or(NotAnEndpoint::AsNotANumber)
 }
 
+/// The block of addresses the cluster gives machines when its configuration
+/// names none: the one default for the cluster and the speaker alike.
+pub const MACHINES: &str = "10.64.0.0/10";
+
 /// Whether a host can have `address` as its own: not the address of no
 /// host or of this network, not this host itself, not one good on one link
 /// only, not a group's, not every host's, and not one kept back from use.

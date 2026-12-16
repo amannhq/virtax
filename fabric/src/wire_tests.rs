@@ -1,6 +1,7 @@
 use std::num::NonZeroU32;
 
 use super::*;
+use crate::codec::encoded;
 use crate::codec::{Decoded, HostRoute, UpdateFault, decode};
 
 fn own() -> Own {

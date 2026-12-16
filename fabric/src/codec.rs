@@ -386,12 +386,18 @@ fn put_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_be_bytes());
 }
 
-fn short(length: usize) -> u8 {
-    u8::try_from(length).unwrap_or(u8::MAX)
+/// A length too great for the field that carries it: what would hold it is not
+/// written, never written with its length cut short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a length of {0} does not fit the field that carries it")]
+pub struct TooLong(pub usize);
+
+fn short(length: usize) -> Result<u8, TooLong> {
+    u8::try_from(length).map_err(|_| TooLong(length))
 }
 
-fn wide(length: usize) -> u16 {
-    u16::try_from(length).unwrap_or(u16::MAX)
+fn wide(length: usize) -> Result<u16, TooLong> {
+    u16::try_from(length).map_err(|_| TooLong(length))
 }
 
 fn put_prefix(out: &mut Vec<u8>, block: Ipv4Net) {
@@ -426,7 +432,7 @@ fn put_distinguisher(out: &mut Vec<u8>, distinguisher: Distinguisher) {
     }
 }
 
-fn put_evpn(out: &mut Vec<u8>, route: &EvpnRoute) {
+fn put_evpn(out: &mut Vec<u8>, route: &EvpnRoute) -> Result<(), TooLong> {
     let mut value = Vec::new();
     let kind = match route {
         EvpnRoute::Prefix(prefix) => {
@@ -468,8 +474,9 @@ fn put_evpn(out: &mut Vec<u8>, route: &EvpnRoute) {
         }
     };
     out.push(kind);
-    out.push(short(value.len()));
+    out.push(short(value.len())?);
     out.extend_from_slice(&value);
+    Ok(())
 }
 
 fn put_family(out: &mut Vec<u8>, family: AfiSafi) {
@@ -484,7 +491,7 @@ fn put_ip(out: &mut Vec<u8>, address: IpAddr) {
     }
 }
 
-fn reach_value(reach: &MpReach) -> Vec<u8> {
+fn reach_value(reach: &MpReach) -> Result<Vec<u8>, TooLong> {
     let mut value = Vec::new();
     match reach {
         MpReach::Ipv4 { next_hop, routes } => {
@@ -524,14 +531,14 @@ fn reach_value(reach: &MpReach) -> Vec<u8> {
             put_ip(&mut value, *next_hop);
             value.push(0);
             for route in routes {
-                put_evpn(&mut value, route);
+                put_evpn(&mut value, route)?;
             }
         }
     }
-    value
+    Ok(value)
 }
 
-fn unreach_value(unreach: &MpUnreach) -> Vec<u8> {
+fn unreach_value(unreach: &MpUnreach) -> Result<Vec<u8>, TooLong> {
     let mut value = Vec::new();
     match unreach {
         MpUnreach::Ipv4(routes) => {
@@ -543,11 +550,11 @@ fn unreach_value(unreach: &MpUnreach) -> Vec<u8> {
         MpUnreach::Evpn(routes) => {
             put_family(&mut value, AfiSafi::EVPN);
             for route in routes {
-                put_evpn(&mut value, route);
+                put_evpn(&mut value, route)?;
             }
         }
     }
-    value
+    Ok(value)
 }
 
 fn community_bytes(community: Community) -> [u8; 8] {
@@ -581,7 +588,7 @@ fn community_bytes(community: Community) -> [u8; 8] {
     bytes
 }
 
-fn put_attribute(out: &mut Vec<u8>, flags: u8, kind: u8, value: &[u8]) {
+fn put_attribute(out: &mut Vec<u8>, flags: u8, kind: u8, value: &[u8]) -> Result<(), TooLong> {
     match u8::try_from(value.len()) {
         Ok(length) => {
             out.push(flags);
@@ -591,18 +598,19 @@ fn put_attribute(out: &mut Vec<u8>, flags: u8, kind: u8, value: &[u8]) {
         Err(_) => {
             out.push(flags | EXTENDED_LENGTH);
             out.push(kind);
-            put_u16(out, wide(value.len()));
+            put_u16(out, wide(value.len())?);
         }
     }
     out.extend_from_slice(value);
+    Ok(())
 }
 
-fn update_body(update: &Update, out: &mut Vec<u8>) {
+fn update_body(update: &Update, out: &mut Vec<u8>) -> Result<(), TooLong> {
     let mut withdrawn = Vec::new();
     for route in &update.withdrawn {
         put_prefix(&mut withdrawn, *route);
     }
-    put_u16(out, wide(withdrawn.len()));
+    put_u16(out, wide(withdrawn.len())?);
     out.extend_from_slice(&withdrawn);
     let mut attributes = Vec::new();
     if let Some(origin) = update.origin {
@@ -611,7 +619,7 @@ fn update_body(update: &Update, out: &mut Vec<u8>) {
             Origin::Egp => 1,
             Origin::Incomplete => 2,
         };
-        put_attribute(&mut attributes, TRANSITIVE, ORIGIN, &[value]);
+        put_attribute(&mut attributes, TRANSITIVE, ORIGIN, &[value])?;
     }
     if let Some(path) = &update.path {
         let mut value = Vec::new();
@@ -621,24 +629,24 @@ fn update_body(update: &Update, out: &mut Vec<u8>) {
                     SegmentKind::Set => 1,
                     SegmentKind::Sequence => 2,
                 });
-                value.push(short(numbers.len()));
+                value.push(short(numbers.len())?);
                 for number in numbers {
                     put_u32(&mut value, *number);
                 }
             }
         }
-        put_attribute(&mut attributes, TRANSITIVE, AS_PATH, &value);
+        put_attribute(&mut attributes, TRANSITIVE, AS_PATH, &value)?;
     }
     if let Some(reach) = &update.reach {
-        put_attribute(&mut attributes, OPTIONAL, MP_REACH, &reach_value(reach));
+        put_attribute(&mut attributes, OPTIONAL, MP_REACH, &reach_value(reach)?)?;
     }
     if let Some(unreach) = &update.unreach {
         put_attribute(
             &mut attributes,
             OPTIONAL,
             MP_UNREACH,
-            &unreach_value(unreach),
-        );
+            &unreach_value(unreach)?,
+        )?;
     }
     if !update.communities.is_empty() {
         let value: Vec<u8> = update
@@ -651,13 +659,14 @@ fn update_body(update: &Update, out: &mut Vec<u8>) {
             OPTIONAL | TRANSITIVE,
             EXTENDED_COMMUNITIES,
             &value,
-        );
+        )?;
     }
-    put_u16(out, wide(attributes.len()));
+    put_u16(out, wide(attributes.len())?);
     out.extend_from_slice(&attributes);
     for route in &update.announced {
         put_prefix(out, *route);
     }
+    Ok(())
 }
 
 fn capability_value(capability: &Capability) -> (u8, Vec<u8>) {
@@ -700,38 +709,40 @@ fn capability_value(capability: &Capability) -> (u8, Vec<u8>) {
 }
 
 /// The capability as it is written in an OPEN: its code, length and value.
-#[must_use]
-pub fn capability_bytes(capability: &Capability) -> Vec<u8> {
+///
+/// # Errors
+///
+/// When its value is longer than a capability's length can say.
+pub fn capability_bytes(capability: &Capability) -> Result<Vec<u8>, TooLong> {
     let (code, value) = capability_value(capability);
-    let mut out = vec![code, short(value.len())];
+    let mut out = vec![code, short(value.len())?];
     out.extend_from_slice(&value);
-    out
+    Ok(out)
 }
 
-fn body(message: &Message, out: &mut Vec<u8>) -> u8 {
-    match message {
+fn body(message: &Message, out: &mut Vec<u8>) -> Result<u8, TooLong> {
+    Ok(match message {
         Message::Open(open) => {
             out.push(VERSION);
             put_u16(out, open.my_as);
             put_u16(out, open.hold);
             out.extend_from_slice(&open.id.octets());
-            let capabilities: Vec<u8> = open
-                .capabilities
-                .iter()
-                .flat_map(capability_bytes)
-                .collect();
+            let mut capabilities = Vec::new();
+            for capability in &open.capabilities {
+                capabilities.extend(capability_bytes(capability)?);
+            }
             if capabilities.is_empty() {
                 out.push(0);
             } else {
-                out.push(short(capabilities.len() + 2));
+                out.push(short(capabilities.len() + 2)?);
                 out.push(CAPABILITIES);
-                out.push(short(capabilities.len()));
+                out.push(short(capabilities.len())?);
                 out.extend_from_slice(&capabilities);
             }
             OPEN
         }
         Message::Update(update) => {
-            update_body(update, out);
+            update_body(update, out)?;
             UPDATE
         }
         Message::Notification(notification) => {
@@ -748,23 +759,35 @@ fn body(message: &Message, out: &mut Vec<u8>) -> u8 {
             out.push(refresh.family.safi);
             ROUTE_REFRESH
         }
+    })
+}
+
+/// The message as it goes on the wire.
+///
+/// # Errors
+///
+/// When a length in it does not fit its field, or the whole is longer than a
+/// message may be: nothing is written then, never a message cut short.
+pub fn written(message: &Message) -> Result<Vec<u8>, TooLong> {
+    let mut body_bytes = Vec::new();
+    let kind = body(message, &mut body_bytes)?;
+    let length = HEADER + body_bytes.len();
+    if length > LONGEST {
+        return Err(TooLong(length));
     }
-}
-
-pub fn encode(message: &Message, out: &mut Vec<u8>) {
-    let mut written = Vec::new();
-    let kind = body(message, &mut written);
+    let mut out = Vec::with_capacity(length);
     out.extend_from_slice(&MARKER);
-    put_u16(out, wide(HEADER + written.len()));
+    put_u16(&mut out, wide(length)?);
     out.push(kind);
-    out.extend_from_slice(&written);
+    out.extend_from_slice(&body_bytes);
+    Ok(out)
 }
 
+/// The message as it goes on the wire, for tests, which only write what fits.
+#[cfg(test)]
 #[must_use]
 pub fn encoded(message: &Message) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode(message, &mut out);
-    out
+    written(message).expect("a message that fits")
 }
 
 #[cfg(test)]

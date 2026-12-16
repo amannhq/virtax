@@ -14,7 +14,7 @@ use tokio_util::codec::{Decoder, FramedRead};
 use crate::codec::{
     AfiSafi, Capability, Cease, Decoded, Fault, GracefulRestart, LONGEST, Message, MpReach,
     MpUnreach, NextHopEncoding, Notification, Open, OpenFault, StateFault, Update, UpdateFault,
-    capability_bytes, decode, encoded, frame_length,
+    capability_bytes, decode, frame_length, written,
 };
 use crate::config::AsNumber;
 use crate::wire::{Change, EvpnKey, Family, Heard, hear, withdrawn};
@@ -248,7 +248,8 @@ impl Session {
         let missing: Vec<u8> = wanted(self.settings.as_number)
             .iter()
             .filter(|wanted| !offers(wanted))
-            .flat_map(capability_bytes)
+            .filter_map(|wanted| capability_bytes(wanted).ok())
+            .flatten()
             .collect();
         if !missing.is_empty() {
             return Err(Notification {
@@ -459,7 +460,13 @@ struct Outgoing {
 
 impl Outgoing {
     fn push(&mut self, message: &Message) {
-        let written = encoded(message);
+        let written = match written(message) {
+            Ok(written) => written,
+            Err(error) => {
+                tracing::error!(%error, ?message, "a message the speaker made does not fit the wire: it is not sent");
+                return;
+            }
+        };
         self.pushed += written.len() as u64;
         self.bytes.extend_from_slice(&written);
         self.stalled_since.get_or_insert_with(Instant::now);

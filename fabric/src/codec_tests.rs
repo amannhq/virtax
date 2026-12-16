@@ -637,3 +637,41 @@ fn a_route_of_another_type_or_a_prefix_route_of_another_length_is_kept_as_it_cam
         "58 bytes is an IPv6 prefix route"
     );
 }
+
+#[test]
+fn a_length_too_great_for_its_field_is_refused_never_cut_short() {
+    let long = Message::Open(Open {
+        my_as: 65201,
+        hold: 9,
+        id: Ipv4Addr::new(10, 255, 1, 1),
+        capabilities: vec![Capability::Other {
+            code: 200,
+            value: vec![0; 300],
+        }],
+    });
+    assert_eq!(
+        written(&long),
+        Err(TooLong(300)),
+        "a capability's length is one byte"
+    );
+    let many = Message::Update(Update {
+        withdrawn: Vec::new(),
+        origin: None,
+        path: None,
+        reach: None,
+        unreach: Some(MpUnreach::Evpn(
+            (0..40)
+                .map(|_| EvpnRoute::Other {
+                    kind: 3,
+                    value: vec![0; 200],
+                })
+                .collect(),
+        )),
+        communities: Vec::new(),
+        announced: Vec::new(),
+    });
+    assert!(
+        matches!(written(&many), Err(TooLong(length)) if length > LONGEST),
+        "nor longer than a message may be"
+    );
+}

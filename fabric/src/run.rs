@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -31,7 +31,6 @@ const HOLD: HoldTime = match HoldTime::new(9) {
     None => panic!("a hold time of at least three seconds"),
 };
 const MOST_ROUTES: usize = 100_000;
-const MACHINES: &str = "10.64.0.0/10";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Begin {
@@ -39,8 +38,10 @@ pub enum Begin {
     Unreadable { path: PathBuf, source: io::Error },
     #[error("{} is not a configuration the speaker can read: {why}", path.display())]
     NotAConfiguration { path: PathBuf, why: String },
-    #[error("the node's address {0} names no IPv4 address on this host")]
-    NodeNotFound(String),
+    #[error(
+        "the node's address {0} is not an IPv4 address: the cluster's configuration takes no name there, and neither does the speaker"
+    )]
+    NodeNotAnAddress(String),
     #[error("the configuration gives this worker's host no endpoint in a fabric")]
     NoEndpoint,
     #[error(transparent)]
@@ -91,16 +92,11 @@ struct OwnView {
     evpn: Option<Written>,
 }
 
+/// The node's address as the cluster's configuration judges it: an IPv4
+/// address, never a name looked up (the cluster refuses one as
+/// NodeNotAnAddress).
 fn node_address(at: &str) -> Option<Ipv4Addr> {
-    at.parse().ok().or_else(|| {
-        (at, 0)
-            .to_socket_addrs()
-            .ok()?
-            .find_map(|address| match address {
-                SocketAddr::V4(address) => Some(*address.ip()),
-                SocketAddr::V6(_) => None,
-            })
-    })
+    at.parse().ok()
 }
 
 /// # Errors
@@ -121,7 +117,11 @@ pub async fn run(
         path: configuration.to_owned(),
         why: error.to_string(),
     })?;
-    let addresses = view.common.addresses.as_deref().unwrap_or(MACHINES);
+    let addresses = view
+        .common
+        .addresses
+        .as_deref()
+        .unwrap_or(virtax_fabric_endpoint::MACHINES);
     let machines = virtax_fabric_endpoint::Block::parse(addresses).ok_or_else(|| {
         Begin::NotAConfiguration {
             path: configuration.to_owned(),
@@ -130,7 +130,8 @@ pub async fn run(
     })?;
     let node = Node {
         address: Some(
-            node_address(&view.own.at).ok_or_else(|| Begin::NodeNotFound(view.own.at.clone()))?,
+            node_address(&view.own.at)
+                .ok_or_else(|| Begin::NodeNotAnAddress(view.own.at.clone()))?,
         ),
         machines,
     };

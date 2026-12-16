@@ -6,7 +6,7 @@ use ipnet::Ipv4Net;
 
 use crate::codec::{
     Community, EvpnRoute, Ipv4NextHop, LONGEST, Label, Message, MpReach, MpUnreach, Origin,
-    PrefixRoute, Segment, SegmentKind, Update, encoded,
+    PrefixRoute, Segment, SegmentKind, Update, written,
 };
 use crate::config::{AsNumber, EndpointAddress};
 
@@ -115,7 +115,8 @@ pub enum Family {
 }
 
 fn packed<T>(items: &[T], build: impl Fn(&[T]) -> Update) -> Vec<Message> {
-    let length = |update: Update| encoded(&Message::Update(update)).len();
+    let length =
+        |update: Update| written(&Message::Update(update)).map_or(usize::MAX, |bytes| bytes.len());
     let mut messages = Vec::new();
     let mut rest = items;
     while let Some(first) = rest.get(..1) {
