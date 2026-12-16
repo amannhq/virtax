@@ -73,6 +73,11 @@ fn verdict(verdict: u8) -> maps::Egress {
     }
 }
 
+/// What a net whose rules cannot be carried out is given: nothing out.
+pub(crate) fn closed() -> maps::Egress {
+    verdict(maps::verdict::NOTHING)
+}
+
 /// A net whose rules cannot be carried out, and why.
 pub(crate) struct Closed<'a> {
     pub(crate) net: &'a NetRoute,

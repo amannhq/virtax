@@ -17,6 +17,7 @@ mod decision;
 mod deliver;
 mod dhcp;
 mod egress;
+mod fabric;
 mod from_other_hosts;
 mod from_this_host;
 mod machine;
@@ -57,6 +58,14 @@ pub fn at_the_connected_machine(ctx: TcContext) -> i32 {
 pub fn from_other_hosts(ctx: TcContext) -> i32 {
     match maps::config() {
         Some(config) => from_other_hosts::from_other_hosts(&ctx, config),
+        None => not_configured(),
+    }
+}
+
+#[classifier]
+pub fn from_the_fabric(ctx: TcContext) -> i32 {
+    match maps::config() {
+        Some(config) => fabric::from_the_fabric(&ctx, config),
         None => not_configured(),
     }
 }

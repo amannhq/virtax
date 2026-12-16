@@ -3,14 +3,15 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
 
+use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{Array, HashMap, MapData};
 use aya::programs::SchedClassifier;
 use aya::{Ebpf, EbpfLoader, Pod};
 use tempfile::TempDir;
 use virtax_network_maps::{
-    Address, Block, Config, Egress, FlowKey, Hardware, Host, Left, MOST_NAME_SERVERS, MOST_RULES,
-    Net, Rule, Scoped, Tap, Trace, flags, hardware, host, names, node, place, protocol, reason,
-    scope, verdict, wrapped,
+    Address, Block, Config, Egress, Fabric, FlowKey, Hardware, Host, Left, MOST_NAME_SERVERS,
+    MOST_RULES, Net, Range, Rule, Scoped, Tap, Trace, flags, hardware, host, names, node, place,
+    protocol, reason, scope, verdict, wrapped,
 };
 
 // The TC actions of linux/pkt_cls.h.
@@ -65,14 +66,16 @@ const UNTOUCHED: Trace = Trace {
 enum Program {
     AtTheMachine,
     AtTheConnectedMachine,
+    FromTheFabric,
     FromOtherHosts,
     FromThisHost,
 }
 
 impl Program {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::AtTheMachine,
         Self::AtTheConnectedMachine,
+        Self::FromTheFabric,
         Self::FromOtherHosts,
         Self::FromThisHost,
     ];
@@ -81,6 +84,7 @@ impl Program {
         match self {
             Self::AtTheMachine => "at_the_machine",
             Self::AtTheConnectedMachine => "at_the_connected_machine",
+            Self::FromTheFabric => "from_the_fabric",
             Self::FromOtherHosts => "from_other_hosts",
             Self::FromThisHost => "from_this_host",
         }
@@ -2743,7 +2747,7 @@ fn a_machine_of_a_connected_network_reaches_the_net_of_its_scope_and_not_the_one
         .expect("the net was there");
     dropped(
         &kernel.sent_by_the_connected_machine(&packet),
-        reason::NO_ROUTE,
+        reason::OTHER_NETWORK,
     );
 }
 
@@ -2833,9 +2837,9 @@ fn what_another_worker_wraps_in_a_scope_reaches_the_net_of_that_scope_alone() {
         &kernel.sent_by_another_host(&packet, INGRESS, wrapped::SCOPED),
         reason::UNKNOWN_SOURCE,
     );
-    dropped(
+    redirected(
         &kernel.sent_by_another_host(&packet, NEW_WORKER, wrapped::SCOPED),
-        reason::UNKNOWN_SOURCE,
+        SCOPED_NEIGHBOUR_TAP,
     );
     let unmarked = wrapped_packet(REMOTE, NEIGHBOUR);
     dropped(
@@ -2953,4 +2957,597 @@ fn what_an_ingress_node_wraps_is_of_the_clusters_scope_whatever_its_inner_destin
     let packet = wrapped_in(VNI, OUTSIDE, NEIGHBOUR);
     let run = kernel.sent_by_another_host(&packet, INGRESS, wrapped::PUBLIC);
     redirected(&run, ELSEWHERE_TAP);
+}
+
+const FABRIC_DEVICE: u32 = 97;
+const ENDPOINT: Address = [192, 0, 2, 50];
+const ROUTER: Hardware = [0x02, 0, 0, 0, 0, 0xaa];
+const FAR: Address = [192, 0, 2, 61];
+const FAR_ROUTER: Hardware = [0x02, 0, 0, 0, 0, 0x61];
+const NEARER: Address = [192, 0, 2, 62];
+const NEARER_ROUTER: Hardware = [0x02, 0, 0, 0, 0, 0x62];
+const BEYOND: Address = [172, 16, 5, 9];
+
+fn way(endpoint: Address, router: Hardware) -> virtax_fabric_maps::Way {
+    virtax_fabric_maps::Way {
+        endpoint,
+        router,
+        _pad: [0; 2],
+    }
+}
+
+impl Kernel {
+    /// As [`connected`](Self::connected), on a host that is an endpoint of
+    /// the fabric, whose connected network has the range 10.0.0.0/24 in
+    /// [`VNI`], and which has learned nothing yet.
+    fn endpoint() -> Self {
+        let mut kernel = Self::connected();
+        Array::<_, Fabric>::try_from(kernel.ebpf.map_mut(names::FABRIC).expect("the map"))
+            .expect("an array")
+            .set(
+                0,
+                &Fabric {
+                    device: FABRIC_DEVICE,
+                    endpoint: ENDPOINT,
+                    router: ROUTER,
+                    _pad: [0; 2],
+                },
+                0,
+            )
+            .expect("the fabric");
+        kernel
+            .hash::<u32, u8>(names::SCOPES)
+            .insert(&VNI, &1, 0)
+            .expect("the scope");
+        LpmTrie::<_, Range, u64>::try_from(kernel.ebpf.map_mut(names::RANGES).expect("the map"))
+            .expect("a trie")
+            .insert(
+                &Key::new(
+                    32 + 24,
+                    Range {
+                        vni: VNI,
+                        address: [10, 0, 0, 0],
+                    },
+                ),
+                &CONNECTED,
+                0,
+            )
+            .expect("the range");
+        let mut everything = rules(&[]);
+        everything.verdict = verdict::EVERYTHING;
+        kernel.scoped_egress(SENDER, everything);
+        kernel
+            .hash::<Address, u8>(virtax_fabric_maps::ENDPOINTS)
+            .insert(&FAR, &1, 0)
+            .expect("a far endpoint");
+        kernel
+    }
+
+    fn scoped_egress(&mut self, address: Address, egress: Egress) {
+        self.hash::<Scoped, Egress>(names::SCOPED_EGRESS)
+            .insert(&scoped(address), &egress, 0)
+            .expect("egress");
+    }
+
+    fn learn(&mut self, block: (Address, u8), ways: &[virtax_fabric_maps::Way]) {
+        let mut all = [way([0; 4], [0; 6]); virtax_fabric_maps::MOST_WAYS];
+        all[..ways.len()].copy_from_slice(ways);
+        LpmTrie::<_, virtax_fabric_maps::Reached, virtax_fabric_maps::Ways>::try_from(
+            self.ebpf
+                .map_mut(virtax_fabric_maps::LEARNED)
+                .expect("the map"),
+        )
+        .expect("a trie")
+        .insert(
+            &Key::new(
+                32 + u32::from(block.1),
+                virtax_fabric_maps::Reached {
+                    vni: VNI,
+                    address: block.0,
+                },
+            ),
+            &virtax_fabric_maps::Ways {
+                count: u32::try_from(ways.len()).expect("a count"),
+                ways: all,
+            },
+            0,
+        )
+        .expect("learned");
+    }
+
+    fn sent_by_the_fabric(&mut self, packet: &[u8], vni: u32) -> Run {
+        self.sent_by_the_fabric_to(packet, vni, ENDPOINT)
+    }
+
+    fn sent_by_the_fabric_to(&mut self, packet: &[u8], vni: u32, to: Address) -> Run {
+        let mut context = SkBuff::default();
+        context.cb[0] = u32::from_be_bytes(FAR);
+        context.cb[1] = vni;
+        context.cb[2] = u32::from_be_bytes(to);
+        self.run(Program::FromTheFabric, packet, &context)
+    }
+}
+
+fn into_the_fabric(run: &Run, endpoint: Address, router: Hardware) {
+    assert_eq!(run.action, REDIRECTED);
+    assert_eq!(
+        run.trace,
+        Trace {
+            action: REDIRECTED as u32,
+            ifindex: FABRIC_DEVICE,
+            remote: endpoint,
+            wrapped: VNI,
+            ..Trace::default()
+        }
+    );
+    assert_eq!(run.packet[..6], router);
+    assert_eq!(run.packet[6..12], ROUTER);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_is_for_no_net_of_its_network_goes_into_the_fabric_by_the_longest_block() {
+    let mut kernel = Kernel::endpoint();
+    kernel.learn(([172, 16, 0, 0], 16), &[way(FAR, FAR_ROUTER)]);
+    kernel.learn(([172, 16, 5, 0], 24), &[way(NEARER, NEARER_ROUTER)]);
+    let packet = tcp_from_sender(BEYOND, 443);
+    let run = kernel.sent_by_the_connected_machine(&packet);
+    into_the_fabric(&run, NEARER, NEARER_ROUTER);
+    assert_eq!(run.packet[12..], packet[12..]);
+    into_the_fabric(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender([172, 16, 9, 9], 443)),
+        FAR,
+        FAR_ROUTER,
+    );
+    dropped(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender([172, 17, 0, 1], 443)),
+        reason::NOT_REACHED,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn one_flow_keeps_to_one_endpoint_of_those_the_fabric_names() {
+    let mut kernel = Kernel::endpoint();
+    kernel.learn(
+        ([172, 16, 0, 0], 16),
+        &[way(FAR, FAR_ROUTER), way(NEARER, NEARER_ROUTER)],
+    );
+    let mut used = std::collections::BTreeSet::new();
+    for port in 40000..40064 {
+        let packet = from_machine(SENDER, BEYOND, protocol::TCP, &tcp(port, 443));
+        let first = kernel.sent_by_the_connected_machine(&packet);
+        for _ in 0..4 {
+            let again = kernel.sent_by_the_connected_machine(&packet);
+            assert_eq!(
+                again.trace.remote, first.trace.remote,
+                "flow from port {port}"
+            );
+        }
+        used.insert(first.trace.remote);
+    }
+    assert_eq!(used, [FAR, NEARER].into_iter().collect());
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_nets_rules_for_what_it_sends_out_are_applied_before_the_fabric() {
+    let mut kernel = Kernel::endpoint();
+    kernel.learn(([0, 0, 0, 0], 0), &[way(FAR, FAR_ROUTER)]);
+    kernel.scoped_egress(
+        SENDER,
+        rules(&[rule(false, (BEYOND, 32), protocol::TCP, every_port())]),
+    );
+    dropped(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender(BEYOND, 443)),
+        reason::EGRESS,
+    );
+    into_the_fabric(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender([172, 16, 5, 10], 443)),
+        FAR,
+        FAR_ROUTER,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn an_address_of_its_own_networks_range_is_never_sought_in_the_fabric() {
+    let mut kernel = Kernel::endpoint();
+    kernel.learn(([0, 0, 0, 0], 0), &[way(FAR, FAR_ROUTER)]);
+    kernel.learn(([10, 0, 0, 0], 24), &[way(NEARER, NEARER_ROUTER)]);
+    dropped(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender([10, 0, 0, 77], 22)),
+        reason::NO_ROUTE,
+    );
+    kernel
+        .hash::<Address, Net>(names::NETS)
+        .remove(&FOREIGN)
+        .expect("the cluster's net of that address");
+    into_the_fabric(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender(FOREIGN, 22)),
+        FAR,
+        FAR_ROUTER,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn nothing_of_the_clusters_own_is_reached_through_the_fabric_even_by_its_default_route() {
+    let mut kernel = Kernel::endpoint();
+    kernel.learn(([0, 0, 0, 0], 0), &[way(FAR, FAR_ROUTER)]);
+    LpmTrie::<_, Address, u8>::try_from(kernel.ebpf.map_mut(names::WIDE).expect("the map"))
+        .expect("a trie")
+        .insert(&Key::new(16, [198, 18, 0, 0]), &1, 0)
+        .expect("a wide range");
+    Array::<_, u32>::try_from(kernel.ebpf.map_mut(names::WIDE_HELD).expect("the map"))
+        .expect("an array")
+        .set(0, &1, 0)
+        .expect("held");
+    for (destination, why) in [
+        (SERVICE, reason::NODE),
+        (CONTROL, reason::NODE),
+        (OTHER_WORKER, reason::NODE),
+        (THIS_HOST, reason::NODE),
+        (CARD_ADDRESS, reason::NODE),
+        (GATEWAY, reason::NODE),
+        ([198, 18, 4, 4], reason::NODE),
+        ([127, 0, 0, 1], reason::NODE),
+        (FOREIGN_REMOTE, reason::OTHER_NETWORK),
+    ] {
+        let run = kernel.sent_by_the_connected_machine(&tcp_from_sender(destination, 443));
+        assert_eq!(
+            (run.action, run.trace.reason),
+            (DROPPED, why),
+            "to {destination:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn only_what_was_sent_to_this_hosts_endpoint_is_taken_from_the_fabric() {
+    let packet = frame(
+        ROUTER,
+        FAR_ROUTER,
+        ETHERNET_IPV4,
+        &ipv4(BEYOND, NEIGHBOUR, protocol::TCP, &tcp(443, 40000)),
+    );
+    let mut kernel = Kernel::endpoint();
+    for elsewhere in [CARD_ADDRESS, THIS_HOST, UNSPECIFIED] {
+        dropped(
+            &kernel.sent_by_the_fabric_to(&packet, VNI, elsewhere),
+            reason::UNKNOWN_SOURCE,
+        );
+    }
+    let mut no_endpoint = Kernel::connected();
+    no_endpoint
+        .hash::<u32, u8>(names::SCOPES)
+        .insert(&VNI, &1, 0)
+        .expect("the scope");
+    dropped(
+        &no_endpoint.sent_by_the_fabric(&packet, VNI),
+        reason::UNKNOWN_SOURCE,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_host_that_is_no_endpoint_sends_nothing_into_the_fabric() {
+    let mut kernel = Kernel::connected();
+    kernel.learn(([0, 0, 0, 0], 0), &[way(FAR, FAR_ROUTER)]);
+    let mut everything = rules(&[]);
+    everything.verdict = verdict::EVERYTHING;
+    kernel.scoped_egress(SENDER, everything);
+    dropped(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender(BEYOND, 443)),
+        reason::NOT_REACHED,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_the_fabric_sends_reaches_the_net_of_its_scope_here_or_is_sent_on_once() {
+    let mut kernel = Kernel::endpoint();
+    let here = frame(
+        ROUTER,
+        FAR_ROUTER,
+        ETHERNET_IPV4,
+        &ipv4(BEYOND, NEIGHBOUR, protocol::TCP, &tcp(443, 40000)),
+    );
+    let run = kernel.sent_by_the_fabric(&here, VNI);
+    redirected(&run, SCOPED_NEIGHBOUR_TAP);
+    delivered_as_from_the_gateway(&run, &here, NEIGHBOUR);
+
+    let there = frame(
+        ROUTER,
+        FAR_ROUTER,
+        ETHERNET_IPV4,
+        &ipv4(BEYOND, REMOTE, protocol::TCP, &tcp(443, 40000)),
+    );
+    let run = kernel.sent_by_the_fabric(&there, VNI);
+    wrapped_to(&run, OTHER_WORKER, wrapped::FABRIC);
+    assert_eq!(run.packet[..6], scope::hardware(VNI));
+    assert_eq!(run.packet[6..], there[6..]);
+
+    dropped(
+        &kernel.sent_by_the_fabric(&here, VNI + 1),
+        reason::UNKNOWN_SCOPE,
+    );
+    let nobody = frame(
+        ROUTER,
+        FAR_ROUTER,
+        ETHERNET_IPV4,
+        &ipv4(BEYOND, [10, 0, 0, 99], protocol::TCP, &tcp(443, 40000)),
+    );
+    dropped(&kernel.sent_by_the_fabric(&nobody, VNI), reason::NO_ROUTE);
+    let to_the_host = frame(
+        ROUTER,
+        FAR_ROUTER,
+        ETHERNET_IPV4,
+        &ipv4(BEYOND, GATEWAY, protocol::UDP, &udp(5353, 53, &[0; 12])),
+    );
+    dropped(
+        &kernel.sent_by_the_fabric(&to_the_host, VNI),
+        reason::NO_ROUTE,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_another_worker_sent_on_from_the_fabric_is_given_here_or_dropped() {
+    let mut kernel = Kernel::endpoint();
+    let packet = wrapped_in(VNI, BEYOND, NEIGHBOUR);
+    let run = kernel.sent_by_another_host(&packet, OTHER_WORKER, wrapped::FABRIC);
+    redirected(&run, SCOPED_NEIGHBOUR_TAP);
+    dropped(
+        &kernel.sent_by_another_host(
+            &wrapped_in(VNI, BEYOND, REMOTE),
+            OTHER_WORKER,
+            wrapped::FABRIC,
+        ),
+        reason::SENT_ON_TWICE,
+    );
+    dropped(
+        &kernel.sent_by_another_host(&packet, INGRESS, wrapped::FABRIC),
+        reason::UNKNOWN_SOURCE,
+    );
+    dropped(
+        &kernel.sent_by_another_host(
+            &wrapped_packet(BEYOND, NEIGHBOUR),
+            OTHER_WORKER,
+            wrapped::FABRIC,
+        ),
+        reason::UNKNOWN_SOURCE,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn two_networks_of_one_routed_network_on_one_worker_never_seek_their_own_range_in_the_fabric() {
+    let mut kernel = Kernel::endpoint();
+    LpmTrie::<_, Range, u64>::try_from(kernel.ebpf.map_mut(names::RANGES).expect("the map"))
+        .expect("a trie")
+        .insert(
+            &Key::new(
+                32 + 24,
+                Range {
+                    vni: VNI,
+                    address: [10, 0, 1, 0],
+                },
+            ),
+            &CONNECTED_OTHER,
+            0,
+        )
+        .expect("the other network's range");
+    for address in [FOREIGN, NEIGHBOUR] {
+        kernel
+            .hash::<Address, Net>(names::NETS)
+            .remove(&address)
+            .expect("the cluster's net of that address");
+    }
+    kernel.learn(([10, 0, 0, 0], 24), &[way(FAR, FAR_ROUTER)]);
+    kernel.learn(([10, 0, 1, 0], 24), &[way(NEARER, NEARER_ROUTER)]);
+
+    dropped(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender([10, 0, 0, 77], 22)),
+        reason::NO_ROUTE,
+    );
+    redirected(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender(NEIGHBOUR, 22)),
+        SCOPED_NEIGHBOUR_TAP,
+    );
+    into_the_fabric(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender(FOREIGN, 22)),
+        NEARER,
+        NEARER_ROUTER,
+    );
+
+    kernel
+        .hash::<u32, Scoped>(names::SCOPED_TAPS)
+        .insert(&LOOPBACK, &scoped(FOREIGN), 0)
+        .expect("the other network's machine on this tap");
+    kernel
+        .hash::<Scoped, Net>(names::SCOPED_NETS)
+        .insert(&scoped(FOREIGN), &here(CONNECTED_OTHER, LOOPBACK), 0)
+        .expect("its net");
+    let mut everything = rules(&[]);
+    everything.verdict = verdict::EVERYTHING;
+    kernel.scoped_egress(FOREIGN, everything);
+    let from_the_other =
+        |destination: Address| from_machine(FOREIGN, destination, protocol::TCP, &tcp(40000, 22));
+    dropped(
+        &kernel.sent_by_the_connected_machine(&from_the_other([10, 0, 1, 77])),
+        reason::NO_ROUTE,
+    );
+    into_the_fabric(
+        &kernel.sent_by_the_connected_machine(&from_the_other([10, 0, 0, 77])),
+        FAR,
+        FAR_ROUTER,
+    );
+    into_the_fabric(
+        &kernel.sent_by_the_connected_machine(&from_the_other(NEIGHBOUR)),
+        FAR,
+        FAR_ROUTER,
+    );
+}
+
+/// The value of the DHCP option `wanted` in an answer the programs wrote.
+fn option_of(answer: &[u8], wanted: u8) -> Option<Vec<u8>> {
+    const OPTIONS: usize = 14 + 20 + 8 + 236 + 4;
+    let mut at = OPTIONS;
+    while let Some(&code) = answer.get(at) {
+        match code {
+            255 => return None,
+            0 => at += 1,
+            code => {
+                let length = usize::from(answer[at + 1]);
+                if code == wanted {
+                    return Some(answer[at + 2..at + 2 + length].to_vec());
+                }
+                at += 2 + length;
+            }
+        }
+    }
+    None
+}
+
+/// The DHCP options of an answer the programs wrote, by their codes.
+fn options_of(answer: &[u8]) -> Vec<u8> {
+    const OPTIONS: usize = 14 + 20 + 8 + 236 + 4;
+    const PAD: u8 = 0;
+    const END: u8 = 255;
+    let mut codes = Vec::new();
+    let mut at = OPTIONS;
+    while let Some(&code) = answer.get(at) {
+        match code {
+            END => break,
+            PAD => at += 1,
+            code => {
+                codes.push(code);
+                at += 2 + usize::from(answer[at + 1]);
+            }
+        }
+    }
+    codes
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machine_of_a_connected_network_is_offered_its_way_to_the_gateway_and_no_name_server_it_cannot_reach()
+ {
+    const DOMAIN_NAME_SERVER: u8 = 6;
+    const ROUTER: u8 = 3;
+    let discover = |sender: Address| {
+        let mut question = vec![0u8; 240];
+        question[0] = 1;
+        question[1] = 1;
+        question[2] = 6;
+        question[28..34].copy_from_slice(&hardware(sender));
+        question[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        question.extend_from_slice(&[53, 1, 1, 255]);
+        frame(
+            [0xff; 6],
+            hardware(sender),
+            ETHERNET_IPV4,
+            &ipv4(
+                UNSPECIFIED,
+                [255; 4],
+                protocol::UDP,
+                &udp(68, 67, &question),
+            ),
+        )
+    };
+    let mut own = Kernel::new();
+    let offered = own.sent_by_the_machine(&discover(SENDER));
+    assert_eq!(offered.trace.reason, reason::DHCP);
+    assert!(options_of(&offered.packet).contains(&DOMAIN_NAME_SERVER));
+    let mut kernel = Kernel::connected();
+    let run = kernel.sent_by_the_connected_machine(&discover(SENDER));
+    assert_eq!(run.trace.reason, reason::DHCP);
+    let options = options_of(&run.packet);
+    assert!(options.contains(&ROUTER), "{options:?}");
+    assert!(!options.contains(&DOMAIN_NAME_SERVER), "{options:?}");
+    const SUBNET_MASK: u8 = 1;
+    const CLASSLESS_ROUTES: u8 = 121;
+    assert_eq!(
+        option_of(&run.packet, SUBNET_MASK),
+        Some(vec![255; 4]),
+        "alone on its link"
+    );
+    let mut routes = vec![32];
+    routes.extend(GATEWAY);
+    routes.extend([0, 0, 0, 0, 0]);
+    routes.extend(GATEWAY);
+    assert_eq!(
+        option_of(&run.packet, CLASSLESS_ROUTES),
+        Some(routes),
+        "the gateway on the link, and every address by it"
+    );
+    assert_eq!(
+        option_of(&offered.packet, SUBNET_MASK),
+        Some(vec![255, 192, 0, 0])
+    );
+    assert_eq!(option_of(&offered.packet, CLASSLESS_ROUTES), None);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn from_the_fabric_a_broadcast_reaches_nobody_and_a_fragment_reaches_its_net_as_it_came() {
+    let mut kernel = Kernel::endpoint();
+    let broadcast = frame(
+        ROUTER,
+        FAR_ROUTER,
+        ETHERNET_IPV4,
+        &ipv4(BEYOND, [255; 4], protocol::UDP, &udp(5353, 9999, &[0; 8])),
+    );
+    dropped(&kernel.sent_by_the_fabric(&broadcast, VNI), reason::NODE);
+    let group = frame(
+        ROUTER,
+        FAR_ROUTER,
+        ETHERNET_IPV4,
+        &ipv4(
+            BEYOND,
+            [224, 0, 0, 251],
+            protocol::UDP,
+            &udp(5353, 5353, &[0; 8]),
+        ),
+    );
+    dropped(&kernel.sent_by_the_fabric(&group, VNI), reason::NODE);
+    let later = frame(
+        ROUTER,
+        FAR_ROUTER,
+        ETHERNET_IPV4,
+        &ipv4_fragment(BEYOND, NEIGHBOUR, protocol::UDP, &[0x5a; 64], 0x0010),
+    );
+    let run = kernel.sent_by_the_fabric(&later, VNI);
+    redirected(&run, SCOPED_NEIGHBOUR_TAP);
+    delivered_as_from_the_gateway(&run, &later, NEIGHBOUR);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn only_what_a_far_endpoint_of_the_fabric_sends_is_taken() {
+    let packet = frame(
+        ROUTER,
+        FAR_ROUTER,
+        ETHERNET_IPV4,
+        &ipv4(BEYOND, NEIGHBOUR, protocol::TCP, &tcp(443, 40000)),
+    );
+    let from = |kernel: &mut Kernel, sender: Address| {
+        let mut context = SkBuff::default();
+        context.cb[0] = u32::from_be_bytes(sender);
+        context.cb[1] = VNI;
+        context.cb[2] = u32::from_be_bytes(ENDPOINT);
+        kernel.run(Program::FromTheFabric, &packet, &context)
+    };
+    let mut kernel = Kernel::endpoint();
+    redirected(&from(&mut kernel, FAR), SCOPED_NEIGHBOUR_TAP);
+    for stranger in [[203, 0, 113, 99], SENDER, OTHER_WORKER, NEARER] {
+        dropped(&from(&mut kernel, stranger), reason::NOT_AN_ENDPOINT);
+    }
+    kernel
+        .hash::<Address, u8>(virtax_fabric_maps::ENDPOINTS)
+        .remove(&FAR)
+        .expect("the far endpoint was there");
+    dropped(&from(&mut kernel, FAR), reason::NOT_AN_ENDPOINT);
 }
