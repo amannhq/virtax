@@ -188,7 +188,7 @@ fn knowing_connected(state: &virtax_cluster::state::State) -> Vec<&str> {
 
 /// The scope of `net`, when it can be read: the cluster's own, or the
 /// routed network it names.
-fn scope_of(net: &model::NetDevice) -> Option<Scope> {
+pub(crate) fn scope_of(net: &model::NetDevice) -> Option<Scope> {
     match net.scope {
         None => Some(Scope::Cluster),
         Some(number) => match Vni::new(number) {
