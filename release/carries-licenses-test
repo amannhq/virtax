@@ -239,4 +239,31 @@ refused "a guest library that is not the pinned package's" "assets/init/lib/libm
     'repack virtax-guest-x86_64.tar.gz "echo another build >assets/init/lib/libmade.so.1"'
 refused "a guest library nothing pins" "has assets/init/lib/libother.so.1, which release/guest-libraries does not pin" \
     'repack virtax-guest-x86_64.tar.gz "echo another >assets/init/lib/libother.so.1"'
+
+# A link above the place a package's license files are in, inside the package: never read through.
+refused "a .deb whose usr/share is a link inside it, above its licenses" "(/usr/share/doc/virtax-host-dkms) has LICENSE as a link" \
+    'dir=$(mktemp -d); dpkg-deb -R virtax-host-dkms_1.0_all.deb $dir; mkdir -p $dir/opt; mv $dir/usr/share $dir/opt/share; ln -s ../opt/share $dir/usr/share; dpkg-deb --root-owner-group --build $dir virtax-host-dkms_1.0_all.deb >/dev/null'
+
+# The list of where the packages' files come from says nothing of their license: a list that traces a crate's LICENSE
+# to a text of the core, with the crate holding that text, is refused by the commit's REUSE.toml.
+"$here/published-files" --root "$repo" --packages "$scratch/packages.json" --sources >"$scratch/sources.json" 2>/dev/null
+python3 - "$scratch/sources.json" "$scratch/forged.json" <<'PYTHON'
+import json, sys
+sources = json.load(open(sys.argv[1]))
+sources["crate virtax-client"]["LICENSE"] = [{"path": "LICENSES/One.txt", "license": "Apache-2.0"}]
+json.dump(sources, open(sys.argv[2], "w"))
+PYTHON
+forged="$scratch/forged-release"
+cp -R "$whole" "$forged"
+(cd "$forged" && repack virtax-client-1.0.crate "cp $repo/LICENSES/One.txt virtax-client-1.0/LICENSE")
+if "$here/carries-licenses" --repository "$repo" --sources "$scratch/forged.json" "$forged" >"$scratch/out" 2>&1; then
+    echo "FAILED: a list that traces a crate's LICENSE to a text of the core: passed" >&2
+    failed=1
+elif ! grep -qF "virtax-client-1.0.crate: its files come from paths under the core's license, One" "$scratch/out"; then
+    echo "FAILED: a list that traces a crate's LICENSE to a text of the core: refused without saying so:" >&2
+    cat "$scratch/out" >&2
+    failed=1
+else
+    echo "ok: a list that traces a crate's LICENSE to a text of the core is refused"
+fi
 exit "$failed"

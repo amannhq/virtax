@@ -103,12 +103,14 @@ links() {
     done < <(find "$dir" -type l -print0)
 }
 
-# holds WHAT KIND DIRECTORY: whether DIRECTORY (unpacked from WHAT) holds the license files of KIND, each a file, no
-# link, and the same as the commit's, and nothing in LICENSES/ that the commit does not have.
+# holds WHAT KIND ROOT [PLACE]: whether PLACE under ROOT (where WHAT is unpacked) holds the license files of KIND, each
+# a file, the same as the commit's, with no link anywhere on the way from ROOT to it, and nothing in LICENSES/ that the
+# commit does not have.
 holds() {
-    local what=$1 kind=$2 dir=$3 file
+    local what=$1 kind=$2 root=$3 place=${4:-} file dir
+    dir=$root${place:+/$place}
     while IFS= read -r file; do
-        if linked "$dir" "$file"; then
+        if linked "$root" "${place:+$place/}$file"; then
             fault "$what has $file as a link"
         elif [ ! -f "$dir/$file" ]; then
             fault "$what has no $file"
@@ -116,7 +118,7 @@ holds() {
             fault "$what has a $file that is not the commit's"
         fi
     done < <(cd "$want/$kind" && find . -type f -printf '%P\n' | LC_ALL=C sort)
-    if [ -d "$dir/LICENSES" ] && [ ! -L "$dir/LICENSES" ]; then
+    if [ -d "$dir/LICENSES" ] && ! linked "$root" "${place:+$place/}LICENSES"; then
         while IFS= read -r file; do
             [ -e "$want/$kind/LICENSES/$file" ] || fault "$what has LICENSES/$file, which the commit has not"
         done < <(cd "$dir/LICENSES" && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
@@ -159,12 +161,12 @@ for deb in "${debs[@]}"; do
         continue
     fi
     links "$name" "$dir"
-    holds "$name (/usr/share/doc/virtax-host-dkms)" module "$dir/usr/share/doc/virtax-host-dkms"
+    holds "$name (/usr/share/doc/virtax-host-dkms)" module "$dir" usr/share/doc/virtax-host-dkms
     sources=("$dir"/usr/src/virtax-host-*)
     if [ "${#sources[@]}" -ne 1 ]; then
         fault "$name has not one /usr/src/virtax-host-<version>"
     else
-        holds "$name (/usr/src/$(basename "${sources[0]}"))" module "${sources[0]}"
+        holds "$name (/usr/src/$(basename "${sources[0]}"))" module "$dir" "usr/src/$(basename "${sources[0]}")"
     fi
 done
 
@@ -178,7 +180,7 @@ for package in "${rpms[@]}"; do
         continue
     fi
     links "$name" "$dir"
-    holds "$name (/usr/share/licenses/virtax-host-dkms)" module "$dir/usr/share/licenses/virtax-host-dkms"
+    holds "$name (/usr/share/licenses/virtax-host-dkms)" module "$dir" usr/share/licenses/virtax-host-dkms
     marked=$(rpm -qp --licensefiles "$package" 2>/dev/null || true)
     while IFS= read -r file; do
         grep -qxF "/usr/share/licenses/virtax-host-dkms/$file" <<<"$marked" ||
@@ -188,7 +190,7 @@ for package in "${rpms[@]}"; do
     if [ "${#sources[@]}" -ne 1 ]; then
         fault "$name has not one /usr/src/virtax-host-<version>"
     else
-        holds "$name (/usr/src/$(basename "${sources[0]}"))" module "${sources[0]}"
+        holds "$name (/usr/src/$(basename "${sources[0]}"))" module "$dir" "usr/src/$(basename "${sources[0]}")"
     fi
 done
 
@@ -203,12 +205,34 @@ else
     "$here/published-files" --sources >"$scratch/sources.json" 2>"$scratch/err" ||
         fault "release/published-files refuses the packages: $(head -n 1 "$scratch/err")"
 fi
-# what PACKAGE FILE: the one path FILE of PACKAGE (npm NAME or crate NAME) comes from, and its license, or nothing.
+# Each package's license is the commit's to say, not the list's: the list says only where each file of a package comes
+# from, and the commit's REUSE.toml says which license each of those paths is under (release/open-all-the-way reads it
+# so). A package is under one license, which is not the core's, and its LICENSE comes from one path. Per package, a
+# line: KEY<TAB>LICENSE<TAB>its LICENSE's path<TAB>what is wrong, with - for what is not there.
+mkdir -p "$scratch/reuse"
+git -C "$repo" show HEAD:REUSE.toml >"$scratch/reuse/REUSE.toml"
+python3 - "$here/open-all-the-way" "$scratch/reuse" "$scratch/sources.json" >"$scratch/licensed" 2>"$scratch/err" <<'PYTHON' ||
+import importlib.machinery, importlib.util, json, sys
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("open_all_the_way", sys.argv[1])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader("open_all_the_way", loader))
+loader.exec_module(module)
+of, core = module.licenses(sys.argv[2])
+for package, files in sorted(json.load(open(sys.argv[3])).items()):
+    licenses = {of(source["path"]) for sources in files.values() for source in sources}
+    traced = files.get("LICENSE", [])
+    text = traced[0]["path"] if len(traced) == 1 else "-"
+    wrong = ""
+    if len(licenses) != 1:
+        wrong = "its files come from paths under %s by the commit's REUSE.toml, not one license" % ", ".join(sorted(str(l) for l in licenses))
+    elif core in licenses:
+        wrong = "its files come from paths under the core's license, %s, by the commit's REUSE.toml" % core
+    print("\t".join([package, licenses.pop() if len(licenses) == 1 else "-", text, wrong]))
+PYTHON
+    fault "the commit's REUSE.toml does not say the packages' licenses: $(head -n 1 "$scratch/err")"
+# what PACKAGE: the license, the LICENSE's path and what is wrong, for PACKAGE (npm NAME or crate NAME).
 what() {
-    python3 -c 'import json, sys
-sources = json.load(open(sys.argv[1])).get(sys.argv[2], {}).get(sys.argv[3], [])
-if len(sources) == 1:
-    print(sources[0]["path"], sources[0]["license"])' "$scratch/sources.json" "$1" "$2" 2>/dev/null || true
+    awk -F '\t' -v key="$1" '$1 == key { print $2 "\t" $3 "\t" $4 }' "$scratch/licensed"
 }
 known_packages=$(python3 -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))))' "$scratch/sources.json" 2>/dev/null || true)
 
@@ -239,8 +263,10 @@ for package in "${packages[@]}"; do
         continue
     fi
     links "$name" "$dir"
-    read -r text license < <(what "$kind $known" LICENSE) || true
-    if [ -z "${text:-}" ]; then
+    IFS=$'\t' read -r license text wrong < <(what "$kind $known") || true
+    if [ -n "${wrong:-}" ]; then
+        fault "$name: $wrong"
+    elif [ -z "${text:-}" ] || [ "$text" = - ]; then
         fault "$name's LICENSE comes from no one file of the commit, by release/published-files"
     elif [ ! -f "$want/repository/LICENSES/$license.txt" ]; then
         fault "$name is under $license, whose text LICENSES/ does not hold as LICENSES/$license.txt"
@@ -255,7 +281,7 @@ for package in "${packages[@]}"; do
     fi
     # The part's own notice, beside its LICENSE in the commit, when it has one; and no NOTICE when it has none.
     notice=""
-    if [ -n "${text:-}" ] && git -C "$repo" cat-file -e "HEAD:$(dirname "$text")/NOTICE" 2>/dev/null; then
+    if [ -n "${text:-}" ] && [ "$text" != - ] && git -C "$repo" cat-file -e "HEAD:$(dirname "$text")/NOTICE" 2>/dev/null; then
         notice="$(dirname "$text")/NOTICE"
     fi
     if [ -n "$notice" ]; then
