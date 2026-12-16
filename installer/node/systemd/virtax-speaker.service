@@ -1,0 +1,15 @@
+[Unit]
+Description=Virtax fabric speaker
+Requires=virtax-endpoint.service
+After=network-online.target virtax-endpoint.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=VIRTAX_LOG=info
+ExecStart=/usr/local/bin/virtax-worker speaker --config /etc/virtax/worker.toml
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
