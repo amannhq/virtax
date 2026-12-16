@@ -265,7 +265,15 @@ PYTHON
 )
 
 say "proving every archive and package carries the license texts, and the guest kernel's source is beside them"
-VIRTAX_GUEST_LIBRARIES_CACHE=$guest_libraries_cache "$here/carries-licenses" "$out"
+# What release/published-files traces each SDK package's files to, and the binary packages the guest's libraries are
+# compared with, kept for the workflow's own run of the check on every file (where the SDK cannot be built, and the
+# snapshot need not be reached); beside the release's directory, never published.
+check_dir="$repo/dist/check-$version"
+rm -rf "$check_dir"
+mkdir -p "$check_dir/guest-libraries"
+"$here/published-files" --sources >"$check_dir/package-sources.json"
+"$here/guest-libraries-fetch" "$here/guest-libraries" "$guest_libraries_cache" binary | xargs -d '\n' cp -t "$check_dir/guest-libraries"
+VIRTAX_GUEST_LIBRARIES_CACHE=$check_dir/guest-libraries "$here/carries-licenses" --sources "$check_dir/package-sources.json" "$out"
 
 say "done: $out"
 ls -lh "$out"

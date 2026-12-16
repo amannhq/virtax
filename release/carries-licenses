@@ -19,16 +19,18 @@
 # - SHA256SUMS lists the release's own license files and source files by their sums.
 # Read with dpkg-deb, rpm2cpio, cpio, rpm and curl.
 #
-#   release/carries-licenses [--repository DIRECTORY [--packages FILE]] <release directory>
+#   release/carries-licenses [--repository DIRECTORY [--packages FILE]] [--sources FILE] <release directory>
 #
-# The commit is DIRECTORY's HEAD (the repository's own by default). FILE, for a made-up repository, says its packages'
-# files and where each comes from, as release/published-files --packages takes it.
+# The commit is DIRECTORY's HEAD (the repository's own by default). --packages FILE, for a made-up repository, says
+# its packages' files and where each comes from, as release/published-files --packages takes it. --sources FILE is
+# what release/published-files --sources said of the commit where the packages were built (release/build writes it),
+# for a machine that cannot build them; without it, release/published-files is run here.
 set -euo pipefail
 shopt -s nullglob
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
-made_up_packages=""
+made_up_packages="" said_sources=""
 if [ "${1:-}" = --repository ]; then
     repo=$(cd "$2" && pwd)
     shift 2
@@ -37,8 +39,12 @@ if [ "${1:-}" = --packages ]; then
     made_up_packages=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
     shift 2
 fi
+if [ "${1:-}" = --sources ]; then
+    said_sources=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+    shift 2
+fi
 if [ $# -ne 1 ] || [ ! -d "$1" ]; then
-    echo "usage: release/carries-licenses [--repository DIRECTORY [--packages FILE]] <release directory>" >&2
+    echo "usage: release/carries-licenses [--repository DIRECTORY [--packages FILE]] [--sources FILE] <release directory>" >&2
     exit 2
 fi
 release=$(cd "$1" && pwd)
@@ -185,7 +191,9 @@ done
 
 # The packages of open parts published on their own. Where each file of each comes from, and that path's license, is
 # release/published-files's to say: it builds the packages from the commit as a release does.
-if [ -n "$made_up_packages" ]; then
+if [ -n "$said_sources" ]; then
+    cp "$said_sources" "$scratch/sources.json"
+elif [ -n "$made_up_packages" ]; then
     "$here/published-files" --root "$repo" --packages "$made_up_packages" --sources >"$scratch/sources.json" 2>"$scratch/err" ||
         fault "release/published-files refuses the packages: $(head -n 1 "$scratch/err")"
 else
