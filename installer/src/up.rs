@@ -1673,12 +1673,23 @@ pub(crate) fn worker_probe_script(version: &str, files: &RenderedWorker) -> Stri
 /// runs; for a worker without one, that its host keeps no endpoint file.
 pub(crate) fn endpoint_probe(files: &RenderedWorker) -> String {
     let (Some(endpoint_env), Some((at, endpoint))) = (&files.endpoint_env, &files.endpoint) else {
-        return format!("[ ! -e {ENDPOINT_ENV} ] || echo 'drain:endpoint.env changed'\n");
+        let functions = ["endpoint_links_marked", "endpoint_left"]
+            .iter()
+            .map(|name| install_node_function(name).unwrap_or_default())
+            .collect::<String>();
+        return format!(
+            "[ ! -e {ENDPOINT_ENV} ] || echo 'drain:endpoint.env changed'\n{functions}endpoint_left '' | while read -r what; do echo \"drain:the host is not taken back from its endpoint: $what\"; done\n"
+        );
     };
-    let functions = ["endpoint_carried", "endpoint_settings", "endpoint_differs"]
-        .iter()
-        .map(|name| install_node_function(name).unwrap_or_default())
-        .collect::<String>();
+    let functions = [
+        "endpoint_carried",
+        "endpoint_settings",
+        "endpoint_links_marked",
+        "endpoint_differs",
+    ]
+    .iter()
+    .map(|name| install_node_function(name).unwrap_or_default())
+    .collect::<String>();
     let links = endpoint
         .links
         .iter()

@@ -41,6 +41,11 @@ fn endpoint_functions() -> String {
         "endpoint_differs",
         "endpoint_unit",
         "endpoint_program",
+        "endpoint_speaker_unit",
+        "endpoint_links_marked",
+        "endpoint_left",
+        "endpoint_take_back_link",
+        "take_back_endpoint",
         "ensure_endpoint",
     ]
     .iter()
@@ -195,7 +200,7 @@ fn installing(root: &Path) -> String {
     )
     .expect("the endpoint file");
     format!(
-        "set -euo pipefail\nexport PATH={bin}:$PATH\nrole=worker\nendpoint_root={root}\n{functions}",
+        "set -euo pipefail\nexport PATH={bin}:$PATH\nrole=worker\nrestart_speaker=0\nendpoint_root={root}\n{functions}",
         bin = bin.display(),
         root = root.display(),
         functions = endpoint_functions(),
@@ -492,5 +497,320 @@ sleep 1"
         ping.status.success(),
         "what arrives by ens-a is taken though the answer leaves by ens-b: {}",
         String::from_utf8_lossy(&ping.stdout)
+    );
+}
+
+/// What install-node.sh's probe says of a host with no endpoint at all.
+fn left(host: &Host, root: &Path) -> String {
+    host.inside(&format!(
+        "{}{}endpoint_left {}",
+        function("endpoint_links_marked"),
+        function("endpoint_left"),
+        root.display()
+    ))
+}
+
+/// Every file an endpoint brought under `root`, by its path there.
+fn endpoint_files(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for path in [
+        "etc/systemd/system/virtax-endpoint.service",
+        "etc/systemd/system/virtax-speaker.service",
+        "usr/local/lib/virtax/virtax-endpoint",
+        "etc/sysctl.d/60-virtax-endpoint.conf",
+        "etc/NetworkManager/conf.d/virtax-endpoint.conf",
+        "etc/systemd/network/05-virtax-endpoint-ens-a.network",
+        "etc/systemd/network/05-virtax-endpoint-ens-b.network",
+    ] {
+        if root.join(path).exists() {
+            found.push(path.to_owned());
+        }
+    }
+    found
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn as_root_a_host_whose_endpoint_left_the_file_is_taken_back_and_its_bond_untouched() {
+    let host = Host::new("back");
+    let root = TempDir::new().expect("a directory");
+    let script = installing(root.path());
+    host.inside(&format!("{script}\nensure_endpoint"));
+    let bond = host.bond();
+    assert_eq!(
+        endpoint_files(root.path()).len(),
+        7,
+        "everything an endpoint brings is there"
+    );
+    assert_eq!(
+        left(&host, root.path()),
+        "the endpoint address\nthe speaker\nwhat brings the endpoint back at a start\n"
+    );
+
+    std::fs::remove_file(root.path().join("etc/virtax/endpoint.env"))
+        .expect("the endpoint left the file");
+    std::fs::remove_file(root.path().join("systemctl.log")).expect("systemd was asked");
+    host.inside(&format!("{script}\ntake_back_endpoint"));
+    assert_eq!(
+        endpoint_files(root.path()),
+        Vec::<String>::new(),
+        "nothing written for the endpoint is left"
+    );
+    assert_eq!(
+        host.inside("ip -o -4 addr show label lo:virtax"),
+        "",
+        "the endpoint address is taken off"
+    );
+    assert_eq!(
+        left(&host, root.path()),
+        "",
+        "the probe finds nothing of an endpoint"
+    );
+    for link in ["ens-a", "ens-b"] {
+        assert!(
+            host.inside(&format!("ip link show {link}")).contains(",UP"),
+            "{link} stays up"
+        );
+        assert_eq!(
+            host.inside(&format!(
+                "ip -o addr show dev {link} | awk '{{print $3}}' | sort -u"
+            )),
+            "inet6\n",
+            "{link} has nothing on it but its link's own address"
+        );
+    }
+    let asked = std::fs::read_to_string(root.path().join("systemctl.log")).expect("systemd asked");
+    assert!(
+        asked.contains("disable --now virtax-speaker.service\n"),
+        "{asked}"
+    );
+    assert!(
+        asked.contains("disable --now virtax-endpoint.service\n"),
+        "{asked}"
+    );
+    assert_eq!(
+        host.bond(),
+        bond,
+        "nothing of the bond changed, and every other card's check of a packet's way back stays as it was given"
+    );
+
+    std::fs::remove_file(root.path().join("systemctl.log")).expect("systemd was asked");
+    std::fs::remove_file(root.path().join("changes.log")).expect("the host was changed");
+    host.inside(&format!("{script}\ntake_back_endpoint"));
+    assert_eq!(
+        changes(root.path()),
+        "",
+        "a host taken back already is left alone"
+    );
+    assert!(
+        !root.path().join("systemctl.log").exists(),
+        "and systemd is not asked"
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn as_root_a_link_dropped_from_a_host_that_keeps_its_endpoint_is_taken_back() {
+    let host = Host::new("dropped");
+    let root = TempDir::new().expect("a directory");
+    let script = installing(root.path());
+    host.inside(&format!("{script}\nensure_endpoint"));
+    let bond = host.bond();
+    std::fs::write(
+        root.path().join("etc/virtax/endpoint.env"),
+        format!("VIRTAX_ENDPOINT={ENDPOINT}\nVIRTAX_LINKS='ens-a'\nVIRTAX_NODE_AT={AT}\n"),
+    )
+    .expect("the endpoint file");
+    let differs = format!(
+        "{}{}{}{}endpoint_differs {} {AT} {ENDPOINT} ens-a",
+        function("endpoint_carried"),
+        function("endpoint_settings"),
+        function("endpoint_links_marked"),
+        function("endpoint_differs"),
+        root.path().display()
+    );
+    assert_eq!(
+        host.inside(&differs),
+        "the link ens-b\n",
+        "the probe says the dropped link is still marked as the endpoint's"
+    );
+    host.inside(&format!("{script}\nensure_endpoint"));
+    assert_eq!(host.inside(&differs), "");
+    assert!(
+        !root
+            .path()
+            .join("etc/systemd/network/05-virtax-endpoint-ens-b.network")
+            .exists()
+    );
+    let sysctl = std::fs::read_to_string(root.path().join("etc/sysctl.d/60-virtax-endpoint.conf"))
+        .expect("kept");
+    assert!(!sysctl.contains("ens-b"), "{sysctl}");
+    let unit = std::fs::read_to_string(
+        root.path()
+            .join("etc/systemd/system/virtax-endpoint.service"),
+    )
+    .expect("kept");
+    assert!(
+        unit.contains("Requires=sys-subsystem-net-devices-ens\\x2da.device\n"),
+        "{unit}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            root.path()
+                .join("etc/NetworkManager/conf.d/virtax-endpoint.conf")
+        )
+        .expect("kept"),
+        "[keyfile]\nunmanaged-devices=interface-name:ens-a\n"
+    );
+    assert!(
+        host.inside("ip link show ens-b").contains(",UP"),
+        "the dropped link stays up"
+    );
+    assert_eq!(host.bond(), bond, "nothing of the bond changed");
+}
+
+/// The worker's program, as ./check builds it: the speaker is its subcommand.
+fn worker_program() -> String {
+    std::env::var("VIRTAX_WORKER").expect(
+        "VIRTAX_WORKER names the virtax-worker program the speaker runs as (./check gives it)",
+    )
+}
+
+/// A worker configuration with the endpoint the host was brought to.
+fn speaker_config(root: &Path, links: &str) -> std::path::PathBuf {
+    let path = root.join("etc/virtax/worker.toml");
+    std::fs::create_dir_all(root.join("keep")).expect("a directory");
+    std::fs::write(
+        &path,
+        format!(
+            "[common]\naddresses = \"10.64.0.0/10\"\n\n[own]\nname = \"worker-0\"\nat = \"{AT}\"\nkeep = \"{}\"\n\n[own.evpn]\nas = 4200001021\nendpoint = \"{ENDPOINT}\"\nlinks = [{links}]\n",
+            root.join("keep").display()
+        ),
+    )
+    .expect("the worker's configuration");
+    path
+}
+
+/// The speaker started on `host`: what it said and how it ended, given at
+/// most `seconds` to begin and then a signal to stop, as systemd sends one.
+fn speaker(host: &Host, root: &Path, config: &Path, seconds: u32) -> (String, String) {
+    let said = root.join("speaker.log");
+    let ended = host.inside(&format!(
+        "VIRTAX_LOG=info {worker} speaker --config {config} --at {root}/speaker.sock --pins {root}/pins > {said} 2>&1 &
+speaker=$!
+for _ in $(seq {tenths}); do [ -S {root}/speaker.sock ] && break; kill -0 $speaker 2>/dev/null || break; sleep 0.1; done
+if kill -0 $speaker 2>/dev/null; then
+    sleep 1
+    kill -TERM $speaker
+    for _ in $(seq 100); do kill -0 $speaker 2>/dev/null || break; sleep 0.1; done
+    if kill -0 $speaker 2>/dev/null; then kill -KILL $speaker; echo 'did not stop'; exit 0; fi
+    wait $speaker && echo 'stopped' || echo \"stopped with $?\"
+else
+    wait $speaker && echo 'ended by itself' || echo \"ended by itself with $?\"
+fi",
+        worker = worker_program(),
+        config = config.display(),
+        root = root.display(),
+        said = said.display(),
+        tenths = seconds * 10,
+    ));
+    (
+        ended.trim().to_owned(),
+        std::fs::read_to_string(&said).unwrap_or_default(),
+    )
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn as_root_the_speaker_begins_on_a_host_brought_to_its_endpoint_and_stops_when_told() {
+    let host = Host::new("speaks");
+    let root = TempDir::new().expect("a directory");
+    host.inside(&format!("{}\nensure_endpoint", installing(root.path())));
+    let config = speaker_config(root.path(), "\"ens-a\", \"ens-b\"");
+    let (ended, said) = speaker(&host, root.path(), &config, 10);
+    assert_eq!(ended, "stopped", "{said}");
+    assert!(said.contains("the speaker begins"), "{said}");
+    assert!(!said.contains("does not describe an endpoint"), "{said}");
+    let unit = std::fs::read_to_string(
+        root.path()
+            .join("etc/systemd/system/virtax-speaker.service"),
+    )
+    .expect("the unit");
+    assert!(unit.contains(
+        "ExecStart=/usr/local/bin/virtax-worker speaker --config /etc/virtax/worker.toml
+"
+    ));
+    assert!(
+        unit.contains("PartOf=virtax-worker.service\n"),
+        "it stops and restarts with the worker"
+    );
+    assert!(
+        unit.contains("Requires=virtax-endpoint.service\n"),
+        "it starts once the host is as its endpoint needs"
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn as_root_what_the_speaker_refuses_at_a_host_the_installer_refuses_or_brings_about() {
+    let root = TempDir::new().expect("a directory");
+    let script = installing(root.path());
+    let differs = |host: &Host, links: &str| {
+        host.inside(&format!(
+            "{}{}{}{}endpoint_differs {} {AT} {ENDPOINT} {links}",
+            function("endpoint_carried"),
+            function("endpoint_settings"),
+            function("endpoint_links_marked"),
+            function("endpoint_differs"),
+            root.path().display()
+        ))
+    };
+
+    let bare = Host::new("bare");
+    let config = speaker_config(root.path(), "\"ens-a\", \"ens-b\"");
+    let (ended, said) = speaker(&bare, root.path(), &config, 10);
+    assert!(ended.starts_with("ended by itself with"), "{ended}: {said}");
+    assert!(
+        said.contains("the endpoint address 10.255.0.21 is on none of the host's cards"),
+        "{said}"
+    );
+    assert!(
+        differs(&bare, "ens-a ens-b").contains("the endpoint address\n"),
+        "the installer finds the same and brings it about"
+    );
+    bare.inside(&format!("{script}\nensure_endpoint"));
+    bare.inside("ip link set ens-b down");
+    let (ended, said) = speaker(&bare, root.path(), &config, 10);
+    assert!(ended.starts_with("ended by itself with"), "{ended}: {said}");
+    assert!(said.contains("the link ens-b is not up"), "{said}");
+    assert_eq!(
+        differs(&bare, "ens-a ens-b"),
+        "the link ens-b\n",
+        "the installer finds the same and brings it about"
+    );
+
+    let config = speaker_config(root.path(), "\"ens-a\", \"p0\"");
+    let (ended, said) = speaker(&bare, root.path(), &config, 10);
+    assert!(ended.starts_with("ended by itself with"), "{ended}: {said}");
+    assert!(said.contains("link-in-use (p0)"), "{said}");
+    assert!(
+        bare.inside(&format!(
+            "{}{}endpoint_refused {AT} ens-a p0",
+            function("endpoint_reached"),
+            function("endpoint_refused")
+        ))
+        .contains("the card p0 is a member of a bond or of a bridge"),
+        "the installer refuses the same link before it changes the host"
+    );
+    let config = speaker_config(root.path(), "\"ens-a\", \"nope\"");
+    let (_, said) = speaker(&bare, root.path(), &config, 10);
+    assert!(said.contains("link-not-there (nope)"), "{said}");
+    assert!(
+        bare.inside(&format!(
+            "{}{}endpoint_refused {AT} ens-a nope",
+            function("endpoint_reached"),
+            function("endpoint_refused")
+        ))
+        .contains("the host has no card named nope (link-not-there)")
     );
 }

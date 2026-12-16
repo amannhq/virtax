@@ -590,13 +590,11 @@ install_server_bundle() {
         install_binary "$unpack/bin/virtax-vmm" virtax-vmm
         install_unit "$unpack/systemd/virtax-storage.service" virtax-storage.service
         install_unit "$unpack/systemd/virtax-worker.service" virtax-worker.service
-        install_unit "$unpack/systemd/virtax-speaker.service" virtax-speaker.service
         swap_armed=0
         note_installed "$lines" "$unpack/bin/virtax-worker" /usr/local/bin/virtax-worker
         note_installed "$lines" "$unpack/bin/virtax-vmm" /usr/local/bin/virtax-vmm
         note_installed "$lines" "$unpack/systemd/virtax-storage.service" /etc/systemd/system/virtax-storage.service
         note_installed "$lines" "$unpack/systemd/virtax-worker.service" /etc/systemd/system/virtax-worker.service
-        note_installed "$lines" "$unpack/systemd/virtax-speaker.service" /etc/systemd/system/virtax-speaker.service
         ;;
     ingress)
         install_binary "$unpack/bin/virtax-ingress" virtax-ingress
@@ -1264,6 +1262,12 @@ endpoint_differs() {
         [ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter)" = 0 ] || wrong=1
         [ "$wrong" = 0 ] || echo "the link $link"
     done
+    for link in $(endpoint_links_marked "$root"); do
+        case " $* " in
+        *" $link "*) ;;
+        *) echo "the link $link" ;;
+        esac
+    done
     if [ "$(cat /proc/sys/net/ipv4/fib_multipath_hash_policy)" != 1 ] ||
         ! grep -qx "net/ipv4/fib_multipath_hash_policy = 1" "$root/etc/sysctl.d/60-virtax-endpoint.conf" 2>/dev/null; then
         echo "how the host sends through its links"
@@ -1301,6 +1305,94 @@ WantedBy=multi-user.target
 UNIT
 }
 
+# The speaker's unit: the worker's own program as the speaker, given the worker's configuration, started once the host
+# is as its endpoint needs and stopped and restarted with the worker.
+endpoint_speaker_unit() {
+    cat <<'UNIT'
+[Unit]
+Description=Virtax fabric speaker
+Requires=virtax-endpoint.service
+After=network-online.target virtax-endpoint.service
+Wants=network-online.target
+PartOf=virtax-worker.service
+
+[Service]
+Type=simple
+Environment=VIRTAX_LOG=info
+ExecStart=/usr/local/bin/virtax-worker speaker --config /etc/virtax/worker.toml
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+# The links this host was last brought to as its endpoint's, one a line, as the marks that tell its network manager to
+# leave them alone name them.
+endpoint_links_marked() {
+    local root="$1" mark
+    for mark in "$root"/etc/systemd/network/05-virtax-endpoint-*.network; do
+        [ -e "$mark" ] || continue
+        mark=${mark##*/05-virtax-endpoint-}
+        echo "${mark%.network}"
+    done
+}
+
+# What of an endpoint is still on a host that has none, for a node's probe: the endpoint address, the speaker, or what
+# brings the endpoint back at a start. ROOT is where the files are.
+endpoint_left() {
+    local root="$1"
+    [ -z "$(ip -o -4 addr show label lo:virtax)" ] || echo "the endpoint address"
+    [ ! -e "$root/etc/systemd/system/virtax-speaker.service" ] || echo "the speaker"
+    if [ -e "$root/etc/systemd/system/virtax-endpoint.service" ] || [ -e "$root/usr/local/lib/virtax/virtax-endpoint" ] ||
+        [ -e "$root/etc/sysctl.d/60-virtax-endpoint.conf" ] || [ -e "$root/etc/NetworkManager/conf.d/virtax-endpoint.conf" ] ||
+        [ -n "$(endpoint_links_marked "$root")" ]; then
+        echo "what brings the endpoint back at a start"
+    fi
+}
+
+# Takes the link LINK back from being one of the endpoint's: the mark that tells the host's network manager to leave it
+# alone goes. The link is left up, as a card with nothing on it.
+endpoint_take_back_link() {
+    rm -f "$endpoint_root/etc/systemd/network/05-virtax-endpoint-$1.network"
+    say "the link $1 is no longer one of the endpoint's"
+}
+
+# Takes a host that no longer has an endpoint back from it, under the drain the worker is changed under: the speaker
+# stopped and its unit gone, the endpoint address taken off, and everything written for the endpoint removed, so that
+# after the host's next start nothing of an endpoint is left. The links stay up with nothing on them, and what the other
+# cards were given as their own check of a packet's way back stays. A host that never had one is left as it is.
+take_back_endpoint() {
+    local link address unit had=0
+    for unit in virtax-speaker.service virtax-endpoint.service; do
+        if [ -e "$endpoint_root/etc/systemd/system/$unit" ]; then
+            systemctl disable --now "$unit" >/dev/null 2>&1 || true
+            rm -f "$endpoint_root/etc/systemd/system/$unit"
+            had=1
+        fi
+    done
+    for link in $(endpoint_links_marked "$endpoint_root"); do
+        endpoint_take_back_link "$link"
+        had=1
+    done
+    for address in $(ip -o -4 addr show label lo:virtax | awk '{print $4}'); do
+        ip addr del "$address" dev lo label lo:virtax
+        had=1
+    done
+    for unit in /usr/local/lib/virtax/virtax-endpoint /etc/sysctl.d/60-virtax-endpoint.conf \
+        /etc/NetworkManager/conf.d/virtax-endpoint.conf; do
+        if [ -e "$endpoint_root$unit" ]; then
+            rm -f "$endpoint_root$unit"
+            had=1
+        fi
+    done
+    if [ "$had" -eq 1 ]; then
+        systemctl daemon-reload
+        say "the host is taken back from its endpoint in a fabric"
+    fi
+}
+
 # Where the files that bring a host back to its endpoint are written: the host's own root, or a directory a test
 # gives.
 endpoint_root=${VIRTAX_ENDPOINT_ROOT:-}
@@ -1331,6 +1423,12 @@ ensure_endpoint() {
         echo "no card of the host has the node's address $VIRTAX_NODE_AT, so what the links between hosts carry cannot be told" >&2
         exit 1
     fi
+    for link in $(endpoint_links_marked "$endpoint_root"); do
+        case " $VIRTAX_LINKS " in
+        *" $link "*) ;;
+        *) endpoint_take_back_link "$link" ;;
+        esac
+    done
     # shellcheck disable=SC2086 # the links are words
     put_text "$endpoint_root/etc/sysctl.d/60-virtax-endpoint.conf" 0644 "$(endpoint_sysctl $VIRTAX_LINKS)"$'\n'
     for link in $VIRTAX_LINKS; do
@@ -1348,6 +1446,12 @@ ensure_endpoint() {
     if ! cmp -s <(printf '%s' "$unit") "$endpoint_root/etc/systemd/system/virtax-endpoint.service"; then
         put_text "$endpoint_root/etc/systemd/system/virtax-endpoint.service" 0644 "$unit"
         systemctl daemon-reload
+    fi
+    unit=$(endpoint_speaker_unit)$'\n'
+    if ! cmp -s <(printf '%s' "$unit") "$endpoint_root/etc/systemd/system/virtax-speaker.service"; then
+        put_text "$endpoint_root/etc/systemd/system/virtax-speaker.service" 0644 "$unit"
+        systemctl daemon-reload
+        restart_speaker=1
     fi
     systemctl enable virtax-endpoint.service >/dev/null 2>&1
     # shellcheck disable=SC2086 # the links are words
@@ -1398,6 +1502,8 @@ if [ "$role" = "worker" ]; then
     install_guest_bundle
     if [ -s /etc/virtax/endpoint.env ]; then
         ensure_endpoint
+    else
+        take_back_endpoint
     fi
 fi
 
@@ -1461,9 +1567,6 @@ worker)
     # changed when the worker is; a worker without an endpoint has none.
     if [ -s /etc/virtax/endpoint.env ]; then
         ensure_service virtax-speaker.service "$((restart_worker | restart_speaker))"
-    elif [ -e /etc/systemd/system/multi-user.target.wants/virtax-speaker.service ]; then
-        systemctl disable --now virtax-speaker.service >/dev/null 2>&1
-        say "virtax-speaker.service stopped: the worker has no endpoint in a fabric"
     fi
     programs_down=0
     ;;

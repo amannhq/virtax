@@ -355,14 +355,21 @@ fn a_link_no_card_can_be_named_is_no_card_of_the_host_s_without_asking_it() {
 }
 
 #[test]
-fn a_worker_without_an_endpoint_is_changed_when_its_host_keeps_an_endpoint_file() {
+fn a_worker_without_an_endpoint_is_changed_while_its_host_keeps_anything_of_one() {
     let (_, rendered) = rendered(&file(
         LINKS,
         &["evpn = { as = 65000, endpoint = \"10.255.0.21\" }", ""],
     ));
-    assert_eq!(
-        endpoint_probe(&rendered.workers[1]),
-        "[ ! -e /etc/virtax/endpoint.env ] || echo 'drain:endpoint.env changed'\n"
+    let without = endpoint_probe(&rendered.workers[1]);
+    assert!(
+        without.starts_with(
+            "[ ! -e /etc/virtax/endpoint.env ] || echo 'drain:endpoint.env changed'\n"
+        ),
+        "{without}"
+    );
+    assert!(
+        without.contains("endpoint_left '' | while read -r what; do echo \"drain:the host is not taken back from its endpoint: $what\"; done"),
+        "{without}"
     );
     let probe = endpoint_probe(&rendered.workers[0]);
     assert!(
