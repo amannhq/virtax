@@ -1032,7 +1032,7 @@ async fn serve<C: cluster::Cluster>(
     .with_showing(showing);
     let worker = match speaks {
         Some(said) => {
-            let (told, telling) = tokio::sync::watch::channel(speaker::Told::new());
+            let (told, telling) = tokio::sync::watch::channel(None);
             let (answered, announced) = tokio::sync::watch::channel(speaker::Told::new());
             tokio::spawn(speaker::tell(
                 PathBuf::from(virtax_fabric::run::SOCKET),

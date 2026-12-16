@@ -873,11 +873,13 @@ struct Shared<C, P> {
     in_background: Mutex<BTreeSet<Background>>,
     routed: Mutex<Option<virtax_network::Routes>>,
     /// What the host's speaker is to be told, when this host has an endpoint.
-    speaker: Option<tokio::sync::watch::Sender<crate::speaker::Told>>,
+    speaker: Option<tokio::sync::watch::Sender<Option<crate::speaker::Told>>>,
     /// What the host's speaker has answered for.
     announced: Option<tokio::sync::watch::Receiver<crate::speaker::Told>>,
     /// The nets of machines announced before the routes place them here.
     early: Mutex<BTreeMap<MachineId, Vec<crate::speaker::Early>>>,
+    /// How long a start and a move's getting ready wait for the speaker.
+    announcing_at_most: Duration,
     untapped: Mutex<Option<virtax_network::TapName>>,
     called_off: Mutex<BTreeMap<MachineId, PointId>>,
     bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
@@ -1241,47 +1243,59 @@ impl<C, P> Deref for Hand<C, P> {
 impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Brings what the speaker is to be told to every connected network, the
     /// nets the routes place here and the early ones.
-    fn tell_speaker(
-        &self,
-        routes: &virtax_network::Routes,
-        network: &Mutex<virtax_network::Network>,
-    ) {
+    fn tell_speaker(&self, routes: &virtax_network::Routes) {
         let Some(speaker) = &self.speaker else {
             return;
         };
+        // What is told first replaces everything the speaker announces, so
+        // it waits until this worker's view has caught up: until it has
+        // applied a report of this program's own, so that everything the
+        // cluster agreed before the program started (every connected
+        // network, every machine placed here) is in it.
+        if speaker.borrow().is_none() && !self.parts.cluster.follows_now() {
+            return;
+        }
         let connected = self.parts.cluster.connected();
         let wanted = {
-            let network = network.lock().expect("the network is not poisoned");
-            let tapped = |tap: &virtax_network::TapName| network.is_tapped(tap);
+            let tapped = |tap: &virtax_network::TapName| self.is_tapped(tap);
             let mut early = lock(&self.early);
             early.retain(|_, nets| crate::speaker::early_stays(nets, routes, &tapped));
             let early: Vec<crate::speaker::Early> = early.values().flatten().cloned().collect();
             crate::speaker::wanted(connected, routes, &tapped, &early)
         };
         speaker.send_if_modified(|told| {
-            let changed = *told != wanted;
+            let changed = told.as_ref() != Some(&wanted);
             if changed {
-                *told = wanted;
+                *told = Some(wanted);
             }
             changed
         });
     }
 
-    /// The routes as the cluster's state has them now, with the network.
-    fn routes_now(&self) -> Option<(virtax_network::Routes, Arc<Mutex<virtax_network::Network>>)> {
-        let network = self.parts.network.clone()?;
+    /// Whether the tap `tap` is made here: by the packet programs, or by the
+    /// host alone on a worker without them.
+    fn is_tapped(&self, tap: &virtax_network::TapName) -> bool {
+        match &self.parts.network {
+            Some(network) => network
+                .lock()
+                .expect("the network is not poisoned")
+                .is_tapped(tap),
+            None => self.parts.processes.has_tap(tap.as_str()),
+        }
+    }
+
+    /// The routes as the cluster's state has them now.
+    fn routes_now(&self) -> Option<virtax_network::Routes> {
         let prefix = self.parts.paths.taps.clone();
-        let routes = self
-            .parts
+        self.parts
             .cluster
-            .routes(&|machine, net| crate::vmm::tap_name(&prefix, machine, net))?;
-        Some((routes, network))
+            .routes(&|machine, net| crate::vmm::tap_name(&prefix, machine, net))
     }
 
     /// Tells the speaker now, without waiting for the loop's next pass.
     fn tell_speaker_now(&self) {
-        if let Some((routes, network)) = self.routes_now() {
-            self.tell_speaker(&routes, &network);
+        if let Some(routes) = self.routes_now() {
+            self.tell_speaker(&routes);
         }
     }
 
@@ -1294,7 +1308,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let Some(mut announced) = self.announced.clone() else {
             return true;
         };
-        let Some((routes, network)) = self.routes_now() else {
+        let Some(routes) = self.routes_now() else {
             return true;
         };
         let early = crate::speaker::early_of(&id.0, &routes, &|net| {
@@ -1304,9 +1318,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             return true;
         }
         lock(&self.early).insert(id.clone(), early.clone());
-        self.tell_speaker(&routes, &network);
+        self.tell_speaker(&routes);
         let connected = self.parts.cluster.connected();
-        tokio::time::timeout(ANNOUNCING_AT_MOST, async {
+        tokio::time::timeout(self.announcing_at_most, async {
             loop {
                 if crate::speaker::holds(&announced.borrow_and_update(), &connected, &early) {
                     return;
@@ -2067,6 +2081,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 speaker: None,
                 announced: None,
                 early: Mutex::default(),
+                announcing_at_most: ANNOUNCING_AT_MOST,
                 untapped: Mutex::default(),
                 called_off: Mutex::default(),
                 bringing: Mutex::default(),
@@ -2171,12 +2186,20 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// answered for, which a machine's start and a move wait on.
     pub fn with_speaker(
         mut self,
-        told: tokio::sync::watch::Sender<crate::speaker::Told>,
+        told: tokio::sync::watch::Sender<Option<crate::speaker::Told>>,
         announced: tokio::sync::watch::Receiver<crate::speaker::Told>,
     ) -> Self {
         let shared = self.shared_mut();
         shared.speaker = Some(told);
         shared.announced = Some(announced);
+        self
+    }
+
+    /// Waits at most `at_most` for the speaker, in place of
+    /// [`ANNOUNCING_AT_MOST`].
+    #[cfg(test)]
+    pub fn announcing_at_most(mut self, at_most: Duration) -> Self {
+        self.shared_mut().announcing_at_most = at_most;
         self
     }
 
@@ -3634,19 +3657,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     fn route(&self) {
+        let Some(routes) = self.shared.routes_now() else {
+            return;
+        };
+        self.shared.tell_speaker(&routes);
         let Some(network) = self.shared.parts.network.clone() else {
             return;
         };
-        let prefix = self.shared.parts.paths.taps.clone();
-        let Some(routes) = self
-            .shared
-            .parts
-            .cluster
-            .routes(&|machine, net| crate::vmm::tap_name(&prefix, machine, net))
-        else {
-            return;
-        };
-        self.shared.tell_speaker(&routes, &network);
         let again = network
             .lock()
             .expect("the network is not poisoned")
@@ -6109,13 +6126,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         }
         tracing::info!(%id, taps = ?nets.iter().map(|(tap, _, _)| tap.as_str()).collect::<Vec<_>>(), frames = redirect::COMING_QUEUE, "the taps of a coming machine hold this many frames a queue while it is on its way");
-        if !self.announce(id).await {
-            self.unannounce(id);
-            bail!(
-                "the host's speaker did not announce the nets of {id} on its connected networks within {} s: this worker is not ready for the switch",
-                ANNOUNCING_AT_MOST.as_secs()
-            );
-        }
         let (socket, mut orders) = self.spare().await?;
         let held = orders
             .hold(vmm::HoldRequest {
@@ -6140,7 +6150,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         lock(&self.expecting).insert(
             id.clone(),
             Expected {
-                from,
+                from: from.clone(),
                 attempt,
                 built,
                 nets,
@@ -6159,6 +6169,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             if let Some(expected) = lock(&self.expecting).get_mut(id) {
                 expected.layers.extend(under);
             }
+        }
+        // Announced last, once it is expected: every way out before this
+        // leaves nothing announced, and a Forget from now on finds it. The
+        // one way out after it, the speaker not answering, gives up all
+        // that was made for it, as a Forget would.
+        if !self.announce(id).await {
+            self.forget_coming(id, &from).await;
+            bail!(
+                "the host's speaker did not announce the nets of {id} on its connected networks within {} s: this worker is not ready for the switch, and what it made for the machine is given up",
+                self.announcing_at_most.as_secs()
+            );
         }
         Ok(())
     }
@@ -7337,7 +7358,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return Err(refused);
         }
         if !self.shared.announce(id).await {
-            tracing::warn!(%id, at_most_s = ANNOUNCING_AT_MOST.as_secs(), "the host's speaker did not announce the machine's nets on its connected networks in time: it runs, and they are announced as the speaker answers");
+            tracing::warn!(%id, at_most_s = self.shared.announcing_at_most.as_secs(), "the host's speaker did not announce the machine's nets on its connected networks in time: it runs, and they are announced as the speaker answers");
         }
         let restored = match (&prepared, carried) {
             (Some(Prepared::Ready), Some(state)) => match self.restore(id, wanted, state).await {

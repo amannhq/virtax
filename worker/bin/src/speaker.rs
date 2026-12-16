@@ -617,13 +617,16 @@ impl Talk {
 
 /// Keeps the speaker at `socket` told of what `wanted` holds, and
 /// `announced` to what it has answered for, from the first
-/// time it answers to `stop`: everything at once when the worker starts and
+/// time it answers to `stop`. Nothing is told while `wanted` holds none: a
+/// worker that has just started tells the speaker nothing until it knows
+/// the whole of what it is to say, since what it says first replaces all the
+/// speaker announces. Then everything at once when the worker starts and
 /// whenever it finds the speaker started anew, and what changes as it
 /// changes. While the speaker is not there it says so once and tries again
 /// each second.
 pub async fn tell(
     socket: PathBuf,
-    mut wanted: watch::Receiver<Told>,
+    mut wanted: watch::Receiver<Option<Told>>,
     announced: watch::Sender<Told>,
     said: watch::Sender<Option<Said>>,
     stop: CancellationToken,
@@ -633,9 +636,15 @@ pub async fn tell(
     seen.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let now = wanted.borrow_and_update().clone();
-        let told = talk.tell(&now).await;
-        let settled = told.is_ok();
-        talk.handle(told);
+        let settled = match now {
+            Some(now) => {
+                let told = talk.tell(&now).await;
+                let settled = told.is_ok();
+                talk.handle(told);
+                settled
+            }
+            None => true,
+        };
         announced.send_if_modified(|said| {
             let changed = *said != talk.told;
             if changed {

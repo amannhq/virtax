@@ -332,7 +332,8 @@ async fn the_speaker_is_told_everything_at_its_start_then_what_changes_and_every
  {
     let directory = tempfile::tempdir().unwrap();
     let at = socket(&directory);
-    let (wanted, telling) = watch::channel(told(&[("n", network(1, &[A]))]));
+    let (wanted, telling) = watch::channel(None);
+    wanted.send_replace(Some(told(&[("n", network(1, &[A]))])));
     let stop = CancellationToken::new();
     let (answered, _announced) = watch::channel(Told::new());
     let telling = tokio::spawn(super::tell(
@@ -351,7 +352,10 @@ async fn the_speaker_is_told_everything_at_its_start_then_what_changes_and_every
     })
     .await;
 
-    wanted.send_replace(told(&[("n", network(1, &[B])), ("m", network(2, &[]))]));
+    wanted.send_replace(Some(told(&[
+        ("n", network(1, &[B])),
+        ("m", network(2, &[])),
+    ])));
     until("what changed is told", || first.heard().len() == 4).await;
     assert_eq!(
         first.heard()[1..],
@@ -372,7 +376,7 @@ async fn the_speaker_is_told_everything_at_its_start_then_what_changes_and_every
         })
     })
     .await;
-    wanted.send_replace(told(&[("n", network(1, &[B]))]));
+    wanted.send_replace(Some(told(&[("n", network(1, &[B]))])));
     until("a network gone is disconnected", || {
         again.heard().last() == Some(&Heard::Disconnect(String::from("m")))
     })
@@ -389,7 +393,8 @@ async fn a_speaker_that_forgot_a_network_is_told_everything_again() {
     let at = socket(&directory);
     let stand_in = StandIn::default();
     let serving = serve(&stand_in, &at);
-    let (wanted, telling) = watch::channel(told(&[("n", network(1, &[]))]));
+    let (wanted, telling) = watch::channel(None);
+    wanted.send_replace(Some(told(&[("n", network(1, &[]))])));
     let stop = CancellationToken::new();
     let (answered, _announced) = watch::channel(Told::new());
     let telling = tokio::spawn(super::tell(
@@ -401,7 +406,7 @@ async fn a_speaker_that_forgot_a_network_is_told_everything_again() {
     ));
     until("told", || !stand_in.heard().is_empty()).await;
     stand_in.known.lock().unwrap().clear();
-    wanted.send_replace(told(&[("n", network(1, &[A]))]));
+    wanted.send_replace(Some(told(&[("n", network(1, &[A]))])));
     until("told everything again", || {
         stand_in.heard().last()
             == Some(&Heard::Know(vec![(String::from("n"), vec![A.to_string()])]))
@@ -499,7 +504,8 @@ async fn what_the_speaker_answered_for_is_published_as_announced() {
     let at = socket(&directory);
     let stand_in = StandIn::default();
     let serving = serve(&stand_in, &at);
-    let (wanted, telling) = watch::channel(told(&[("n", network(1, &[]))]));
+    let (wanted, telling) = watch::channel(None);
+    wanted.send_replace(Some(told(&[("n", network(1, &[]))])));
     let (answered, mut announced) = watch::channel(Told::new());
     let stop = CancellationToken::new();
     let telling = tokio::spawn(super::tell(
@@ -509,7 +515,7 @@ async fn what_the_speaker_answered_for_is_published_as_announced() {
         watch::channel(None).0,
         stop.clone(),
     ));
-    wanted.send_replace(told(&[("n", network(1, &[A]))]));
+    wanted.send_replace(Some(told(&[("n", network(1, &[A]))])));
     tokio::time::timeout(Duration::from_secs(10), async {
         while !holds(
             &announced.borrow_and_update(),
@@ -556,7 +562,8 @@ async fn what_the_speaker_sees_is_kept_for_the_report_with_sessions_as_the_worke
     let at = socket(&directory);
     let stand_in = StandIn::default();
     let serving = serve(&stand_in, &at);
-    let (_wanted, telling) = watch::channel(told(&[("n", network(1, &[]))]));
+    let (wanted, telling) = watch::channel(None);
+    wanted.send_replace(Some(told(&[("n", network(1, &[]))])));
     let (said, mut saying) = watch::channel(None::<Said>);
     let stop = CancellationToken::new();
     let telling = tokio::spawn(super::tell(
