@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::Ipv4Addr;
@@ -38,13 +39,36 @@ pub(crate) fn remove() -> Result<(), Error> {
     nft(&format!("table {TABLE} {{}}\ndelete table {TABLE}\n"))
 }
 
-/// How many times nft was run, for the tests to see when it is not.
-#[cfg(test)]
-pub(crate) static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Whether the host has the worker's table as it was last written: the rule
+/// that translates what leaves by `card`, and the set holding `nets` and no
+/// other. Something else on the host may have wiped it (a flush of every
+/// rule); then it is not there, and false is said.
+pub(crate) fn holds(card: &CardName, nets: &BTreeSet<Ipv4Addr>) -> Result<bool, Error> {
+    let listed = Command::new("nft")
+        .args(["list", "table", "ip", "virtax-net"])
+        .output()
+        .map_err(|error| Error::Nft(error.to_string()))?;
+    if !listed.status.success() {
+        return Ok(false);
+    }
+    let text = String::from_utf8_lossy(&listed.stdout);
+    let rule = text.contains(&format!("oifname \"{card}\"")) && text.contains("@nets masquerade");
+    Ok(rule && elements(&text) == *nets)
+}
+
+/// The addresses nft lists in the set's elements.
+fn elements(listed: &str) -> BTreeSet<Ipv4Addr> {
+    let Some((_, after)) = listed.split_once("elements = {") else {
+        return BTreeSet::new();
+    };
+    let inside = after.split_once('}').map_or(after, |(inside, _)| inside);
+    inside
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter_map(|word| word.parse().ok())
+        .collect()
+}
 
 fn nft(ruleset: &str) -> Result<(), Error> {
-    #[cfg(test)]
-    RUN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let failed = |error: std::io::Error| Error::Nft(error.to_string());
     let mut child = Command::new("nft")
         .args(["-f", "-"])

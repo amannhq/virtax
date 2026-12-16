@@ -134,6 +134,8 @@ pub struct Network {
     /// them, so a move's applies write nothing; none until the first write,
     /// and none again after a write that failed.
     translated: Option<BTreeSet<Ipv4Addr>>,
+    /// How many times the translation was written, for the tests.
+    pub(crate) translations: u64,
     _watch: Watch,
 }
 
@@ -236,6 +238,7 @@ impl Network {
             dropped: Vec::new(),
             nodes,
             translated: None,
+            translations: 0,
             _watch: watch,
         };
         network.configure()?;
@@ -464,6 +467,25 @@ impl Network {
         }
     }
 
+    /// The outside card and the nets its translation was last written for:
+    /// what a look at the host, outside the network's lock, compares the
+    /// host's table with. None without an outside card or a write yet.
+    pub fn outside_written(&self) -> Option<(CardName, BTreeSet<Ipv4Addr>)> {
+        let outside = self.settings.outside.as_ref()?;
+        Some((outside.card.clone(), self.translated.clone()?))
+    }
+
+    /// Writes the outside card's table and its translation again, for the
+    /// nets last written: after the host lost them behind the worker.
+    pub fn outside_again(&mut self) -> Result<(), Error> {
+        let (Some(outside), Some(nets)) = (&self.settings.outside, &self.translated) else {
+            return Ok(());
+        };
+        outside::keep(&outside.card)?;
+        self.translations += 1;
+        outside::translate(nets.iter().copied())
+    }
+
     pub fn apply(&mut self, routes: &Routes) -> Result<(), Error> {
         if self.edge.is_none() && !routes.public.is_empty() {
             return Err(Error::NoEdge);
@@ -601,6 +623,7 @@ impl Network {
             let nets: BTreeSet<Ipv4Addr> = routes.nets.iter().map(|net| net.address).collect();
             if self.translated.as_ref() != Some(&nets) {
                 self.translated = None;
+                self.translations += 1;
                 outside::translate(nets.iter().copied())?;
                 self.translated = Some(nets);
             }
