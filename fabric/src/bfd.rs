@@ -11,9 +11,10 @@ const SLOW: Duration = Duration::from_secs(1);
 const MULTIPLIER: u8 = 3;
 const POLL: u8 = 0x20;
 const FINAL: u8 = 0x10;
-// RFC 5880 4.1: C (0x08) is read and needs nothing; A (0x04, no authentication is
-// used), D (0x02, demand mode is not offered) and M (0x01) make a packet discarded.
-const DISCARDED: u8 = 0x04 | 0x02 | 0x01;
+const DEMAND: u8 = 0x02;
+// RFC 5880 4.1 and 6.8.6: C (0x08) is read and needs nothing; A (0x04, no
+// authentication is used) and M (0x01) make a packet discarded.
+const DISCARDED: u8 = 0x04 | 0x01;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -66,6 +67,7 @@ pub struct Packet {
     pub state: State,
     pub poll: bool,
     pub fin: bool,
+    pub demand: bool,
     pub multiplier: u8,
     pub mine: u32,
     pub yours: u32,
@@ -116,6 +118,7 @@ impl Packet {
             state: State::from_bits(flags >> 6),
             poll: flags & POLL != 0,
             fin: flags & FINAL != 0,
+            demand: flags & DEMAND != 0,
             multiplier,
             mine,
             yours: word(8)?,
@@ -167,6 +170,8 @@ pub struct Bfd {
     heard_at: Option<Instant>,
     polling: bool,
     answer: bool,
+    remote_demand: bool,
+    remote_state: State,
 }
 
 impl Bfd {
@@ -183,6 +188,8 @@ impl Bfd {
             heard_at: None,
             polling: false,
             answer: false,
+            remote_demand: false,
+            remote_state: State::Down,
         }
     }
 
@@ -198,9 +205,15 @@ impl Bfd {
         }
     }
 
+    /// How often to send, or nothing periodic at all: when the peer wants no packets
+    /// (RFC 5880 6.8.7), or asks for demand mode while both ends are up (6.6). A Poll
+    /// is answered all the same.
     #[must_use]
     pub fn interval(&self) -> Option<Duration> {
-        (!self.their_min_rx.is_zero()).then(|| self.desired_tx().max(self.their_min_rx))
+        let demanded =
+            self.remote_demand && self.state == State::Up && self.remote_state == State::Up;
+        (!self.their_min_rx.is_zero() && !demanded)
+            .then(|| self.desired_tx().max(self.their_min_rx))
     }
 
     #[must_use]
@@ -255,6 +268,8 @@ impl Bfd {
         self.their_min_tx = packet.min_tx;
         self.their_multiplier = packet.multiplier;
         self.heard_at = Some(now);
+        self.remote_demand = packet.demand;
+        self.remote_state = packet.state;
         self.answer |= packet.poll;
         if packet.fin {
             self.polling = false;
@@ -289,6 +304,7 @@ impl Bfd {
             state: self.state,
             poll: self.polling && !fin,
             fin,
+            demand: false,
             multiplier: MULTIPLIER,
             mine: self.mine,
             yours: self.yours,

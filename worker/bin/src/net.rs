@@ -170,23 +170,15 @@ pub fn other_nodes<'a>(
     nodes
 }
 
-/// The rules under which a net has a scope other than the cluster's own: a
-/// worker of a build that cannot apply them reads what is wrapped for such a
-/// net as a net of the cluster's own.
-const CONNECTED_RULES: u32 = 7;
-
-/// The workers whose build applies [`CONNECTED_RULES`], as each last said:
+/// The workers whose build applies the seventh rules, under which a net has
+/// a scope other than the cluster's own, as each last said:
 /// the only ones a net of a connected network is ever placed on. One that
 /// falls behind, by saying less, is no longer among them at once.
 fn knowing_connected(state: &virtax_cluster::state::State) -> Vec<&str> {
     state
         .table::<virtax_cluster::state::Members>()
         .in_order()
-        .filter(|member| {
-            member.applies.as_ref().is_some_and(|applies| {
-                applies.from <= CONNECTED_RULES && CONNECTED_RULES <= applies.to
-            })
-        })
+        .filter(|member| virtax_cluster::rules::can(member.applies, virtax_cluster::rules::SEVENTH))
         .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
             cluster::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
             cluster::learner::Kind::Ingress(_) => None,

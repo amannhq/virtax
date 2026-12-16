@@ -41,7 +41,7 @@ fn scanned<I: Index<Machines>>(table: &Table<Machines>) -> Vec<(I::Value, Vec<St
 
 /// Index `I` against a scan, and each of its values read in blob order
 /// against a walk of the table; the number of values it holds.
-fn agrees<I: Index<Machines, Value = String>>(state: &State, what: &str) -> usize
+fn agrees<I: Index<Machines>>(state: &State, what: &str) -> usize
 where
     <Machines as crate::state::Kind>::Indexes: Has<Machines, I>,
 {
@@ -63,11 +63,11 @@ where
             .filter(|machine| I::values(machine).into_iter().any(|held| held == *value))
             .map(|machine| machine.id.as_str())
             .collect();
-        assert_eq!(read, walked, "{what}: {} {value} in blob order", I::NAME);
+        assert_eq!(read, walked, "{what}: {} {value:?} in blob order", I::NAME);
         assert_eq!(
             table.count::<I>(value),
             u64::try_from(keys.len()).expect("small"),
-            "{what}: {} {value} counted",
+            "{what}: {} {value:?} counted",
             I::NAME
         );
     }
