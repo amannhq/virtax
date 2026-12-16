@@ -814,15 +814,32 @@ command -v systemctl >/dev/null 2>&1 || { echo "systemd (systemctl) is required"
             r#"[ -e /dev/kvm ] || { echo "/dev/kvm is missing on worker host" >&2; exit 1; }
 "#,
         );
+        script.push_str(WAY_BACK_CHECK);
         script.push_str(kernel_check);
     }
     script.push_str(strict_checks);
 
-    ssh::run_stdin(target, "sh -s", script.as_bytes())
+    let output = ssh::run_stdin(target, "sh -s", script.as_bytes())
         .await
         .with_context(|| format!("preflight failed on node '{name}' ({target})"))?;
     println!("  ok: {name} ({target})");
+    for warning in warnings(&output.stdout) {
+        println!("  warning: {name} ({target}): {warning}");
+    }
     Ok(())
+}
+
+/// What a worker host's preflight says of the host's check of a packet's
+/// way back: the worker turns it off for its own taps and tunnel, which
+/// does nothing while the check for every device is strict.
+const WAY_BACK_CHECK: &str = r#"[ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null)" != 1 ] || echo "warning: net.ipv4.conf.all.rp_filter is 1, so the kernel checks each packet's way back strictly on every device and machines on this worker will reach no host service, nothing of the host and nothing outside; set it to 0 or 2 (sysctl -w net.ipv4.conf.all.rp_filter=2, and the same in a file of /etc/sysctl.d to keep it after a reboot)"
+"#;
+
+/// The lines a host's preflight printed as warnings, without their mark.
+fn warnings(stdout: &str) -> impl Iterator<Item = &str> {
+    stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("warning: "))
 }
 
 async fn install_controls(
@@ -1612,5 +1629,37 @@ fn print_summary(
         if let Ok(console_addr) = first.console_listen_addr() {
             println!("  web console: http://{console_addr}");
         }
+    }
+}
+
+#[cfg(test)]
+mod way_back_tests {
+    use super::{WAY_BACK_CHECK, warnings};
+
+    fn said_for(all: &str) -> Vec<String> {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("rp_filter");
+        std::fs::write(&file, format!("{all}\n")).unwrap();
+        let script = WAY_BACK_CHECK.replace(
+            "/proc/sys/net/ipv4/conf/all/rp_filter",
+            file.to_str().unwrap(),
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "a warning refuses nothing");
+        warnings(&String::from_utf8(output.stdout).unwrap())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_worker_host_whose_check_for_every_device_is_strict_is_warned_of_by_name() {
+        let said = said_for("1");
+        assert_eq!(said.len(), 1);
+        assert!(said[0].starts_with("net.ipv4.conf.all.rp_filter is 1"));
+        assert!(said_for("0").is_empty());
+        assert!(said_for("2").is_empty());
     }
 }
