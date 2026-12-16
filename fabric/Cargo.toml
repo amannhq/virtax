@@ -6,8 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+aya.workspace = true
 bytes.workspace = true
 ipnet.workspace = true
+libc.workspace = true
 netlink-packet-core.workspace = true
 netlink-packet-route.workspace = true
 netlink-sys.workspace = true
@@ -19,6 +21,7 @@ tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time", 
 tokio-stream.workspace = true
 tokio-util = { workspace = true, features = ["codec"] }
 tracing.workspace = true
+virtax-fabric-maps = { workspace = true, features = ["user"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

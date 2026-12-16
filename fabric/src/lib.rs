@@ -1,7 +1,10 @@
 pub mod bfd;
 pub mod codec;
 pub mod config;
+pub mod host;
 pub mod link;
 pub mod netlink;
+pub mod reconcile;
+pub mod rib;
 pub mod session;
 pub mod wire;

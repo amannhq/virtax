@@ -58,6 +58,7 @@ virtax-host-module = { path = "worker/kernel" }
 virtax-images = { path = "worker/images" }
 virtax-license = { path = "control/license" }
 virtax-init-proto = { path = "guest/init/proto" }
+virtax-fabric-maps = { path = "fabric/maps" }
 virtax-network = { path = "worker/network" }
 virtax-network-maps = { path = "worker/network/maps" }
 virtax-fabric-maps = { path = "fabric/maps" }
