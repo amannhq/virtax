@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::iter;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -129,6 +129,11 @@ pub struct Network {
     dropped: Vec<u64>,
     /// The nodes' and this host's own addresses, as the programs see them.
     nodes: Arc<Mutex<Nodes>>,
+    /// The addresses the outside card's translation was last written for:
+    /// every net the routes name, wherever it is. A move changes none of
+    /// them, so a move's applies write nothing; none until the first write,
+    /// and none again after a write that failed.
+    translated: Option<BTreeSet<Ipv4Addr>>,
     _watch: Watch,
 }
 
@@ -230,6 +235,7 @@ impl Network {
             tapped: HashMap::new(),
             dropped: Vec::new(),
             nodes,
+            translated: None,
             _watch: watch,
         };
         network.configure()?;
@@ -592,7 +598,12 @@ impl Network {
             "addresses of the host services"
         );
         if self.settings.outside.is_some() {
-            outside::translate(routes.nets.iter().map(|net| net.address))?;
+            let nets: BTreeSet<Ipv4Addr> = routes.nets.iter().map(|net| net.address).collect();
+            if self.translated.as_ref() != Some(&nets) {
+                self.translated = None;
+                outside::translate(nets.iter().copied())?;
+                self.translated = Some(nets);
+            }
         }
         match untapped {
             Some(tap) => Err(Error::NoTap(tap)),

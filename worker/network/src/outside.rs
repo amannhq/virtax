@@ -38,7 +38,13 @@ pub(crate) fn remove() -> Result<(), Error> {
     nft(&format!("table {TABLE} {{}}\ndelete table {TABLE}\n"))
 }
 
+/// How many times nft was run, for the tests to see when it is not.
+#[cfg(test)]
+pub(crate) static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn nft(ruleset: &str) -> Result<(), Error> {
+    #[cfg(test)]
+    RUN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let failed = |error: std::io::Error| Error::Nft(error.to_string());
     let mut child = Command::new("nft")
         .args(["-f", "-"])
