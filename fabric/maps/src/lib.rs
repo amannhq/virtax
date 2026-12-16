@@ -56,12 +56,6 @@ mod user {
     unsafe impl aya::Pod for super::Ways {}
 }
 
-#[must_use]
-pub const fn router_address(endpoint: [u8; 4]) -> [u8; 6] {
-    let [a, b, c, d] = endpoint;
-    [0x02, 0x00, a, b, c, d]
-}
-
 /// The far endpoints of the fabric: each IPv4 address the fabric told this
 /// host the way to, as a key, with 1 as its value. What arrives wrapped the
 /// fabric's way is taken only from one of them. The speaker keeps it equal
@@ -75,3 +69,9 @@ pub const ENDPOINTS: &str = "fabric_endpoints";
 // and the other keeps it.
 pub const ENDPOINTS_ENTRIES: u32 = 1 << 16;
 pub const ENDPOINTS_FLAGS: u32 = 1;
+
+#[must_use]
+pub const fn router_address(endpoint: [u8; 4]) -> [u8; 6] {
+    let [a, b, c, d] = endpoint;
+    [0x02, 0x00, a, b, c, d]
+}
