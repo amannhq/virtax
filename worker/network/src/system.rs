@@ -35,6 +35,29 @@ pub(crate) fn look_at_the_host() {
     if read("/proc/sys/net/ipv4/ip_forward").as_deref() != Some("1") {
         tracing::warn!("ip forwarding is off: machines cannot reach the outside through this host");
     }
+    if strict(read("/proc/sys/net/ipv4/conf/all/rp_filter").as_deref()) {
+        tracing::warn!(
+            "net.ipv4.conf.all.rp_filter is 1 on this host: the kernel checks each packet's way back strictly on every device whatever the device's own setting, so machines reach no host service, nothing of this host and nothing outside. Set it to 0 or 2 (sysctl -w net.ipv4.conf.all.rp_filter=2, and the same in a file of /etc/sysctl.d so that it holds after a reboot); the worker does not change it"
+        );
+    }
+}
+
+/// Whether the host's check of a packet's way back for every device, as
+/// read, is the strict one, which no device's own setting loosens: the
+/// kernel takes the larger of the two.
+pub(crate) fn strict(all: Option<&str>) -> bool {
+    all == Some("1")
+}
+
+/// Turns the host's check of a packet's way back off for `device`, a tap or
+/// the tunnel: a machine's packet comes in by its tap while the way back to
+/// its address goes by the worker's own device, and the packet programs
+/// check a machine's source themselves.
+pub(crate) fn unchecked(device: &str) {
+    let path = format!("/proc/sys/net/ipv4/conf/{device}/rp_filter");
+    if let Err(error) = std::fs::write(&path, "0") {
+        tracing::warn!(path, %error, "the host's check of a packet's way back stays on for this device");
+    }
 }
 
 pub(crate) fn look_at_the_tunnel(device: &str) {

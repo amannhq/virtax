@@ -65,6 +65,7 @@ worker/try/rollout-speaker-test
 worker/try/rollout-rules-test
 worker/try/behind-test
 release/carries-licenses-test
+release/preview-test
 (cd worker/ebpf && cargo fmt --check && cargo clippy --release)
 (cd ingress/ebpf && cargo fmt --check && cargo clippy --release)
 (cd console/spa && bun install --frozen-lockfile && bun run check)
