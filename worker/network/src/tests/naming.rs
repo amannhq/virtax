@@ -283,3 +283,39 @@ fn a_device_of_a_names_devices_name_that_is_not_the_workers_is_never_taken() {
         );
     });
 }
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_device_for_names_left_half_made_is_made_whole_and_only_then_ready() {
+    isolated("names-half", |settings| {
+        let name = crate::names_device(vni(VNI));
+        system::make_tap(&name.parse().expect("a device's name")).expect("a tap");
+        sh(&format!(
+            "ip link set dev {name} alias 'virtax names of routed network {VNI}'"
+        ));
+        assert!(
+            !crate::names_device_ready(vni(VNI)),
+            "a device down is not ready, though it is the worker's own"
+        );
+        let index = system::index(&name).expect("the tap");
+        let (mut network, _own, _connected) = two_scopes_at_one_address(settings);
+        assert_eq!(
+            system::index(&name),
+            Some(index),
+            "the same device is taken"
+        );
+        assert!(crate::names_device_ready(vni(VNI)));
+        assert_eq!(
+            attached(index, TcAttachType::Egress),
+            vec![kernel_name("from_the_names")]
+        );
+        let link = network.netlink.link(index).expect("its link");
+        assert!(link.header.flags.contains(LinkFlags::Up));
+        assert!(link.header.flags.contains(LinkFlags::Noarp));
+        assert!(link.attributes.contains(&LinkAttribute::Mtu(1450)));
+        assert_eq!(
+            read::<u32, u32>(&mut network, names::NAMES_DEVICES),
+            vec![(VNI, index)]
+        );
+    });
+}

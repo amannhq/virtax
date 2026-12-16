@@ -3121,6 +3121,47 @@ fn a_device_of_the_tunnels_name_and_another_kind_is_made_anew_as_the_tunnel() {
     });
 }
 
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_tunnel_to_the_fabric_that_learns_where_hosts_are_is_made_anew_without() {
+    isolated("fabric-learning", |mut settings| {
+        let status = std::process::Command::new("ip")
+            .args([
+                "link",
+                "add",
+                crate::FABRIC_TUNNEL,
+                "type",
+                "vxlan",
+                "external",
+                "dstport",
+                &maps::VXLAN_PORT.to_string(),
+                "learning",
+            ])
+            .status()
+            .expect("ip runs");
+        assert!(status.success(), "a tunnel of the right kind that learns");
+        settings.endpoint = Some(endpoint());
+        let mut network = Network::open(settings).expect("the network opens");
+        let index = system::index(crate::FABRIC_TUNNEL).expect("the tunnel to the fabric");
+        let link = network.netlink.link(index).expect("its link");
+        let learns = link
+            .attributes
+            .iter()
+            .filter_map(|attribute| match attribute {
+                LinkAttribute::LinkInfo(infos) => Some(infos),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|info| match info {
+                LinkInfo::Data(InfoData::Vxlan(vxlan)) => Some(vxlan),
+                _ => None,
+            })
+            .flatten()
+            .any(|vxlan| *vxlan == netlink_packet_route::link::InfoVxlan::Learning(true));
+        assert!(!learns, "made anew, learning nothing");
+    });
+}
+
 /// Pins at `path` a map of `kind` with the sizes, count and flags given, as
 /// a program other than the worker's makes one.
 fn pin_a_map_of(path: &Path, kind: u32, sizes: (u32, u32), entries: u32, flags: u32) {

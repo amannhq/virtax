@@ -54,6 +54,14 @@ impl std::fmt::Display for Range {
     }
 }
 
+/// A device on the host, as listed.
+pub(crate) struct Device {
+    pub(crate) index: u32,
+    pub(crate) name: String,
+    pub(crate) alias: Option<String>,
+    pub(crate) up: bool,
+}
+
 pub(crate) struct Netlink {
     socket: Socket,
     sequence: u32,
@@ -173,7 +181,8 @@ impl Netlink {
             .flatten()
             .collect();
         Ok(vxlan.contains(&&InfoVxlan::CollectMetadata(true))
-            && vxlan.contains(&&InfoVxlan::Port(port)))
+            && vxlan.contains(&&InfoVxlan::Port(port))
+            && vxlan.contains(&&InfoVxlan::Learning(false)))
     }
 
     pub(crate) fn make(&mut self, name: &str, kind: Kind) -> Result<bool, Error> {
@@ -247,7 +256,8 @@ impl Netlink {
     }
 
     /// Every device of the host, by its index, with its name and alias.
-    pub(crate) fn devices(&mut self) -> Result<Vec<(u32, String, Option<String>)>, Error> {
+    /// Every device on the host.
+    pub(crate) fn devices(&mut self) -> Result<Vec<Device>, Error> {
         let answers = self.dump(
             "listing the devices",
             RouteNetlinkMessage::GetLink(LinkMessage::default()),
@@ -273,7 +283,12 @@ impl Netlink {
                         LinkAttribute::IfAlias(alias) => Some(alias.clone()),
                         _ => None,
                     });
-                Some((link.header.index, name, alias))
+                Some(Device {
+                    index: link.header.index,
+                    name,
+                    alias,
+                    up: link.header.flags.contains(LinkFlags::Up),
+                })
             })
             .collect())
     }
