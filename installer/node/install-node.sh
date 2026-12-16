@@ -1132,6 +1132,18 @@ endpoint_routes() {
         grep . || true
 }
 
+# How systemd-networkd stands to the card LINK when it configures it now, as networkd's own record of the card says it;
+# nothing when networkd leaves the card alone or does not run.
+endpoint_networkd() {
+    local index state
+    index=$(cat "/sys/class/net/$1/ifindex" 2>/dev/null) || return 0
+    state=$(sed -n 's/^ADMIN_STATE=//p' "/run/systemd/netif/links/$index" 2>/dev/null) || true
+    case "$state" in
+    '' | unmanaged) ;;
+    *) echo "its setup is $state" ;;
+    esac
+}
+
 # Why the cards LINK... cannot be this host's links to a fabric at ENDPOINT, for a node reached at AT, in words; nothing
 # when they can. The first fault in the order the spec names them, whichever link it is of: a card the host lacks; then
 # one in use: a member of anything (a bond, a bridge, a VRF, a switch of its own), the master of anything, one with a
@@ -1179,6 +1191,11 @@ endpoint_refused() {
         own=$(endpoint_routes "$link" | head -n 3 | tr '\n' ';')
         if [ -n "$own" ]; then
             echo "routes of the host's own go by the card $link (${own%;}): a link in use for something else is refused, not freed (link-in-use)"
+            return 0
+        fi
+        own=$(endpoint_networkd "$link")
+        if [ -n "$own" ]; then
+            echo "systemd-networkd configures the card $link now ($own): a link in use for something else is refused, not freed, and the installer reloads no network manager (link-in-use). What tells it to leave the card alone is a file such as /etc/systemd/network/05-virtax-endpoint-$link.network that says [Match] Name=$link and [Link] Unmanaged=yes; it takes effect when systemd-networkd next starts or the host's operator reloads it"
             return 0
         fi
     done
@@ -1309,7 +1326,7 @@ endpoint_differs() {
                 grep -qx "$path = $value" "$root/etc/sysctl.d/60-virtax-endpoint.conf" 2>/dev/null || wrong=1
         done
         [ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter)" = 0 ] || wrong=1
-        grep -q "KERNEL==\"$link\"" "$root/etc/udev/rules.d/60-virtax-endpoint.rules" 2>/dev/null || wrong=1
+        grep -q "NAME==\"$link\"" "$root/etc/udev/rules.d/99-virtax-endpoint.rules" 2>/dev/null || wrong=1
         [ -z "$(endpoint_routes "$link")" ] || wrong=1
         [ "$wrong" = 0 ] || echo "the link $link"
     done
@@ -1350,12 +1367,13 @@ UNIT
 }
 
 # The rules that bring each link up as its card appears, whenever that is, with the settings udev has already applied
-# from /etc/sysctl.d.
+# from /etc/sysctl.d. They are read last and match the card's final name, NAME, which is the link's: a card that udev
+# renames as it appears (80-net-setup-link) has another name, the kernel's, until then.
 endpoint_udev() {
     local link
     echo "# virtax: this host's endpoint in a fabric; written by virtax-install"
     for link in "$@"; do
-        echo "ACTION==\"add\", SUBSYSTEM==\"net\", KERNEL==\"$link\", RUN+=\"/usr/local/lib/virtax/virtax-endpoint $link\""
+        echo "ACTION==\"add\", SUBSYSTEM==\"net\", NAME==\"$link\", RUN+=\"/usr/local/lib/virtax/virtax-endpoint $link\""
     done
 }
 
@@ -1411,7 +1429,7 @@ endpoint_left() {
     [ ! -e "$root/etc/systemd/system/virtax-speaker.service" ] || echo "the speaker"
     if [ -e "$root/etc/systemd/system/virtax-endpoint.service" ] || [ -e "$root/usr/local/lib/virtax/virtax-endpoint" ] ||
         [ -e "$root/etc/sysctl.d/60-virtax-endpoint.conf" ] || [ -e "$root/etc/NetworkManager/conf.d/virtax-endpoint.conf" ] ||
-        [ -e "$root/etc/udev/rules.d/60-virtax-endpoint.rules" ] ||
+        [ -e "$root/etc/udev/rules.d/99-virtax-endpoint.rules" ] ||
         [ -n "$(endpoint_links_marked "$root")" ]; then
         echo "what brings the endpoint back at a start"
     fi
@@ -1446,7 +1464,7 @@ take_back_endpoint() {
         had=1
     done
     for unit in /usr/local/lib/virtax/virtax-endpoint /etc/sysctl.d/60-virtax-endpoint.conf \
-        /etc/NetworkManager/conf.d/virtax-endpoint.conf /etc/udev/rules.d/60-virtax-endpoint.rules; do
+        /etc/NetworkManager/conf.d/virtax-endpoint.conf /etc/udev/rules.d/99-virtax-endpoint.rules; do
         if [ -e "$endpoint_root$unit" ]; then
             rm -f "$endpoint_root$unit"
             had=1
@@ -1474,14 +1492,11 @@ endpoint_program() {
         "$endpoint" "$mtu" "$*" "$mtu"
 }
 
-# Lets the host's network managers go of the links LINK... at once, each link alone, now that the marks say so: a
-# running systemd-networkd reads its files again, which reconfigures only the links whose file changed, and a running
-# NetworkManager is told each link is not its own. A link they managed takes nothing more from them.
+# Lets NetworkManager, when it runs, go of each link LINK... at once: it lets go of one card alone, with nothing else
+# changed. systemd-networkd is never reloaded, since a reload applies whatever else of the host's waits to be applied: a
+# link it configures was refused (endpoint_networkd), and its mark only keeps a later start from taking the link.
 endpoint_release() {
     local link
-    if pidof systemd-networkd >/dev/null 2>&1; then
-        networkctl reload
-    fi
     if pidof NetworkManager >/dev/null 2>&1; then
         for link in "$@"; do
             nmcli device set "$link" managed no
@@ -1491,8 +1506,8 @@ endpoint_release() {
 
 # Brings this host to what the endpoint /etc/virtax/endpoint.env gives needs, before the speaker starts, so that it is
 # so again after each start without the installer; a host that already is so is left as it is. Links in use are
-# refused, and nothing else of the host's network is touched: the host's own network managers let go of each link at
-# once, and of nothing else, and are not restarted; then no route of the host's own may go by a link.
+# refused, and nothing else of the host's network is touched: no network manager is restarted or reloaded, and only one
+# that lets go of one link alone is asked to; then no route of the host's own may go by a link.
 ensure_endpoint() {
     local refused carried link unit marked=0
     # shellcheck source=/dev/null
@@ -1528,7 +1543,7 @@ ensure_endpoint() {
     # shellcheck disable=SC2086 # the links are words
     put_text "$endpoint_root/usr/local/lib/virtax/virtax-endpoint" 0755 "$(endpoint_program "$VIRTAX_ENDPOINT" "$carried" $VIRTAX_LINKS)"$'\n'
     # shellcheck disable=SC2086 # the links are words
-    put_text "$endpoint_root/etc/udev/rules.d/60-virtax-endpoint.rules" 0644 "$(endpoint_udev $VIRTAX_LINKS)"$'\n'
+    put_text "$endpoint_root/etc/udev/rules.d/99-virtax-endpoint.rules" 0644 "$(endpoint_udev $VIRTAX_LINKS)"$'\n'
     unit=$(endpoint_unit)$'\n'
     if ! cmp -s <(printf '%s' "$unit") "$endpoint_root/etc/systemd/system/virtax-endpoint.service"; then
         put_text "$endpoint_root/etc/systemd/system/virtax-endpoint.service" 0644 "$unit"
@@ -1547,7 +1562,7 @@ ensure_endpoint() {
     for link in $VIRTAX_LINKS; do
         refused=$(endpoint_routes "$link" | head -n 3 | tr '\n' ';')
         if [ -n "$refused" ]; then
-            echo "routes of the host's own still go by the link $link (${refused%;}) once its network manager let it go: the speaker is not started" >&2
+            echo "routes of the host's own still go by the link $link (${refused%;}): the speaker is not started" >&2
             exit 1
         fi
     done

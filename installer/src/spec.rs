@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use virtax_cluster::Overcommit;
 use virtax_cluster::configuration::{MoveConnections, MoveReader, MoveWay, PutAway, Size};
-use virtax_fabric_endpoint::{Block, Endpoint, Judged, Said};
+use virtax_fabric_endpoint::{Block, Endpoint, Judged, Number, Said};
 
 pub const DEFAULT_RELEASE_URL: &str = "https://storage.googleapis.com/virtax-releases";
 
@@ -111,8 +111,8 @@ pub struct ClusterConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterEvpn {
-    #[serde(rename = "as")]
-    pub number: Option<i64>,
+    #[serde(rename = "as", default, deserialize_with = "as_number")]
+    pub number: Option<Number>,
     pub links: Option<Vec<String>>,
     /// Given to every control node as it is: `{ vnis = [...], targets = [...] }`
     pub reserved: Option<toml::Value>,
@@ -123,10 +123,31 @@ pub struct ClusterEvpn {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerEvpn {
-    #[serde(rename = "as")]
-    pub number: Option<i64>,
+    #[serde(rename = "as", default, deserialize_with = "as_number")]
+    pub number: Option<Number>,
     pub endpoint: Option<String>,
     pub links: Option<Vec<String>>,
+}
+
+/// An AS number as the cluster file writes it: a whole number, or a number that is not whole,
+/// which the endpoint's one rule refuses as no AS number; anything else leaves the file unreadable.
+fn as_number<'de, D: serde::Deserializer<'de>>(into: D) -> Result<Option<Number>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Written {
+        Whole(i64),
+        NotWhole(
+            #[expect(
+                dead_code,
+                reason = "read only to tell a number that is not whole from no number"
+            )]
+            f64,
+        ),
+    }
+    Ok(Some(match Written::deserialize(into)? {
+        Written::Whole(number) => Number::Whole(number),
+        Written::NotWhole(_) => Number::NotWhole,
+    }))
 }
 
 /// The addresses the cluster gives machines when the cluster file names none.

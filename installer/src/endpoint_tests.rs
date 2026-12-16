@@ -160,6 +160,11 @@ fn an_endpoint_wrong_in_a_way_the_file_alone_tells_is_refused_before_any_host_is
         ),
         (
             LINKS,
+            "evpn = { as = 65000.5, endpoint = \"10.255.0.21\" }",
+            "as-not-a-number",
+        ),
+        (
+            LINKS,
             "evpn = { as = 65000, endpoint = \"10.255.0.0/24\" }",
             "endpoint-not-an-address",
         ),

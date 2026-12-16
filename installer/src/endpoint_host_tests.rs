@@ -460,12 +460,12 @@ fn as_root_the_host_is_brought_to_its_endpoint_left_alone_once_so_and_its_bond_u
     assert_eq!(
         std::fs::read_to_string(
             root.path()
-                .join("etc/udev/rules.d/60-virtax-endpoint.rules")
+                .join("etc/udev/rules.d/99-virtax-endpoint.rules")
         )
         .expect("the rules"),
         "# virtax: this host's endpoint in a fabric; written by virtax-install\n\
-         ACTION==\"add\", SUBSYSTEM==\"net\", KERNEL==\"ens-a\", RUN+=\"/usr/local/lib/virtax/virtax-endpoint ens-a\"\n\
-         ACTION==\"add\", SUBSYSTEM==\"net\", KERNEL==\"ens-b\", RUN+=\"/usr/local/lib/virtax/virtax-endpoint ens-b\"\n"
+         ACTION==\"add\", SUBSYSTEM==\"net\", NAME==\"ens-a\", RUN+=\"/usr/local/lib/virtax/virtax-endpoint ens-a\"\n\
+         ACTION==\"add\", SUBSYSTEM==\"net\", NAME==\"ens-b\", RUN+=\"/usr/local/lib/virtax/virtax-endpoint ens-b\"\n"
     );
     assert_eq!(
         std::fs::read_to_string(
@@ -612,7 +612,7 @@ fn endpoint_files(root: &Path) -> Vec<String> {
         "etc/NetworkManager/conf.d/virtax-endpoint.conf",
         "etc/systemd/network/05-virtax-endpoint-ens-a.network",
         "etc/systemd/network/05-virtax-endpoint-ens-b.network",
-        "etc/udev/rules.d/60-virtax-endpoint.rules",
+        "etc/udev/rules.d/99-virtax-endpoint.rules",
     ] {
         if root.join(path).exists() {
             found.push(path.to_owned());
@@ -738,11 +738,11 @@ fn as_root_a_link_dropped_from_a_host_that_keeps_its_endpoint_is_taken_back() {
     assert!(!unit.contains("ens-b"), "{unit}");
     let rules = std::fs::read_to_string(
         root.path()
-            .join("etc/udev/rules.d/60-virtax-endpoint.rules"),
+            .join("etc/udev/rules.d/99-virtax-endpoint.rules"),
     )
     .expect("kept");
     assert!(
-        rules.contains("KERNEL==\"ens-a\"") && !rules.contains("ens-b"),
+        rules.contains("NAME==\"ens-a\"") && !rules.contains("ens-b"),
         "{rules}"
     );
     assert_eq!(
@@ -973,14 +973,20 @@ fn networkmanager_keeps_the_host_s_own_list_of_cards_it_leaves_alone_and_adds_th
     );
 }
 
-#[test]
-#[ignore = "runs systemd-networkd and mounts over /etc: only in a machine of its own, with VIRTAX_NETWORKD=throwaway"]
-fn networkd_lets_go_of_a_link_it_managed_at_once_and_of_no_other() {
+/// For the tests that run a host's own services (systemd-networkd, udevd)
+/// and mount over /etc: only in a machine of their own.
+fn throwaway() {
     assert_eq!(
-        std::env::var("VIRTAX_NETWORKD").as_deref(),
-        Ok("throwaway"),
-        "this test mounts over /etc and runs systemd-networkd: only in a machine of its own"
+        std::env::var("VIRTAX_THROWAWAY").as_deref(),
+        Ok("yes"),
+        "this test mounts over /etc and runs the host's own services: only in a machine of its own, with VIRTAX_THROWAWAY=yes"
     );
+}
+
+#[test]
+#[ignore = "runs systemd-networkd and mounts over /etc: only in a machine of its own, with VIRTAX_THROWAWAY=yes"]
+fn throwaway_a_link_networkd_configures_is_refused_and_networkd_is_never_reloaded() {
+    throwaway();
     let root = TempDir::new().expect("a directory");
     let script = installing(root.path());
     sh(&format!(
@@ -992,54 +998,99 @@ modprobe dummy
 ip link add uplink type dummy
 ip addr add {AT}/24 dev uplink
 ip link set uplink mtu 9000 up
-for link in ens-n ens-o; do ip link add $link type veth peer name s$link; ip link set s$link mtu 9000 up; done
+for link in ens-n ens-o ens-p; do ip link add $link type veth peer name s$link; ip link set s$link mtu 9000 up; done
 printf '[Match]\nName=ens-n\n\n[Network]\nDHCP=yes\nIPv6AcceptRA=yes\n' > /etc/systemd/network/10-netplan-ens-n.network
-printf '[Match]\nName=ens-o\n\n[Network]\nAddress=192.0.2.5/24\nGateway=192.0.2.1\n' > /etc/systemd/network/10-netplan-ens-o.network
+printf '[Match]\nName=ens-o\n\n[Network]\nAddress=192.0.2.5/24\n' > /etc/systemd/network/10-netplan-ens-o.network
 /usr/lib/systemd/systemd-networkd > {root}/networkd.log 2>&1 &
 for _ in $(seq 50); do networkctl list 2>/dev/null | grep -q 'ens-o .*configured' && break; sleep 0.1; done
+printf '[Match]\nName=ens-o\n\n[Network]\nAddress=198.51.100.5/24\n' > /etc/systemd/network/10-netplan-ens-o.network
 "#,
         root = root.path().display()
     ));
-    let other = sh("ip route show dev ens-o; ip -o addr show dev ens-o");
-    assert!(
-        sh("networkctl list").contains("configuring"),
-        "{}",
-        sh("networkctl list")
+    let marks = root.path().join("etc/systemd/network");
+    sh(&format!(
+        "mkdir -p {} && ln -s /etc/systemd/network {}",
+        root.path().join("etc/systemd").display(),
+        marks.display()
+    ));
+
+    let refused = refusal_of_on_this_host("ens-n");
+    assert_eq!(
+        refused,
+        "systemd-networkd configures the card ens-n now (its setup is configuring): a link in use for something else is refused, not freed, and the installer reloads no network manager (link-in-use). What tells it to leave the card alone is a file such as /etc/systemd/network/05-virtax-endpoint-ens-n.network that says [Match] Name=ens-n and [Link] Unmanaged=yes; it takes effect when systemd-networkd next starts or the host's operator reloads it\n"
     );
+
     std::fs::write(
         root.path().join("etc/virtax/endpoint.env"),
-        format!("VIRTAX_ENDPOINT={ENDPOINT}\nVIRTAX_LINKS='ens-n'\nVIRTAX_NODE_AT={AT}\n"),
+        format!("VIRTAX_ENDPOINT={ENDPOINT}\nVIRTAX_LINKS='ens-p'\nVIRTAX_NODE_AT={AT}\n"),
     )
     .expect("the endpoint file");
-    let marks = root.path().join("etc/systemd/network");
-    std::fs::create_dir_all(&marks).expect("a directory");
-    sh(&format!(
-        "rmdir {marks}; ln -s /etc/systemd/network {marks}",
-        marks = marks.display()
-    ));
     sh(&format!("{script}\nensure_endpoint"));
     sh("sleep 2");
-    let list = sh("networkctl list");
     assert!(
-        list.lines()
-            .any(|line| line.contains("ens-n") && line.contains("unmanaged")),
-        "networkd lets go of the link at once: {list}"
-    );
-    assert!(
-        list.lines()
-            .any(|line| line.contains("ens-o") && line.contains("configured")),
-        "{list}"
+        std::path::Path::new("/etc/systemd/network/05-virtax-endpoint-ens-p.network").exists(),
+        "a link networkd leaves alone is marked, so that a later start leaves it alone too"
     );
     assert_eq!(
-        sh("ip route show dev ens-o; ip -o addr show dev ens-o"),
-        other,
-        "and of no other card"
+        sh("ip -o -4 addr show dev ens-o | awk '{print $4}'"),
+        "192.0.2.5/24\n",
+        "the host's own change waiting for networkd is not applied: networkd was not reloaded"
     );
-    assert_eq!(
-        sh(&format!(
-            "{}endpoint_routes ens-n",
-            function("endpoint_routes")
-        )),
-        ""
+    let log = std::fs::read_to_string(root.path().join("networkd.log")).unwrap_or_default();
+    assert!(!log.contains("Reloading"), "{log}");
+}
+
+/// install-node.sh's refusal of `links` on this machine itself, with the
+/// links veth cards a test may give.
+fn refusal_of_on_this_host(links: &str) -> String {
+    sh(&format!(
+        "endpoint_kinds=veth\n{}{}{}{}{}endpoint_refused {AT} {ENDPOINT} {links}",
+        function("endpoint_reached"),
+        function("endpoint_routes"),
+        function("endpoint_carried"),
+        function("endpoint_networkd"),
+        function("endpoint_refused")
+    ))
+}
+
+#[test]
+#[ignore = "runs udevd and mounts over /etc: only in a machine of its own, with VIRTAX_THROWAWAY=yes"]
+fn throwaway_a_link_whose_card_udev_renames_as_it_appears_is_brought_up() {
+    throwaway();
+    let root = TempDir::new().expect("a directory");
+    let script = installing(root.path());
+    std::fs::write(
+        root.path().join("etc/virtax/endpoint.env"),
+        format!("VIRTAX_ENDPOINT={ENDPOINT}\nVIRTAX_LINKS='ens-r'\nVIRTAX_NODE_AT={AT}\n"),
+    )
+    .expect("the endpoint file");
+    sh(&format!(
+        r#"
+for dir in /etc/systemd/network /etc/udev/rules.d /usr/local/lib /run/udev; do mount -t tmpfs tmpfs $dir; done
+modprobe dummy
+ip link add uplink type dummy
+ip addr add {AT}/24 dev uplink
+ip link set uplink mtu 9000 up
+ip link add ens-r type veth peer name sens-r
+ip link set sens-r up
+printf '[Match]\nOriginalName=veth0\n\n[Link]\nName=ens-r\n' > /etc/systemd/network/10-test-rename.link
+"#
+    ));
+    sh(&format!(
+        "{script}\nendpoint_kinds=veth\nensure_endpoint\nmkdir -p /usr/local/lib/virtax /etc/udev/rules.d\ncp {root}/usr/local/lib/virtax/virtax-endpoint /usr/local/lib/virtax/\ncp {root}/etc/udev/rules.d/99-virtax-endpoint.rules /etc/udev/rules.d/",
+        root = root.path().display()
+    ));
+    sh("ip link del ens-r
+/usr/lib/systemd/systemd-udevd --daemon
+udevadm control --reload
+ip link add type veth peer name svxr0
+ip link set svxr0 up
+udevadm settle --timeout=10");
+    let link = sh("ip link show ens-r");
+    assert!(
+        link.contains(",UP"),
+        "the card the kernel named veth0, renamed ens-r by udev, is brought up as it appears: {link}"
     );
+    assert_eq!(sh("cat /sys/class/net/ens-r/mtu"), "9000\n");
+    assert_eq!(sh("cat /proc/sys/net/ipv6/conf/ens-r/accept_ra"), "0\n");
 }

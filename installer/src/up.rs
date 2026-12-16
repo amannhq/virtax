@@ -853,6 +853,7 @@ pub(crate) fn links_check(at: Ipv4Addr, endpoint: &Endpoint) -> String {
         "endpoint_reached",
         "endpoint_routes",
         "endpoint_carried",
+        "endpoint_networkd",
         "endpoint_refused",
     ]
     .iter()
