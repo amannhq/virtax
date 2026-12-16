@@ -161,7 +161,7 @@ speaker_kept() {
     systemctl daemon-reload
     systemctl reset-failed "$unit" 2>/dev/null || :
     systemctl restart "$unit" || {
-        say "the speaker of $node does not start (it needs virtax-endpoint.service: virtax-install endpoint up first)"
+        say "the speaker of $node does not start"
         journalctl -u "$unit" -n 10 --no-pager -o cat >&2
         return 1
     }
@@ -171,6 +171,7 @@ speaker_kept() {
         sleep 0.1
     done
     ss -xln | grep -q " /run/virtax/speaker/speaker.sock " || {
+        say "the speaker of $node does not answer (its begin refuses a host not brought to its endpoint: virtax-install endpoint up)"
         journalctl -u "$unit" -n 10 --no-pager -o cat >&2
         return 1
     }
