@@ -298,10 +298,29 @@ pub struct HostRoute {
     pub second: Option<Label>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvpnRoute {
     Prefix(PrefixRoute),
     Host(HostRoute),
+    /// A route of another type, or a prefix route of another length than an
+    /// IPv4 one's, kept as it came: passed over, and sent back unchanged.
+    Other {
+        kind: u8,
+        value: Vec<u8>,
+    },
+}
+
+// RFC 9136 3.1: a prefix route is 34 bytes for an IPv4 prefix and 58 for an IPv6 one.
+pub(crate) const PREFIX_ROUTE_V4: usize = 34;
+const PREFIX_ROUTE_V6: usize = 58;
+
+impl EvpnRoute {
+    /// A prefix route of neither length RFC 9136 gives it.
+    #[must_use]
+    pub fn is_misshapen_prefix(&self) -> bool {
+        matches!(self, Self::Other { kind: PREFIX_ROUTE, value }
+            if value.len() != PREFIX_ROUTE_V4 && value.len() != PREFIX_ROUTE_V6)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,6 +438,10 @@ fn put_evpn(out: &mut Vec<u8>, route: &EvpnRoute) {
             value.extend_from_slice(&prefix.gateway.octets());
             value.extend_from_slice(&prefix.label.0);
             PREFIX_ROUTE
+        }
+        EvpnRoute::Other { kind, value: raw } => {
+            value.extend_from_slice(raw);
+            *kind
         }
         EvpnRoute::Host(host) => {
             put_distinguisher(&mut value, host.distinguisher);
@@ -746,4 +769,4 @@ pub fn encoded(message: &Message) -> Vec<u8> {
 
 #[cfg(test)]
 #[path = "codec_tests.rs"]
-mod tests;
+pub(crate) mod tests;

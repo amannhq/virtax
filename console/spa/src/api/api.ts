@@ -58,6 +58,19 @@ import type {
   DiskNotLetGo,
   DiskNotWhole,
   Egress,
+  Extern,
+  ExternChange,
+  InOwnAddresses,
+  NetConnected,
+  NoEndpointThere,
+  NoRangeGiven,
+  NotATarget,
+  NotAVni,
+  NotConnected,
+  NoTargets,
+  NotInAddresses,
+  RangeTaken,
+  ReservedInTheFabric,
   CredentialId,
   Environment,
   InternalName,
@@ -144,10 +157,14 @@ export type Api = {
   };
 
   network: {
-    create(request: Described): Answer<Network | NoLeader>;
+    create(
+      request: { range?: AddressBlock; extern?: Extern } & Described,
+    ): Answer<Network | RangeTaken | NotInAddresses | NoRangeGiven | InOwnAddresses | NotAVni | NotATarget | NoTargets | ReservedInTheFabric | RulesNotAgreed | OverLimit | NoLeader>;
     get(request: { network: NetworkId }): Answer<Network | NoSuchNetwork>;
     list(request: Matching): Answer<{ networks: Network[] }>;
-    update(request: { network: NetworkId } & Described): Answer<Network | NoSuchNetwork | NoLeader>;
+    update(
+      request: { network: NetworkId; extern?: ExternChange } & Described,
+    ): Answer<Network | NoSuchNetwork | NotConnected | NotATarget | NoTargets | ReservedInTheFabric | RulesNotAgreed | OverLimit | NoLeader>;
     remove(request: { network: NetworkId }): Answer<{ removed: NetworkId } | NoSuchNetwork | NetworkInUse | NoLeader>;
   };
 
@@ -205,8 +222,8 @@ export type Api = {
     resize(request: { machine: MachineId; cpus?: number; memory?: Bytes }): Answer<Placed | NoSuchMachine | WrongPhase | OverMost | NoLeader>;
     plug(
       request: { machine: MachineId; device: Device },
-    ): Answer<Placed | NoSuchMachine | WrongPhase | NameInUse | NoSuchDisk | NotReady | DiskInUse | DiskNotLetGo | DiskFrozen | NoSuchNetwork | AddressTaken | NotOfTheNetwork | NoLeader>;
-    unplug(request: { machine: MachineId; name: BlockName | NetName }): Answer<Placed | NoSuchMachine | WrongPhase | NoSuchDevice | BootBlockStays | NoLeader>;
+    ): Answer<Placed | NoSuchMachine | WrongPhase | NameInUse | NoSuchDisk | NotReady | DiskInUse | DiskNotLetGo | DiskFrozen | NoSuchNetwork | AddressTaken | NotOfTheNetwork | NoEndpointThere | NetConnected | NoLeader>;
+    unplug(request: { machine: MachineId; name: BlockName | NetName }): Answer<Placed | NoSuchMachine | WrongPhase | NoSuchDevice | BootBlockStays | NetConnected | NoLeader>;
     egress(request: { machine: MachineId; net: NetName; egress: Egress }): Answer<Placed | NoSuchMachine | NoSuchDevice | NoLeader>;
     names(request: { machine: MachineId; net: NetName; names: InternalName[] }): Answer<Placed | NoSuchMachine | NoSuchDevice | OverLimit | NoLeader>;
     console(request: { machine: MachineId }): Stream<Chunk, Chunk, NoSuchMachine | WrongPhase | Unreachable>;
@@ -228,11 +245,11 @@ export type Api = {
   port: {
     allocate(
       request: { range: RangeName; protocol: Protocol; address?: OutsideAddress; port?: PortNumber | Ports; to?: Target; from?: AddressBlock[] } & Described,
-    ): Answer<PublicPort | NotGiven | NotAPort | NotABlock | NoSuchRange | NotInRange | NotForPorts | PortNotGiven | PortTaken | NoFreePort | NoSuchMachine | NoSuchDevice | NoLeader>;
+    ): Answer<PublicPort | NotGiven | NotAPort | NotABlock | NoSuchRange | NotInRange | NotForPorts | PortNotGiven | PortTaken | NoFreePort | NoSuchMachine | NoSuchDevice | NetConnected | NoLeader>;
     get(request: { port: PortId }): Answer<PublicPort | NoSuchPort>;
     list(request: { range?: RangeName; machine?: MachineId } & Matching): Answer<{ ports: PublicPort[] }>;
     update(request: { port: PortId } & Described): Answer<PublicPort | NoSuchPort | NoLeader>;
-    point(request: { port: PortId; to?: Target }): Answer<PublicPort | NotGiven | NotAPort | NoSuchPort | NoSuchMachine | NoSuchDevice | NoLeader>;
+    point(request: { port: PortId; to?: Target }): Answer<PublicPort | NotGiven | NotAPort | NoSuchPort | NoSuchMachine | NoSuchDevice | NetConnected | NoLeader>;
     allow(request: { port: PortId; from?: AddressBlock[] }): Answer<PublicPort | NotABlock | NoSuchPort | NoLeader>;
     release(request: { port: PortId }): Answer<{ released: PortId } | NoSuchPort | NoLeader>;
   };
@@ -268,11 +285,11 @@ export type Api = {
         from?: AddressBlock[];
         proxyProtocol?: boolean;
       } & Described,
-    ): Answer<Host | NotGiven | NotAPort | NotABlock | HostNameTaken | NoSuchMachine | NoSuchCertificate | NoSuchIssuer | NotCovered | CannotProveWildcard | OutsideZones | NoIssuer | Unneeded | NoLeader>;
+    ): Answer<Host | NotGiven | NotAPort | NotABlock | HostNameTaken | NoSuchMachine | NetConnected | NoSuchCertificate | NoSuchIssuer | NotCovered | CannotProveWildcard | OutsideZones | NoIssuer | Unneeded | NoLeader>;
     get(request: { host: HostId }): Answer<Host | NoSuchHost>;
     list(request: { machine?: MachineId; certificate?: CertificateId } & Matching): Answer<{ hosts: Host[] }>;
     update(request: { host: HostId } & Described): Answer<Host | NoSuchHost | NoLeader>;
-    point(request: { host: HostId; to: HostTarget }): Answer<Host | NotGiven | NotAPort | NoSuchHost | NoSuchMachine | NoLeader>;
+    point(request: { host: HostId; to: HostTarget }): Answer<Host | NotGiven | NotAPort | NoSuchHost | NoSuchMachine | NetConnected | NoLeader>;
     certify(
       request: { host: HostId; certificate: CertificateId | { issuer: IssuerName } },
     ): Answer<Host | NoSuchHost | NoSuchCertificate | NoSuchIssuer | NotCovered | CannotProveWildcard | OutsideZones | Unneeded | NoLeader>;
