@@ -8,6 +8,15 @@ use crate::{Block, TapName, Transport};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(
+        "the pinned map {map} is of another shape than this build's (its {property} is {actual}, not {expected}): the host's speaker made it or keeps it, so the worker does not make it anew; a speaker and a worker of one build agree on it"
+    )]
+    SpeakersMap {
+        map: String,
+        property: &'static str,
+        expected: u64,
+        actual: u64,
+    },
     #[error("{0} is not the number of a routed network: a whole number from 1 to 16777215")]
     NotAVni(u32),
     #[error("{0:?} is not a device name: 1 to 15 visible characters, none of them / : \" or \\")]

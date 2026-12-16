@@ -1448,12 +1448,33 @@ impl Network {
     }
 }
 
+/// The maps the host's speaker also makes, pins and writes: a worker never
+/// unpins them, since the speaker would go on writing the one it holds.
+const SPEAKERS: [&str; 2] = [virtax_fabric_maps::LEARNED, virtax_fabric_maps::ENDPOINTS];
+
+/// How many times a load starts again over a map pinned meanwhile: once is
+/// enough unless the pin is taken away and made again in between.
+const PIN_RACES: u32 = 3;
+
+/// Whether `error` is a pin refused because one is there already: the
+/// speaker pinned that map between the loader's look and its pin.
+fn pinned_meanwhile(error: &MapError) -> bool {
+    matches!(
+        error,
+        MapError::PinError {
+            error: aya::pin::PinError::SyscallError(syscall),
+            ..
+        } if syscall.io_error.raw_os_error() == Some(libc::EEXIST)
+    )
+}
+
 fn load(pins: &Path, object: &[u8], programs: &[Program]) -> Result<Ebpf, Error> {
     for name in GONE {
         unpin(&pins.join(name))?;
     }
     let paths: Vec<(&str, PathBuf)> = MAPS.iter().map(|name| (*name, pins.join(name))).collect();
     let mut replaced = Vec::new();
+    let mut raced = 0;
     let mut ebpf = loop {
         let mut loader = EbpfLoader::new();
         for (name, path) in &paths {
@@ -1466,6 +1487,19 @@ fn load(pins: &Path, object: &[u8], programs: &[Program]) -> Result<Ebpf, Error>
                 property,
                 expected,
                 actual,
+            })) if SPEAKERS.contains(&name.as_str()) => {
+                return Err(Error::SpeakersMap {
+                    map: name,
+                    property,
+                    expected,
+                    actual,
+                });
+            }
+            Err(EbpfError::MapError(MapError::IncompatiblePinnedMap {
+                name,
+                property,
+                expected,
+                actual,
             })) if !replaced.contains(&name) => {
                 warn!(
                     map = name,
@@ -1473,6 +1507,10 @@ fn load(pins: &Path, object: &[u8], programs: &[Program]) -> Result<Ebpf, Error>
                 );
                 unpin(&pins.join(&name))?;
                 replaced.push(name);
+            }
+            Err(EbpfError::MapError(error)) if pinned_meanwhile(&error) && raced < PIN_RACES => {
+                info!(%error, "a map was pinned by the speaker as it was made here: the pinned one is taken");
+                raced += 1;
             }
             Err(source) => return Err(Error::Load(source)),
         }
@@ -1904,3 +1942,24 @@ fn unpin(path: &Path) -> Result<(), Error> {
 #[cfg(test)]
 #[path = "owners_tests.rs"]
 mod owners_tests;
+
+#[cfg(test)]
+mod pin_race_tests {
+    use super::pinned_meanwhile;
+
+    fn refused(errno: i32) -> aya::maps::MapError {
+        aya::maps::MapError::PinError {
+            name: Some(String::from("fabric_learned")),
+            error: aya::pin::PinError::SyscallError(aya::sys::SyscallError {
+                call: "BPF_OBJ_PIN",
+                io_error: std::io::Error::from_raw_os_error(errno),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_pin_refused_as_there_already_is_one_taken_and_no_other_refusal() {
+        assert!(pinned_meanwhile(&refused(libc::EEXIST)));
+        assert!(!pinned_meanwhile(&refused(libc::EPERM)));
+    }
+}
