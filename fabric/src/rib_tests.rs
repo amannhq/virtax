@@ -53,13 +53,13 @@ fn network() -> Network {
 
 fn two_links() -> Rib {
     let mut rib = Rib::new(own(), [(link("up1"), 4, true), (link("up2"), 5, true)]);
-    rib.session(&link("up1"), 4, up(false));
-    rib.session(&link("up2"), 5, up(false));
+    rib.session(&link("up1"), 4, up());
+    rib.session(&link("up2"), 5, up());
     rib
 }
 
-const fn up(restarts: bool) -> LinkSession {
-    LinkSession::Up { restarts }
+const fn up() -> LinkSession {
+    LinkSession::Up
 }
 
 #[test]
@@ -180,8 +180,8 @@ fn a_network_learns_what_it_imports_from_others_and_never_its_own() {
 fn every_switch_has_said_all_only_with_both_families_on_every_link() {
     let mut rib = two_links();
     let links = [link("up1"), link("up2")];
-    rib.session(&links[0], 4, up(true));
-    rib.session(&links[1], 5, up(true));
+    rib.session(&links[0], 4, up());
+    rib.session(&links[1], 5, up());
     rib.heard(&links[0], 4, Heard::EndOfRib(Family::Ipv4));
     rib.heard(&links[0], 4, Heard::EndOfRib(Family::Evpn));
     rib.heard(&links[1], 5, Heard::EndOfRib(Family::Ipv4));
@@ -239,32 +239,27 @@ fn a_route_given_under_another_vni_is_not_learned() {
 }
 
 #[test]
-fn before_any_session_no_switch_has_said_all_and_one_without_restart_support_is_not_waited_for() {
+fn before_any_session_no_switch_has_said_all_and_one_without_restart_support_is_waited_for_too() {
     let mut rib = Rib::new(own(), [(link("up1"), 4, true), (link("up2"), 5, true)]);
     assert!(!rib.all_said(), "configured links that have said nothing");
     assert!(!Rib::new(own(), []).all_said());
-    rib.session(&link("up1"), 4, up(true));
-    assert!(
-        !rib.all_said(),
-        "one call: a switch that agreed to restart support is waited for from the first"
-    );
-    rib.session(&link("up2"), 5, up(false));
-    assert!(
-        !rib.all_said(),
-        "up1 agreed to restart support and has said nothing"
-    );
+    rib.session(&link("up1"), 4, up());
+    rib.session(&link("up2"), 5, up());
     rib.heard(&link("up1"), 4, Heard::EndOfRib(Family::Ipv4));
     rib.heard(&link("up1"), 4, Heard::EndOfRib(Family::Evpn));
     assert!(
-        rib.all_said(),
-        "up2's switch did not agree, so it is not waited for"
+        !rib.all_said(),
+        "up2's switch, with or without restart support, has said nothing"
     );
+    rib.heard(&link("up2"), 5, Heard::EndOfRib(Family::Ipv4));
+    rib.heard(&link("up2"), 5, Heard::EndOfRib(Family::Evpn));
+    assert!(rib.all_said());
 }
 
 #[test]
 fn a_link_without_carrier_at_the_start_carries_nothing_until_it_has_it() {
     let mut rib = Rib::new(own(), [(link("up1"), 4, false)]);
-    rib.session(&link("up1"), 4, up(false));
+    rib.session(&link("up1"), 4, up());
     rib.heard(
         &link("up1"),
         4,
@@ -313,7 +308,7 @@ fn blocks_that_are_no_endpoints_own_address_are_counted_for_the_link() {
 #[test]
 fn a_link_the_rib_was_not_given_carries_nothing() {
     let mut rib = Rib::new(own(), []);
-    rib.session(&link("up9"), 9, up(false));
+    rib.session(&link("up9"), 9, up());
     rib.heard(
         &link("up9"),
         9,
@@ -334,4 +329,60 @@ fn the_same_block_told_twice_is_counted_once() {
         );
     }
     assert_eq!(rib.passed_over(&link("up1")), 1);
+}
+
+#[test]
+fn a_route_under_a_distinguisher_of_our_endpoint_is_ours_and_not_learned() {
+    let mut rib = Rib::new(own(), [(link("up1"), 4, true)]);
+    rib.session(&link("up1"), 4, LinkSession::Up);
+    let Change::Evpn { key, reach } = prefix("10.60.8.0/24", [10, 255, 0, 21], &["65100:1001"])
+    else {
+        panic!("a prefix route")
+    };
+    let EvpnKey::Prefix { tag, block, .. } = key else {
+        panic!("a prefix key")
+    };
+    let ours = EvpnKey::Prefix {
+        distinguisher: Distinguisher::Ipv4 {
+            address: own().get(),
+            number: 7,
+        },
+        tag,
+        block,
+    };
+    rib.heard(
+        &link("up1"),
+        4,
+        Heard::Changes(vec![Change::Evpn { key: ours, reach }]),
+    );
+    assert!(
+        rib.wanted(&[network()]).learned.is_empty(),
+        "by another next hop, but marked as ours"
+    );
+}
+
+#[test]
+fn a_target_of_the_four_octet_type_meets_the_same_numbers_written() {
+    let mut rib = Rib::new(own(), [(link("up1"), 4, true)]);
+    rib.session(&link("up1"), 4, LinkSession::Up);
+    let Change::Evpn { key, reach } = prefix("10.60.8.0/24", [10, 255, 0, 21], &[]) else {
+        panic!("a prefix route")
+    };
+    let reach = reach.map(|mut reach| {
+        reach.targets = BTreeSet::from([RouteTarget::FourOctetAs {
+            asn: 65100,
+            number: 1001,
+        }]);
+        reach
+    });
+    rib.heard(
+        &link("up1"),
+        4,
+        Heard::Changes(vec![Change::Evpn { key, reach }]),
+    );
+    assert_eq!(
+        rib.wanted(&[network()]).learned.len(),
+        1,
+        "imported by the written 65100:1001"
+    );
 }

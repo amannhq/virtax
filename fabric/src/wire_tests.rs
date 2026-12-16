@@ -1,6 +1,7 @@
 use std::num::NonZeroU32;
 
 use super::*;
+use crate::codec::encoded;
 use crate::codec::{Decoded, HostRoute, UpdateFault, decode};
 
 fn own() -> Own {
@@ -124,7 +125,6 @@ fn a_host_route_is_taken_by_its_second_number() {
             vec![65201, 65100],
             &["65100:2001", "65100:1001"],
         )),
-        own().as_number,
         leaf_number(),
     );
     let Heard::Changes(changes) = heard else {
@@ -156,7 +156,6 @@ fn a_host_route_is_taken_by_its_second_number() {
 fn a_host_route_with_one_number_is_passed_over() {
     let heard = hear(
         &update_of(leaf_route(host_route(None), vec![65100], &["65100:2001"])),
-        own().as_number,
         leaf_number(),
     );
     assert_eq!(
@@ -177,7 +176,7 @@ fn a_host_route_with_one_number_is_passed_over() {
 }
 
 #[test]
-fn a_route_whose_path_holds_our_own_number_is_not_taken() {
+fn a_route_whose_path_holds_our_own_number_is_taken() {
     let route = prefix_route(Ipv4Addr::UNSPECIFIED, [0; 10]);
     let heard = hear(
         &update_of(leaf_route(
@@ -185,15 +184,14 @@ fn a_route_whose_path_holds_our_own_number_is_not_taken() {
             vec![65201, 65012, 65100],
             &["65100:1001"],
         )),
-        own().as_number,
         leaf_number(),
     );
     let Heard::Changes(changes) = heard else {
         panic!("changes: {heard:?}")
     };
     assert!(
-        matches!(changes.as_slice(), [Change::Evpn { reach: None, .. }]),
-        "{changes:?}"
+        matches!(changes.as_slice(), [Change::Evpn { reach: Some(_), .. }]),
+        "another host of the same number: {changes:?}"
     );
 }
 
@@ -207,7 +205,6 @@ fn an_endpoint_is_learned_with_its_link_local_next_hop() {
     };
     let heard = hear(
         &update_of(announce_endpoint(leaf, next_hop)),
-        own().as_number,
         leaf.as_number,
     );
     assert_eq!(
@@ -225,19 +222,11 @@ fn an_endpoint_is_learned_with_its_link_local_next_hop() {
 #[test]
 fn end_of_rib_is_told_apart_for_each_family() {
     assert_eq!(
-        hear(
-            &update_of(end_of_rib(Family::Ipv4)),
-            own().as_number,
-            leaf_number()
-        ),
+        hear(&update_of(end_of_rib(Family::Ipv4)), leaf_number()),
         Heard::EndOfRib(Family::Ipv4)
     );
     assert_eq!(
-        hear(
-            &update_of(end_of_rib(Family::Evpn)),
-            own().as_number,
-            leaf_number()
-        ),
+        hear(&update_of(end_of_rib(Family::Evpn)), leaf_number()),
         Heard::EndOfRib(Family::Evpn)
     );
 }
@@ -249,11 +238,7 @@ fn a_withdrawn_prefix_route_is_heard_as_gone() {
         &[prefix("10.50.8.20/32", 1001, 1, &["65100:1001"])],
     );
     let [message] = <[Message; 1]>::try_from(withdrawn).expect("one update");
-    let heard = hear(
-        &update_of(message),
-        AsNumber::new(NonZeroU32::new(65100).expect("not zero")),
-        leaf_number(),
-    );
+    let heard = hear(&update_of(message), leaf_number());
     assert_eq!(
         heard,
         Heard::Changes(vec![Change::Evpn {
@@ -280,9 +265,7 @@ fn captured() -> Vec<Vec<u8>> {
 
 fn heard_from(wire: &[u8]) -> Heard {
     match decode(wire) {
-        Ok(Decoded::Message(Message::Update(update))) => {
-            hear(&update, own().as_number, leaf_number())
-        }
+        Ok(Decoded::Message(Message::Update(update))) => hear(&update, leaf_number()),
         Ok(Decoded::Withdrawn { update, .. }) => Heard::Changes(withdrawn(&update)),
         other => panic!("not an update: {other:?}"),
     }
@@ -443,21 +426,37 @@ fn every_update_a_switch_sent_is_read() {
 }
 
 #[test]
-fn what_a_switch_sends_back_of_our_own_is_never_taken() {
+fn what_a_switch_sends_back_of_our_own_is_heard_but_never_learned() {
+    use crate::config::Link;
+    use crate::rib::{LinkSession, Network, Rib};
     let captured = captured();
-    assert_eq!(
-        changes_from(&captured[2]),
-        [Change::Endpoint {
-            block: "10.255.0.12/32".parse().expect("a block"),
-            way: None,
-        }]
-    );
-    let changes = changes_from(&captured[5]);
-    assert_eq!(changes.len(), 2);
+    let link = Link::new("up1");
+    let mut rib = Rib::new(own().endpoint, [(link.clone(), 4, true)]);
+    rib.session(&link, 4, LinkSession::Up);
+    let endpoint = changes_from(&captured[2]);
     assert!(
-        changes
-            .iter()
-            .all(|change| matches!(change, Change::Evpn { reach: None, .. }))
+        matches!(endpoint.as_slice(), [Change::Endpoint { way: Some(_), .. }]),
+        "our own number is in its path, and it is heard: {endpoint:?}"
+    );
+    let evpn = changes_from(&captured[5]);
+    assert_eq!(evpn.len(), 2);
+    rib.heard(&link, 4, Heard::Changes(endpoint));
+    rib.heard(&link, 4, Heard::Changes(evpn));
+    let network = Network {
+        vni: Vni::new(1001).expect("a VNI"),
+        import: BTreeSet::from(["65100:1001".parse().expect("a target")]),
+        range: "10.50.8.0/24".parse().expect("a block"),
+    };
+    let wanted = rib.wanted(&[network]);
+    assert!(
+        wanted.endpoints.is_empty(),
+        "the way to our own endpoint is never learned: {:?}",
+        wanted.endpoints
+    );
+    assert!(
+        wanted.learned.is_empty(),
+        "nor our own networks' routes: {:?}",
+        wanted.learned
     );
 }
 
@@ -763,7 +762,7 @@ fn a_route_whose_path_does_not_begin_with_the_peer_is_taken_as_withdrawn() {
         panic!("an update")
     };
     assert_eq!(
-        hear(&update, own().as_number, somebody_else),
+        hear(&update, somebody_else),
         Heard::Changes(vec![Change::Endpoint {
             block: "10.255.0.11/32".parse().expect("a block"),
             way: None,
@@ -772,7 +771,7 @@ fn a_route_whose_path_does_not_begin_with_the_peer_is_taken_as_withdrawn() {
     let Message::Update(update) = read(&captured[18]) else {
         panic!("an update")
     };
-    let Heard::Changes(changes) = hear(&update, own().as_number, somebody_else) else {
+    let Heard::Changes(changes) = hear(&update, somebody_else) else {
         panic!("changes")
     };
     assert!(matches!(
@@ -801,4 +800,113 @@ fn two_prefix_routes_that_differ_only_in_their_tag_are_two_routes() {
         })
         .collect();
     assert_eq!(keys.len(), 2);
+}
+
+/// What `own` announces, as a leaf of number `leaf` passes it on: its number put
+/// before the path and nothing else changed, as a leaf that does not rewrite a
+/// host's number does.
+fn passed_on_by(leaf: u32, messages: Vec<Message>) -> Vec<Update> {
+    messages
+        .into_iter()
+        .map(|message| {
+            let mut update = update_of(message);
+            if let Some(path) = update.path.as_mut() {
+                match path.first_mut() {
+                    Some(first) if first.kind == SegmentKind::Sequence => {
+                        first.numbers.insert(0, leaf)
+                    }
+                    _ => path.insert(
+                        0,
+                        Segment {
+                            kind: SegmentKind::Sequence,
+                            numbers: vec![leaf],
+                        },
+                    ),
+                }
+            }
+            update
+        })
+        .collect()
+}
+
+fn host_of_one_number(last: u8) -> Own {
+    Own {
+        as_number: AsNumber::new(NonZeroU32::new(65010).expect("not zero")),
+        endpoint: EndpointAddress::new(Ipv4Addr::new(10, 255, 0, last)).expect("an endpoint"),
+        router: RouterAddress::new([2, 0, 0, 0, 0, last]),
+    }
+}
+
+fn learned_by(own: Own, link: &str, updates: &[Update], leaf: u32) -> crate::rib::Wanted {
+    use crate::config::Link;
+    use crate::rib::{LinkSession, Network, Rib};
+    let link = Link::new(link);
+    let mut rib = Rib::new(own.endpoint, [(link.clone(), 4, true)]);
+    rib.session(&link, 4, LinkSession::Up);
+    let peer = AsNumber::new(NonZeroU32::new(leaf).expect("not zero"));
+    for update in updates {
+        rib.heard(&link, 4, hear(update, peer));
+    }
+    rib.wanted(&[Network {
+        vni: Vni::new(1001).expect("a VNI"),
+        import: BTreeSet::from(["65100:1001".parse().expect("a target")]),
+        range: "10.60.8.0/24".parse().expect("a block"),
+    }])
+}
+
+#[test]
+fn two_hosts_of_one_number_behind_a_leaf_that_keeps_it_learn_each_other() {
+    let (a, b) = (host_of_one_number(11), host_of_one_number(12));
+    let next_hop: Ipv6Addr = "fe80::a".parse().expect("an address");
+    let mut messages = vec![announce_endpoint(a, next_hop)];
+    messages.extend(announce(
+        a,
+        &[prefix("10.50.8.0/24", 1001, 1, &["65100:1001"])],
+    ));
+    let updates = passed_on_by(65201, messages);
+    assert!(
+        updates.iter().all(|update| update
+            .path
+            .iter()
+            .flatten()
+            .any(|segment| segment.numbers.contains(&65010))),
+        "B's own number is in every path it hears"
+    );
+    let wanted = learned_by(b, "up1", &updates, 65201);
+    assert!(
+        wanted
+            .endpoints
+            .contains_key(&"10.255.0.11/32".parse().expect("a block")),
+        "B learns A's endpoint: {:?}",
+        wanted.endpoints
+    );
+    assert!(
+        wanted.learned.contains_key(&(
+            Vni::new(1001).expect("a VNI"),
+            "10.50.8.0/24".parse().expect("a block")
+        )),
+        "and A's network's route: {:?}",
+        wanted.learned
+    );
+}
+
+#[test]
+fn our_own_routes_coming_back_from_a_second_leaf_are_not_learned() {
+    let a = host_of_one_number(11);
+    let next_hop: Ipv6Addr = "fe80::a".parse().expect("an address");
+    let mut messages = vec![announce_endpoint(a, next_hop)];
+    messages.extend(announce(
+        a,
+        &[prefix("10.50.8.0/24", 1001, 1, &["65100:1001"])],
+    ));
+    let back = passed_on_by(
+        65202,
+        passed_on_by(65201, messages)
+            .into_iter()
+            .map(Message::Update)
+            .collect(),
+    );
+    let wanted = learned_by(a, "up2", &back, 65202);
+    assert!(wanted.endpoints.is_empty(), "{:?}", wanted.endpoints);
+    assert!(wanted.learned.is_empty(), "{:?}", wanted.learned);
 }

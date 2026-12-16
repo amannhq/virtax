@@ -27,6 +27,7 @@ path = [
   "cluster/proto/**",
   "guest/init/proto/**",
   "machine/**",
+  "fabric/names/**",
   "program/**",
   "guest/program/**",
   "monitoring/**",

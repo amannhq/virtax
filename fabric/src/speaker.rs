@@ -46,8 +46,21 @@ pub struct Connected {
     pub nets: BTreeSet<Ipv4Addr>,
 }
 
+/// Why the speaker answers a request without doing it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NotTold(pub NetworkId);
+pub enum Refused {
+    /// The speaker was not told of this network.
+    NotTold(NetworkId),
+    /// What it announces could not be recorded: it changed nothing, so that the
+    /// record never lags what the switches hold, and the worker asks again.
+    NotRecorded(String),
+    /// A net's address outside its network's range.
+    OutsideRange {
+        network: NetworkId,
+        address: Ipv4Addr,
+        range: Ipv4Net,
+    },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkState {
@@ -64,18 +77,18 @@ pub struct Seen {
 
 #[derive(Debug)]
 pub enum Request {
-    Know(Vec<Connected>, oneshot::Sender<usize>),
-    Connect(Connected, oneshot::Sender<NetworkId>),
-    Disconnect(NetworkId, oneshot::Sender<Result<NetworkId, NotTold>>),
+    Know(Vec<Connected>, oneshot::Sender<Result<usize, Refused>>),
+    Connect(Connected, oneshot::Sender<Result<NetworkId, Refused>>),
+    Disconnect(NetworkId, oneshot::Sender<Result<NetworkId, Refused>>),
     Hold(
         NetworkId,
         Ipv4Addr,
-        oneshot::Sender<Result<Ipv4Addr, NotTold>>,
+        oneshot::Sender<Result<Ipv4Addr, Refused>>,
     ),
     Release(
         NetworkId,
         Ipv4Addr,
-        oneshot::Sender<Result<Ipv4Addr, NotTold>>,
+        oneshot::Sender<Result<Ipv4Addr, Refused>>,
     ),
     Seen(oneshot::Sender<Seen>),
 }
@@ -201,7 +214,7 @@ impl Record {
         Ok(())
     }
 
-    fn save(&self) {
+    fn save(&self) -> std::io::Result<()> {
         let kept = Kept {
             networks: self
                 .networks
@@ -222,12 +235,9 @@ impl Record {
                 })
                 .collect(),
         };
-        let written = serde_json::to_vec_pretty(&kept)
+        serde_json::to_vec_pretty(&kept)
             .map_err(std::io::Error::other)
-            .and_then(|bytes| self.write(&bytes));
-        if let Err(error) = written {
-            tracing::error!(path = %self.path.display(), %error, "what the speaker announces was not recorded: the record before stays as it was");
-        }
+            .and_then(|bytes| self.write(&bytes))
     }
 
     fn mark_for(&self, network: &NetworkId) -> Option<Mark> {
@@ -287,6 +297,26 @@ const fn withholds(found: Found, found_from_before: bool) -> bool {
         Found::SetAside => true,
         Found::Missing => found_from_before,
         Found::Read => false,
+    }
+}
+
+/// The answer to a request once what it changed is sent, or its refusal at once.
+fn answered<T: Send + 'static>(
+    sent: Result<Vec<oneshot::Receiver<()>>, Refused>,
+    answer: oneshot::Sender<Result<T, Refused>>,
+    done: T,
+) -> Option<Pending> {
+    match sent {
+        Ok(sent) => Some(Pending {
+            sent,
+            answer: Box::new(move || {
+                let _ = answer.send(Ok(done));
+            }),
+        }),
+        Err(refused) => {
+            let _ = answer.send(Err(refused));
+            None
+        }
     }
 }
 
@@ -375,8 +405,20 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
         }
     }
 
-    fn told(&mut self, before: &BTreeSet<Prefix>) -> Vec<oneshot::Receiver<()>> {
-        self.record.save();
+    /// Records what the speaker now announces, then tells the switches what
+    /// changed. A record that cannot be written puts the speaker back as it was
+    /// (`kept`) and tells the switches nothing: what they hold never runs ahead of
+    /// the record, which a restart reads as whole.
+    fn told(
+        &mut self,
+        before: &BTreeSet<Prefix>,
+        kept: BTreeMap<NetworkId, (Mark, Connected)>,
+    ) -> Result<Vec<oneshot::Receiver<()>>, Refused> {
+        if let Err(error) = self.record.save() {
+            tracing::error!(path = %self.record.path.display(), %error, "what the speaker announces could not be recorded: nothing of it changed, and the worker is answered so");
+            self.record.networks = kept;
+            return Err(Refused::NotRecorded(error.to_string()));
+        }
         let after = self.record.prefixes();
         let keyed = |prefixes: &BTreeSet<Prefix>| -> BTreeMap<(Mark, Ipv4Net), Prefix> {
             prefixes
@@ -396,7 +438,7 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
             .map(|(_, prefix)| prefix.clone())
             .collect();
         if gone.is_empty() && new.is_empty() {
-            return vec![];
+            return Ok(vec![]);
         }
         let mut messages = withdraw(self.own.endpoint, &gone);
         messages.extend(announce(self.own, &new));
@@ -408,7 +450,7 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
             sent_on.push(waiting);
         }
         self.reconcile();
-        sent_on
+        Ok(sent_on)
     }
 
     pub fn reconcile(&mut self) {
@@ -445,13 +487,7 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
                 tracing::info!(%link, peer = %agreed.peer_as, "a session is up");
                 self.up.insert(link.clone(), own);
                 self.indexes.insert(link.clone(), index);
-                self.rib.session(
-                    link,
-                    index,
-                    LinkSession::Up {
-                        restarts: agreed.peer_restart.is_some(),
-                    },
-                );
+                self.rib.session(link, index, LinkSession::Up);
                 self.everything(link, own);
             }
             LinkEvent::Refresh => {
@@ -502,6 +538,7 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
 
     pub fn request(&mut self, request: Request) -> Option<Pending> {
         let before = self.record.prefixes();
+        let kept = self.record.networks.clone();
         match request {
             Request::Know(connected, answer) => {
                 let count = connected.len();
@@ -513,67 +550,52 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
                 for one in connected {
                     self.record.put(one);
                 }
-                let sent = self.told(&before);
-                self.end_withholding();
-                Some(Pending {
-                    sent,
-                    answer: Box::new(move || {
-                        let _ = answer.send(count);
-                    }),
-                })
+                let sent = self.told(&before, kept);
+                if sent.is_ok() {
+                    self.end_withholding();
+                }
+                answered(sent, answer, count)
             }
             Request::Connect(connected, answer) => {
                 let network = connected.network.clone();
                 self.record.put(connected);
-                let sent = self.told(&before);
-                Some(Pending {
-                    sent,
-                    answer: Box::new(move || {
-                        let _ = answer.send(network);
-                    }),
-                })
+                let sent = self.told(&before, kept);
+                answered(sent, answer, network)
             }
             Request::Disconnect(network, answer) => {
                 if self.record.networks.remove(&network).is_none() {
-                    let _ = answer.send(Err(NotTold(network)));
+                    let _ = answer.send(Err(Refused::NotTold(network)));
                     return None;
                 }
-                let sent = self.told(&before);
-                let result = Ok(network);
-                Some(Pending {
-                    sent,
-                    answer: Box::new(move || {
-                        let _ = answer.send(result);
-                    }),
-                })
+                let sent = self.told(&before, kept);
+                answered(sent, answer, network)
             }
             Request::Hold(network, address, answer) => {
                 let Some((_, connected)) = self.record.networks.get_mut(&network) else {
-                    let _ = answer.send(Err(NotTold(network)));
+                    let _ = answer.send(Err(Refused::NotTold(network)));
                     return None;
                 };
+                if !connected.range.contains(&address) {
+                    let range = connected.range;
+                    let _ = answer.send(Err(Refused::OutsideRange {
+                        network,
+                        address,
+                        range,
+                    }));
+                    return None;
+                }
                 connected.nets.insert(address);
-                let sent = self.told(&before);
-                Some(Pending {
-                    sent,
-                    answer: Box::new(move || {
-                        let _ = answer.send(Ok(address));
-                    }),
-                })
+                let sent = self.told(&before, kept);
+                answered(sent, answer, address)
             }
             Request::Release(network, address, answer) => {
                 let Some((_, connected)) = self.record.networks.get_mut(&network) else {
-                    let _ = answer.send(Err(NotTold(network)));
+                    let _ = answer.send(Err(Refused::NotTold(network)));
                     return None;
                 };
                 connected.nets.remove(&address);
-                let sent = self.told(&before);
-                Some(Pending {
-                    sent,
-                    answer: Box::new(move || {
-                        let _ = answer.send(Ok(address));
-                    }),
-                })
+                let sent = self.told(&before, kept);
+                answered(sent, answer, address)
             }
             Request::Seen(answer) => {
                 let _ = answer.send(self.seen());

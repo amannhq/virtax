@@ -56,27 +56,10 @@ pub fn scope_of_row(network: &proto::KeptNetwork) -> Scope {
     }
 }
 
-const LARGEST_VNI: u32 = 16_777_215;
+const LARGEST_VNI: u32 = virtax_fabric_names::Vni::MOST;
 
-/// A route target as written, two whole numbers with a colon between:
-/// either one up to 65535 and then one up to 4294967295, or the other way
-/// round.
-pub fn is_target(target: &str) -> bool {
-    let whole = |part: &str| -> Option<u64> {
-        (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| part.parse().ok())
-            .flatten()
-    };
-    let Some((before, after)) = target.split_once(':') else {
-        return false;
-    };
-    let (Some(before), Some(after)) = (whole(before), whole(after)) else {
-        return false;
-    };
-    let short = u64::from(u16::MAX);
-    let long = u64::from(u32::MAX);
-    (before <= short && after <= long) || (before <= long && after <= short)
-}
+/// A route target as written: the one rule, the fabric's names'.
+pub use virtax_fabric_names::is_target;
 
 pub fn targets(given: &[String], missing: model::no_targets::Missing) -> Result<(), Refusal> {
     if given.is_empty() {
@@ -100,7 +83,7 @@ pub fn targets(given: &[String], missing: model::no_targets::Missing) -> Result<
     }
 }
 
-const TARGETS: usize = 16;
+const TARGETS: usize = virtax_fabric_names::MOST_TARGETS;
 
 /// What a caller says of a routed network, judged for its form alone.
 pub fn evpn_form(evpn: &model::Evpn) -> Result<(), Refusal> {

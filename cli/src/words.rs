@@ -100,25 +100,11 @@ pub fn reconnecting(flags: Reconnect) -> Option<virtax::ExternChange> {
 
 /// A route target as it was written: two whole numbers with a colon between,
 /// either a number up to 65535 and then one up to 4294967295, or a number up to
-/// 4294967295 and then one up to 65535.
+/// 4294967295 and then one up to 65535; the one rule, the fabric's names'.
 pub fn target(word: &str) -> Result<String, String> {
-    const SHORT: u64 = 65_535;
-    const LONG: u64 = 4_294_967_295;
-    let number = |part: &str| {
-        (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| part.parse::<u64>().ok())
-            .flatten()
-    };
-    match word
-        .split_once(':')
-        .map(|(one, other)| (number(one), number(other)))
-    {
-        Some((Some(one), Some(other)))
-            if (one <= SHORT && other <= LONG) || (one <= LONG && other <= SHORT) =>
-        {
-            Ok(word.to_owned())
-        }
-        _ => Err(format!(
+    match virtax_fabric_names::is_target(word) {
+        true => Ok(word.to_owned()),
+        false => Err(format!(
             "'{word}' is not a route target: two whole numbers with a colon between, a number up to 65535 and then one up to 4294967295 or a number up to 4294967295 and then one up to 65535, such as 65000:10042"
         )),
     }

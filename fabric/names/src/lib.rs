@@ -50,10 +50,61 @@ impl fmt::Display for Vni {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// A route target, of either type a fabric writes. Two targets are the same when
+/// their numbers are, whatever the type: a switch may send one of the four-octet
+/// type with a number up to 65535, which is written as one of the two-octet type
+/// is, and must meet it.
+#[derive(Clone, Copy, Debug)]
 pub enum RouteTarget {
     TwoOctetAs { asn: u16, number: u32 },
     FourOctetAs { asn: u32, number: u16 },
+}
+
+/// The most route targets a network may import, or export.
+pub const MOST_TARGETS: usize = 16;
+
+impl RouteTarget {
+    /// Its two numbers, as written: what it is compared by.
+    #[must_use]
+    pub fn value(self) -> (u32, u32) {
+        match self {
+            Self::TwoOctetAs { asn, number } => (u32::from(asn), number),
+            Self::FourOctetAs { asn, number } => (asn, u32::from(number)),
+        }
+    }
+}
+
+impl PartialEq for RouteTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.value() == other.value()
+    }
+}
+
+impl Eq for RouteTarget {}
+
+impl std::hash::Hash for RouteTarget {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.value().hash(state);
+    }
+}
+
+impl PartialOrd for RouteTarget {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RouteTarget {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.value().cmp(&other.value())
+    }
+}
+
+/// Whether `text` is a route target as written: the one rule for the cluster,
+/// the speaker and vx.
+#[must_use]
+pub fn is_target(text: &str) -> bool {
+    text.parse::<RouteTarget>().is_ok()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -67,9 +118,15 @@ impl FromStr for RouteTarget {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let wrong = || NotARouteTarget(text.to_owned());
+        // Digits alone: no sign, no space, nothing empty.
+        let whole = |part: &str| -> Option<u32> {
+            (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| part.parse().ok())
+                .flatten()
+        };
         let (asn, number) = text.split_once(':').ok_or_else(wrong)?;
-        let asn: u32 = asn.parse().map_err(|_| wrong())?;
-        let number: u32 = number.parse().map_err(|_| wrong())?;
+        let asn = whole(asn).ok_or_else(wrong)?;
+        let number = whole(number).ok_or_else(wrong)?;
         match (u16::try_from(asn), u16::try_from(number)) {
             (Ok(asn), _) => Ok(Self::TwoOctetAs { asn, number }),
             (Err(_), Ok(number)) => Ok(Self::FourOctetAs { asn, number }),
@@ -86,3 +143,6 @@ impl fmt::Display for RouteTarget {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

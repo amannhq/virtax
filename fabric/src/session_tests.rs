@@ -5,6 +5,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 use tokio::time::timeout;
 
 use super::*;
+use crate::codec::encoded;
 use crate::codec::{HeaderFault, RouteRefresh};
 use crate::config::EndpointAddress;
 use crate::wire::{Family, Own, RouterAddress, Way, announce_endpoint, end_of_rib};

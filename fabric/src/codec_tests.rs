@@ -503,7 +503,6 @@ pub(crate) fn mutated(seeded: &mut Seeded, source: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_bounded_run_of_mutated_messages_never_panics() {
-    let own = AsNumber::new(NonZeroU32::new(65012).expect("not zero"));
     let peer = AsNumber::new(NonZeroU32::new(65201).expect("not zero"));
     let mut sources = updates();
     sources.extend(others());
@@ -518,7 +517,7 @@ fn a_bounded_run_of_mutated_messages_never_panics() {
         match decode(&wire) {
             Ok(Decoded::Message(Message::Update(update))) => {
                 read += 1;
-                if let Heard::Changes(changes) = hear(&update, own, peer) {
+                if let Heard::Changes(changes) = hear(&update, peer) {
                     let _ = changes.len();
                 }
                 let _ = encoded(&Message::Update(update));
@@ -636,5 +635,77 @@ fn a_route_of_another_type_or_a_prefix_route_of_another_length_is_kept_as_it_cam
         misshapen,
         [true, false, false],
         "58 bytes is an IPv6 prefix route"
+    );
+}
+
+#[test]
+fn a_length_too_great_for_its_field_is_refused_never_cut_short() {
+    let long = Message::Open(Open {
+        my_as: 65201,
+        hold: 9,
+        id: Ipv4Addr::new(10, 255, 1, 1),
+        capabilities: vec![Capability::Other {
+            code: 200,
+            value: vec![0; 300],
+        }],
+    });
+    assert_eq!(
+        written(&long),
+        Err(TooLong(300)),
+        "a capability's length is one byte"
+    );
+    let many = Message::Update(Update {
+        withdrawn: Vec::new(),
+        origin: None,
+        path: None,
+        reach: None,
+        unreach: Some(MpUnreach::Evpn(
+            (0..40)
+                .map(|_| EvpnRoute::Other {
+                    kind: 3,
+                    value: vec![0; 200],
+                })
+                .collect(),
+        )),
+        communities: Vec::new(),
+        announced: Vec::new(),
+    });
+    assert!(
+        matches!(written(&many), Err(TooLong(length)) if length > LONGEST),
+        "nor longer than a message may be"
+    );
+}
+
+#[test]
+fn a_reach_or_unreach_with_flags_other_than_optional_ends_the_session() {
+    let reach = reach_ipv4();
+    for flags in [0xc0, 0x40, 0xe0] {
+        let mut flagged = reach.clone();
+        flagged[0] = flags;
+        assert_eq!(
+            reset_for(&update_of(&[], &[origin(), path(), flagged], &[])),
+            Fault::Update(UpdateFault::AttributeFlags),
+            "MP_REACH with flags {flags:#04x}"
+        );
+    }
+    for flags in [0xc0, 0x40] {
+        assert_eq!(
+            reset_for(&update_of(
+                &[],
+                &[origin(), path(), attribute(flags, 15, &hex("0001 01"))],
+                &[]
+            )),
+            Fault::Update(UpdateFault::AttributeFlags),
+            "MP_UNREACH with flags {flags:#04x}"
+        );
+    }
+}
+
+#[test]
+fn a_repeated_unreach_ends_the_session() {
+    let unreach = attribute(0x80, 15, &hex("0001 01"));
+    assert_eq!(
+        reset_for(&update_of(&[], &[unreach.clone(), unreach], &[])),
+        Fault::Update(UpdateFault::MalformedAttributeList)
     );
 }

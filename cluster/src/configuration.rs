@@ -783,7 +783,7 @@ impl TryFrom<Written> for Size {
 }
 
 fn machine_addresses() -> AddressBlock {
-    AddressBlock::from("10.64.0.0/10".to_owned())
+    AddressBlock::from(virtax_fabric_endpoint::MACHINES.to_owned())
 }
 
 fn kept_in() -> PathBuf {

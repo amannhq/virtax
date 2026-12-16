@@ -343,7 +343,7 @@ async fn a_network_the_speaker_was_not_told_of_is_said_so() {
         .request(Request::Disconnect(NetworkId::new("net-x"), answer));
     assert_eq!(
         answered.await.expect("answered"),
-        Err(NotTold(NetworkId::new("net-x")))
+        Err(Refused::NotTold(NetworkId::new("net-x")))
     );
     let (answer, answered) = oneshot::channel();
     assert!(
@@ -358,7 +358,7 @@ async fn a_network_the_speaker_was_not_told_of_is_said_so() {
     );
     assert_eq!(
         answered.await.expect("answered"),
-        Err(NotTold(NetworkId::new("net-x")))
+        Err(Refused::NotTold(NetworkId::new("net-x")))
     );
 }
 
@@ -675,35 +675,62 @@ async fn knowing_no_network_withdraws_everything() {
 }
 
 #[tokio::test]
-async fn a_record_that_cannot_be_written_stays_as_it_was() {
+async fn a_record_that_cannot_be_written_changes_nothing_and_a_restart_reads_what_was_announced() {
     use std::os::unix::fs::PermissionsExt;
     if crate::testing::as_root() {
         eprintln!(
-            "a_record_that_cannot_be_written_stays_as_it_was skipped: root writes into a read-only directory"
+            "a_record_that_cannot_be_written_changes_nothing_and_a_restart_reads_what_was_announced skipped: root writes into a read-only directory"
         );
         return;
     }
     let mut bench = bench();
+    both_up(&mut bench, false);
     let (answer, _) = oneshot::channel();
     bench.core.request(Request::Connect(
         connected("net-a", 1001, "10.50.8.0/24", &[]),
         answer,
     ));
+    while bench.up1.try_recv().is_ok() {}
     let kept = std::fs::read(&bench.record).expect("recorded");
     let directory = bench.record.parent().expect("a directory").to_owned();
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500))
         .expect("made read-only");
-    let (answer, _) = oneshot::channel();
-    bench.core.request(Request::Connect(
+    let (answer, mut answered) = oneshot::channel();
+    let pending = bench.core.request(Request::Connect(
         connected("net-b", 1002, "10.60.8.0/24", &[]),
         answer,
     ));
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
         .expect("made writable again");
+    assert!(pending.is_none(), "nothing waits to be sent");
+    assert!(
+        matches!(answered.try_recv(), Ok(Err(Refused::NotRecorded(_)))),
+        "the worker is answered that it was not recorded, and asks again"
+    );
+    assert!(bench.up1.try_recv().is_err(), "nothing is told a switch");
+    let networks = |seen: Seen| -> Vec<String> {
+        seen.connected
+            .into_iter()
+            .map(|(network, _, _)| network.to_string())
+            .collect()
+    };
+    assert_eq!(
+        networks(bench.core.seen()),
+        ["net-a"],
+        "the speaker is as it was"
+    );
     assert_eq!(
         std::fs::read(&bench.record).expect("still there"),
         kept,
         "the record before stays whole"
+    );
+    let restarted =
+        bench_after(|record| std::fs::write(record, &kept).expect("the record carried over"));
+    assert_eq!(restarted.core.record.found(), Found::Read);
+    assert_eq!(
+        networks(restarted.core.seen()),
+        ["net-a"],
+        "a restart reads exactly what the switches were told"
     );
 }
 
@@ -865,18 +892,75 @@ async fn the_host_is_read_again_every_ten_seconds() {
 }
 
 #[tokio::test]
-async fn a_switch_that_agreed_to_restart_support_is_waited_for_from_its_up() {
-    let mut agreeing = bench();
-    both_up(&mut agreeing, true);
-    assert!(
-        !agreeing.core.rib.all_said(),
-        "both agreed: their End-of-RIB is waited for"
+async fn a_switch_is_waited_for_until_its_end_of_rib_with_restart_support_or_without() {
+    for restarts in [true, false] {
+        let mut bench = bench();
+        both_up(&mut bench, restarts);
+        assert!(
+            !bench.core.rib.all_said(),
+            "restart support {restarts}: its End-of-RIB is waited for"
+        );
+    }
+}
+
+fn heard(bench: &mut Bench, link: &str, heard: crate::wire::Heard) {
+    bench.core.link(&Link::new(link), LinkEvent::Heard(heard));
+}
+
+#[tokio::test]
+async fn after_a_restart_nothing_kept_goes_before_switches_without_restart_support_have_said_all() {
+    let table = Fake::default();
+    table.held.borrow_mut().insert(far(), way_on(4));
+    let mut bench = table_bench(
+        Gate::Restarting {
+            until: Instant::now() + Duration::from_secs(120),
+        },
+        &table,
     );
-    let mut not_agreeing = bench();
-    both_up(&mut not_agreeing, false);
+    both_up(&mut bench, false);
     assert!(
-        not_agreeing.core.rib.all_said(),
-        "neither agreed: nothing is waited for"
+        table.held.borrow().contains_key(&far()),
+        "kept when switches without restart support come up"
+    );
+    let other: Ipv4Net = "10.255.0.2/32".parse().expect("a block");
+    heard(
+        &mut bench,
+        "up1",
+        crate::wire::Heard::Changes(vec![crate::wire::Change::Endpoint {
+            block: other,
+            way: Some(crate::wire::Way {
+                next_hop: "fe80::9".parse().expect("an address"),
+                path_length: 1,
+            }),
+        }]),
+    );
+    assert!(
+        table.held.borrow().contains_key(&other),
+        "what is heard is put at once"
+    );
+    assert!(
+        table.held.borrow().contains_key(&far()),
+        "and what was kept is not missing while the switches still tell"
+    );
+    for (link, family) in [
+        ("up1", Family::Ipv4),
+        ("up1", Family::Evpn),
+        ("up2", Family::Ipv4),
+    ] {
+        heard(&mut bench, link, crate::wire::Heard::EndOfRib(family));
+        assert!(
+            table.held.borrow().contains_key(&far()),
+            "kept until every link has said all: {link} {family:?}"
+        );
+    }
+    heard(
+        &mut bench,
+        "up2",
+        crate::wire::Heard::EndOfRib(Family::Evpn),
+    );
+    assert!(
+        !table.held.borrow().contains_key(&far()),
+        "told by no switch once all have said all: taken away"
     );
 }
 
@@ -917,4 +1001,28 @@ fn two_records_set_aside_at_once_never_share_a_name() {
         .filter(|entry| entry.file_name().to_string_lossy().contains("set-aside"))
         .count();
     assert_eq!(aside, 2);
+}
+
+#[tokio::test]
+async fn an_address_outside_its_networks_range_is_refused_and_not_announced() {
+    let mut bench = bench();
+    both_up(&mut bench, false);
+    let (answer, _) = oneshot::channel();
+    bench.core.request(Request::Connect(
+        connected("net-a", 1001, "10.50.8.0/24", &[]),
+        answer,
+    ));
+    drain(&mut bench.up1);
+    let (answer, mut answered) = oneshot::channel();
+    let pending = bench.core.request(Request::Hold(
+        NetworkId::new("net-a"),
+        "10.60.8.5".parse().expect("an address"),
+        answer,
+    ));
+    assert!(pending.is_none());
+    assert!(matches!(
+        answered.try_recv(),
+        Ok(Err(Refused::OutsideRange { .. }))
+    ));
+    assert!(drain(&mut bench.up1).is_empty(), "nothing is told a switch");
 }

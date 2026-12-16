@@ -5,7 +5,7 @@ use tokio::sync::{mpsc, oneshot};
 use tonic::{Code, Request as Call, Response, Status};
 
 use crate::config::{AsNumber, EndpointAddress};
-use crate::speaker::{Connected, NetworkId, NotTold, Request};
+use crate::speaker::{Connected, NetworkId, Refused, Request};
 use crate::wire::{RouteTarget, Targets, Vni};
 
 pub mod proto {
@@ -29,7 +29,23 @@ fn invalid(field: &str, why: impl std::fmt::Display) -> Status {
     Status::invalid_argument(format!("{field} is not what it stands for: {why}"))
 }
 
-fn not_told(NotTold(network): NotTold) -> Status {
+fn refused(refused: Refused) -> Status {
+    match refused {
+        Refused::NotTold(network) => not_told(network),
+        Refused::NotRecorded(why) => Status::unavailable(format!(
+            "what the speaker announces could not be recorded, so nothing of it changed: ask again ({why})"
+        )),
+        Refused::OutsideRange {
+            network,
+            address,
+            range,
+        } => Status::invalid_argument(format!(
+            "the address {address} is outside the range {range} of the network {network}"
+        )),
+    }
+}
+
+fn not_told(network: NetworkId) -> Status {
     virtax_program::failure(
         Code::NotFound,
         "the speaker was not told of this network",
@@ -139,7 +155,10 @@ impl Speaker for Service {
             .into_iter()
             .map(|one| connected(one.network, one.evpn, one.range, one.nets))
             .collect::<Result<_, _>>()?;
-        let count = self.ask(|answer| Request::Know(told, answer)).await?;
+        let count = self
+            .ask(|answer| Request::Know(told, answer))
+            .await?
+            .map_err(refused)?;
         Ok(Response::new(proto::KnowAnswer {
             connected: u32::try_from(count).unwrap_or(u32::MAX),
         }))
@@ -151,7 +170,10 @@ impl Speaker for Service {
     ) -> Result<Response<proto::ConnectAnswer>, Status> {
         let call = call.into_inner();
         let one = connected(call.network, call.evpn, call.range, call.nets)?;
-        let network = self.ask(|answer| Request::Connect(one, answer)).await?;
+        let network = self
+            .ask(|answer| Request::Connect(one, answer))
+            .await?
+            .map_err(refused)?;
         Ok(Response::new(proto::ConnectAnswer {
             connected: network.to_string(),
         }))
@@ -165,7 +187,7 @@ impl Speaker for Service {
         let done = self
             .ask(|answer| Request::Disconnect(network, answer))
             .await?
-            .map_err(not_told)?;
+            .map_err(refused)?;
         Ok(Response::new(proto::DisconnectAnswer {
             disconnected: done.to_string(),
         }))
@@ -180,7 +202,7 @@ impl Speaker for Service {
         let held = self
             .ask(|answer| Request::Hold(network, address, answer))
             .await?
-            .map_err(not_told)?;
+            .map_err(refused)?;
         Ok(Response::new(proto::HoldAnswer {
             announced: held.to_string(),
         }))
@@ -195,7 +217,7 @@ impl Speaker for Service {
         let released = self
             .ask(|answer| Request::Release(network, address, answer))
             .await?
-            .map_err(not_told)?;
+            .map_err(refused)?;
         Ok(Response::new(proto::ReleaseAnswer {
             withdrawn: released.to_string(),
         }))

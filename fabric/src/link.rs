@@ -388,6 +388,18 @@ fn begun(before: &BTreeSet<Advertised>, now: &BTreeSet<Advertised>) -> Vec<Adver
     now.difference(before).copied().collect()
 }
 
+/// What `link` has begun to take from its switch's advertisements since the last
+/// look, whose answer `taken` keeps; nothing when its settings cannot be read.
+pub(crate) fn begun_to_take(link: &Link, taken: &mut BTreeSet<Advertised>) -> Vec<Advertised> {
+    let Ok(settings) = Advertisements::of(link) else {
+        return Vec::new();
+    };
+    let now = settings.taken();
+    let began = begun(taken, &now);
+    *taken = now;
+    began
+}
+
 fn carrier_changed(
     up: bool,
     running: &Running,
@@ -670,12 +682,8 @@ async fn speak_on(
                     carrier = now.carrier;
                     carrier_changed(carrier, &running, &mut checking_now, &tell);
                 }
-                if let Ok(settings) = Advertisements::of(link) {
-                    let now = settings.taken();
-                    for began in begun(&taken, &now) {
-                        tracing::warn!(%link, taken = %began, "the link has begun to take something from its switch's advertisements: its settings changed after begin");
-                    }
-                    taken = now;
+                for began in begun_to_take(link, &mut taken) {
+                    tracing::warn!(%link, taken = %began, "the link has begun to take something from its switch's advertisements: its settings changed after begin");
                 }
                 let all_nodes = SockAddr::from(SocketAddrV6::new(ALL_NODES, 0, 0, at.index));
                 if let Err(error) = advertiser.get_ref().send_to(&advertisement(at.hardware), &all_nodes) {
