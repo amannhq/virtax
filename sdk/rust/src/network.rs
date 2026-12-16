@@ -42,7 +42,7 @@ impl Network {
             labels: wire::labels(network.labels),
             tags: network.tags,
             made: wire::time(network.made.as_ref()),
-            r#extern: network.extern_.and_then(ExternSeen::from_wire),
+            r#extern: network.extern_.map(ExternSeen::from_wire),
         }
     }
 }
@@ -89,15 +89,21 @@ pub struct Evpn {
 pub enum ExternSeen {
     /// A routed network of an EVPN fabric.
     Evpn(EvpnSeen),
+    /// A kind this build does not know, of a cluster newer than it: connected, to something it cannot read. No build
+    /// sends it, and a caller cannot give it.
+    Unknown,
 }
 
 impl ExternSeen {
-    fn from_wire(seen: model::ExternSeen) -> Option<Self> {
-        match seen.kind? {
+    fn from_wire(seen: model::ExternSeen) -> Self {
+        let Some(kind) = seen.kind else {
+            return Self::Unknown;
+        };
+        match kind {
             model::extern_seen::Kind::Evpn(evpn) => {
                 let routes = evpn.routes.unwrap_or_default();
                 let sessions = evpn.sessions.unwrap_or_default();
-                Some(Self::Evpn(EvpnSeen {
+                Self::Evpn(EvpnSeen {
                     vni: evpn.vni,
                     import: evpn.import,
                     export: evpn.export,
@@ -110,7 +116,7 @@ impl ExternSeen {
                         of: sessions.of,
                     },
                     said: wire::time(evpn.said.as_ref()),
-                }))
+                })
             }
         }
     }

@@ -158,3 +158,36 @@ async fn a_connected_network_is_json_under_the_specs_names() {
     let own = client.networks().create().await.unwrap();
     assert!(serde_json::to_value(&own).unwrap().get("extern").is_none());
 }
+
+/// What a newer cluster sends of a network connected by a kind this build does not know: the extern is there, its
+/// oneof member at a field number the build has none for, so it decodes to no kind.
+pub fn unknown_kind() -> model::ExternSeen {
+    use prost::Message;
+    // Field 99, length-delimited, holding a message whose field 1 is 1.
+    model::ExternSeen::decode(&[0x9a, 0x06, 0x02, 0x08, 0x01][..])
+        .expect("an extern of a newer kind")
+}
+
+#[tokio::test]
+async fn a_network_connected_by_a_kind_this_build_does_not_know_reads_as_unknown_not_as_unconnected()
+ {
+    let (fake, client) = Fake::start().await;
+    let newer = unknown_kind();
+    assert_eq!(newer.kind, None, "the build reads no kind it knows");
+    fake::lock(&fake.state.networks).insert(
+        "net_n".into(),
+        model::Network {
+            id: "net_n".into(),
+            range: Some("10.200.0.0/24".into()),
+            extern_: Some(newer),
+            ..Default::default()
+        },
+    );
+    let read = client.networks().get("net_n").await.unwrap();
+    assert_eq!(read.r#extern, Some(ExternSeen::Unknown));
+    #[cfg(feature = "serde")]
+    assert_eq!(
+        serde_json::to_value(&read).unwrap()["extern"],
+        serde_json::json!({ "kind": "unknown" })
+    );
+}

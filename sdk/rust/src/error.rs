@@ -226,6 +226,8 @@ words! {
         From => "from",
         /// The names a net is found by.
         Names => "names",
+        /// The route targets a connected network imports, or those it exports.
+        Targets => "targets",
     }
 }
 
@@ -1032,7 +1034,7 @@ pub enum Conflict {
         network: NetworkId,
     },
     /// The net is on a connected network, which the outside reaches through the fabric it is connected to: a public
-    /// port, a host or an SSH gateway points at a net of a network of the cluster's own.
+    /// port, a host or an SSH gateway points at a net of a connected network.
     NetConnected {
         /// The machine.
         machine: MachineId,
@@ -1042,7 +1044,7 @@ pub enum Conflict {
     /// The worker the machine is on has no endpoint in the fabric with a session up.
     NoEndpointThere {
         /// The worker.
-        node: String,
+        node: NodeName,
     },
     /// Nothing of virtax runs inside an efi machine.
     NoInit {
@@ -1775,7 +1777,7 @@ fn limited(value: i32) -> Option<Limited> {
         model::over_limit::What::Rules => Limited::Rules,
         model::over_limit::What::From => Limited::From,
         model::over_limit::What::Names => Limited::Names,
-        model::over_limit::What::Targets => return None,
+        model::over_limit::What::Targets => Limited::Targets,
     })
 }
 
@@ -2478,7 +2480,9 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
         }
         "virtax.machine.NoEndpointThere" => {
             let it: model::NoEndpointThere = decoded(bytes)?;
-            Error::Conflict(Conflict::NoEndpointThere { node: it.node })
+            Error::Conflict(Conflict::NoEndpointThere {
+                node: it.node.into(),
+            })
         }
         "virtax.machine.ReservedInTheFabric" => {
             let it: model::ReservedInTheFabric = decoded(bytes)?;

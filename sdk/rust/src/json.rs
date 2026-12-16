@@ -360,6 +360,7 @@ impl Serialize for ExternSeen {
                 out.field("kind", "evpn")?;
                 out.field("evpn", evpn)?;
             }
+            Self::Unknown => out.field("kind", "unknown")?,
         }
         out.end()
     }

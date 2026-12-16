@@ -74,11 +74,13 @@ fn about_of(labels: &BTreeMap<String, String>, tags: &[String]) -> [(&'static st
 }
 
 /// What a network is connected to, as its kind and its number there, such as
-/// evpn 10042; nothing for a network of the cluster's own.
+/// evpn 10042; unknown for a kind this build does not know; nothing for a
+/// network of the cluster's own.
 fn connected_to(network: &virtax::Network) -> Shown {
     match &network.r#extern {
         Some(virtax::ExternSeen::Evpn(evpn)) => format!("evpn {}", evpn.vni).into(),
-        _ => Shown::None,
+        Some(_) => "unknown".into(),
+        None => Shown::None,
     }
 }
 

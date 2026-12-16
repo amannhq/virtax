@@ -121,6 +121,26 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::InvalidArgument,
+            sentence: "a name, a label or a tag is longer than it may be, or there are too many of something",
+            name: "virtax.machine.OverLimit",
+            detail: model::OverLimit {
+                what: model::over_limit::What::Targets.into(),
+            }
+            .encode_to_vec(),
+            shown: &["what targets"],
+            class: Class::Invalid,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Invalid(Invalid::OverLimit {
+                        what: Limited::Targets,
+                        ..
+                    })
+                )
+            },
+        },
+        Sent {
+            code: Code::InvalidArgument,
             sentence: "the request leaves out egress",
             name: "virtax.NotGiven",
             detail: virtax_machine::refused::NotGiven {
@@ -777,7 +797,7 @@ fn table() -> Vec<Sent> {
             .encode_to_vec(),
             shown: &["node worker-1"],
             class: Class::Conflict,
-            is: |e| matches!(e, Error::Conflict(Conflict::NoEndpointThere { node }) if node == "worker-1"),
+            is: |e| matches!(e, Error::Conflict(Conflict::NoEndpointThere { node }) if node.as_str() == "worker-1"),
         },
         Sent {
             code: Code::PermissionDenied,

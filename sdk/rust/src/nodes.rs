@@ -138,25 +138,25 @@ pub struct Worker {
     /// The most its machines may be given, as a multiple of its memory; 2 until it has said.
     pub overcommit: Option<Overcommit>,
     /// Its host's endpoint in a fabric, as it last said; `None` on a worker whose host has none.
-    pub endpoint: Option<Endpoint>,
+    pub endpoint: Option<EndpointSeen>,
 }
 
 /// A host's endpoint in a fabric as the cluster knows it: [`Worker::endpoint`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Endpoint {
+pub struct EndpointSeen {
     /// The host's number in the fabric, such as 4200001021.
     pub r#as: u32,
     /// The host's own address in the fabric.
     pub endpoint: String,
     /// The host's cards cabled to the fabric, each with whether its session is up.
-    pub links: Vec<Link>,
+    pub links: Vec<LinkSeen>,
 }
 
-/// One of a host's cards cabled to a fabric: [`Endpoint::links`].
+/// One of a host's cards cabled to a fabric, with its session: [`EndpointSeen::links`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Link {
+pub struct LinkSeen {
     /// The card, as the host names it, such as `ens6f1np1`.
     pub link: String,
     /// Whether the session on it is up, as the worker last said.
@@ -253,13 +253,13 @@ impl Member {
                         cluster::overcommit::Most::Disabled(_) => Overcommit::Disabled,
                     })
                 }),
-                endpoint: member.endpoint.map(|endpoint| Endpoint {
+                endpoint: member.endpoint.map(|endpoint| EndpointSeen {
                     r#as: endpoint.r#as,
                     endpoint: endpoint.endpoint,
                     links: endpoint
                         .links
                         .into_iter()
-                        .map(|link| Link {
+                        .map(|link| LinkSeen {
                             link: link.link,
                             up: link.up,
                         })
