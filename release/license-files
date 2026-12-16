@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Writes the repository's license texts, as they are at the commit checked out (HEAD), into DIRECTORY: LICENSE, NOTICE
+# and LICENSES/, which holds every file of the repository's LICENSES/ and of release/licenses/ (the texts of licenses
+# someone else's software in a release comes under, which no file of the repository is under) together. With --module, also the host module's own, beside them as in the repository:
+# worker/kernel/c/LICENSE as c/LICENSE and worker/kernel/zig/LICENSE as zig/LICENSE. Every archive and package of a
+# release carries them (release/carries-licenses checks it). With --bare, they are written as a release's own files,
+# beside what it publishes bare (a program or a script that is no archive): LICENSE, NOTICE, and LICENSES.tar.gz, the
+# directory as one archive.
+#
+#   release/license-files [--module | --bare] DIRECTORY
+set -euo pipefail
+
+module=no bare=no
+case "${1:-}" in
+--module) module=yes && shift ;;
+--bare) bare=yes && shift ;;
+esac
+if [ $# -ne 1 ]; then
+    echo "usage: release/license-files [--module | --bare] DIRECTORY" >&2
+    exit 2
+fi
+mkdir -p "$1"
+out=$(cd "$1" && pwd)
+repo=$(cd "$(dirname "$0")/.." && pwd)
+
+# licenses_into DIRECTORY: DIRECTORY/LICENSES, from both directories of the commit; a name in both is refused.
+licenses_into() {
+    local into=$1 own
+    own=$(mktemp -d)
+    git -C "$repo" archive --format=tar HEAD LICENSES | tar -x -C "$into"
+    git -C "$repo" archive --format=tar HEAD release/licenses | tar -x -C "$own"
+    for file in "$own"/release/licenses/*; do
+        if [ -e "$into/LICENSES/$(basename "$file")" ]; then
+            echo "release/license-files: $(basename "$file") is in both LICENSES/ and release/licenses/" >&2
+            rm -rf "$own"
+            exit 1
+        fi
+        cp "$file" "$into/LICENSES/"
+    done
+    rm -rf "$own"
+}
+
+if [ "$bare" = yes ]; then
+    git -C "$repo" show HEAD:LICENSE >"$out/LICENSE"
+    git -C "$repo" show HEAD:NOTICE >"$out/NOTICE"
+    scratch=$(mktemp -d)
+    trap 'rm -rf "$scratch"' EXIT
+    licenses_into "$scratch"
+    find "$scratch/LICENSES" -type d -exec chmod 0755 {} + -o -type f -exec chmod 0644 {} +
+    tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$scratch" -cf - LICENSES | gzip -n >"$out/LICENSES.tar.gz"
+    chmod 0644 "$out/LICENSE" "$out/NOTICE" "$out/LICENSES.tar.gz"
+    exit 0
+fi
+
+# From the commit, not the working tree: what is published is what the release's commit says.
+git -C "$repo" archive --format=tar HEAD LICENSE NOTICE | tar -x -m -C "$out" --no-same-owner
+licenses_into "$out"
+if [ "$module" = yes ]; then
+    mkdir -p "$out/c" "$out/zig"
+    git -C "$repo" show HEAD:worker/kernel/c/LICENSE >"$out/c/LICENSE"
+    git -C "$repo" show HEAD:worker/kernel/zig/LICENSE >"$out/zig/LICENSE"
+fi
+find "$out/LICENSE" "$out/LICENSES" "$out/NOTICE" -type d -exec chmod 0755 {} + -o -type f -exec chmod 0644 {} +
+if [ "$module" = yes ]; then
+    chmod 0755 "$out/c" "$out/zig"
+    chmod 0644 "$out/c/LICENSE" "$out/zig/LICENSE"
+fi

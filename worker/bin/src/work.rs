@@ -1681,6 +1681,16 @@ struct Absent {
     layers: BTreeSet<LocalLayer>,
 }
 
+/// Why a worker that answered `status` to an expect can never run the
+/// machine, in its own words, when that is what it answered.
+fn cannot_run_there(status: &tonic::Status) -> Option<String> {
+    virtax_program::failure_detail::<crate::proto::CannotRunHere>(
+        status,
+        crate::peers::CANNOT_RUN_HERE,
+    )
+    .map(|refused| refused.why)
+}
+
 fn fresh(of: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -8300,7 +8310,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 match expected {
                     Err(status)
                         if status.code() == tonic::Code::Unavailable
-                            && since.elapsed() < REACHING =>
+                            && since.elapsed() < REACHING
+                            && cannot_run_there(&status).is_none() =>
                     {
                         tracing::info!(%id, %to, "the worker it moves to does not answer yet; it is asked again: {}", status.message());
                         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -8318,7 +8329,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 );
             }
             if let Err(status) = expected {
-                let why = format!("{to} does not expect the machine: {}", status.message());
+                let why = match cannot_run_there(&status) {
+                    Some(why) => format!("{to} can never run the machine: {why}"),
+                    None => format!("{to} does not expect the machine: {}", status.message()),
+                };
                 tracing::warn!(%id, %to, "the move is called off: {why}");
                 self.stay(id, wanted, to, &why, None).await;
                 return Ok(());

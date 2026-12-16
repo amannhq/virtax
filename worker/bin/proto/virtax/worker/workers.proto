@@ -51,6 +51,14 @@ message NoSuchAssets {
   string seen = 1;
 }
 
+// This worker can never run the machine: said at once, before it keeps
+// anything for it, so that the move ends with the machine never held still.
+message CannotRunHere {
+  string machine = 1;
+  // Why, in this worker's words.
+  string why = 2;
+}
+
 message RedirectRequest {
   string machine = 1;
   string from = 2;

@@ -208,6 +208,16 @@ jobs:
           path: dist/${{ needs.version.outputs.version }}
           retention-days: 1
 
+      # Not published: what the check of every file in the sums job reads
+      # where it cannot build the SDK or need not reach the snapshot (the
+      # binary packages are checked against their pinned sha256 there).
+      - name: Upload what the release's check reads
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-check
+          path: dist/check-${{ needs.version.outputs.version }}
+          retention-days: 1
+
   build-macos:
     needs: version
     # Blacksmith's Apple Silicon runner, as in boxd: GitHub's own macOS arm64
@@ -278,6 +288,23 @@ jobs:
         with:
           name: release-macos
           path: dist/release
+
+      - name: Download what the release's check reads
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-check
+          path: released-check
+
+      # The release's own check, before anything is attested or published:
+      # every archive and package holds the license texts of the commit, and
+      # the guest kernel's source is beside them.
+      - name: Check that the release carries its license texts and the kernel's source
+        run: |
+          set -euo pipefail
+          command -v rpm2cpio >/dev/null && command -v rpm >/dev/null ||
+            { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends rpm2cpio rpm cpio >/dev/null; }
+          VIRTAX_GUEST_LIBRARIES_CACHE=released-check/guest-libraries \
+            release/carries-licenses --sources released-check/package-sources.json dist/release
 
       # Named apart from SHA256SUMS, the list of every file in the bucket,
       # which the GitHub release carries as it is.

@@ -144,6 +144,9 @@ pub struct Engine {
     followers: Mutex<HashMap<VolumeName, Arc<follow::Follower>>>,
     doors: Mutex<HashMap<LayerName, Arc<Mutex<()>>>>,
     pushing: Mutex<Vec<Arc<Layer>>>,
+    /// The worker's room as last answered: free, kept, the band then, and
+    /// when.
+    last_room: Mutex<Option<(u64, u64, u64, Instant)>>,
     /// The places granted to a held live layer that hold no header of it, by
     /// volume: given back once it is resumed, as the worker it came from may
     /// still write them until then.
@@ -228,6 +231,7 @@ impl Engine {
             followers: Mutex::new(HashMap::new()),
             doors: Mutex::new(HashMap::new()),
             pushing: Mutex::new(Vec::new()),
+            last_room: Mutex::new(None),
             held_strays: Mutex::default(),
             forgetting: RwLock::new(()),
             forgot: std::sync::atomic::AtomicU64::new(0),
@@ -259,7 +263,128 @@ impl Engine {
         engine.clear_dropped();
         engine.put_back_held()?;
         Engine::keep_room(&engine);
+        let weak = Arc::downgrade(&engine);
+        engine
+            .shared
+            .spawn("virtax-room".to_owned(), move || watch_room(&weak));
         Ok(engine)
+    }
+
+    /// Looks at the worker's room for live layers, and says the pool short
+    /// to every live layer here while it is within a band over what the
+    /// worker keeps for what is new: what the layers' tails still need, and
+    /// a segment each. Grants go on until the reserve itself, so the tails
+    /// that exist are placed by ordinary grants while the guest's writes wait
+    /// to run ahead (Layer::wait_for_room). It is said no longer once the
+    /// room passes the band by half as much again, and at least two
+    /// segments: a pool that hovers at the line does not flap. A worker that
+    /// does not say its room leaves it unsaid, as before.
+    fn look_at_room(&self) {
+        let layers: Vec<Arc<Layer>> = self
+            .pushing
+            .lock()
+            .map(|pushing| pushing.clone())
+            .unwrap_or_default();
+        if layers.is_empty() {
+            return;
+        }
+        let Some((free, kept)) = self.shared.cluster.room() else {
+            for layer in &layers {
+                layer
+                    .pool_short
+                    .store(false, std::sync::atomic::Ordering::Release);
+                layer
+                    .may_begin
+                    .store(u64::MAX, std::sync::atomic::Ordering::Release);
+            }
+            return;
+        };
+        // The layers that write: they began a segment since the last look,
+        // have a tail with no place, or a write waits for room. Only they
+        // count in the band, a segment each beside their tails, and share
+        // the room above it: a hot disk among many idle ones is not held to
+        // a share of all of them, and idle disks do not make the pool short.
+        let mut band = 0u64;
+        let (mut writing, mut idle) = (0u64, 0u64);
+        let mut writes: Vec<(&Arc<Layer>, bool)> = Vec::new();
+        for layer in layers.iter().filter(|layer| layer.is_live()) {
+            let begun = layer
+                .begun_since_look
+                .swap(0, std::sync::atomic::Ordering::AcqRel);
+            let tail = layer.unplaced_tail();
+            let writes_now = begun > 0 || tail > 0 || layer.wants_room();
+            match writes_now {
+                true => {
+                    band += tail + 1;
+                    writing += 1;
+                }
+                false => {
+                    band += tail;
+                    idle += 1;
+                }
+            }
+            writes.push((layer, writes_now));
+        }
+        let was = layers
+            .iter()
+            .any(|layer| layer.pool_short.load(std::sync::atomic::Ordering::Acquire));
+        if let Ok(mut seen) = self.last_room.lock() {
+            *seen = Some((free, kept, band, Instant::now()));
+        }
+        let short = match was {
+            false => free <= kept + band,
+            true => free <= kept + band + (band / 2).max(2),
+        };
+        if short != was {
+            tracing::info!(
+                free,
+                kept,
+                band,
+                short,
+                "the worker's room for live layers is within the band over what it keeps, or no longer"
+            );
+        }
+        // Until the next look each live layer may begin its share of the
+        // room above the band in new segments: the band holds between looks.
+        // An idle layer may begin one, when the room has one for each, so
+        // that a write after a quiet while does not wait for a look.
+        let room = free.saturating_sub(kept + band);
+        let idle_share = u64::from(room > writing + idle);
+        // With any room above the band each writer may begin at least one:
+        // what that takes past the room is at most a segment a writer, which
+        // the band keeps for each. With none, the pool is short, and a
+        // waiting write's room is asked for as it frees.
+        let writer_share = match room.saturating_sub(idle * idle_share) {
+            0 => 0,
+            left => (left / writing.max(1)).max(1),
+        };
+        for (layer, writes_now) in &writes {
+            let share = match writes_now {
+                true => writer_share,
+                false => idle_share,
+            };
+            let before = layer
+                .may_begin
+                .swap(share, std::sync::atomic::Ordering::AcqRel);
+            if before == 0 && share > 0 {
+                layer.wake();
+            }
+        }
+        for layer in &layers {
+            let before = layer
+                .pool_short
+                .swap(short, std::sync::atomic::Ordering::AcqRel);
+            if short && !before {
+                layer
+                    .short_spells
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            // A write waiting for room is looked at again once the pool is
+            // no longer short, not every look.
+            if was && !short {
+                layer.wake();
+            }
+        }
     }
 
     fn slot(&self, volume: &VolumeName) -> Result<Slot, EngineError> {
@@ -456,6 +581,7 @@ impl Engine {
     }
 
     fn start_pushing(&self, layer: &Arc<Layer>) {
+        layer.owe_what_it_would_give_back();
         let before = self
             .pushing
             .lock()
@@ -801,6 +927,36 @@ impl Engine {
             .collect();
         names.sort();
         names
+    }
+
+    /// Gives back the places of the checkpoint slot `volume`'s live layer
+    /// writes next, as a layer of the build before had none there until it
+    /// first wrote that slot: how many.
+    #[cfg(feature = "testing")]
+    pub fn give_back_next_checkpoint_slot(&self, volume: &VolumeName) -> usize {
+        let Some(live) = self.disk(volume).and_then(|disk| disk.chain().live.clone()) else {
+            return 0;
+        };
+        super::layer::give_back_next_checkpoint_slot(&self.shared, &live)
+    }
+
+    /// The worker's room as last answered: free, kept, the band then, and
+    /// how long ago.
+    pub fn last_room(&self) -> Option<(u64, u64, u64, Duration)> {
+        self.last_room
+            .lock()
+            .ok()
+            .and_then(|seen| *seen)
+            .map(|(free, kept, band, at)| (free, kept, band, at.elapsed()))
+    }
+
+    /// Holds every live layer's cleaning, or lets it go on, for a test that
+    /// builds a log over its bound while the pool has room.
+    #[cfg(feature = "testing")]
+    pub fn hold_cleaning(&self, held: bool) {
+        self.shared
+            .cleaning_held
+            .store(held, std::sync::atomic::Ordering::Release);
     }
 
     fn frozen_layer(
@@ -2028,3 +2184,25 @@ fn found_places(found: &Found) -> Vec<(PoolName, u64)> {
     places.dedup();
     places
 }
+
+/// Looks at the worker's room every ROOM_EVERY for as long as the engine
+/// runs.
+fn watch_room(engine: &std::sync::Weak<Engine>) {
+    loop {
+        let Some(running) = engine.upgrade() else {
+            return;
+        };
+        if running.shared.is_stopped() {
+            return;
+        }
+        running.look_at_room();
+        let shared = Arc::clone(&running.shared);
+        drop(running);
+        if shared.pause(ROOM_EVERY) {
+            return;
+        }
+    }
+}
+
+/// How often the worker's room for live layers is looked at.
+const ROOM_EVERY: Duration = Duration::from_millis(50);

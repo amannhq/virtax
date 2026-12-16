@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { connect, VirtaxError, type Client } from "virtax";
+import { waitForLeaderUpTo } from "../src/internal/wire.js";
 import { control, type Control } from "../src/testing/control.js";
 import type { Handlers } from "../src/testing/fake.js";
 
@@ -7,6 +8,7 @@ let cluster: Control | undefined;
 let client: Client | undefined;
 
 afterEach(async () => {
+  waitForLeaderUpTo(undefined);
   await client?.close();
   await cluster?.close();
   cluster = undefined;
@@ -79,6 +81,11 @@ test("every state of a license reads as the spec writes it, with everything the 
   expect(await c.license.get()).toEqual({ cluster: "cl_7f3a", state: "none" });
   expect(await c.license.install({ text: "virtax-lic1_AAAA" })).toEqual({ cluster: "cl_7f3a", state: "valid", license } as never);
   expect(await c.license.remove()).toEqual({ cluster: "cl_7f3a", state: "none" });
+});
+
+test("an evaluation that names no cluster is rejected as unbound-evaluation", async () => {
+  const c = await serve({ "License.Get": () => ({ cluster: "cl_7f3a", rejected: { why: "REJECTION_UNBOUND_EVALUATION" } }) });
+  expect(await c.license.get()).toEqual({ cluster: "cl_7f3a", state: "rejected", why: "unbound-evaluation" });
 });
 
 test("a license that names no terms and no cluster has neither field", async () => {
@@ -162,6 +169,7 @@ test("a license's text is never in an error, nor written anywhere, whatever the 
     errors.push(await refusal(c.license.install({ text })));
     errors.push(await refusal(c.license.install({ text: `  ${text.replace("virtax-lic1_", "")}  ` })));
     await cluster!.close();
+    waitForLeaderUpTo(300);
     errors.push(await refusal(c.license.install({ text })));
   } finally {
     process.stdout.write = writes[0];

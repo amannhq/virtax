@@ -1,0 +1,24 @@
+# The C library and the compiler's runtime library the guest's init is shipped with (guest/init/try/assets copies
+# them out of the builder that guest/init/builder/Dockerfile describes), the Ubuntu packages they come from and the
+# source those were built from, all from the snapshot the builder installs from, each pinned by its sha256.
+# release/build publishes the source beside every release (virtax-guest-libraries-source.tar), and
+# release/carries-licenses refuses a release whose guest libraries are not, byte for byte, the files named here.
+#
+#   snapshot URL                 where every path below is found
+#   source SHA256 PATH           a file of a source package: published, flat, in the source file
+#   binary SHA256 PATH           a binary package the libraries are taken from
+#   library NAME BINARY FILE     assets/init/lib/NAME is the file FILE of the binary package BINARY
+snapshot https://snapshot.ubuntu.com/ubuntu/20261201T000000Z
+source 2dd63e1aef4623627bd67c1b8479baa585a68e98f27d2d4fe60d7cde57bcf7fc pool/main/g/glibc/glibc_2.39-0ubuntu8.12.dsc
+source f77bd47cf8170c57365ae7bf86696c118adb3b120d3259c64c502d3dc1e2d926 pool/main/g/glibc/glibc_2.39.orig.tar.xz
+source 2cce427ef7933c17379f5514e4f0ccf8dffae5bf8c72f0f7e0bf8b8401f34be5 pool/main/g/glibc/glibc_2.39.orig.tar.xz.asc
+source cc7cf38a3060a282011e83c946b6cec1aebe9b04e21e133449abe28340a710f6 pool/main/g/glibc/glibc_2.39-0ubuntu8.12.debian.tar.xz
+source 50950080874a6ec6780dd60c243e21d9cda9d736bb32bca98d16095d27cc01b5 pool/main/g/gcc-14/gcc-14_14.2.0-4ubuntu2~24.04.1.dsc
+source 768c314c11eeab56ccebb91eb42ec4a41122fa94f0d83400126401942622197b pool/main/g/gcc-14/gcc-14_14.2.0.orig.tar.gz
+source cfece214c2fb790ef5f3baffb9a53e40618e7ae12d053610b251e94d77d08ade pool/main/g/gcc-14/gcc-14_14.2.0-4ubuntu2~24.04.1.debian.tar.xz
+binary d821b41fc59cb4978ecd53bc83e5c964ac15d305c8d2ac4c8a35aebe55010fb9 pool/main/g/glibc/libc6_2.39-0ubuntu8.12_amd64.deb
+binary aa7fadbe33b78bcf99885318040601c550c208929565b179891d9a3cc2aa68cd pool/main/g/gcc-14/libgcc-s1_14.2.0-4ubuntu2~24.04.1_amd64.deb
+library libc.so.6 libc6_2.39-0ubuntu8.12_amd64.deb usr/lib/x86_64-linux-gnu/libc.so.6
+library libm.so.6 libc6_2.39-0ubuntu8.12_amd64.deb usr/lib/x86_64-linux-gnu/libm.so.6
+library ld-linux-x86-64.so.2 libc6_2.39-0ubuntu8.12_amd64.deb usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+library libgcc_s.so.1 libgcc-s1_14.2.0-4ubuntu2~24.04.1_amd64.deb usr/lib/x86_64-linux-gnu/libgcc_s.so.1
