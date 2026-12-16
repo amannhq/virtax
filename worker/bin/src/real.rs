@@ -2447,6 +2447,10 @@ impl Cluster for Real {
         Some(routes)
     }
 
+    fn connected(&self) -> crate::speaker::Told {
+        crate::net::told(&self.cluster.repository().merged())
+    }
+
     fn placed_at(&self, address: &str) -> Option<cluster::Placed> {
         placed_at(&self.cluster.repository().merged(), &self.node, address)
     }
