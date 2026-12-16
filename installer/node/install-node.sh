@@ -1169,8 +1169,10 @@ endpoint_carried() {
 # What the host's kernel is set to for an endpoint with the links LINK..., one setting a line as its path under
 # /proc/sys and its value: the host sends one flow to one link, by its ports as well as its addresses; and on each
 # link IPv6 is on for the link's own address the sessions find each other by, nothing is taken from what the switch
-# advertises or redirects to (no address, no route), a route by a link that is down carries nothing, and a packet is
-# taken whichever link the answer to it leaves by.
+# advertises or redirects to (no address, no route), a route by a link that is down carries nothing, and the host's
+# check of a packet's way back is off, so that a packet is taken whichever link the answer to it leaves by (with the
+# check on in any mode, the kernel drops what arrives on a card that has no IPv4 address of its own unless the way
+# back is by that very card). The check for every card at once is endpoint_take_in's.
 endpoint_settings() {
     local link
     echo "net/ipv4/fib_multipath_hash_policy 1"
@@ -1180,7 +1182,7 @@ endpoint_settings() {
         echo "net/ipv6/conf/$link/autoconf 0"
         echo "net/ipv6/conf/$link/accept_redirects 0"
         echo "net/ipv4/conf/$link/accept_redirects 0"
-        echo "net/ipv4/conf/$link/rp_filter 2"
+        echo "net/ipv4/conf/$link/rp_filter 0"
         echo "net/ipv4/conf/$link/ignore_routes_with_linkdown 1"
         echo "net/ipv6/conf/$link/ignore_routes_with_linkdown 1"
     done
@@ -1196,22 +1198,40 @@ endpoint_sysctl() {
     done
 }
 
+# The kernel checks a packet's way back by the larger of the check for every card ("all") and the card's own, so the
+# links' own check is off only with "all" off too. Turning "all" off changes no other card's check: each other card's
+# own, and the one cards made later are given ("default"), are first raised to what "all" was, where lower.
+endpoint_take_in() {
+    local all check name
+    all=$(cat /proc/sys/net/ipv4/conf/all/rp_filter)
+    [ "$all" != 0 ] || return 0
+    for check in /proc/sys/net/ipv4/conf/*/rp_filter; do
+        name=${check#/proc/sys/net/ipv4/conf/}
+        name=${name%/rp_filter}
+        case " all $* " in
+        *" $name "*) continue ;;
+        esac
+        [ "$(cat "$check")" -ge "$all" ] || echo "$all" >"$check"
+    done
+    echo 0 >/proc/sys/net/ipv4/conf/all/rp_filter
+}
+
 # Brings the host to what an endpoint at ENDPOINT with the links LINK... needs, and changes nothing that already is so:
-# the settings first, then the endpoint address as the host's own on a device of virtax's own that is no card, then
-# each link carrying packets of MTU bytes at least, and up.
+# the settings first, then the endpoint address as the host's own on its loopback device, which is no card, under a
+# label of virtax's own that tells it from any address of the host's, then each link carrying packets of MTU bytes at
+# least, and up.
 endpoint_up() {
     local endpoint="$1" mtu="$2" path value other link
     shift 2
     endpoint_settings "$@" | while read -r path value; do
         [ "$(cat "/proc/sys/$path")" = "$value" ] || echo "$value" >"/proc/sys/$path"
     done
-    ip link show virtax-endpoint >/dev/null 2>&1 || ip link add virtax-endpoint type dummy
-    for other in $(ip -o -4 addr show dev virtax-endpoint | awk '{print $4}'); do
-        [ "$other" = "$endpoint/32" ] || ip addr del "$other" dev virtax-endpoint
+    endpoint_take_in "$@"
+    for other in $(ip -o -4 addr show label lo:virtax | awk '{print $4}'); do
+        [ "$other" = "$endpoint/32" ] || ip addr del "$other" dev lo label lo:virtax
     done
-    ip -o -4 addr show dev virtax-endpoint | awk '{print $4}' | grep -qx "$endpoint/32" ||
-        ip addr add "$endpoint/32" dev virtax-endpoint
-    ip link show virtax-endpoint up | grep -q . || ip link set virtax-endpoint up
+    ip -o -4 addr show label lo:virtax | awk '{print $4}' | grep -qx "$endpoint/32" ||
+        ip addr add "$endpoint/32" dev lo label lo:virtax
     for link in "$@"; do
         [ "$(cat "/sys/class/net/$link/mtu")" -ge "$mtu" ] || ip link set dev "$link" mtu "$mtu"
         ip link show "$link" up | grep -q . || ip link set dev "$link" up
@@ -1225,8 +1245,8 @@ endpoint_differs() {
     local root="$1" at="$2" endpoint="$3" mtu addresses link wrong path_value path value
     shift 3
     mtu=$(endpoint_carried "$at") || mtu=0
-    addresses=$(ip -o -4 addr show dev virtax-endpoint 2>/dev/null | awk '{print $4}')
-    if [ "$addresses" != "$endpoint/32" ] || ! ip link show virtax-endpoint up 2>/dev/null | grep -q . ||
+    addresses=$(ip -o -4 addr show label lo:virtax | awk '{print $4}')
+    if [ "$addresses" != "$endpoint/32" ] ||
         [ ! -x "$root/usr/local/lib/virtax/virtax-endpoint" ] ||
         ! grep -qx "Environment=VIRTAX_LINK_MTU=$mtu" "$root/etc/systemd/system/virtax-endpoint.service" 2>/dev/null ||
         [ ! -e "$root/etc/systemd/system/multi-user.target.wants/virtax-endpoint.service" ]; then
@@ -1241,6 +1261,7 @@ endpoint_differs() {
             [ "$(cat "/proc/sys/$path" 2>/dev/null)" = "$value" ] &&
                 grep -qx "$path = $value" "$root/etc/sysctl.d/60-virtax-endpoint.conf" 2>/dev/null || wrong=1
         done
+        [ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter)" = 0 ] || wrong=1
         [ "$wrong" = 0 ] || echo "the link $link"
     done
     if [ "$(cat /proc/sys/net/ipv4/fib_multipath_hash_policy)" != 1 ] ||
@@ -1287,7 +1308,7 @@ endpoint_root=${VIRTAX_ENDPOINT_ROOT:-}
 # The program the host runs at each start for its endpoint: endpoint_up and what it needs, as they stand here.
 endpoint_program() {
     printf '#!/bin/bash\n# virtax: brings this host back to its endpoint in a fabric at each start; written by virtax-install\nset -euo pipefail\n'
-    declare -f endpoint_settings endpoint_up
+    declare -f endpoint_settings endpoint_take_in endpoint_up
     # shellcheck disable=SC2016 # expanded by the program, from the unit's environment
     printf '# shellcheck disable=SC2086 # the links are words\nendpoint_up "$VIRTAX_ENDPOINT" "$VIRTAX_LINK_MTU" $VIRTAX_LINKS\n'
 }
