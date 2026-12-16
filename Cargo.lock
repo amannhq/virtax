@@ -5179,6 +5179,7 @@ dependencies = [
  "url",
  "virtax-cluster",
  "virtax-cluster-proto",
+ "virtax-fabric",
  "virtax-fabric-endpoint",
  "virtax-machine",
  "virtax-program",
@@ -5318,6 +5319,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tracing",
+ "virtax-fabric-endpoint",
  "virtax-fabric-maps",
  "virtax-machine",
  "virtax-program",
@@ -5343,8 +5345,13 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "tokio",
+ "tracing-subscriber",
  "virtax-fabric",
+ "virtax-fabric-maps",
+ "virtax-network",
+ "virtax-network-maps",
  "virtax-program",
 ]
 
@@ -5504,6 +5511,7 @@ dependencies = [
  "tracing",
  "virtax-cluster",
  "virtax-control-api",
+ "virtax-fabric-endpoint",
  "virtax-license",
  "virtax-program",
  "x509-parser",

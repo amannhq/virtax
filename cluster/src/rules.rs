@@ -56,7 +56,23 @@ pub fn sixth_number(rules: u32) -> bool {
     rules >= SIXTH
 }
 
-fn can(applies: Option<Applies>, rules: u32) -> bool {
+/// The number of the seventh rules: networks connected to a fabric, a
+/// worker's endpoint, and addresses that are one net's within a scope.
+pub const SEVENTH: u32 = 7;
+
+/// Whether `state` applies changes by the seventh rules or newer.
+pub fn seventh(state: &crate::state::State) -> bool {
+    seventh_number(crate::rules_of(state))
+}
+
+/// [`seventh`] for a number of rules that no state holds yet.
+pub fn seventh_number(rules: u32) -> bool {
+    rules >= SEVENTH
+}
+
+/// Whether a node whose build said `applies` can apply `rules`: one that
+/// said nothing cannot.
+pub fn can(applies: Option<Applies>, rules: u32) -> bool {
     applies.is_some_and(|applies| applies.from <= rules && rules <= applies.to)
 }
 

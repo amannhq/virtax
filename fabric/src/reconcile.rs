@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -49,12 +50,34 @@ pub trait Learned {
     fn renewed(&mut self) -> io::Result<bool>;
 }
 
+pub trait FarEndpoints {
+    /// # Errors
+    ///
+    /// When the map cannot be read.
+    fn read(&mut self) -> io::Result<BTreeSet<Ipv4Addr>>;
+    /// # Errors
+    ///
+    /// When the map refuses the endpoint: a full map's error is of kind `StorageFull`.
+    fn put(&mut self, endpoint: Ipv4Addr) -> io::Result<()>;
+    /// # Errors
+    ///
+    /// When the map refuses to remove the endpoint.
+    fn take(&mut self, endpoint: Ipv4Addr) -> io::Result<()>;
+    /// As [`Learned::renewed`].
+    ///
+    /// # Errors
+    ///
+    /// When the pinned map cannot be opened, made, or written by this build.
+    fn renewed(&mut self) -> io::Result<bool>;
+}
+
 const SAY_AGAIN: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Place {
     Table,
     Map,
+    Far,
 }
 
 impl fmt::Display for Place {
@@ -62,7 +85,23 @@ impl fmt::Display for Place {
         f.write_str(match self {
             Self::Table => "the kernel's table",
             Self::Map => "the learned map",
+            Self::Far => "the far endpoints' map",
         })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Pinned {
+    Learned,
+    Far,
+}
+
+impl Pinned {
+    const fn place(self) -> Place {
+        match self {
+            Self::Learned => Place::Map,
+            Self::Far => Place::Far,
+        }
     }
 }
 
@@ -111,68 +150,163 @@ pub struct Applied {
     pub crowded: usize,
 }
 
-pub struct Reconciler<T, L> {
+pub struct Reconciler<T, L, F> {
     table: T,
     learned: L,
+    far: F,
     holds: Wanted,
+    far_holds: BTreeSet<Ipv4Addr>,
     said: BTreeSet<(Place, String)>,
-    map_said_at: Option<Instant>,
+    map_said_at: BTreeMap<Pinned, Instant>,
     map_said: u32,
 }
 
-impl<T: Table, L: Learned> Reconciler<T, L> {
+fn far_of(endpoints: &BTreeMap<Ipv4Net, Hops>) -> BTreeSet<Ipv4Addr> {
+    endpoints
+        .keys()
+        .filter(|block| block.prefix_len() == 32)
+        .map(Ipv4Net::network)
+        .collect()
+}
+
+impl<T: Table, L: Learned, F: FarEndpoints> Reconciler<T, L, F> {
     /// # Errors
     ///
     /// When what the last run left cannot be read back.
-    pub fn new(mut table: T, mut learned: L) -> io::Result<Self> {
+    pub fn new(mut table: T, mut learned: L, mut far: F) -> io::Result<Self> {
         let holds = Wanted {
             endpoints: table.read()?,
             learned: learned.read()?,
         };
-        Ok(Self {
+        let far_holds = far.read().unwrap_or_default();
+        let mut reconciler = Self {
             table,
             learned,
+            far,
             holds,
+            far_holds,
             said: BTreeSet::new(),
-            map_said_at: None,
+            map_said_at: BTreeMap::new(),
             map_said: 0,
-        })
+        };
+        let mut failed = BTreeSet::new();
+        reconciler.follow(&mut Applied::default(), &mut failed);
+        Ok(reconciler)
     }
 
     fn fault(&mut self, place: Place, error: &io::Error) {
         if self.said.insert((place, error.to_string())) {
-            tracing::warn!(%place, %error, "a route was refused: said once for each cause, while it lasts");
+            if error.kind() == io::ErrorKind::StorageFull {
+                tracing::error!(%place, %error, "a map is full: what it cannot hold is not reached, said once for each cause, while it lasts");
+            } else {
+                tracing::warn!(%place, %error, "a route was refused: said once for each cause, while it lasts");
+            }
         }
+    }
+
+    /// Makes the far endpoints' map hold exactly the single addresses the host
+    /// holds routes to, so that it follows them through the gate of a restart.
+    /// The far endpoints map holds only what has a route: an endpoint is taken from
+    /// it before its route, and put into it after.
+    fn follow(&mut self, applied: &mut Applied, failed: &mut BTreeSet<Place>) {
+        let wanted = far_of(&self.holds.endpoints);
+        self.take_far(&wanted, applied, failed);
+        let missing: Vec<Ipv4Addr> = wanted.difference(&self.far_holds).copied().collect();
+        for endpoint in missing {
+            match self.far.put(endpoint) {
+                Ok(()) => {
+                    self.far_holds.insert(endpoint);
+                }
+                Err(error) => {
+                    self.fault(Place::Far, &error);
+                    failed.insert(Place::Far);
+                    applied.failed += 1;
+                }
+            }
+        }
+    }
+
+    fn take_far(
+        &mut self,
+        staying: &BTreeSet<Ipv4Addr>,
+        applied: &mut Applied,
+        failed: &mut BTreeSet<Place>,
+    ) {
+        let gone: Vec<Ipv4Addr> = self.far_holds.difference(staying).copied().collect();
+        for endpoint in gone {
+            match self.far.take(endpoint) {
+                Ok(()) => {
+                    self.far_holds.remove(&endpoint);
+                }
+                Err(error) => {
+                    self.fault(Place::Far, &error);
+                    failed.insert(Place::Far);
+                    applied.failed += 1;
+                }
+            }
+        }
+    }
+
+    fn renew_map(&mut self, pinned: Pinned) -> bool {
+        let renewed = match pinned {
+            Pinned::Far => self.far.renewed(),
+            Pinned::Learned => self.learned.renewed(),
+        };
+        match renewed {
+            Ok(false) => {}
+            Ok(true) => {
+                let read = match pinned {
+                    Pinned::Far => self.far.read().map(|far| self.far_holds = far),
+                    Pinned::Learned => self
+                        .learned
+                        .read()
+                        .map(|learned| self.holds.learned = learned),
+                };
+                if let Err(error) = read {
+                    match pinned {
+                        Pinned::Far => self.far_holds.clear(),
+                        Pinned::Learned => self.holds.learned.clear(),
+                    }
+                    self.fault(pinned.place(), &error);
+                }
+            }
+            Err(error) => {
+                let now = Instant::now();
+                let again = self
+                    .map_said_at
+                    .get(&pinned)
+                    .is_none_or(|said| now >= *said + SAY_AGAIN);
+                if again {
+                    self.map_said_at.insert(pinned, now);
+                    self.map_said += 1;
+                    match pinned {
+                        Pinned::Far => {
+                            tracing::error!(%error, "the far endpoints' map cannot be written: nothing wrapped by the fabric is taken until it can")
+                        }
+                        Pinned::Learned => {
+                            tracing::error!(%error, "the learned map cannot be written: packets into the fabric go nowhere until it can")
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+        self.map_said_at.remove(&pinned);
+        true
     }
 
     fn settled(&mut self, failed: BTreeSet<Place>) {
         self.said.retain(|(place, _)| failed.contains(place));
     }
 
-    /// Opens the learned map again when its pin is gone or holds another map, and
-    /// then reads what it holds, so that everything is written to it again.
+    /// Opens each map again when its pin is gone or holds another map, and then
+    /// reads what it holds, so that everything is written to it again.
     pub fn renew(&mut self) {
-        match self.learned.renewed() {
-            Ok(false) => {}
-            Ok(true) => match self.learned.read() {
-                Ok(learned) => self.holds.learned = learned,
-                Err(error) => {
-                    self.holds.learned.clear();
-                    self.fault(Place::Map, &error);
-                }
-            },
-            Err(error) => {
-                let now = Instant::now();
-                let again = self.map_said_at.is_none_or(|said| now >= said + SAY_AGAIN);
-                if again {
-                    self.map_said_at = Some(now);
-                    self.map_said += 1;
-                    tracing::error!(%error, "the learned map cannot be written: packets into the fabric go nowhere until it can");
-                }
-                return;
-            }
+        self.renew_map(Pinned::Learned);
+        if self.renew_map(Pinned::Far) {
+            let mut failed = BTreeSet::new();
+            self.follow(&mut Applied::default(), &mut failed);
         }
-        self.map_said_at = None;
     }
 
     /// Reads the kernel's table and the map again, for what was lost behind the
@@ -185,7 +319,9 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
     pub fn refresh(&mut self) -> io::Result<()> {
         let endpoints = self.table.read()?;
         let learned = self.learned.read()?;
+        let far = self.far.read()?;
         self.holds = Wanted { endpoints, learned };
+        self.far_holds = far;
         Ok(())
     }
 
@@ -197,6 +333,11 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
     #[must_use]
     pub const fn holds(&self) -> &Wanted {
         &self.holds
+    }
+
+    #[must_use]
+    pub const fn far_holds(&self) -> &BTreeSet<Ipv4Addr> {
+        &self.far_holds
     }
 
     /// Makes the host hold what is wanted. While removing is held, a route already
@@ -298,6 +439,7 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
             }
         }
         if removing == Removing::Held {
+            self.follow(&mut applied, &mut failed);
             self.settled(failed);
             return applied;
         }
@@ -308,6 +450,14 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
             .filter(|block| !wanted.endpoints.contains_key(block))
             .copied()
             .collect();
+        let staying: BTreeMap<Ipv4Net, Hops> = self
+            .holds
+            .endpoints
+            .iter()
+            .filter(|(block, _)| wanted.endpoints.contains_key(block))
+            .map(|(block, hops)| (*block, hops.clone()))
+            .collect();
+        self.take_far(&far_of(&staying), &mut applied, &mut failed);
         for block in gone {
             match self.table.take(block) {
                 Ok(()) => {
@@ -341,6 +491,7 @@ impl<T: Table, L: Learned> Reconciler<T, L> {
                 }
             }
         }
+        self.follow(&mut applied, &mut failed);
         self.settled(failed);
         applied
     }

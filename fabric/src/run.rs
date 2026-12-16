@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ipnet::Ipv4Net;
 use nix::sys::stat::{Mode, umask};
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -15,7 +14,7 @@ use tokio::time::{Instant, interval};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{EndpointAddress, Link, Node, NotAnEndpoint, Written, fits};
-use crate::host::{HostCards, KernelTable, LazyLearned};
+use crate::host::{Advertised, Advertisements, HostCards, KernelTable, LazyEndpoints, LazyLearned};
 use crate::link::{self, Carried, LinkEvent};
 use crate::netlink;
 use crate::reconcile::{Gate, Reconciler};
@@ -52,12 +51,25 @@ pub enum Begin {
     EndpointNotOnHost(EndpointAddress),
     #[error("the link {0} is not up: whoever installs the cluster brings it up")]
     LinkDown(Link),
+    #[error(
+        "the link {link} would take {} from its switch's router advertisements: whoever installs the cluster sets each of those to 0 on it before it comes up",
+        list(taken)
+    )]
+    TakesAdvertised { link: Link, taken: Vec<Advertised> },
     #[error("the host cannot be read: {0}")]
     Host(io::Error),
     #[error("the routes it left cannot be read back: {0}")]
     ReadBack(io::Error),
     #[error("cannot serve at {}: {why}", at.display())]
     Serve { at: PathBuf, why: String },
+}
+
+fn list(taken: &[Advertised]) -> String {
+    taken
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,16 +121,13 @@ pub async fn run(
         path: configuration.to_owned(),
         why: error.to_string(),
     })?;
-    let machines: Ipv4Net = view
-        .common
-        .addresses
-        .as_deref()
-        .unwrap_or(MACHINES)
-        .parse()
-        .map_err(|error| Begin::NotAConfiguration {
+    let addresses = view.common.addresses.as_deref().unwrap_or(MACHINES);
+    let machines = virtax_fabric_endpoint::Block::parse(addresses).ok_or_else(|| {
+        Begin::NotAConfiguration {
             path: configuration.to_owned(),
-            why: format!("addresses: {error}"),
-        })?;
+            why: format!("addresses: {addresses} is not an IPv4 block"),
+        }
+    })?;
     let node = Node {
         address: Some(
             node_address(&view.own.at).ok_or_else(|| Begin::NodeNotFound(view.own.at.clone()))?,
@@ -134,6 +143,15 @@ pub async fn run(
     if let Some(down) = config.links().iter().find(|link| !cards.is_up(link)) {
         return Err(Begin::LinkDown(down.clone()));
     }
+    for link in config.links() {
+        let taken = Advertisements::of(link).map_err(Begin::Host)?.taken();
+        if !taken.is_empty() {
+            return Err(Begin::TakesAdvertised {
+                link: link.clone(),
+                taken: taken.into_iter().collect(),
+            });
+        }
+    }
     let endpoint = config.endpoint();
     let own = Own {
         as_number: config.as_number(),
@@ -141,8 +159,12 @@ pub async fn run(
         router: RouterAddress::new(virtax_fabric_maps::router_address(endpoint.get().octets())),
     };
     let table = KernelTable::open(endpoint).map_err(Begin::Host)?;
-    let reconciler =
-        Reconciler::new(table, LazyLearned::new(pins.to_owned())).map_err(Begin::ReadBack)?;
+    let reconciler = Reconciler::new(
+        table,
+        LazyLearned::new(pins.to_owned()),
+        LazyEndpoints::new(pins.to_owned()),
+    )
+    .map_err(Begin::ReadBack)?;
     let found = reconciler.found_from_before();
     let gate = Gate::new(found, Instant::now());
     let record_path = view

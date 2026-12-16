@@ -182,6 +182,14 @@ message NoEndpointThere {
   string node = 1;
 }
 
+// A routed network or route targets the cluster's configuration reserves:
+// the number when it is the reserved thing, and each reserved target the
+// request names, importing or exporting.
+message ReservedInTheFabric {
+  optional uint32 vni = 1;
+  repeated string targets = 2;
+}
+
 message NotOfTheNetwork {
   string address = 1;
   string range = 2;
@@ -505,7 +513,10 @@ message NoInit {
   string machine = 1;
 }
 
-message NoRoom {}
+message NoRoom {
+  // In words, when it says more than the reason does.
+  optional string why = 1;
+}
 
 message SecretStore {
   string id = 1;

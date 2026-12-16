@@ -78,9 +78,17 @@ impl Block {
 /// configuration not being readable, and never comes this far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Said<'a> {
-    pub number: Option<i64>,
+    pub number: Option<Number>,
     pub endpoint: Option<&'a str>,
     pub links: &'a [String],
+}
+
+/// An AS number as it was written: a whole number, or a number that is not
+/// whole, which is never one a peer may have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Number {
+    Whole(i64),
+    NotWhole,
 }
 
 /// Where the endpoint is judged: the address the node itself is reached at,
@@ -123,12 +131,12 @@ pub enum NotAnEndpoint {
     EndpointInAddresses,
     #[error("no link is given")]
     LinksMissing,
-    #[error("the link {0} is named twice")]
+    #[error("a link is named twice")]
     LinkTwice(Link),
-    #[error("the host has no card named {0}")]
+    #[error("the host has no card of that name")]
     LinkNotThere(Link),
     #[error(
-        "the card {0} is a member of a bond or of a bridge, or carries the address the node is reached at: it cannot be a link of its own to the fabric"
+        "the card is a member of a bond or of a bridge, or carries the address the node is reached at: it cannot be a link of its own to the fabric"
     )]
     LinkInUse(Link),
 }
@@ -167,8 +175,11 @@ impl NotAnEndpoint {
 
 const NO_PEER: [u32; 2] = [23_456, 65_535];
 
-fn number(said: Option<i64>) -> Result<AsNumber, NotAnEndpoint> {
-    let said = said.ok_or(NotAnEndpoint::AsMissing)?;
+fn number(said: Option<Number>) -> Result<AsNumber, NotAnEndpoint> {
+    let said = match said.ok_or(NotAnEndpoint::AsMissing)? {
+        Number::Whole(said) => said,
+        Number::NotWhole => return Err(NotAnEndpoint::AsNotANumber),
+    };
     u32::try_from(said)
         .ok()
         .filter(|number| (1..=u32::MAX - 1).contains(number) && !NO_PEER.contains(number))
@@ -179,7 +190,7 @@ fn number(said: Option<i64>) -> Result<AsNumber, NotAnEndpoint> {
 /// Whether a host can have `address` as its own: not the address of no
 /// host or of this network, not this host itself, not one good on one link
 /// only, not a group's, not every host's, and not one kept back from use.
-fn a_host_s(address: Ipv4Addr) -> bool {
+pub fn a_host_may_have(address: Ipv4Addr) -> bool {
     !(address.octets()[0] == 0
         || address.is_loopback()
         || address.is_link_local()
@@ -198,7 +209,7 @@ pub fn endpoint(said: Said<'_>, judged: Judged) -> Result<Endpoint, NotAnEndpoin
         .ok_or(NotAnEndpoint::EndpointMissing)?
         .parse()
         .ok()
-        .filter(|address| a_host_s(*address))
+        .filter(|address| a_host_may_have(*address))
         .ok_or(NotAnEndpoint::EndpointNotAnAddress)?;
     if judged.node == IpAddr::V4(address) {
         return Err(NotAnEndpoint::EndpointIsTheNode);

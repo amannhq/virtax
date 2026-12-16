@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io;
 use std::net::Ipv4Addr;
 use std::path::Path;
 
 use aya::maps::lpm_trie::{Key, LpmTrie};
-use aya::maps::{MapData, MapError};
+use aya::maps::{HashMap, MapData, MapError};
 use ipnet::Ipv4Net;
 use netlink_packet_core::{NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_REPLACE};
 use netlink_packet_route::address::{AddressAttribute, AddressMessage};
@@ -14,11 +15,14 @@ use netlink_packet_route::route::{
     RouteVia,
 };
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
-use virtax_fabric_maps::{LEARNED, LEARNED_ENTRIES, LEARNED_FLAGS, MOST_WAYS, Reached, Way, Ways};
+use virtax_fabric_maps::{
+    ENDPOINTS, ENDPOINTS_ENTRIES, ENDPOINTS_FLAGS, LEARNED, LEARNED_ENTRIES, LEARNED_FLAGS,
+    MOST_WAYS, Reached, Way, Ways,
+};
 
 use crate::config::{Card, Cards, EndpointAddress, Link, Master};
 use crate::netlink::Netlink;
-use crate::reconcile::{Learned, Table};
+use crate::reconcile::{FarEndpoints, Learned, Table};
 use crate::rib::{Hops, Reaching};
 use crate::wire::{RouterAddress, Vni};
 
@@ -179,13 +183,39 @@ fn not_open(error: MapError) -> io::Error {
     io::Error::other(error)
 }
 
-impl LearnedMap {
+/// A map the worker's loader makes and pins, and the speaker makes in the same
+/// shape when the loader has not.
+pub trait PinnedMap: Sized {
+    const NAME: &'static str;
+
+    /// # Errors
+    ///
+    /// When the data is not a map of this shape.
+    fn of(data: MapData) -> io::Result<Self>;
+
+    fn id(&self) -> u32;
+
+    /// # Errors
+    ///
+    /// When the kernel refuses the map or its pin.
+    fn make(pins: &Path) -> io::Result<Self>;
+
     /// # Errors
     ///
     /// When the map is not pinned there yet, or is not of its shape.
-    pub fn open(pins: &Path) -> io::Result<Self> {
-        Self::of(MapData::from_pin(pins.join(LEARNED)).map_err(not_open)?)
+    fn open(pins: &Path) -> io::Result<Self> {
+        Self::of(MapData::from_pin(pins.join(Self::NAME)).map_err(not_open)?)
     }
+}
+
+fn made(pins: &Path, name: &'static str, shape: aya_obj::Map) -> io::Result<MapData> {
+    let data = MapData::create(shape, name, None).map_err(not_open)?;
+    data.pin(pins.join(name)).map_err(io::Error::other)?;
+    Ok(data)
+}
+
+impl PinnedMap for LearnedMap {
+    const NAME: &'static str = LEARNED;
 
     fn of(data: MapData) -> io::Result<Self> {
         let id = data.info().map_err(not_open)?.id();
@@ -193,12 +223,11 @@ impl LearnedMap {
         Ok(Self { map, id })
     }
 
-    /// Makes the map in the crate's shape and pins it, for a loader that has not.
-    ///
-    /// # Errors
-    ///
-    /// When the kernel refuses the map or its pin.
-    pub fn make(pins: &Path) -> io::Result<Self> {
+    fn id(&self) -> u32 {
+        self.id
+    }
+
+    fn make(pins: &Path) -> io::Result<Self> {
         let shape = aya_obj::Map::new_from_params(
             LPM_TRIE,
             u32::try_from(size_of::<Key<Reached>>()).unwrap_or(u32::MAX),
@@ -206,12 +235,81 @@ impl LearnedMap {
             LEARNED_ENTRIES,
             LEARNED_FLAGS,
         );
-        let data = MapData::create(shape, LEARNED, None).map_err(not_open)?;
-        data.pin(pins.join(LEARNED)).map_err(io::Error::other)?;
-        Self::of(data)
+        Self::of(made(pins, LEARNED, shape)?)
     }
 }
 
+pub struct EndpointsMap {
+    map: HashMap<MapData, [u8; 4], u8>,
+    id: u32,
+}
+
+impl PinnedMap for EndpointsMap {
+    const NAME: &'static str = ENDPOINTS;
+
+    fn of(data: MapData) -> io::Result<Self> {
+        let id = data.info().map_err(not_open)?.id();
+        let map = HashMap::try_from(aya::maps::Map::HashMap(data)).map_err(not_open)?;
+        Ok(Self { map, id })
+    }
+
+    fn id(&self) -> u32 {
+        self.id
+    }
+
+    fn make(pins: &Path) -> io::Result<Self> {
+        let shape = aya_obj::Map::new_from_params(
+            HASH,
+            u32::try_from(size_of::<[u8; 4]>()).unwrap_or(u32::MAX),
+            u32::try_from(size_of::<u8>()).unwrap_or(u32::MAX),
+            ENDPOINTS_ENTRIES,
+            ENDPOINTS_FLAGS,
+        );
+        Self::of(made(pins, ENDPOINTS, shape)?)
+    }
+}
+
+// A full hash map refuses a new key with E2BIG, a full LPM trie with ENOSPC.
+fn refused(error: MapError, most: u32) -> io::Error {
+    if let MapError::SyscallError(aya::sys::SyscallError { io_error, .. }) = &error
+        && matches!(io_error.raw_os_error(), Some(libc::E2BIG | libc::ENOSPC))
+    {
+        return io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!("the map is full, at {most} entries"),
+        );
+    }
+    not_open(error)
+}
+
+impl FarEndpoints for EndpointsMap {
+    fn read(&mut self) -> io::Result<BTreeSet<Ipv4Addr>> {
+        self.map
+            .keys()
+            .map(|key| key.map(Ipv4Addr::from).map_err(not_open))
+            .collect()
+    }
+
+    fn put(&mut self, endpoint: Ipv4Addr) -> io::Result<()> {
+        self.map
+            .insert(&endpoint.octets(), &1, 0)
+            .map_err(|error| refused(error, ENDPOINTS_ENTRIES))
+    }
+
+    fn take(&mut self, endpoint: Ipv4Addr) -> io::Result<()> {
+        match self.map.remove(&endpoint.octets()) {
+            Err(MapError::KeyNotFound) | Ok(()) => Ok(()),
+            Err(error) => Err(not_open(error)),
+        }
+    }
+
+    fn renewed(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+}
+
+// The kernel's map type number for a hash map (BPF_MAP_TYPE_HASH).
+const HASH: u32 = 1;
 // The kernel's map type number for an LPM trie (BPF_MAP_TYPE_LPM_TRIE).
 const LPM_TRIE: u32 = 11;
 
@@ -273,7 +371,7 @@ impl Learned for LearnedMap {
     ) -> io::Result<()> {
         self.map
             .insert(&key(vni, block), &ways_of(reaching), 0)
-            .map_err(not_open)
+            .map_err(|error| refused(error, LEARNED_ENTRIES))
     }
 
     fn take(&mut self, (vni, block): (Vni, Ipv4Net)) -> io::Result<()> {
@@ -408,28 +506,65 @@ impl Cards for HostCards {
     }
 }
 
-pub struct LazyLearned {
+/// A pinned map opened when first needed, and again when its pin changes.
+pub struct Lazy<M> {
     pins: std::path::PathBuf,
-    map: Option<LearnedMap>,
+    map: Option<M>,
 }
 
-impl LazyLearned {
+pub type LazyLearned = Lazy<LearnedMap>;
+pub type LazyEndpoints = Lazy<EndpointsMap>;
+
+impl<M: PinnedMap> Lazy<M> {
     #[must_use]
-    pub fn new(pins: std::path::PathBuf) -> Self {
+    pub const fn new(pins: std::path::PathBuf) -> Self {
         Self { pins, map: None }
     }
 
-    fn map(&mut self) -> io::Result<&mut LearnedMap> {
+    fn map(&mut self) -> io::Result<&mut M> {
         if self.map.is_none() {
-            self.map = Some(LearnedMap::open(&self.pins)?);
+            self.map = Some(M::open(&self.pins)?);
         }
         self.map
             .as_mut()
-            .ok_or_else(|| io::Error::other("the learned map is not there"))
+            .ok_or_else(|| io::Error::other(format!("{} is not there", M::NAME)))
+    }
+
+    fn renew(&mut self) -> io::Result<bool> {
+        let pin = self.pins.join(M::NAME);
+        let pinned = match MapData::from_pin(&pin) {
+            Ok(data) => data,
+            Err(_) if !pin.exists() && self.pins.exists() => {
+                self.map = Some(M::make(&self.pins)?);
+                tracing::warn!(pin = %pin.display(), "the map was not pinned: the speaker made it");
+                return Ok(true);
+            }
+            Err(error) => {
+                self.map = None;
+                return Err(not_open(error));
+            }
+        };
+        let id = pinned.info().map_err(not_open)?.id();
+        if self.map.as_ref().is_some_and(|map| map.id() == id) {
+            return Ok(false);
+        }
+        match M::of(pinned) {
+            Ok(map) => {
+                self.map = Some(map);
+                Ok(true)
+            }
+            Err(error) => {
+                self.map = None;
+                Err(io::Error::other(format!(
+                    "the map pinned at {} is not of this build's shape: {error}",
+                    pin.display()
+                )))
+            }
+        }
     }
 }
 
-impl Learned for LazyLearned {
+impl Learned for Lazy<LearnedMap> {
     fn read(&mut self) -> io::Result<BTreeMap<(Vni, Ipv4Net), BTreeSet<Reaching>>> {
         match self.map() {
             Ok(map) => map.read(),
@@ -446,36 +581,132 @@ impl Learned for LazyLearned {
     }
 
     fn renewed(&mut self) -> io::Result<bool> {
-        let pin = self.pins.join(LEARNED);
-        let pinned = match MapData::from_pin(&pin) {
-            Ok(data) => data,
-            Err(_) if !pin.exists() && self.pins.exists() => {
-                self.map = Some(LearnedMap::make(&self.pins)?);
-                tracing::warn!(pin = %pin.display(), "the learned map was not pinned: the speaker made it");
-                return Ok(true);
-            }
-            Err(error) => {
-                self.map = None;
-                return Err(not_open(error));
-            }
+        self.renew()
+    }
+}
+
+impl FarEndpoints for Lazy<EndpointsMap> {
+    fn read(&mut self) -> io::Result<BTreeSet<Ipv4Addr>> {
+        match self.map() {
+            Ok(map) => map.read(),
+            Err(_) => Ok(BTreeSet::new()),
+        }
+    }
+
+    fn put(&mut self, endpoint: Ipv4Addr) -> io::Result<()> {
+        self.map()?.put(endpoint)
+    }
+
+    fn take(&mut self, endpoint: Ipv4Addr) -> io::Result<()> {
+        self.map()?.take(endpoint)
+    }
+
+    fn renewed(&mut self) -> io::Result<bool> {
+        self.renew()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Advertised {
+    DefaultRoute,
+    Address,
+    OnLinkRoutes,
+    Routes,
+    Mtu,
+    HopLimit,
+}
+
+impl fmt::Display for Advertised {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::DefaultRoute => "a default route (accept_ra_defrtr)",
+            Self::Address => "an address (autoconf)",
+            Self::OnLinkRoutes => "routes to its prefixes (accept_ra_pinfo)",
+            Self::Routes => "routes it names (accept_ra_rt_info_max_plen)",
+            Self::Mtu => "its IPv6 MTU (accept_ra_mtu)",
+            Self::HopLimit => "its hop limit (accept_ra_min_hop_limit)",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Advertisements {
+    pub accept: u8,
+    pub forwarding: bool,
+    pub default_router: bool,
+    pub prefixes: bool,
+    pub autoconf: bool,
+    pub route_length: u8,
+    pub mtu: bool,
+    pub least_hop_limit: u16,
+}
+
+impl Advertisements {
+    /// # Errors
+    ///
+    /// When the link's IPv6 settings cannot be read.
+    pub fn of(link: &Link) -> io::Result<Self> {
+        let directory = Path::new("/proc/sys/net/ipv6/conf").join(link.as_str());
+        let read = |name: &str| -> io::Result<i64> {
+            let path = directory.join(name);
+            let text = std::fs::read_to_string(&path)?;
+            text.trim().parse().map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: {error}", path.display()),
+                )
+            })
         };
-        let id = pinned.info().map_err(not_open)?.id();
-        if self.map.as_ref().is_some_and(|map| map.id == id) {
-            return Ok(false);
+        let route_length = match read("accept_ra_rt_info_max_plen") {
+            Ok(length) => u8::try_from(length).unwrap_or(u8::MAX),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            accept: u8::try_from(read("accept_ra")?).unwrap_or(0),
+            forwarding: read("forwarding")? != 0,
+            default_router: read("accept_ra_defrtr")? != 0,
+            prefixes: read("accept_ra_pinfo")? != 0,
+            autoconf: read("autoconf")? != 0,
+            route_length,
+            mtu: read("accept_ra_mtu")? != 0,
+            least_hop_limit: u16::try_from(read("accept_ra_min_hop_limit")?.max(0))
+                .unwrap_or(u16::MAX),
+        })
+    }
+
+    // As the kernel's ipv6_accept_ra: a forwarding link reads RAs only at accept_ra 2. As its
+    // ndisc_router_discovery: the hop limit is taken only with a default route, and from 256 never.
+    #[must_use]
+    pub fn taken(&self) -> BTreeSet<Advertised> {
+        let read = if self.forwarding {
+            self.accept == 2
+        } else {
+            self.accept != 0
+        };
+        let mut taken = BTreeSet::new();
+        if !read {
+            return taken;
         }
-        match LearnedMap::of(pinned) {
-            Ok(map) => {
-                self.map = Some(map);
-                Ok(true)
-            }
-            Err(error) => {
-                self.map = None;
-                Err(io::Error::other(format!(
-                    "the map pinned at {} is not of this build's shape: {error}",
-                    pin.display()
-                )))
+        if self.default_router {
+            taken.insert(Advertised::DefaultRoute);
+        }
+        if self.prefixes {
+            taken.insert(Advertised::OnLinkRoutes);
+            if self.autoconf {
+                taken.insert(Advertised::Address);
             }
         }
+        if self.route_length > 0 {
+            taken.insert(Advertised::Routes);
+        }
+        if self.mtu {
+            taken.insert(Advertised::Mtu);
+        }
+        if self.default_router && self.least_hop_limit < 256 {
+            taken.insert(Advertised::HopLimit);
+        }
+        taken
     }
 }
 

@@ -18,12 +18,39 @@ fn namespaced(test: &str) -> bool {
     namespaced_at(&format!("link::space::{test}"))
 }
 
+/// The programs the namespace tests run, and the Ubuntu package of each.
+const NEEDED: [(&str, &str); 3] = [
+    ("unshare", "util-linux"),
+    ("nsenter", "util-linux"),
+    ("ip", "iproute2"),
+];
+
+/// Sets a setting of this network namespace's, as `sysctl -w` would, without that program.
+pub(crate) fn set_here(setting: &str, value: &str) {
+    let path = format!("/proc/sys/{}", setting.replace('.', "/"));
+    std::fs::write(&path, value).unwrap_or_else(|error| panic!("{path}: {error}"));
+}
+
 /// As `namespaced`, for a test named by its whole path.
 pub(crate) fn namespaced_at(name: &str) -> bool {
     if std::env::var_os(INSIDE).is_some() {
         return true;
     }
     let test = name;
+    if crate::testing::as_root() {
+        eprintln!(
+            "{test} skipped: run as root; it makes its namespaces as a user (./check runs it so)"
+        );
+        return false;
+    }
+    for (program, package) in NEEDED {
+        if Command::new(program).arg("--version").output().is_err() {
+            eprintln!(
+                "{test} skipped: {program} is not installed here (./setup installs {package})"
+            );
+            return false;
+        }
+    }
     let Ok(exe) = std::env::current_exe() else {
         panic!("the test binary cannot be found")
     };
@@ -102,11 +129,15 @@ pub(crate) fn elsewhere(body: impl FnOnce() + Send + 'static) -> (u32, threads::
 /// Two namespaces joined by a veth pair, `left` here and `right` in the other.
 pub(crate) fn cabled(tid: u32) {
     run_here("ip", &["link", "set", "lo", "up"]);
-    run_here("sysctl", &["-qw", "net.ipv6.conf.default.accept_dad=0"]);
+    set_here("net.ipv6.conf.default.accept_dad", "0");
     there(tid, &["ip", "link", "set", "lo", "up"]);
     there(
         tid,
-        &["sysctl", "-qw", "net.ipv6.conf.default.accept_dad=0"],
+        &[
+            "sh",
+            "-c",
+            "echo 0 > /proc/sys/net/ipv6/conf/default/accept_dad",
+        ],
     );
     run_here(
         "ip",
@@ -254,16 +285,17 @@ fn two_ends_keep_one_connection_once_the_session_is_up() {
     if !namespaced("two_ends_keep_one_connection_once_the_session_is_up") {
         return;
     }
-    let (tid, go, mut right) = speaker_elsewhere("right", settings(12, 9));
+    let (tid, go, mut right) = speaker_elsewhere("right", settings(12, 3));
     cabled(tid);
     let _ = go.send(());
     runtime().block_on(async {
-        let (mut left, _carried) = speaker("left", settings(11, 9));
+        let (mut left, _carried) = speaker("left", settings(11, 3));
         assert!(
             settle(&mut left, &mut right).await,
             "the two ends settle on one session"
         );
         let before = connections_opened(None) + connections_opened(Some(tid));
+        // Twice the hold agreed: a session one end has and the other has not ends by then.
         sleep(Duration::from_secs(6)).await;
         let opened =
             (connections_opened(None) + connections_opened(Some(tid))).saturating_sub(before);
@@ -273,7 +305,11 @@ fn two_ends_keep_one_connection_once_the_session_is_up() {
         );
         assert!(
             !until(&mut left, Duration::from_millis(100), is_down).await,
-            "the session stays"
+            "the session stays, keepalives passing each way"
+        );
+        assert!(
+            !until(&mut right, Duration::from_millis(100), is_down).await,
+            "on both ends"
         );
     });
 }

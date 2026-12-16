@@ -11,8 +11,11 @@ use crate::session::Agreed;
 use crate::testing::Fake;
 use crate::wire::{RouterAddress, Targets};
 
-type Speaker =
-    Core<Fake<Ipv4Net, crate::rib::Hops>, Fake<(Vni, Ipv4Net), BTreeSet<crate::rib::Reaching>>>;
+type Speaker = Core<
+    Fake<Ipv4Net, crate::rib::Hops>,
+    Fake<(Vni, Ipv4Net), BTreeSet<crate::rib::Reaching>>,
+    Fake<Ipv4Addr, ()>,
+>;
 
 struct Bench {
     core: Speaker,
@@ -30,7 +33,7 @@ fn config() -> EvpnConfig {
     }
     .read(Node {
         address: None,
-        machines: "10.64.0.0/10".parse().expect("a block"),
+        machines: virtax_fabric_endpoint::Block::parse("10.64.0.0/10").expect("a block"),
     })
     .expect("an endpoint")
 }
@@ -58,7 +61,12 @@ fn bench_after(before: impl FnOnce(&std::path::Path)) -> Bench {
     let (to_up1, up1) = mpsc::unbounded_channel();
     let (to_up2, up2) = mpsc::unbounded_channel();
     let carried = BTreeMap::from([(Link::new("up1"), to_up1), (Link::new("up2"), to_up2)]);
-    let reconciler = Reconciler::new(Fake::default(), Fake::default()).expect("read back");
+    let reconciler = Reconciler::new(
+        Fake::default(),
+        Fake::default(),
+        Fake::<Ipv4Addr, ()>::default(),
+    )
+    .expect("read back");
     let core = Core::new(
         &config(),
         own(),
@@ -126,7 +134,7 @@ fn drain(receiver: &mut UnboundedReceiver<Carried>) -> Vec<(Vec<Message>, bool)>
 fn evpn_blocks(messages: &[Message]) -> (Vec<Ipv4Net>, Vec<Ipv4Net>) {
     let block_of = |route: &EvpnRoute| match route {
         EvpnRoute::Prefix(prefix) => Some(prefix.block),
-        EvpnRoute::Host(_) => None,
+        EvpnRoute::Host(_) | EvpnRoute::Other { .. } => None,
     };
     let (mut announced, mut withdrawn) = (Vec::new(), Vec::new());
     for message in messages {
@@ -413,7 +421,12 @@ async fn the_switchs_admin_down_leaves_the_link_and_a_failed_check_takes_it_out(
     let (to_up1, _up1) = mpsc::unbounded_channel();
     let (to_up2, _up2) = mpsc::unbounded_channel();
     let carried = BTreeMap::from([(Link::new("up1"), to_up1), (Link::new("up2"), to_up2)]);
-    let reconciler = Reconciler::new(table.clone(), Fake::default()).expect("read back");
+    let reconciler = Reconciler::new(
+        table.clone(),
+        Fake::default(),
+        Fake::<Ipv4Addr, ()>::default(),
+    )
+    .expect("read back");
     let mut bench = Bench {
         core: Core::new(
             &config(),
@@ -474,7 +487,12 @@ async fn a_route_the_kernel_dropped_is_put_back_after_a_link_event() {
     let dir = tempfile::tempdir().expect("a directory");
     let (to_up1, _up1) = mpsc::unbounded_channel();
     let carried = BTreeMap::from([(Link::new("up1"), to_up1)]);
-    let reconciler = Reconciler::new(table.clone(), Fake::default()).expect("read back");
+    let reconciler = Reconciler::new(
+        table.clone(),
+        Fake::default(),
+        Fake::<Ipv4Addr, ()>::default(),
+    )
+    .expect("read back");
     let mut bench = Bench {
         core: Core::new(
             &config(),
@@ -659,6 +677,12 @@ async fn knowing_no_network_withdraws_everything() {
 #[tokio::test]
 async fn a_record_that_cannot_be_written_stays_as_it_was() {
     use std::os::unix::fs::PermissionsExt;
+    if crate::testing::as_root() {
+        eprintln!(
+            "a_record_that_cannot_be_written_stays_as_it_was skipped: root writes into a read-only directory"
+        );
+        return;
+    }
     let mut bench = bench();
     let (answer, _) = oneshot::channel();
     bench.core.request(Request::Connect(
@@ -721,7 +745,12 @@ fn table_bench(gate: Gate, table: &Fake<Ipv4Net, crate::rib::Hops>) -> Bench {
     let (to_up1, up1) = mpsc::unbounded_channel();
     let (to_up2, up2) = mpsc::unbounded_channel();
     let carried = BTreeMap::from([(Link::new("up1"), to_up1), (Link::new("up2"), to_up2)]);
-    let reconciler = Reconciler::new(table.clone(), Fake::default()).expect("read back");
+    let reconciler = Reconciler::new(
+        table.clone(),
+        Fake::default(),
+        Fake::<Ipv4Addr, ()>::default(),
+    )
+    .expect("read back");
     Bench {
         core: Core::new(
             &config(),

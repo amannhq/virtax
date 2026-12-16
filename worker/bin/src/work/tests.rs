@@ -6941,3 +6941,25 @@ fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
     );
     assert_ne!(nets[0].0, nets[1].0, "each its own tap");
 }
+
+#[test]
+fn connections_are_carried_only_for_the_machines_own_nets_of_the_clusters_scope() {
+    let id = MachineId::from("m");
+    let own = vec![
+        (
+            String::from("vx-own"),
+            std::net::Ipv4Addr::new(10, 9, 0, 7),
+            virtax_network::Scope::Cluster,
+        ),
+        (
+            String::from("vx-connected"),
+            std::net::Ipv4Addr::new(10, 9, 0, 8),
+            virtax_network::Scope::Evpn(virtax_network::Vni::new(10042).expect("a number")),
+        ),
+    ];
+    let sent = ["10.9.0.7", "10.9.0.8", "10.9.0.9", "no address"].map(String::from);
+    assert_eq!(
+        super::redirect::carried_for(&id, "w2", &sent, &own),
+        [std::net::Ipv4Addr::new(10, 9, 0, 7)]
+    );
+}

@@ -1,6 +1,10 @@
 #[cfg(test)]
 mod answers_tests;
 mod control_api;
+#[cfg(test)]
+mod endpoint_host_tests;
+#[cfg(test)]
+mod endpoint_tests;
 mod failure;
 #[cfg(test)]
 mod follows_tests;
