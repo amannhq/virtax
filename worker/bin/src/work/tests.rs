@@ -24,6 +24,7 @@ mod ahead;
 mod alter;
 mod arrived;
 mod back;
+mod fabric;
 
 /// A worker's peers as the tests serve them: what `Peers` answers, and a
 /// round of pages taken and counted, since the worker a machine moves to is
@@ -48,6 +49,10 @@ static LASTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
 /// Every chunk of a round a fake worker-1 took, by every test: the machine
 /// and how many runs the chunk carried.
 static CHUNKS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
+/// Taps the stand-in vmms refuse to hold.
+static HOLD_REFUSED: std::sync::LazyLock<Mutex<BTreeSet<String>>> =
+    std::sync::LazyLock::new(Mutex::default);
 
 /// Machines a fake worker-1 expected once, and refuses to expect again.
 static EXPECTED_ONCE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -1102,7 +1107,14 @@ impl Vmm for FakeVmm {
         &self,
         request: Request<vmm::HoldRequest>,
     ) -> Result<Response<vmm::Spare>, Status> {
-        self.0.lock().unwrap().held_taps = request.into_inner().taps;
+        let taps = request.into_inner().taps;
+        if taps
+            .iter()
+            .any(|tap| HOLD_REFUSED.lock().unwrap().contains(tap))
+        {
+            return Err(Status::unavailable("this vmm holds no taps"));
+        }
+        self.0.lock().unwrap().held_taps = taps;
         Ok(Response::new(vmm::Spare {}))
     }
 
@@ -1755,6 +1767,10 @@ impl Processes for FakeProcesses {
 
     fn remove_tap(&self, tap: &str) {
         self.taps.lock().unwrap().remove(tap);
+    }
+
+    fn has_tap(&self, tap: &str) -> bool {
+        self.taps.lock().unwrap().contains(tap)
     }
 
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
