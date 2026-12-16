@@ -665,8 +665,17 @@ impl ClusterSpec {
 /// Every worker's endpoint in a fabric, its own table with the cluster part, judged as its own
 /// program judges it, and what the cluster part reserves read as a control node reads it.
 fn check_evpn(spec: &ClusterSpec) -> Result<()> {
+    let mut given: BTreeMap<Ipv4Addr, &str> = BTreeMap::new();
     for node in &spec.worker {
-        node.endpoint(&spec.cluster)?;
+        if let Some(endpoint) = node.endpoint(&spec.cluster)?
+            && let Some(first) = given.insert(endpoint.address, &node.name)
+        {
+            bail!(
+                "workers '{first}' and '{}' give one endpoint address, {}: no two hosts of a fabric have the same one",
+                node.name,
+                endpoint.address
+            );
+        }
     }
     if let Some(reserved) = spec
         .cluster

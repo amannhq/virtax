@@ -849,10 +849,15 @@ pub(crate) fn links_check(at: Ipv4Addr, endpoint: &Endpoint) -> String {
         ));
         return format!("echo {words} >&2\nexit 1\n");
     }
-    let functions = ["endpoint_reached", "endpoint_refused"]
-        .iter()
-        .map(|name| install_node_function(name).unwrap_or_default())
-        .collect::<String>();
+    let functions = [
+        "endpoint_reached",
+        "endpoint_routes",
+        "endpoint_carried",
+        "endpoint_refused",
+    ]
+    .iter()
+    .map(|name| install_node_function(name).unwrap_or_default())
+    .collect::<String>();
     let links = endpoint
         .links
         .iter()
@@ -860,8 +865,9 @@ pub(crate) fn links_check(at: Ipv4Addr, endpoint: &Endpoint) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        "{functions}refused=$(endpoint_refused {} {links})\n[ -z \"$refused\" ] || {{ echo \"$refused\" >&2; exit 1; }}\n",
-        shell_quote(&at.to_string())
+        "{functions}refused=$(endpoint_refused {} {} {links})\n[ -z \"$refused\" ] || {{ echo \"$refused\" >&2; exit 1; }}\n",
+        shell_quote(&at.to_string()),
+        shell_quote(&endpoint.address.to_string()),
     )
 }
 
@@ -878,7 +884,7 @@ pub(crate) fn a_card_s_name(name: &str) -> bool {
 
 /// What the hosts the preflight found say against the workers' endpoints, given each node's host
 /// as the host itself tells it: two nodes on one host share its one endpoint, so they may not say
-/// two; and no two hosts have one endpoint address.
+/// two.
 pub(crate) fn endpoints_by_host(
     hosts: &BTreeMap<String, String>,
     endpoints: &BTreeMap<String, Endpoint>,
@@ -903,33 +909,13 @@ pub(crate) fn endpoints_by_host(
             }
         }
     }
-    let mut by_address: BTreeMap<Ipv4Addr, Vec<(&str, &str)>> = BTreeMap::new();
-    for (host, said) in &by_host {
-        if let Some((name, endpoint)) = said.first() {
-            by_address
-                .entry(endpoint.address)
-                .or_default()
-                .push((name, host));
-        }
-    }
-    for (address, named) in by_address {
-        if named.len() > 1 {
-            let names = named
-                .iter()
-                .map(|(name, _)| format!("'{name}'"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            refusals.push(format!(
-                "the cluster file gives one endpoint address, {address}, on two hosts: workers {names}"
-            ));
-        }
-    }
     refusals
 }
 
-/// Looks at one host before any is changed; what the host says it is, its machine id, so that two
-/// nodes on one host are told from the host itself. A host that says none is taken as a host of
-/// its own.
+/// Looks at one host before any is changed; what the host says it is, its machine id and the id
+/// of the boot it runs, so that two nodes on one host are told from the host itself: hosts cloned
+/// with one machine id still run boots of their own. A host that says neither is taken as a host
+/// of its own.
 async fn preflight_host(
     name: &str,
     target: &str,
@@ -955,7 +941,9 @@ command -v systemctl >/dev/null 2>&1 || { echo "systemd (systemctl) is required"
         script.push_str(kernel_check);
     }
     script.push_str(strict_checks);
-    script.push_str("echo \"host $(cat /etc/machine-id 2>/dev/null)\"\n");
+    script.push_str(
+        "echo \"host $(cat /etc/machine-id 2>/dev/null) $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)\"\n",
+    );
 
     let output = ssh::run_stdin(target, "sh -s", script.as_bytes())
         .await
@@ -1683,6 +1671,7 @@ pub(crate) fn endpoint_probe(files: &RenderedWorker) -> String {
     };
     let functions = [
         "endpoint_carried",
+        "endpoint_routes",
         "endpoint_settings",
         "endpoint_links_marked",
         "endpoint_differs",

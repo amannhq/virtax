@@ -320,21 +320,17 @@ fn two_nodes_on_one_host_share_its_one_endpoint_and_may_not_say_two() {
 }
 
 #[test]
-fn one_endpoint_address_on_two_hosts_is_refused_whatever_their_addresses_say() {
-    let one = endpoint([10, 255, 0, 21], "65000");
-    let hosts = named(&[
-        ("worker-0", "machine a".to_owned()),
-        ("worker-1", "machine b".to_owned()),
-    ]);
-    let refused = endpoints_by_host(
-        &hosts,
-        &named(&[("worker-0", one.clone()), ("worker-1", one)]),
-    );
-    assert_eq!(
-        refused,
-        vec![
-            "the cluster file gives one endpoint address, 10.255.0.21, on two hosts: workers 'worker-0', 'worker-1'"
-        ]
+fn one_endpoint_address_on_two_workers_is_refused_when_the_file_is_read() {
+    let said = refusal(&file(
+        LINKS,
+        &[
+            "evpn = { as = 4200001021, endpoint = \"10.255.0.21\" }",
+            "evpn = { as = 4200001022, endpoint = \"10.255.0.21\" }",
+        ],
+    ));
+    assert!(
+        said.contains("workers 'worker-0' and 'worker-1' give one endpoint address, 10.255.0.21"),
+        "{said}"
     );
 }
 

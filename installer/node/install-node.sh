@@ -1119,13 +1119,29 @@ endpoint_reached() {
     ip route get "$1" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p'
 }
 
-# Why the cards LINK... cannot be this host's links to a fabric, for a node reached at AT, in words; nothing when they
-# can. The first fault in the order the spec names them, whichever link it is of: a card the host lacks, then one in
-# use (a member of a bond or of a bridge, or carrying the node's address), then the one the installer reaches the host
-# through, then one that carries other addresses of the host's own, which is refused and not freed.
+# The kinds of card a link may be, as `ip -d -j link` names a card's kind: none, a plain card. A test gives its own.
+endpoint_kinds=${endpoint_kinds:-}
+
+# What of the host's own goes by the card LINK, one a line: every route by it, IPv4 or IPv6, but the link's own
+# link-local ones and the speaker's own (its protocol, 158).
+endpoint_routes() {
+    {
+        ip -4 route show table all dev "$1"
+        ip -6 route show table all dev "$1"
+    } 2>/dev/null | grep -v -e ' proto 158' -e '^fe80::/64 ' -e '^local fe80:' -e '^multicast ff00::/8 ' -e '^anycast fe80:' |
+        grep . || true
+}
+
+# Why the cards LINK... cannot be this host's links to a fabric at ENDPOINT, for a node reached at AT, in words; nothing
+# when they can. The first fault in the order the spec names them, whichever link it is of: a card the host lacks; then
+# one in use: a member of anything (a bond, a bridge, a VRF, a switch of its own), the master of anything, one with a
+# device on it (a VLAN, a macvlan), one that is no plain card (it has a kind), or one that carries the node's address;
+# then the one the installer reaches the host through; then one that carries an address of its own, or by which a route
+# of the host's goes, which is refused and not freed. Then the host itself: an endpoint address that is already on one
+# of its cards is not moved, and a node address on none of them leaves the links' size untold.
 endpoint_refused() {
-    local at="$1" link reached own
-    shift
+    local at="$1" endpoint="$2" link reached own kind upper
+    shift 2
     for link in "$@"; do
         if [ ! -e "/sys/class/net/$link" ]; then
             echo "the host has no card named $link (link-not-there)"
@@ -1133,9 +1149,15 @@ endpoint_refused() {
         fi
     done
     for link in "$@"; do
-        if [ -d "/sys/class/net/$link/bonding_slave" ] || [ -d "/sys/class/net/$link/brport" ] ||
+        kind=$(ip -d -j link show dev "$link" | sed -n 's/.*"info_kind":"\([^"]*\)".*/\1/p')
+        upper=$(find "/sys/class/net/$link/" -maxdepth 1 \( -name 'upper_*' -o -name 'lower_*' \) -printf '%f ')
+        # shellcheck disable=SC2086 # the kinds are words
+        if [ -n "$kind" ] && printf '%s\n' ${endpoint_kinds:-} | grep -qx "$kind"; then
+            kind=""
+        fi
+        if [ -e "/sys/class/net/$link/master" ] || [ -n "$upper" ] || [ -n "$kind" ] ||
             ip -o -4 addr show dev "$link" | awk '{print $4}' | grep -qx "$at/[0-9]*"; then
-            echo "the card $link is a member of a bond or of a bridge, or carries the address the node is reached at: it cannot be a link of its own to the fabric (link-in-use)"
+            echo "the card $link is a member or the master of another device, has a device on it, is no plain card${kind:+ (it is a $kind)}, or carries the address the node is reached at: it cannot be a link of its own to the fabric (link-in-use)"
             return 0
         fi
     done
@@ -1143,7 +1165,7 @@ endpoint_refused() {
     for link in "$@"; do
         case " $reached " in
         *" $link "*)
-            echo "the card $link is the one the installer reaches the host through: a link in use is never taken for the fabric"
+            echo "the card $link is the one the installer reaches the host through: a link in use is never taken for the fabric (link-in-use)"
             return 0
             ;;
         esac
@@ -1151,10 +1173,23 @@ endpoint_refused() {
     for link in "$@"; do
         own=$(ip -o addr show dev "$link" | awk '$3 == "inet" || ($3 == "inet6" && $0 !~ / scope link /) {printf "%s ", $4}')
         if [ -n "$own" ]; then
-            echo "the card $link carries addresses of the host's own (${own% }): a link in use for something else is refused, not freed"
+            echo "the card $link carries addresses of the host's own (${own% }): a link in use for something else is refused, not freed (link-in-use)"
+            return 0
+        fi
+        own=$(endpoint_routes "$link" | head -n 3 | tr '\n' ';')
+        if [ -n "$own" ]; then
+            echo "routes of the host's own go by the card $link (${own%;}): a link in use for something else is refused, not freed (link-in-use)"
             return 0
         fi
     done
+    own=$(ip -o -4 addr show | awk -v at="$endpoint" '{split($4, a, "/")} a[1] == at && $0 !~ / lo:virtax/ {print $2; exit}')
+    if [ -n "$own" ]; then
+        echo "the endpoint address $endpoint is already the host's, on $own: nothing of the host's is moved"
+        return 0
+    fi
+    if ! endpoint_carried "$at" >/dev/null; then
+        echo "no card of the host has the node's address $at, so what the links between hosts carry cannot be told"
+    fi
 }
 
 # How large the packets are that the links between hosts carry: the MTU of the card that has the node's address AT.
@@ -1214,14 +1249,25 @@ endpoint_take_in() {
     echo 0 >/proc/sys/net/ipv4/conf/all/rp_filter
 }
 
+# Brings the link LINK to what it is as one of the endpoint's, its card being there: its settings, packets of MTU bytes
+# at least, and up. What is so already is left alone.
+endpoint_link_up() {
+    local mtu="$1" link="$2" path value
+    endpoint_settings "$link" | sed 1d | while read -r path value; do
+        [ "$(cat "/proc/sys/$path")" = "$value" ] || echo "$value" >"/proc/sys/$path"
+    done
+    [ "$(cat "/sys/class/net/$link/mtu")" -ge "$mtu" ] || ip link set dev "$link" mtu "$mtu"
+    ip link show "$link" up | grep -q . || ip link set dev "$link" up
+}
+
 # Brings the host to what an endpoint at ENDPOINT with the links LINK... needs, and changes nothing that already is so:
-# the settings first, then the endpoint address as the host's own on its loopback device, which is no card, under a
-# label of virtax's own that tells it from any address of the host's, then each link carrying packets of MTU bytes at
-# least, and up.
+# the host's own settings, then the endpoint address as the host's own on its loopback device, which is no card, under a
+# label of virtax's own that tells it from any address of the host's, then each link whose card is there. A link whose
+# card is not there holds nothing up: it is said, and brought up when its card appears (endpoint_udev).
 endpoint_up() {
     local endpoint="$1" mtu="$2" path value other link
     shift 2
-    endpoint_settings "$@" | while read -r path value; do
+    endpoint_settings | while read -r path value; do
         [ "$(cat "/proc/sys/$path")" = "$value" ] || echo "$value" >"/proc/sys/$path"
     done
     endpoint_take_in "$@"
@@ -1231,8 +1277,11 @@ endpoint_up() {
     ip -o -4 addr show label lo:virtax | awk '{print $4}' | grep -qx "$endpoint/32" ||
         ip addr add "$endpoint/32" dev lo label lo:virtax
     for link in "$@"; do
-        [ "$(cat "/sys/class/net/$link/mtu")" -ge "$mtu" ] || ip link set dev "$link" mtu "$mtu"
-        ip link show "$link" up | grep -q . || ip link set dev "$link" up
+        if [ -e "/sys/class/net/$link" ]; then
+            endpoint_link_up "$mtu" "$link"
+        else
+            echo "virtax-endpoint: the card of the link $link is not there; the link is brought up when it appears" >&2
+        fi
     done
 }
 
@@ -1245,8 +1294,8 @@ endpoint_differs() {
     mtu=$(endpoint_carried "$at") || mtu=0
     addresses=$(ip -o -4 addr show label lo:virtax | awk '{print $4}')
     if [ "$addresses" != "$endpoint/32" ] ||
-        [ ! -x "$root/usr/local/lib/virtax/virtax-endpoint" ] ||
-        ! grep -qx "Environment=VIRTAX_LINK_MTU=$mtu" "$root/etc/systemd/system/virtax-endpoint.service" 2>/dev/null ||
+        ! grep -qxF "    endpoint_up $endpoint $mtu $*" "$root/usr/local/lib/virtax/virtax-endpoint" 2>/dev/null ||
+        [ ! -e "$root/etc/systemd/system/virtax-endpoint.service" ] ||
         [ ! -e "$root/etc/systemd/system/multi-user.target.wants/virtax-endpoint.service" ]; then
         echo "the endpoint address"
     fi
@@ -1260,6 +1309,8 @@ endpoint_differs() {
                 grep -qx "$path = $value" "$root/etc/sysctl.d/60-virtax-endpoint.conf" 2>/dev/null || wrong=1
         done
         [ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter)" = 0 ] || wrong=1
+        grep -q "KERNEL==\"$link\"" "$root/etc/udev/rules.d/60-virtax-endpoint.rules" 2>/dev/null || wrong=1
+        [ -z "$(endpoint_routes "$link")" ] || wrong=1
         [ "$wrong" = 0 ] || echo "the link $link"
     done
     for link in $(endpoint_links_marked "$root"); do
@@ -1274,21 +1325,16 @@ endpoint_differs() {
     fi
 }
 
-# The unit that brings the host back to its endpoint at each start, before the host's own network is brought up and
-# once each link's card is there; links carry packets of MTU bytes at least.
+# The unit that brings the host back to its endpoint at each start, before the host's own network is brought up, and
+# again whenever the host's own settings are applied anew (systemd-sysctl), which would put the check of where a packet
+# came from back on the links. It waits for no card: a link whose card comes later is brought up by endpoint_udev.
 endpoint_unit() {
-    local mtu="$1" devices link
-    shift
-    devices=""
-    for link in "$@"; do
-        devices="$devices $(systemd-escape --path --suffix=device "/sys/subsystem/net/devices/$link")"
-    done
-    cat <<UNIT
+    cat <<'UNIT'
 [Unit]
 Description=Virtax: this host as an endpoint in a fabric
 DefaultDependencies=no
-Requires=${devices# }
-After=${devices# } systemd-sysctl.service
+After=systemd-sysctl.service
+PartOf=systemd-sysctl.service
 Before=network-pre.target virtax-speaker.service virtax-worker.service shutdown.target
 Wants=network-pre.target
 Conflicts=shutdown.target
@@ -1296,13 +1342,31 @@ Conflicts=shutdown.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-EnvironmentFile=/etc/virtax/endpoint.env
-Environment=VIRTAX_LINK_MTU=$mtu
 ExecStart=/usr/local/lib/virtax/virtax-endpoint
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+}
+
+# The rules that bring each link up as its card appears, whenever that is, with the settings udev has already applied
+# from /etc/sysctl.d.
+endpoint_udev() {
+    local link
+    echo "# virtax: this host's endpoint in a fabric; written by virtax-install"
+    for link in "$@"; do
+        echo "ACTION==\"add\", SUBSYSTEM==\"net\", KERNEL==\"$link\", RUN+=\"/usr/local/lib/virtax/virtax-endpoint $link\""
+    done
+}
+
+# What tells NetworkManager to leave the links alone: added to the host's own list of cards it leaves alone, never in
+# its place.
+endpoint_networkmanager() {
+    local link list=""
+    for link in "$@"; do
+        list="$list;interface-name:$link"
+    done
+    printf '[keyfile]\nunmanaged-devices+=%s\n' "${list#;}"
 }
 
 # The speaker's unit: the worker's own program as the speaker, given the worker's configuration, started once the host
@@ -1347,6 +1411,7 @@ endpoint_left() {
     [ ! -e "$root/etc/systemd/system/virtax-speaker.service" ] || echo "the speaker"
     if [ -e "$root/etc/systemd/system/virtax-endpoint.service" ] || [ -e "$root/usr/local/lib/virtax/virtax-endpoint" ] ||
         [ -e "$root/etc/sysctl.d/60-virtax-endpoint.conf" ] || [ -e "$root/etc/NetworkManager/conf.d/virtax-endpoint.conf" ] ||
+        [ -e "$root/etc/udev/rules.d/60-virtax-endpoint.rules" ] ||
         [ -n "$(endpoint_links_marked "$root")" ]; then
         echo "what brings the endpoint back at a start"
     fi
@@ -1381,7 +1446,7 @@ take_back_endpoint() {
         had=1
     done
     for unit in /usr/local/lib/virtax/virtax-endpoint /etc/sysctl.d/60-virtax-endpoint.conf \
-        /etc/NetworkManager/conf.d/virtax-endpoint.conf; do
+        /etc/NetworkManager/conf.d/virtax-endpoint.conf /etc/udev/rules.d/60-virtax-endpoint.rules; do
         if [ -e "$endpoint_root$unit" ]; then
             rm -f "$endpoint_root$unit"
             had=1
@@ -1397,32 +1462,48 @@ take_back_endpoint() {
 # gives.
 endpoint_root=${VIRTAX_ENDPOINT_ROOT:-}
 
-# The program the host runs at each start for its endpoint: endpoint_up and what it needs, as they stand here.
+# The program the host runs at each start for an endpoint at ENDPOINT with links of MTU bytes at least, LINK...: the
+# whole endpoint, or with a link's name the one link whose card has just appeared.
 endpoint_program() {
+    local endpoint="$1" mtu="$2"
+    shift 2
     printf '#!/bin/bash\n# virtax: brings this host back to its endpoint in a fabric at each start; written by virtax-install\nset -euo pipefail\n'
-    declare -f endpoint_settings endpoint_take_in endpoint_up
-    # shellcheck disable=SC2016 # expanded by the program, from the unit's environment
-    printf '# shellcheck disable=SC2086 # the links are words\nendpoint_up "$VIRTAX_ENDPOINT" "$VIRTAX_LINK_MTU" $VIRTAX_LINKS\n'
+    declare -f endpoint_settings endpoint_take_in endpoint_link_up endpoint_up
+    # shellcheck disable=SC2016 # expanded by the program
+    printf 'if [ "$#" -eq 0 ]; then\n    endpoint_up %s %s %s\nelse\n    endpoint_link_up %s "$1"\nfi\n' \
+        "$endpoint" "$mtu" "$*" "$mtu"
+}
+
+# Lets the host's network managers go of the links LINK... at once, each link alone, now that the marks say so: a
+# running systemd-networkd reads its files again, which reconfigures only the links whose file changed, and a running
+# NetworkManager is told each link is not its own. A link they managed takes nothing more from them.
+endpoint_release() {
+    local link
+    if pidof systemd-networkd >/dev/null 2>&1; then
+        networkctl reload
+    fi
+    if pidof NetworkManager >/dev/null 2>&1; then
+        for link in "$@"; do
+            nmcli device set "$link" managed no
+        done
+    fi
 }
 
 # Brings this host to what the endpoint /etc/virtax/endpoint.env gives needs, before the speaker starts, so that it is
 # so again after each start without the installer; a host that already is so is left as it is. Links in use are
-# refused, and nothing else of the host's network is touched: the host's own network manager is told to leave the
-# links alone from its next start, and is not restarted.
+# refused, and nothing else of the host's network is touched: the host's own network managers let go of each link at
+# once, and of nothing else, and are not restarted; then no route of the host's own may go by a link.
 ensure_endpoint() {
-    local refused carried link unit unmanaged=""
+    local refused carried link unit marked=0
     # shellcheck source=/dev/null
     . "$endpoint_root/etc/virtax/endpoint.env"
     # shellcheck disable=SC2086 # the links are words
-    refused=$(endpoint_refused "$VIRTAX_NODE_AT" $VIRTAX_LINKS)
+    refused=$(endpoint_refused "$VIRTAX_NODE_AT" "$VIRTAX_ENDPOINT" $VIRTAX_LINKS)
     if [ -n "$refused" ]; then
         echo "the host cannot be this worker's endpoint in a fabric, and nothing of its network is changed: $refused" >&2
         exit 1
     fi
-    if ! carried=$(endpoint_carried "$VIRTAX_NODE_AT"); then
-        echo "no card of the host has the node's address $VIRTAX_NODE_AT, so what the links between hosts carry cannot be told" >&2
-        exit 1
-    fi
+    carried=$(endpoint_carried "$VIRTAX_NODE_AT")
     for link in $(endpoint_links_marked "$endpoint_root"); do
         case " $VIRTAX_LINKS " in
         *" $link "*) ;;
@@ -1432,17 +1513,23 @@ ensure_endpoint() {
     # shellcheck disable=SC2086 # the links are words
     put_text "$endpoint_root/etc/sysctl.d/60-virtax-endpoint.conf" 0644 "$(endpoint_sysctl $VIRTAX_LINKS)"$'\n'
     for link in $VIRTAX_LINKS; do
-        put_text "$endpoint_root/etc/systemd/network/05-virtax-endpoint-$link.network" 0644 \
-            "[Match]"$'\n'"Name=$link"$'\n\n'"[Link]"$'\n'"Unmanaged=yes"$'\n'
-        unmanaged="$unmanaged;interface-name:$link"
+        unit="$endpoint_root/etc/systemd/network/05-virtax-endpoint-$link.network"
+        [ -e "$unit" ] || marked=1
+        put_text "$unit" 0644 "[Match]"$'\n'"Name=$link"$'\n\n'"[Link]"$'\n'"Unmanaged=yes"$'\n'
     done
     if [ -d "$endpoint_root/etc/NetworkManager" ]; then
-        put_text "$endpoint_root/etc/NetworkManager/conf.d/virtax-endpoint.conf" 0644 \
-            "[keyfile]"$'\n'"unmanaged-devices=${unmanaged#;}"$'\n'
+        # shellcheck disable=SC2086 # the links are words
+        put_text "$endpoint_root/etc/NetworkManager/conf.d/virtax-endpoint.conf" 0644 "$(endpoint_networkmanager $VIRTAX_LINKS)"$'\n'
     fi
-    put_text "$endpoint_root/usr/local/lib/virtax/virtax-endpoint" 0755 "$(endpoint_program)"$'\n'
+    if [ "$marked" -eq 1 ]; then
+        # shellcheck disable=SC2086 # the links are words
+        endpoint_release $VIRTAX_LINKS
+    fi
     # shellcheck disable=SC2086 # the links are words
-    unit=$(endpoint_unit "$carried" $VIRTAX_LINKS)$'\n'
+    put_text "$endpoint_root/usr/local/lib/virtax/virtax-endpoint" 0755 "$(endpoint_program "$VIRTAX_ENDPOINT" "$carried" $VIRTAX_LINKS)"$'\n'
+    # shellcheck disable=SC2086 # the links are words
+    put_text "$endpoint_root/etc/udev/rules.d/60-virtax-endpoint.rules" 0644 "$(endpoint_udev $VIRTAX_LINKS)"$'\n'
+    unit=$(endpoint_unit)$'\n'
     if ! cmp -s <(printf '%s' "$unit") "$endpoint_root/etc/systemd/system/virtax-endpoint.service"; then
         put_text "$endpoint_root/etc/systemd/system/virtax-endpoint.service" 0644 "$unit"
         systemctl daemon-reload
@@ -1457,6 +1544,13 @@ ensure_endpoint() {
     # shellcheck disable=SC2086 # the links are words
     endpoint_up "$VIRTAX_ENDPOINT" "$carried" $VIRTAX_LINKS
     systemctl start virtax-endpoint.service
+    for link in $VIRTAX_LINKS; do
+        refused=$(endpoint_routes "$link" | head -n 3 | tr '\n' ';')
+        if [ -n "$refused" ]; then
+            echo "routes of the host's own still go by the link $link (${refused%;}) once its network manager let it go: the speaker is not started" >&2
+            exit 1
+        fi
+    done
     say "the host is as its endpoint $VIRTAX_ENDPOINT needs, on the links $VIRTAX_LINKS"
 }
 

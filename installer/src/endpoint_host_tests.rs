@@ -32,14 +32,19 @@ fn endpoint_functions() -> String {
         "put_whole",
         "put_text",
         "endpoint_reached",
+        "endpoint_routes",
         "endpoint_refused",
         "endpoint_carried",
         "endpoint_settings",
         "endpoint_take_in",
         "endpoint_sysctl",
+        "endpoint_link_up",
         "endpoint_up",
         "endpoint_differs",
         "endpoint_unit",
+        "endpoint_udev",
+        "endpoint_networkmanager",
+        "endpoint_release",
         "endpoint_program",
         "endpoint_speaker_unit",
         "endpoint_links_marked",
@@ -200,7 +205,7 @@ fn installing(root: &Path) -> String {
     )
     .expect("the endpoint file");
     format!(
-        "set -euo pipefail\nexport PATH={bin}:$PATH\nrole=worker\nrestart_speaker=0\nendpoint_root={root}\n{functions}",
+        "set -euo pipefail\nexport PATH={bin}:$PATH\nrole=worker\nrestart_speaker=0\nendpoint_kinds=veth\nendpoint_root={root}\n{functions}",
         bin = bin.display(),
         root = root.display(),
         functions = endpoint_functions(),
@@ -211,45 +216,103 @@ fn changes(root: &Path) -> String {
     std::fs::read_to_string(root.join("changes.log")).unwrap_or_default()
 }
 
+/// What install-node.sh's probe says the host is not, for the endpoint
+/// with the links `links`, its files under `root`.
+fn probe(root: &Path, links: &str) -> String {
+    format!(
+        "{}{}{}{}{}endpoint_differs {} {AT} {ENDPOINT} {links}",
+        function("endpoint_carried"),
+        function("endpoint_routes"),
+        function("endpoint_settings"),
+        function("endpoint_links_marked"),
+        function("endpoint_differs"),
+        root.display()
+    )
+}
+
+/// What install-node.sh's refusal says of the links `links` on `host`, with
+/// `ssh` before it (an SSH connection, say). The links of these tests are
+/// veth cards, which a test lets be links.
+fn refusal_of(host: &Host, links: &str, ssh: &str) -> String {
+    host.inside(&format!(
+        "{ssh}endpoint_kinds=veth\n{}{}{}{}endpoint_refused {AT} {ENDPOINT} {links}",
+        function("endpoint_reached"),
+        function("endpoint_routes"),
+        function("endpoint_carried"),
+        function("endpoint_refused")
+    ))
+}
+
 #[test]
 #[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
 fn as_root_a_link_in_use_is_refused_and_the_host_is_left_as_it_was() {
     let host = Host::new("refused");
     let bond = host.bond();
-    let refused = |links: &str, ssh: &str| {
-        host.inside(&format!(
-            "{ssh}{}{}endpoint_refused {AT} {links}",
-            function("endpoint_reached"),
-            function("endpoint_refused")
-        ))
+    let refused = |links: &str, ssh: &str| refusal_of(&host, links, ssh);
+    let in_use = |card: &str, kind: &str| {
+        format!(
+            "the card {card} is a member or the master of another device, has a device on it, is no plain card{kind}, or carries the address the node is reached at: it cannot be a link of its own to the fabric (link-in-use)\n"
+        )
     };
     assert_eq!(
         refused("p0 nope", ""),
         "the host has no card named nope (link-not-there)\n",
         "a card the host lacks is said first, whichever link it is of"
     );
-    let in_use = "is a member of a bond or of a bridge, or carries the address the node is reached at: it cannot be a link of its own to the fabric (link-in-use)\n";
-    assert_eq!(refused("ens-a p0", ""), format!("the card p0 {in_use}"));
-    assert_eq!(refused("bond0", ""), format!("the card bond0 {in_use}"));
+    assert_eq!(
+        refused("ens-a p0", ""),
+        in_use("p0", ""),
+        "a port of the bond"
+    );
+    assert_eq!(
+        refused("bond0", ""),
+        in_use("bond0", " (it is a bond)"),
+        "the bond itself"
+    );
+
     host.inside("ip link add br0 type bridge; ip link set ens-b master br0");
     assert_eq!(
         refused("ens-a ens-b", ""),
-        format!("the card ens-b {in_use}")
+        in_use("ens-b", ""),
+        "a port of a bridge"
     );
-    host.inside("ip link set ens-b nomaster; ip link del br0; ip addr add 10.9.9.2/24 dev ens-b");
+    assert_eq!(
+        refused("br0", ""),
+        in_use("br0", " (it is a bridge)"),
+        "a bridge with a port of its own"
+    );
+    host.inside("ip link set ens-b nomaster; ip link del br0");
+
+    host.inside("ip link add link ens-b name ens-b.100 type vlan id 100");
+    assert_eq!(
+        refused("ens-a ens-b", ""),
+        in_use("ens-b", ""),
+        "a card with a VLAN on it"
+    );
+    host.inside("ip link del ens-b.100");
+
+    host.inside("ip link add red type vrf table 10; ip link set ens-b master red");
+    assert_eq!(
+        refused("ens-a ens-b", ""),
+        in_use("ens-b", ""),
+        "a member of a VRF"
+    );
+    host.inside("ip link set ens-b nomaster; ip link del red");
+
+    host.inside("ip addr add 10.9.9.2/24 dev ens-b");
     assert_eq!(
         refused(
             "ens-a ens-b",
             "export SSH_CONNECTION='10.9.9.1 50000 10.9.9.2 22'\n"
         ),
-        "the card ens-b is the one the installer reaches the host through: a link in use is never taken for the fabric\n"
+        "the card ens-b is the one the installer reaches the host through: a link in use is never taken for the fabric (link-in-use)\n"
     );
     assert_eq!(
         refused(
             "ens-a ens-b",
             "export SSH_CONNECTION='10.0.0.1 50000 10.0.0.21 22'\n"
         ),
-        "the card ens-b carries addresses of the host's own (10.9.9.2/24): a link in use for something else is refused, not freed\n"
+        "the card ens-b carries addresses of the host's own (10.9.9.2/24): a link in use for something else is refused, not freed (link-in-use)\n"
     );
     let root = TempDir::new().expect("a directory");
     let output = host.run_inside(&format!("{}\nensure_endpoint", installing(root.path())));
@@ -267,6 +330,36 @@ fn as_root_a_link_in_use_is_refused_and_the_host_is_left_as_it_was() {
         "nothing is changed for a refused link"
     );
     host.inside("ip addr del 10.9.9.2/24 dev ens-b");
+
+    host.inside(
+        "ip link set ens-b up; ip -6 route add default via fe80::1 dev ens-b proto ra metric 1024",
+    );
+    assert_eq!(
+        refused("ens-a ens-b", ""),
+        "routes of the host's own go by the card ens-b (default via fe80::1 proto ra metric 1024 pref medium): a link in use for something else is refused, not freed (link-in-use)\n",
+        "a default route a switch's advertisement gave, which adds no address"
+    );
+    host.inside("ip -6 route del default dev ens-b; ip link set ens-b down");
+
+    host.inside(&format!("ip addr add {ENDPOINT}/24 dev bond0"));
+    assert_eq!(
+        refused("ens-a ens-b", ""),
+        format!(
+            "the endpoint address {ENDPOINT} is already the host's, on bond0: nothing of the host's is moved\n"
+        )
+    );
+    host.inside(&format!("ip addr del {ENDPOINT}/24 dev bond0"));
+    host.inside(&format!("ip addr del {AT}/24 dev bond0"));
+    assert_eq!(
+        refused("ens-a ens-b", ""),
+        format!(
+            "no card of the host has the node's address {AT}, so what the links between hosts carry cannot be told\n"
+        )
+    );
+    host.inside(&format!(
+        "ip addr add {AT}/24 dev bond0; ip route add default via 10.0.0.1 dev bond0"
+    ));
+
     assert_eq!(
         refused(
             "ens-a ens-b",
@@ -349,11 +442,30 @@ fn as_root_the_host_is_brought_to_its_endpoint_left_alone_once_so_and_its_bond_u
             .join("etc/systemd/system/virtax-endpoint.service"),
     )
     .expect("the unit");
-    assert!(unit.contains("Requires=sys-subsystem-net-devices-ens\\x2da.device sys-subsystem-net-devices-ens\\x2db.device\n"), "{unit}");
-    assert!(unit.contains("Before=network-pre.target virtax-speaker.service virtax-worker.service shutdown.target\n"), "{unit}");
     assert!(
-        unit.contains("Environment=VIRTAX_LINK_MTU=9000\n"),
+        !unit.contains("Requires="),
+        "the unit waits for no card: {unit}"
+    );
+    assert!(
+        unit.contains("After=systemd-sysctl.service\nPartOf=systemd-sysctl.service\n"),
         "{unit}"
+    );
+    assert!(unit.contains("Before=network-pre.target virtax-speaker.service virtax-worker.service shutdown.target\n"), "{unit}");
+    let program = std::fs::read_to_string(root.path().join("usr/local/lib/virtax/virtax-endpoint"))
+        .expect("the program");
+    assert!(
+        program.contains(&format!("    endpoint_up {ENDPOINT} 9000 ens-a ens-b\n")),
+        "{program}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            root.path()
+                .join("etc/udev/rules.d/60-virtax-endpoint.rules")
+        )
+        .expect("the rules"),
+        "# virtax: this host's endpoint in a fabric; written by virtax-install\n\
+         ACTION==\"add\", SUBSYSTEM==\"net\", KERNEL==\"ens-a\", RUN+=\"/usr/local/lib/virtax/virtax-endpoint ens-a\"\n\
+         ACTION==\"add\", SUBSYSTEM==\"net\", KERNEL==\"ens-b\", RUN+=\"/usr/local/lib/virtax/virtax-endpoint ens-b\"\n"
     );
     assert_eq!(
         std::fs::read_to_string(
@@ -369,15 +481,9 @@ fn as_root_the_host_is_brought_to_its_endpoint_left_alone_once_so_and_its_bond_u
                 .join("etc/NetworkManager/conf.d/virtax-endpoint.conf")
         )
         .expect("NetworkManager is told"),
-        "[keyfile]\nunmanaged-devices=interface-name:ens-a;interface-name:ens-b\n"
+        "[keyfile]\nunmanaged-devices+=interface-name:ens-a;interface-name:ens-b\n"
     );
-    let differs = format!(
-        "{}{}{}endpoint_differs {} {AT} {ENDPOINT} ens-a ens-b",
-        function("endpoint_carried"),
-        function("endpoint_settings"),
-        function("endpoint_differs"),
-        root.path().display()
-    );
+    let differs = probe(root.path(), "ens-a ens-b");
     assert_eq!(
         host.inside(&differs),
         "",
@@ -417,26 +523,11 @@ fn as_root_the_host_s_own_start_brings_the_endpoint_back_without_the_installer()
     }
     let host = Host::new("again");
     let bond = host.bond();
-    let unit = std::fs::read_to_string(
-        root.path()
-            .join("etc/systemd/system/virtax-endpoint.service"),
-    )
-    .expect("the unit");
-    let mtu = unit
-        .lines()
-        .find_map(|line| line.strip_prefix("Environment=VIRTAX_LINK_MTU="))
-        .expect("the unit says the size");
     host.inside(&format!(
-        "set -a; . {root}/etc/virtax/endpoint.env; VIRTAX_LINK_MTU={mtu}; set +a; {root}/usr/local/lib/virtax/virtax-endpoint",
-        root = root.path().display()
-    ));
-    let differs = format!(
-        "{}{}{}endpoint_differs {} {AT} {ENDPOINT} ens-a ens-b",
-        function("endpoint_carried"),
-        function("endpoint_settings"),
-        function("endpoint_differs"),
+        "{}/usr/local/lib/virtax/virtax-endpoint",
         root.path().display()
-    );
+    ));
+    let differs = probe(root.path(), "ens-a ens-b");
     assert_eq!(
         host.inside(&differs),
         "",
@@ -521,6 +612,7 @@ fn endpoint_files(root: &Path) -> Vec<String> {
         "etc/NetworkManager/conf.d/virtax-endpoint.conf",
         "etc/systemd/network/05-virtax-endpoint-ens-a.network",
         "etc/systemd/network/05-virtax-endpoint-ens-b.network",
+        "etc/udev/rules.d/60-virtax-endpoint.rules",
     ] {
         if root.join(path).exists() {
             found.push(path.to_owned());
@@ -539,7 +631,7 @@ fn as_root_a_host_whose_endpoint_left_the_file_is_taken_back_and_its_bond_untouc
     let bond = host.bond();
     assert_eq!(
         endpoint_files(root.path()).len(),
-        7,
+        8,
         "everything an endpoint brings is there"
     );
     assert_eq!(
@@ -621,18 +713,11 @@ fn as_root_a_link_dropped_from_a_host_that_keeps_its_endpoint_is_taken_back() {
         format!("VIRTAX_ENDPOINT={ENDPOINT}\nVIRTAX_LINKS='ens-a'\nVIRTAX_NODE_AT={AT}\n"),
     )
     .expect("the endpoint file");
-    let differs = format!(
-        "{}{}{}{}endpoint_differs {} {AT} {ENDPOINT} ens-a",
-        function("endpoint_carried"),
-        function("endpoint_settings"),
-        function("endpoint_links_marked"),
-        function("endpoint_differs"),
-        root.path().display()
-    );
+    let differs = probe(root.path(), "ens-a");
     assert_eq!(
         host.inside(&differs),
-        "the link ens-b\n",
-        "the probe says the dropped link is still marked as the endpoint's"
+        "the endpoint address\nthe link ens-b\n",
+        "the probe says the dropped link is still marked as the endpoint's, and the program that brings the endpoint back still names it"
     );
     host.inside(&format!("{script}\nensure_endpoint"));
     assert_eq!(host.inside(&differs), "");
@@ -650,9 +735,15 @@ fn as_root_a_link_dropped_from_a_host_that_keeps_its_endpoint_is_taken_back() {
             .join("etc/systemd/system/virtax-endpoint.service"),
     )
     .expect("kept");
+    assert!(!unit.contains("ens-b"), "{unit}");
+    let rules = std::fs::read_to_string(
+        root.path()
+            .join("etc/udev/rules.d/60-virtax-endpoint.rules"),
+    )
+    .expect("kept");
     assert!(
-        unit.contains("Requires=sys-subsystem-net-devices-ens\\x2da.device\n"),
-        "{unit}"
+        rules.contains("KERNEL==\"ens-a\"") && !rules.contains("ens-b"),
+        "{rules}"
     );
     assert_eq!(
         std::fs::read_to_string(
@@ -660,7 +751,7 @@ fn as_root_a_link_dropped_from_a_host_that_keeps_its_endpoint_is_taken_back() {
                 .join("etc/NetworkManager/conf.d/virtax-endpoint.conf")
         )
         .expect("kept"),
-        "[keyfile]\nunmanaged-devices=interface-name:ens-a\n"
+        "[keyfile]\nunmanaged-devices+=interface-name:ens-a\n"
     );
     assert!(
         host.inside("ip link show ens-b").contains(",UP"),
@@ -755,16 +846,7 @@ fn as_root_the_speaker_begins_on_a_host_brought_to_its_endpoint_and_stops_when_t
 fn as_root_what_the_speaker_refuses_at_a_host_the_installer_refuses_or_brings_about() {
     let root = TempDir::new().expect("a directory");
     let script = installing(root.path());
-    let differs = |host: &Host, links: &str| {
-        host.inside(&format!(
-            "{}{}{}{}endpoint_differs {} {AT} {ENDPOINT} {links}",
-            function("endpoint_carried"),
-            function("endpoint_settings"),
-            function("endpoint_links_marked"),
-            function("endpoint_differs"),
-            root.path().display()
-        ))
-    };
+    let differs = |host: &Host, links: &str| host.inside(&probe(root.path(), links));
 
     let bare = Host::new("bare");
     let config = speaker_config(root.path(), "\"ens-a\", \"ens-b\"");
@@ -794,23 +876,170 @@ fn as_root_what_the_speaker_refuses_at_a_host_the_installer_refuses_or_brings_ab
     assert!(ended.starts_with("ended by itself with"), "{ended}: {said}");
     assert!(said.contains("link-in-use (p0)"), "{said}");
     assert!(
-        bare.inside(&format!(
-            "{}{}endpoint_refused {AT} ens-a p0",
-            function("endpoint_reached"),
-            function("endpoint_refused")
-        ))
-        .contains("the card p0 is a member of a bond or of a bridge"),
+        refusal_of(&bare, "ens-a p0", "")
+            .contains("the card p0 is a member or the master of another device"),
         "the installer refuses the same link before it changes the host"
     );
     let config = speaker_config(root.path(), "\"ens-a\", \"nope\"");
     let (_, said) = speaker(&bare, root.path(), &config, 10);
     assert!(said.contains("link-not-there (nope)"), "{said}");
     assert!(
-        bare.inside(&format!(
-            "{}{}endpoint_refused {AT} ens-a nope",
-            function("endpoint_reached"),
-            function("endpoint_refused")
-        ))
-        .contains("the host has no card named nope (link-not-there)")
+        refusal_of(&bare, "ens-a nope", "")
+            .contains("the host has no card named nope (link-not-there)")
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn as_root_a_link_whose_card_is_missing_holds_nothing_up_and_comes_up_when_it_appears() {
+    let host = Host::new("missing");
+    let root = TempDir::new().expect("a directory");
+    host.inside(&format!("{}\nensure_endpoint", installing(root.path())));
+    let program = format!(
+        "{}/usr/local/lib/virtax/virtax-endpoint",
+        root.path().display()
+    );
+    let (h, s) = (&host.host, &host.switch);
+    sh(&format!(
+        "ip -n {h} link del ens-b; ip -n {h} addr flush label lo:virtax"
+    ));
+    let output = host.run_inside(&program);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "virtax-endpoint: the card of the link ens-b is not there; the link is brought up when it appears\n"
+    );
+    assert_eq!(
+        host.inside("ip -o -4 addr show label lo:virtax | awk '{print $4}'"),
+        format!("{ENDPOINT}/32\n"),
+        "the rest of the endpoint is brought back"
+    );
+    sh(&format!(
+        "ip -n {h} link add ens-b type veth peer name sb2 netns {s}; ip -n {s} link set sb2 mtu 9000 up"
+    ));
+    host.inside(&format!("{program} ens-b"));
+    assert!(host.inside("ip link show ens-b").contains(",UP"));
+    assert_eq!(host.inside("cat /sys/class/net/ens-b/mtu"), "9000\n");
+    assert_eq!(host.settled("ens-b", "ipv6/conf/ens-b/accept_ra"), "0");
+    assert_eq!(host.inside(&probe(root.path(), "ens-a ens-b")), "");
+}
+
+/// NetworkManager's own reading of its configuration, as VIRTAX_NETWORKMANAGER
+/// names its program.
+fn networkmanager() -> String {
+    std::env::var("VIRTAX_NETWORKMANAGER").expect(
+        "VIRTAX_NETWORKMANAGER names a NetworkManager program to read its configuration with",
+    )
+}
+
+#[test]
+#[ignore = "needs NetworkManager: VIRTAX_NETWORKMANAGER names it"]
+fn networkmanager_keeps_the_host_s_own_list_of_cards_it_leaves_alone_and_adds_the_links() {
+    let dir = TempDir::new().expect("a directory");
+    let (etc, lib) = (dir.path().join("etc"), dir.path().join("lib"));
+    std::fs::create_dir_all(etc.join("conf.d")).expect("a directory");
+    std::fs::create_dir_all(&lib).expect("a directory");
+    std::fs::write(etc.join("NetworkManager.conf"), "[main]\nplugins=keyfile\n").expect("written");
+    std::fs::write(
+        lib.join("10-globally-managed-devices.conf"),
+        "[keyfile]\nunmanaged-devices=*,except:type:wifi,except:type:gsm,except:type:cdma\n",
+    )
+    .expect("written");
+    std::fs::write(
+        etc.join("conf.d/10-netplan.conf"),
+        "[keyfile]\nunmanaged-devices+=interface-name:eth9\n",
+    )
+    .expect("written");
+    let ours = sh(&format!(
+        "{}endpoint_networkmanager ens-a ens-b",
+        function("endpoint_networkmanager")
+    ));
+    std::fs::write(etc.join("conf.d/virtax-endpoint.conf"), ours).expect("written");
+    let merged = sh(&format!(
+        "{} --print-config --config={}/NetworkManager.conf --config-dir={}/conf.d --system-config-dir={}",
+        networkmanager(),
+        etc.display(),
+        etc.display(),
+        lib.display()
+    ));
+    assert!(
+        merged.lines().any(|line| line
+            == "unmanaged-devices=*,except:type:wifi,except:type:gsm,except:type:cdma,interface-name:eth9,interface-name:ens-a,interface-name:ens-b"),
+        "{merged}"
+    );
+}
+
+#[test]
+#[ignore = "runs systemd-networkd and mounts over /etc: only in a machine of its own, with VIRTAX_NETWORKD=throwaway"]
+fn networkd_lets_go_of_a_link_it_managed_at_once_and_of_no_other() {
+    assert_eq!(
+        std::env::var("VIRTAX_NETWORKD").as_deref(),
+        Ok("throwaway"),
+        "this test mounts over /etc and runs systemd-networkd: only in a machine of its own"
+    );
+    let root = TempDir::new().expect("a directory");
+    let script = installing(root.path());
+    sh(&format!(
+        r#"
+for dir in /etc/systemd/network /etc/sysctl.d /etc/udev/rules.d /etc/systemd/system /usr/local/lib; do mount -t tmpfs tmpfs $dir; done
+mkdir -p /run/dbus /run/systemd/netif
+dbus-daemon --system --fork --nopidfile
+modprobe dummy
+ip link add uplink type dummy
+ip addr add {AT}/24 dev uplink
+ip link set uplink mtu 9000 up
+for link in ens-n ens-o; do ip link add $link type veth peer name s$link; ip link set s$link mtu 9000 up; done
+printf '[Match]\nName=ens-n\n\n[Network]\nDHCP=yes\nIPv6AcceptRA=yes\n' > /etc/systemd/network/10-netplan-ens-n.network
+printf '[Match]\nName=ens-o\n\n[Network]\nAddress=192.0.2.5/24\nGateway=192.0.2.1\n' > /etc/systemd/network/10-netplan-ens-o.network
+/usr/lib/systemd/systemd-networkd > {root}/networkd.log 2>&1 &
+for _ in $(seq 50); do networkctl list 2>/dev/null | grep -q 'ens-o .*configured' && break; sleep 0.1; done
+"#,
+        root = root.path().display()
+    ));
+    let other = sh("ip route show dev ens-o; ip -o addr show dev ens-o");
+    assert!(
+        sh("networkctl list").contains("configuring"),
+        "{}",
+        sh("networkctl list")
+    );
+    std::fs::write(
+        root.path().join("etc/virtax/endpoint.env"),
+        format!("VIRTAX_ENDPOINT={ENDPOINT}\nVIRTAX_LINKS='ens-n'\nVIRTAX_NODE_AT={AT}\n"),
+    )
+    .expect("the endpoint file");
+    let marks = root.path().join("etc/systemd/network");
+    std::fs::create_dir_all(&marks).expect("a directory");
+    sh(&format!(
+        "rmdir {marks}; ln -s /etc/systemd/network {marks}",
+        marks = marks.display()
+    ));
+    sh(&format!("{script}\nensure_endpoint"));
+    sh("sleep 2");
+    let list = sh("networkctl list");
+    assert!(
+        list.lines()
+            .any(|line| line.contains("ens-n") && line.contains("unmanaged")),
+        "networkd lets go of the link at once: {list}"
+    );
+    assert!(
+        list.lines()
+            .any(|line| line.contains("ens-o") && line.contains("configured")),
+        "{list}"
+    );
+    assert_eq!(
+        sh("ip route show dev ens-o; ip -o addr show dev ens-o"),
+        other,
+        "and of no other card"
+    );
+    assert_eq!(
+        sh(&format!(
+            "{}endpoint_routes ens-n",
+            function("endpoint_routes")
+        )),
+        ""
     );
 }
