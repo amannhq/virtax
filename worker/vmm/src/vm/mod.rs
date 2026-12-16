@@ -93,6 +93,7 @@ pub struct Vm {
     vm: Arc<VmFd>,
     _assets: Option<memory::Shown>,
     host: arch::Host,
+    shown: arch::Shown,
     size: u64,
     room: Room,
     connector: virtio::vsock::Connector,
@@ -493,6 +494,7 @@ struct Built {
     fittings: Fittings,
     kvm: Kvm,
     host: arch::Host,
+    shown: arch::Shown,
     vm: Arc<VmFd>,
     guest: vm_memory::GuestMemoryMmap,
     routes: Arc<Routes>,
@@ -536,6 +538,7 @@ impl Built {
         let mut steps = Steps::new();
         let kvm = Kvm::new().context("cannot open KVM")?;
         let host = arch::Host::new(&kvm)?;
+        let shown = arch::shown_here(&kvm, room.cpus)?;
         let vm = Arc::new(kvm.create_vm().context("cannot create a virtual machine")?);
         arch::create(&vm)?;
         let memory::Made {
@@ -710,6 +713,7 @@ impl Built {
             fittings: fittings.clone(),
             kvm,
             host,
+            shown,
             vm,
             guest,
             routes,
@@ -769,17 +773,26 @@ impl Built {
             .into_iter()
             .zip(&state.processors)
             .collect();
+        if !saved.is_empty() {
+            self.shown = arch::shown_saved(saved.iter().map(|(_, processor)| *processor))?;
+        }
         for (id, vcpu) in self.vcpus.iter().enumerate() {
             match saved.iter().find(|(at, _)| *at == id) {
                 Some((_, saved)) => arch::restore_processor(vcpu, saved, &self.host)
                     .with_context(|| format!("processor {id}"))?,
-                None => arch::processor(
-                    &self.kvm,
-                    vcpu,
-                    u8::try_from(id)?,
-                    self.room.cpus,
-                    arch::Entry::Later,
-                )?,
+                None => match saved.first() {
+                    Some((_, first)) => {
+                        arch::processor_as(vcpu, first, u8::try_from(id)?, self.room.cpus)
+                            .with_context(|| format!("processor {id}"))?;
+                    }
+                    None => arch::processor(
+                        &self.kvm,
+                        vcpu,
+                        u8::try_from(id)?,
+                        self.room.cpus,
+                        arch::Entry::Later,
+                    )?,
+                },
             }
         }
         lock(&self.root).announce();
@@ -796,6 +809,7 @@ impl Built {
             fittings,
             kvm: _,
             host,
+            shown,
             vm,
             guest,
             routes,
@@ -897,6 +911,7 @@ impl Built {
             vm,
             _assets: assets,
             host,
+            shown,
             size,
             room,
             connector,
@@ -1018,6 +1033,11 @@ impl Vm {
 
     /// What this machine is built as: what a machine prepared to be restored
     /// from its state must be built as.
+    /// What the machine's processors show it, kept from where it started.
+    pub fn shown(&self) -> &arch::Shown {
+        &self.shown
+    }
+
     pub fn shape(&self) -> Shape {
         Shape {
             size: self.size,

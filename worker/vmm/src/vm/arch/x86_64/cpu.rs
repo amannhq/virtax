@@ -14,7 +14,7 @@ const OSXSAVE: u32 = 1 << 27;
 const APIC: u32 = 1 << 9;
 const OSPKE: u32 = 1 << 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Register {
     Eax,
     Ebx,
@@ -90,8 +90,15 @@ fn width(count: u32) -> u32 {
 
 pub fn cpuid(kvm: &Kvm, id: u32, count: u32) -> anyhow::Result<CpuId> {
     let mut cpuid = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
+    place(cpuid.as_mut_slice(), id, count);
+    Ok(cpuid)
+}
+
+/// Makes `entries` those of processor `id` of `count`: only where it sits
+/// among them changes, never what they show it.
+pub fn place(entries: &mut [kvm_cpuid_entry2], id: u32, count: u32) {
     let shift = width(count);
-    for entry in cpuid.as_mut_slice() {
+    for entry in entries {
         match entry.function {
             1 => {
                 entry.ebx = (id << 24) | (count.min(255) << 16) | (8 << 8);
@@ -138,7 +145,6 @@ pub fn cpuid(kvm: &Kvm, id: u32, count: u32) -> anyhow::Result<CpuId> {
             _ => {}
         }
     }
-    Ok(cpuid)
 }
 
 pub fn msrs(vcpu: &VcpuFd) -> anyhow::Result<()> {

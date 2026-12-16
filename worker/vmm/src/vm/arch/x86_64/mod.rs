@@ -4,6 +4,7 @@ mod cpu;
 mod firmware;
 mod layout;
 mod legacy;
+mod shown;
 mod smbios;
 mod state;
 
@@ -16,7 +17,11 @@ use vm_memory::GuestMemoryMmap;
 
 pub use layout::{COMEBACK, GENERATION, Stretch, ram};
 pub use legacy::Clock;
-pub use state::{Host, restore_chips, restore_processor, save_chips, save_processor};
+pub use shown::{NotShown, Shown};
+pub use state::{
+    Host, processor_as, restore_chips, restore_processor, save_chips, save_processor, shown_here,
+    shown_saved,
+};
 
 pub const ARCHITECTURE: crate::proto::saved::Architecture =
     crate::proto::saved::Architecture::X8664;

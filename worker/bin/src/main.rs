@@ -758,6 +758,22 @@ async fn serve<C: cluster::Cluster>(
     let landing = work::Landing::default();
     let runs = work::runs::Runs::default();
     let (peers, asked) = peers::peers();
+    let peers = match virtax_vmm::vm::arch::Shown::here() {
+        Ok(here) => {
+            tracing::info!(
+                %here,
+                "what this host's processors can show a machine is read from its KVM once, now: a KVM loaded again with other parameters is seen only when this worker is started again"
+            );
+            peers.processors(here)
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "what this host's processors can show a machine is not known: a machine moving here is only found unable to run here when it is restored"
+            );
+            peers
+        }
+    };
     let showing = peers.showing();
     let workers = {
         let peers_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(

@@ -255,6 +255,8 @@ pub(super) struct Handed {
     pub(super) steps: Arc<durable::recording::Recording>,
     /// Where worker-0 keeps what it holds.
     pub(super) held: PathBuf,
+    /// How many times worker-0's vmms were ordered to pause their machines.
+    pub(super) pauses: usize,
 }
 
 /// What worker-0 kept of a machine that moved and was not run.
@@ -341,6 +343,10 @@ pub(super) async fn hand_over_shaped(
     };
     let peer_at = directory.path().join("worker-1.sock");
     let (peers, mut asked) = crate::peers::peers();
+    let peers = match super::shown::here_for(name) {
+        Some(here) => peers.processors(here),
+        None => peers,
+    };
     let peer_serving = {
         let (at, stop) = (peer_at.clone(), stop.clone());
         tokio::spawn(async move {
@@ -738,6 +744,13 @@ pub(super) async fn hand_over_shaped(
                 .map(|(_, phase)| *phase)
         })
         .collect();
+    let pauses = processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .map(|(_, vmm)| vmm.0.lock().unwrap().pauses)
+        .sum();
     working_stop.cancel();
     if run_held.is_none() {
         working.await.unwrap().unwrap();
@@ -770,6 +783,7 @@ pub(super) async fn hand_over_shaped(
         took,
         steps,
         held: directory.path().join("held.json"),
+        pauses,
     }
 }
 
@@ -804,6 +818,7 @@ async fn the_worker_a_machine_moves_to_is_told_how_its_vmm_here_has_it_built() {
             queues: 2,
         }],
         assets: Some("the assets the machine sees".into()),
+        shown: "leaf 0x7.0 Ebx 0x1".into(),
     };
     let Handed {
         expected, shows, ..
