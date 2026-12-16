@@ -182,11 +182,7 @@ fn knowing_connected(state: &virtax_cluster::state::State) -> Vec<&str> {
     state
         .table::<virtax_cluster::state::Members>()
         .in_order()
-        .filter(|member| {
-            member.applies.as_ref().is_some_and(|applies| {
-                applies.from <= CONNECTED_RULES && CONNECTED_RULES <= applies.to
-            })
-        })
+        .filter(|member| virtax_cluster::rules::can(member.applies, CONNECTED_RULES))
         .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
             cluster::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
             cluster::learner::Kind::Ingress(_) => None,

@@ -2745,7 +2745,10 @@ fn a_machine_of_a_connected_network_reaches_the_net_of_its_scope_and_not_the_one
         .hash::<Scoped, Net>(names::SCOPED_NETS)
         .remove(&scoped(NEIGHBOUR))
         .expect("the net was there");
-    dropped(&kernel.sent_by_the_connected_machine(&packet), reason::NODE);
+    dropped(
+        &kernel.sent_by_the_connected_machine(&packet),
+        reason::EGRESS,
+    );
 }
 
 #[test]
@@ -2790,10 +2793,6 @@ fn a_machine_of_a_connected_network_reaches_nothing_of_the_clusters_own() {
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn a_machine_of_a_connected_network_reaches_no_other_network_of_its_scope_this_way() {
     let mut kernel = Kernel::connected();
-    kernel
-        .hash::<Address, Net>(names::NETS)
-        .remove(&FOREIGN)
-        .expect("the cluster's net of that address");
     let mut everything = rules(&[]);
     everything.verdict = verdict::EVERYTHING;
     kernel.scoped_egress(SENDER, everything);
@@ -3163,12 +3162,40 @@ fn an_address_of_its_own_networks_range_is_never_sought_in_the_fabric() {
         &kernel.sent_by_the_connected_machine(&tcp_from_sender([10, 0, 0, 77], 22)),
         reason::NO_ROUTE,
     );
-    kernel
-        .hash::<Address, Net>(names::NETS)
-        .remove(&FOREIGN)
-        .expect("the cluster's net of that address");
     into_the_fabric(
         &kernel.sent_by_the_connected_machine(&tcp_from_sender(FOREIGN, 22)),
+        FAR,
+        FAR_ROUTER,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn every_address_but_the_hosts_and_the_nodes_is_sought_in_the_routed_network_alone() {
+    let mut kernel = Kernel::endpoint();
+    kernel.learn(([0, 0, 0, 0], 0), &[way(FAR, FAR_ROUTER)]);
+    kernel
+        .hash::<Address, Net>(names::NETS)
+        .insert(&BEYOND, &here(NETWORK, ELSEWHERE_TAP), 0)
+        .expect("a net of the cluster's own here");
+    for destination in [
+        FOREIGN_REMOTE,
+        BEYOND,
+        [10, 255, 0, 77],
+        [10, 192, 0, 1],
+        [10, 255, 255, 255],
+    ] {
+        let packet = tcp_from_sender(destination, 443);
+        let run = kernel.sent_by_the_connected_machine(&packet);
+        into_the_fabric(&run, FAR, FAR_ROUTER);
+        assert_eq!(run.packet[12..], packet[12..], "to {destination:?}");
+    }
+    kernel
+        .hash::<Address, Net>(names::NETS)
+        .remove(&BEYOND)
+        .expect("the cluster's net");
+    into_the_fabric(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender(BEYOND, 443)),
         FAR,
         FAR_ROUTER,
     );
@@ -3196,9 +3223,6 @@ fn nothing_of_the_clusters_own_is_reached_through_the_fabric_even_by_its_default
         (GATEWAY, reason::NODE),
         ([198, 18, 4, 4], reason::NODE),
         ([127, 0, 0, 1], reason::NODE),
-        (FOREIGN_REMOTE, reason::NODE),
-        ([10, 255, 0, 77], reason::NODE),
-        ([10, 192, 0, 1], reason::NODE),
     ] {
         let run = kernel.sent_by_the_connected_machine(&tcp_from_sender(destination, 443));
         assert_eq!(

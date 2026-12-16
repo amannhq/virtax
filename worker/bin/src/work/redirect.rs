@@ -243,14 +243,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     pub(super) fn carried_here(&self, request: &crate::proto::CarryRequest) -> anyhow::Result<u64> {
         let started = Instant::now();
         let id = MachineId::from(request.machine.as_str());
+        let own = self
+            .nets_here(&id)
+            .ok_or_else(|| anyhow!("no machine {id} is on its way here or runs here"))?;
         let Some(network) = &self.parts.network else {
             return Ok(0);
         };
-        let addresses: Vec<std::net::Ipv4Addr> = request
-            .addresses
-            .iter()
-            .filter_map(|address| address.parse().ok())
-            .collect();
+        let addresses = carried_for(&id, &request.from, &request.addresses, &own);
         let connections = request.connections.clone().unwrap_or_default();
         let carried = network
             .lock()
@@ -265,6 +264,25 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         tracing::info!(%id, from = %request.from, flows = connections.public.len() + connections.outside.len(), took_us = took, "the connections of a machine moving here are carried");
         Ok(took)
+    }
+
+    /// The nets of machine `id` as this worker has it: as it expects it while
+    /// it is on its way here, else as the cluster has it placed here; none
+    /// when it is neither.
+    fn nets_here(
+        &self,
+        id: &MachineId,
+    ) -> Option<Vec<(String, std::net::Ipv4Addr, virtax_network::Scope)>> {
+        if let Some(expected) = lock(&self.expecting).get(id) {
+            return Some(expected.nets.clone());
+        }
+        let state = self.parts.cluster.state();
+        let node = self.node();
+        let wanted = state
+            .machines
+            .get(id)
+            .filter(|machine| machine.on.as_ref() == Some(&node))?;
+        Some(self.nets_of(id, wanted))
     }
 
     /// Keeps, with machine `id` on its way here, what carrying its
@@ -333,6 +351,30 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         Ok(Some(crate::peers::connections_to_wire(&all)))
     }
+}
+
+/// The addresses of `sent` that are nets of the cluster's own among `own`,
+/// the machine's nets as this worker has it: an address another worker sends
+/// with a machine's connections is carried for nothing else.
+pub(super) fn carried_for(
+    id: &MachineId,
+    from: &str,
+    sent: &[String],
+    own: &[(String, std::net::Ipv4Addr, virtax_network::Scope)],
+) -> Vec<std::net::Ipv4Addr> {
+    sent.iter()
+        .filter_map(|address| {
+            let ours = address.parse().ok().filter(|address| {
+                own.iter().any(|(_, net, scope)| {
+                    net == address && *scope == virtax_network::Scope::Cluster
+                })
+            });
+            if ours.is_none() {
+                tracing::warn!(%id, from, address, "an address sent with the machine's connections is none of its nets of the cluster's own here: nothing is carried for it");
+            }
+            ours
+        })
+        .collect()
 }
 
 /// What the tests see of where each worker sends a machine's packets: the
