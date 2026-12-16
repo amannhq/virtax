@@ -7333,13 +7333,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let began = Instant::now();
         // The taps made for it as it was expected here are its own already:
         // no network call, and no network lock, while it is held still.
-        let made: BTreeSet<String> = lock(&self.expecting)
+        // A tap made for another address than the net says now is made as
+        // any other.
+        let made: BTreeMap<String, std::net::Ipv4Addr> = lock(&self.expecting)
             .get(id)
-            .map(|expected| expected.nets.iter().map(|(tap, _)| tap.clone()).collect())
+            .map(|expected| expected.nets.iter().cloned().collect())
             .unwrap_or_default();
         for net in &wanted.shape.nets {
             let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
-            match made.contains(&tap) {
+            let as_made = made
+                .get(&tap)
+                .is_some_and(|address| net.address.parse() == Ok(*address));
+            match as_made {
                 true => {
                     let mut held = lock(&self.held);
                     let taps = &mut held.0.entry(id.clone()).or_default().taps;
