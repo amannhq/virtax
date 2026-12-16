@@ -792,6 +792,7 @@ speaker=$!
 for _ in $(seq {tenths}); do [ -S {root}/speaker.sock ] && break; kill -0 $speaker 2>/dev/null || break; sleep 0.1; done
 if kill -0 $speaker 2>/dev/null; then
     sleep 1
+    {worker} speaker-seen --at {root}/speaker.sock > {root}/seen 2>&1 || :
     kill -TERM $speaker
     for _ in $(seq 100); do kill -0 $speaker 2>/dev/null || break; sleep 0.1; done
     if kill -0 $speaker 2>/dev/null; then kill -KILL $speaker; echo 'did not stop'; exit 0; fi
@@ -821,6 +822,12 @@ fn as_root_the_speaker_begins_on_a_host_brought_to_its_endpoint_and_stops_when_t
     let (ended, said) = speaker(&host, root.path(), &config, 10);
     assert_eq!(ended, "stopped", "{said}");
     assert!(said.contains("the speaker begins"), "{said}");
+    let seen = std::fs::read_to_string(root.path().join("seen")).unwrap_or_default();
+    assert!(
+        seen.contains(&format!("\"endpoint\":\"{ENDPOINT}\""))
+            && seen.contains("\"link\":\"ens-a\""),
+        "virtax-worker speaker-seen answers what the speaker has seen: {seen}"
+    );
     assert!(!said.contains("does not describe an endpoint"), "{said}");
     let unit = std::fs::read_to_string(
         root.path()
@@ -834,6 +841,10 @@ fn as_root_the_speaker_begins_on_a_host_brought_to_its_endpoint_and_stops_when_t
     assert!(
         unit.contains("PartOf=virtax-worker.service\n"),
         "it stops and restarts with the worker"
+    );
+    assert!(
+        unit.contains("Before=virtax-worker.service\n"),
+        "it starts before the worker and stops after it"
     );
     assert!(
         unit.contains("Requires=virtax-endpoint.service\n"),

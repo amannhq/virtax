@@ -1387,21 +1387,26 @@ endpoint_networkmanager() {
     printf '[keyfile]\nunmanaged-devices+=%s\n' "${list#;}"
 }
 
-# The speaker's unit: the worker's own program as the speaker, given the worker's configuration, started once the host
-# is as its endpoint needs and stopped and restarted with the worker.
+# The speaker's unit: the worker's own program PROGRAM as the speaker, given the worker's configuration CONFIG, started
+# once the host is as its endpoint needs and before the worker's unit WORKER, stopped after it and restarted with it.
+# The installer's own paths when none is given; worker/try/rollout and worker/try/node write their units with this
+# function too, with their own paths, so the speaker runs the same everywhere.
 endpoint_speaker_unit() {
-    cat <<'UNIT'
+    local program="${1:-/usr/local/bin/virtax-worker}" config="${2:-/etc/virtax/worker.toml}"
+    local worker="${3:-virtax-worker.service}"
+    cat <<UNIT
 [Unit]
 Description=Virtax fabric speaker
 Requires=virtax-endpoint.service
 After=network-online.target virtax-endpoint.service
 Wants=network-online.target
-PartOf=virtax-worker.service
+Before=$worker
+PartOf=$worker
 
 [Service]
 Type=simple
 Environment=VIRTAX_LOG=info
-ExecStart=/usr/local/bin/virtax-worker speaker --config /etc/virtax/worker.toml
+ExecStart=$program speaker --config $config
 Restart=on-failure
 RestartSec=2s
 
