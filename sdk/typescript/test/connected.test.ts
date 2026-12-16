@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { connect, VirtaxError, type Client, type Evpn, type EvpnSeen, type Extern, type Network } from "virtax";
+import { connect, GiB, VirtaxError, type Client, type Evpn, type EvpnSeen, type Extern, type Network } from "virtax";
 import { control, type Control } from "../src/testing/control.js";
 
 let cluster: Control | undefined;
@@ -137,4 +137,33 @@ test("a connected network is judged in control's order: its form, its range give
   const made = await c.network.list().then((all) => all.find((one) => one.range === "10.200.0.0/24")!);
   expect(await refusal(c.network.update(made, { extern: { kind: "evpn", evpn: { export: seventeen } } }))).toMatchObject({ code: "over-limit", what: "targets" });
   expect(await refusal(c.network.update(made, { extern: { kind: "evpn", evpn: { import: [] } } }))).toMatchObject({ code: "no-targets", missing: "import" });
+});
+
+test("nothing of the cluster's ingress side is pointed at a net of a connected network", async () => {
+  const c = await serve();
+  const connected = await c.network.create({ range: "10.200.0.0/24", extern: fabric });
+  const own = await c.network.create({ name: "own" });
+  const image = () => c.image.oci("docker.io/library/alpine:3");
+  const only = await c.machine.create({ cpus: 1, memory: GiB(1), from: await image(), devices: [c.machine.device.net({ network: connected, name: "fabric" })] });
+  const refusedAs = (machine: string, net: string) => ({ class: "conflict", code: "net-connected", machine, net });
+
+  // A port by the net it names; a host and an SSH gateway by the machine's first net.
+  expect(await refusal(c.port.allocate({ range: "public", protocol: "tcp", to: { machine: only.id, net: "fabric", port: 80 } }))).toMatchObject(refusedAs(only.id, "fabric"));
+  expect(await refusal(c.host.create({ hostname: "a.example.com", to: { machine: only.id, port: 80 } }))).toMatchObject(refusedAs(only.id, "fabric"));
+  expect(await refusal(c.gateway.create({ range: "public", to: only.id }))).toMatchObject(refusedAs(only.id, "fabric"));
+  const port = await c.port.allocate({ range: "public", protocol: "tcp" });
+  expect(await refusal(c.port.point(port, { machine: only.id, net: "fabric", port: 80 }))).toMatchObject(refusedAs(only.id, "fabric"));
+
+  // A machine reached both ways has a second net, of the cluster's own, first, and the way in points at that one.
+  const both = await c.machine.create({ cpus: 1, memory: GiB(1), from: await image(), devices: [c.machine.device.net({ network: own, name: "main" }), c.machine.device.net({ network: connected, name: "fabric" })] });
+  await c.host.create({ hostname: "b.example.com", to: { machine: both.id, port: 80 } });
+  await c.port.point(port, { machine: both.id, net: "main", port: 80 });
+  expect(await refusal(c.port.point(port, { machine: both.id, net: "fabric", port: 80 }))).toMatchObject(refusedAs(both.id, "fabric"));
+
+  // A connected net does not become the first of a machine a host reaches.
+  const bare = await c.machine.create({ cpus: 1, memory: GiB(1), from: await image(), devices: [] });
+  await c.host.create({ hostname: "c.example.com", to: { machine: bare.id, port: 80 } });
+  expect(await refusal(c.machine.addDevice(bare, c.machine.device.net({ network: connected, name: "fabric" })))).toMatchObject(refusedAs(bare.id, "fabric"));
+  await c.machine.addDevice(bare, c.machine.device.net({ network: own, name: "main" }));
+  await c.machine.addDevice(bare, c.machine.device.net({ network: connected, name: "fabric" }));
 });

@@ -793,12 +793,23 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       throw new Failed("invalid", "the change does not carry what applying it needs", { what: "a port from 1 to 65535" }, "virtax.cluster.Malformed");
     }
   };
+  /** Whether a net is on a connected network, which the outside reaches through its fabric and never through the cluster's ingress nodes. */
+  const onConnected = (net: W | undefined): boolean => net !== undefined && state.networks.get(net["network"])?.["extern"] !== undefined;
+  const netConnected = (m: W, net: W) => new Failed("conflict", "the net is on a connected network, which the outside reaches through the fabric it is connected to", { machine: m["id"], net: net["name"] }, "virtax.machine.NetConnected");
+  /** What control refuses of a host or an SSH gateway pointed at a machine (cluster/src/apply/public.rs first_not_connected): they reach it by its first net. */
+  const firstNotConnected = (m: W) => {
+    const first: W | undefined = m["shape"]["devices"].find((device: W) => device["net"])?.["net"];
+    if (first !== undefined && onConnected(first)) throw netConnected(m, first);
+  };
+
   const target = (to: W | null): W | null => {
     if (!to) return null;
     const m = machine(to["machine"]);
-    if (to["net"] !== undefined && !m["shape"]["devices"].some((device: W) => device["net"]?.["name"] === to["net"])) {
+    const net: W | undefined = m["shape"]["devices"].find((device: W) => device["net"]?.["name"] === to["net"])?.["net"];
+    if (to["net"] !== undefined && net === undefined) {
       throw new Failed("missing", "the machine has no block or net of this name", { name: to["net"] });
     }
+    if (net !== undefined && onConnected(net)) throw netConnected(m, net);
     portNumber(to["port"]);
     return to;
   };
@@ -1113,6 +1124,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return { removed: request["disk"] };
     },
 
+    // A net of a connected network is no different here: this control gives no net an address, so none is taken in a scope (AddressTaken), and it has no
+    // fabric, so it places such a machine as any other rather than refuse it for want of an endpoint (NoRoom), which would leave every connected machine unplaceable.
     "Machine.Create": ({ request }) => {
       if (!request["start"]?.["from"]) throw new Failed("invalid", "the request leaves out start", { field: "start" }, "virtax.NotGiven");
       devicesWithin(request["devices"], (index) => `devices[${index}]`);
@@ -1257,6 +1270,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       devicesWithin([request["device"]], () => "device");
       givenAddressesFit([request["device"]]);
       const m = machine(request["machine"]);
+      // A connected net may become a machine's first only while no host and no SSH gateway reaches the machine by it (cluster/src/apply.rs way_in_by_first_net).
+      const net: W | undefined = request["device"]?.["net"];
+      const reached = [...state.hosts.values()].some((h) => h["to"]?.["machine"] === m["id"]) || [...state.gateways.values()].some((g) => g["to"] === m["id"]);
+      if (net !== undefined && onConnected(net) && reached && !m["shape"]["devices"].some((device: W) => device["net"])) throw netConnected(m, net);
       plugDevice(m, request["device"]);
       return m;
     },
@@ -1629,7 +1646,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       const range = rangeOf(request);
       if ((request["keys"] ?? []).some((key: W) => !aKey(key["key"]))) throw notAKey();
       limited(request["described"]);
-      if (request["to"]) oci(machine(request["to"]));
+      if (request["to"]) {
+        const m = machine(request["to"]);
+        oci(m);
+        firstNotConnected(m);
+      }
       for (const key of request["keys"] ?? []) limited(key["name"] === undefined || key["name"] === null ? undefined : { name: key["name"] });
       const { address, port } = allocate(range, request, "PROTOCOL_TCP");
       const made = {
@@ -1656,7 +1677,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Gateway.Point": ({ request }) => {
       const g = get("gateway", state.gateways, request["gateway"]);
-      if (request["to"]) oci(machine(request["to"]));
+      if (request["to"]) {
+        const m = machine(request["to"]);
+        oci(m);
+        firstNotConnected(m);
+      }
       g["to"] = request["to"];
       return g;
     },
@@ -1698,7 +1723,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       limited(request["described"]);
       if ([...state.hosts.values()].some((h) => h["hostname"] === request["hostname"])) throw new Failed("conflict", "another host has this name in DNS", { hostname: request["hostname"] });
       if (request["to"]) {
-        machine(request["to"]["machine"]);
+        firstNotConnected(machine(request["to"]["machine"]));
         portNumber(request["to"]["port"]);
       }
       let certificate: string | undefined;
@@ -1738,7 +1763,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       pointedAPort(request["to"]);
       const h = get("host", state.hosts, request["host"]);
       if (request["to"]) {
-        machine(request["to"]["machine"]);
+        firstNotConnected(machine(request["to"]["machine"]));
         portNumber(request["to"]["port"]);
       }
       h["to"] = request["to"] ?? null;
