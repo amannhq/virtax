@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use crate::config::{EvpnConfig, Link};
 use crate::link::{Carried, LinkEvent};
-use crate::reconcile::{Applied, Gate, Learned, Reconciler, Table};
+use crate::reconcile::{Applied, FarEndpoints, Gate, Learned, Reconciler, Table};
 use crate::rib::{LinkSession, Network, Rib};
 use crate::session::RESTART_TIME;
 use crate::wire::{
@@ -295,7 +295,7 @@ pub struct Pending {
     pub answer: Box<dyn FnOnce() + Send>,
 }
 
-pub struct Core<T, L> {
+pub struct Core<T, L, F> {
     own: Own,
     links: Vec<Link>,
     carried: BTreeMap<Link, mpsc::UnboundedSender<Carried>>,
@@ -303,13 +303,13 @@ pub struct Core<T, L> {
     indexes: BTreeMap<Link, u32>,
     record: Record,
     rib: Rib,
-    reconciler: Reconciler<T, L>,
+    reconciler: Reconciler<T, L, F>,
     gate: Gate,
     read_at: Option<Instant>,
     withheld: Option<Instant>,
 }
 
-impl<T: Table, L: Learned> Core<T, L> {
+impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
     /// `states` gives each link's index and carrier as begin found them; a link
     /// not in it starts with neither.
     pub fn new(
@@ -317,7 +317,7 @@ impl<T: Table, L: Learned> Core<T, L> {
         own: Own,
         carried: BTreeMap<Link, mpsc::UnboundedSender<Carried>>,
         record: Record,
-        reconciler: Reconciler<T, L>,
+        reconciler: Reconciler<T, L, F>,
         gate: Gate,
         states: &BTreeMap<Link, (u32, bool)>,
     ) -> Self {

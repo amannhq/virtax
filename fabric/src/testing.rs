@@ -1,11 +1,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::net::Ipv4Addr;
 use std::rc::Rc;
 
 use ipnet::Ipv4Net;
 
-use crate::reconcile::{Learned, Table};
+use crate::reconcile::{FarEndpoints, Learned, Table};
 use crate::rib::{Hops, Reaching};
 use crate::wire::Vni;
 
@@ -71,6 +72,43 @@ impl Learned for Fake<(Vni, Ipv4Net), BTreeSet<Reaching>> {
     }
     fn take(&mut self, key: (Vni, Ipv4Net)) -> io::Result<()> {
         self.held.borrow_mut().remove(&key);
+        Ok(())
+    }
+    fn renewed(&mut self) -> io::Result<bool> {
+        match self.renew.take() {
+            Renew::Same => Ok(false),
+            Renew::Other => Ok(true),
+            Renew::OtherUnreadable => {
+                self.unreadable.set(true);
+                Ok(true)
+            }
+            Renew::OfAnotherShape => {
+                self.renew.set(Renew::OfAnotherShape);
+                Err(io::Error::other("not of this build's shape"))
+            }
+        }
+    }
+}
+
+impl FarEndpoints for Fake<Ipv4Addr, ()> {
+    fn read(&mut self) -> io::Result<BTreeSet<Ipv4Addr>> {
+        if self.unreadable.take() {
+            return Err(io::Error::other("cannot be read"));
+        }
+        Ok(self.held.borrow().keys().copied().collect())
+    }
+    fn put(&mut self, endpoint: Ipv4Addr) -> io::Result<()> {
+        if self.refused.borrow().contains(&endpoint) {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "the map is full",
+            ));
+        }
+        self.held.borrow_mut().insert(endpoint, ());
+        Ok(())
+    }
+    fn take(&mut self, endpoint: Ipv4Addr) -> io::Result<()> {
+        self.held.borrow_mut().remove(&endpoint);
         Ok(())
     }
     fn renewed(&mut self) -> io::Result<bool> {

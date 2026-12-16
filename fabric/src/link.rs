@@ -382,6 +382,21 @@ async fn checking(at: &Where, switch: Ipv6Addr) -> io::Result<Checking> {
     })
 }
 
+fn carrier_changed(
+    up: bool,
+    running: &Running,
+    checking_now: &mut Option<Checking>,
+    tell: &impl Fn(LinkEvent),
+) {
+    tell(LinkEvent::Carrier(up));
+    if !up {
+        for id in running.commands.keys().copied().collect::<Vec<_>>() {
+            running.tell(id, Command::Close);
+        }
+        *checking_now = None;
+    }
+}
+
 fn jittered(interval: Duration) -> Duration {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -530,7 +545,8 @@ async fn speak_on(
             && let Some(switch) = switch
             && Instant::now() >= try_at
         {
-            try_at = Instant::now() + patience;
+            // RFC 4271 10: jittered, so two ends that back off in step do not retry in step.
+            try_at = Instant::now() + jittered(patience);
             let name = link.clone();
             let to = SocketAddrV6::new(switch, BGP_PORT, 0, at.index);
             connecting.spawn(async move {
@@ -630,22 +646,21 @@ async fn speak_on(
                 Some(Carried::Carrier(up)) => {
                     if up != carrier {
                         carrier = up;
-                        tell(LinkEvent::Carrier(up));
-                        if !up {
-                            for id in running.commands.keys().copied().collect::<Vec<_>>() {
-                                running.tell(id, Command::Close);
-                            }
-                            checking_now = None;
-                        }
+                        carrier_changed(up, &running, &mut checking_now, &tell);
                     }
                 }
                 None => break Ok(()),
             },
             () = sleep_until(advertise_at) => {
                 advertise_at = Instant::now() + ADVERTISE_EVERY;
-                let moved = where_is(link).map_or(true, |now| now.index != at.index || now.own != at.own);
-                if moved {
+                let now = where_is(link).ok().filter(|now| now.index == at.index && now.own == at.own);
+                let Some(now) = now else {
                     break Err(io::Error::other("the link is gone, or has a new index or link-local address"));
+                };
+                // The watcher's event can be lost (it passes over netlink errors): the link's own state decides.
+                if now.carrier != carrier {
+                    carrier = now.carrier;
+                    carrier_changed(carrier, &running, &mut checking_now, &tell);
                 }
                 let all_nodes = SockAddr::from(SocketAddrV6::new(ALL_NODES, 0, 0, at.index));
                 if let Err(error) = advertiser.get_ref().send_to(&advertisement(at.hardware), &all_nodes) {
