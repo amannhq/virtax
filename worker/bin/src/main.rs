@@ -962,7 +962,7 @@ async fn serve<C: cluster::Cluster>(
             .collect();
         dns::serve(
             gateway,
-            virtax_network::DEVICE.to_owned(),
+            speaks.is_some().then(|| virtax_network::DEVICE.to_owned()),
             upstream,
             cluster.clone(),
             stop.clone(),

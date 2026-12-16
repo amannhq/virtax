@@ -46,6 +46,13 @@ pub enum Unopened {
     Network(#[from] virtax_network::Error),
 }
 
+/// The public ports said once to point at a net this node does not see:
+/// each is said again only when the program starts again.
+type Unseen = (IpAddr, u16, virtax_machine::MachineId, String);
+
+static UNSEEN_SAID: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<Unseen>>> =
+    std::sync::LazyLock::new(std::sync::Mutex::default);
+
 fn v4(address: IpAddr) -> Option<Ipv4Addr> {
     match address.to_canonical() {
         IpAddr::V4(address) => Some(address),
@@ -163,7 +170,14 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
             let to = port.to.as_ref()?;
             let machine = view.machine(&to.machine)?;
             let Some(net) = machine.nets.iter().find(|net| net.name == to.net) else {
-                tracing::warn!(address = %port.address, port = port.port, machine = %to.machine, net = %to.net, "a public port points at a net this node does not see, one of a connected network or none of that name; it is not carried");
+                let unseen = (port.address, port.port, to.machine.clone(), to.net.clone());
+                if UNSEEN_SAID
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(unseen)
+                {
+                    tracing::warn!(address = %port.address, port = port.port, machine = %to.machine, net = %to.net, "a public port points at a net this node does not see, one of a connected network or none of that name; it is not carried");
+                }
                 return None;
             };
             let from = port.from.as_ref().map(|blocks| {

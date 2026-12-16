@@ -11,8 +11,8 @@ use virtax_fabric::service::proto;
 use virtax_fabric::service::proto::speaker_server::{Speaker, SpeakerServer};
 
 use super::{
-    Early, Evpn, HELD, Network, Said, Sessions, Step, Told, early_stays, holds, steps, unanswered,
-    wanted,
+    Early, Evpn, HELD, Network, Said, Sessions, Step, Told, early_stays, holds, in_order, steps,
+    unanswered, wanted,
 };
 
 fn network(vni: u32, nets: &[Ipv4Addr]) -> Network {
@@ -584,10 +584,11 @@ async fn what_the_speaker_sees_is_kept_for_the_report_with_sessions_as_the_worke
     })
     .await
     .expect("seen once the speaker answers");
-    assert_eq!(seen.endpoint.r#as, 65001);
-    assert_eq!(seen.endpoint.endpoint, "192.0.2.50");
+    let endpoint = seen.endpoint.expect("the speaker names its endpoint");
+    assert_eq!(endpoint.r#as, 65001);
+    assert_eq!(endpoint.endpoint, "192.0.2.50");
     assert_eq!(
-        seen.endpoint
+        endpoint
             .links
             .iter()
             .map(|link| (link.link.as_str(), link.up))
@@ -605,4 +606,29 @@ async fn what_the_speaker_sees_is_kept_for_the_report_with_sessions_as_the_worke
     .expect("nothing said once the speaker does not answer");
     stop.cancel();
     telling.await.unwrap();
+}
+
+#[test]
+fn links_are_said_in_the_configurations_order_whoever_says_them() {
+    let link = |name: &str, up: bool| virtax_cluster::proto::LinkSeen {
+        link: String::from(name),
+        up,
+    };
+    let mut seen = vec![link("a", true), link("z", false), link("m", true)];
+    in_order(&mut seen, ["z", "a"].into_iter());
+    assert_eq!(
+        seen.iter()
+            .map(|link| link.link.as_str())
+            .collect::<Vec<_>>(),
+        ["z", "a", "m"]
+    );
+    assert_eq!(
+        unanswered(1, Ipv4Addr::new(192, 0, 2, 1), ["z", "a"].into_iter())
+            .links
+            .iter()
+            .map(|link| link.link.as_str())
+            .collect::<Vec<_>>(),
+        ["z", "a"],
+        "the same order as when the speaker answers"
+    );
 }

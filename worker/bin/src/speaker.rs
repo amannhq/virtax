@@ -84,34 +84,62 @@ pub type Told = BTreeMap<String, Network>;
 /// host learned and announced for each connected network.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Said {
-    pub endpoint: virtax_cluster::proto::EndpointSeen,
+    /// None when the speaker names no endpoint.
+    pub endpoint: Option<virtax_cluster::proto::EndpointSeen>,
     pub networks: Vec<virtax_cluster::proto::NetworkSeen>,
 }
 
 /// What the worker reports of its host's endpoint: what the speaker said
-/// last, or, while it does not answer, the endpoint as configured with no
-/// session up and no numbers, never what it said before.
+/// last, its links in the configuration's order, or, while it does not
+/// answer, the endpoint as configured with no session up and no numbers,
+/// never what it said before. A speaker that names no endpoint has none
+/// reported.
 pub fn reported(
     said: Option<&Said>,
     configured: &virtax_cluster::configuration::Endpoint,
 ) -> (
-    virtax_cluster::proto::EndpointSeen,
+    Option<virtax_cluster::proto::EndpointSeen>,
     Vec<virtax_cluster::proto::NetworkSeen>,
 ) {
+    let order = || {
+        configured
+            .links
+            .iter()
+            .map(virtax_cluster::configuration::Link::as_str)
+    };
     match said {
-        Some(said) => (said.endpoint.clone(), said.networks.clone()),
+        Some(said) => (
+            said.endpoint.clone().map(|mut endpoint| {
+                in_order(&mut endpoint.links, order());
+                endpoint
+            }),
+            said.networks.clone(),
+        ),
         None => (
-            unanswered(
+            Some(unanswered(
                 configured.number.get(),
                 configured.address,
-                configured
-                    .links
-                    .iter()
-                    .map(virtax_cluster::configuration::Link::as_str),
-            ),
+                order(),
+            )),
             Vec::new(),
         ),
     }
+}
+
+/// Puts `links` in the order `order` names them, any it does not name after
+/// those, by name: one order whoever says them, so that a list compared
+/// whole never differs by its order alone.
+fn in_order<'a>(
+    links: &mut [virtax_cluster::proto::LinkSeen],
+    order: impl Iterator<Item = &'a str>,
+) {
+    let at: BTreeMap<&str, usize> = order.enumerate().map(|(at, link)| (link, at)).collect();
+    links.sort_by_key(|link| {
+        (
+            at.get(link.link.as_str()).copied().unwrap_or(usize::MAX),
+            link.link.clone(),
+        )
+    });
 }
 
 /// The endpoint as configured, with no session up.
@@ -521,11 +549,10 @@ impl Talk {
 
     async fn look(&mut self) -> Result<(), Failed> {
         let seen = within(self.client.seen(proto::SeenRequest {})).await?;
-        let (number, address) = seen
+        let named = seen
             .endpoint
             .as_ref()
-            .map(|endpoint| (endpoint.r#as, endpoint.endpoint.clone()))
-            .unwrap_or_default();
+            .map(|endpoint| (endpoint.r#as, endpoint.endpoint.clone()));
         let networks = seen
             .connected
             .iter()
@@ -553,20 +580,21 @@ impl Talk {
                 false => tracing::warn!(link, "the link's session to its switch is not up"),
             }
         }
+        let links: Vec<virtax_cluster::proto::LinkSeen> = self
+            .sessions
+            .said()
+            .iter()
+            .map(|(link, up)| virtax_cluster::proto::LinkSeen {
+                link: link.clone(),
+                up: *up,
+            })
+            .collect();
         self.said.send_replace(Some(Said {
-            endpoint: virtax_cluster::proto::EndpointSeen {
+            endpoint: named.map(|(number, address)| virtax_cluster::proto::EndpointSeen {
                 r#as: number,
                 endpoint: address,
-                links: self
-                    .sessions
-                    .said()
-                    .iter()
-                    .map(|(link, up)| virtax_cluster::proto::LinkSeen {
-                        link: link.clone(),
-                        up: *up,
-                    })
-                    .collect(),
-            },
+                links,
+            }),
             networks,
         }));
         let passed_over: BTreeMap<String, u32> = seen
