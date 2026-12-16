@@ -1664,6 +1664,8 @@ struct FakeProcesses {
     serving: Option<tokio::runtime::Handle>,
     ended_within: Arc<Mutex<Vec<Duration>>>,
     taps: Arc<Mutex<BTreeSet<String>>>,
+    /// How many taps it was asked to make.
+    taps_made: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl FakeProcesses {
@@ -1761,6 +1763,8 @@ impl Processes for FakeProcesses {
     }
 
     fn make_tap(&self, tap: &str) -> anyhow::Result<()> {
+        self.taps_made
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.taps.lock().unwrap().insert(tap.to_owned());
         Ok(())
     }
