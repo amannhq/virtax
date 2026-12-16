@@ -874,6 +874,14 @@ pub fn generated_holding_every_kind(seed: u64, steps: usize, rules: u32) -> Vec<
 /// the raise it is that log change for change. With the place of the raise
 /// in the log.
 #[allow(dead_code, reason = "only the same_state test uses it")]
+pub fn generated_raising(seed: u64, steps: usize) -> (Vec<Change>, usize) {
+    let (changes, _, raised) = logged(seed, steps, 4, false, 1, Some(steps / 2));
+    (
+        changes,
+        raised.expect("the log raises the rules to the fifth"),
+    )
+}
+
 /// The log of `seed` at the sixth rules, with what a build of the seventh
 /// may put in it before they are agreed (networks said to be connected,
 /// endpoints said), raised to the seventh by its middle step, every node
@@ -889,14 +897,6 @@ pub fn generated_raising_to_seventh(seed: u64, steps: usize) -> (Vec<Change>, us
     (
         changes,
         raised.expect("the log raises the rules to the seventh"),
-    )
-}
-
-pub fn generated_raising(seed: u64, steps: usize) -> (Vec<Change>, usize) {
-    let (changes, _, raised) = logged(seed, steps, 4, false, 1, Some(steps / 2));
-    (
-        changes,
-        raised.expect("the log raises the rules to the fifth"),
     )
 }
 
