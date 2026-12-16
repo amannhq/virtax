@@ -862,6 +862,8 @@ struct Shared<C, P> {
     /// The work of the loop's pass that runs on a blocking thread now, each
     /// at most once at a time.
     in_background: Mutex<BTreeSet<Background>>,
+    /// When the host's outside table was last looked at.
+    outside_looked: Mutex<Option<Instant>>,
     routed: Mutex<Option<virtax_network::Routes>>,
     untapped: Mutex<Option<virtax_network::TapName>>,
     called_off: Mutex<BTreeMap<MachineId, PointId>>,
@@ -1213,6 +1215,47 @@ impl<C, P> Deref for Hand<C, P> {
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// Reads the host's outside table back, at most every
+    /// [`OUTSIDE_LOOKED_EVERY`]: what the worker wrote is taken under the
+    /// network's lock, the host is asked with no lock held, and the lock is
+    /// taken again only to write the table again when something else on
+    /// the host wiped it, which it says.
+    fn look_at_outside(&self) {
+        let Some(network) = &self.parts.network else {
+            return;
+        };
+        {
+            let mut looked = lock(&self.outside_looked);
+            if looked.is_some_and(|at| at.elapsed() < OUTSIDE_LOOKED_EVERY) {
+                return;
+            }
+            *looked = Some(Instant::now());
+        }
+        let written = network
+            .lock()
+            .expect("the network is not poisoned")
+            .outside_written();
+        let Some((card, nets)) = written else {
+            return;
+        };
+        match virtax_network::outside_holds(&card, &nets) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(%card, nets = nets.len(), "the outside card's table is not on the host as the worker wrote it (something else on the host changed or wiped it): it is written again, and machines reach the outside again");
+                let again = network
+                    .lock()
+                    .expect("the network is not poisoned")
+                    .outside_again();
+                if let Err(error) = again {
+                    tracing::error!(%card, "the outside card's table cannot be written again: machines do not reach the outside: {error:#}");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%card, "the outside card's table cannot be read back: {error:#}");
+            }
+        }
+    }
+
     /// The rest of a switch, all but sending its last: what this worker's last
     /// switches took, the median of them, or [`straight::SWITCH_FIXED`] before
     /// it made any.
@@ -1396,7 +1439,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 enum Background {
     GiveUpUnused,
     SweepLeftOver,
+    LookAtOutside,
 }
+
+/// How often the host's outside table is read back: what something else on
+/// the host wiped is written again within this, at the cost of one nft run.
+const OUTSIDE_LOOKED_EVERY: Duration = Duration::from_secs(30);
 
 /// A machine found running in `socket`'s vmm, which is not starting now.
 fn found_running(
@@ -1938,6 +1986,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 redirected: Mutex::default(),
                 using: Mutex::default(),
                 in_background: Mutex::default(),
+                outside_looked: Mutex::default(),
                 routed: Mutex::default(),
                 untapped: Mutex::default(),
                 called_off: Mutex::default(),
@@ -3314,6 +3363,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.freeze_what_the_state_froze(&state);
         self.make_disks(&state);
         self.route();
+        if ticked {
+            self.shared
+                .in_the_background(Background::LookAtOutside, Shared::look_at_outside);
+        }
         self.shared
             .in_the_background(Background::GiveUpUnused, |shared| {
                 if let Err(error) = shared.give_up_unused() {
