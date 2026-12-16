@@ -24,7 +24,9 @@ use crate::speaker::{Core, Pending, Record};
 use crate::wire::{Own, RouterAddress};
 
 pub const SOCKET: &str = "/run/virtax/speaker/speaker.sock";
-pub const PINS: &str = "/sys/fs/bpf/virtax-net";
+/// Where the worker's loader and the speaker pin the maps they share: one
+/// place, named once.
+pub const PINS: &str = virtax_network_maps::PIN_DIRECTORY;
 const RECORD: &str = "speaker.json";
 const HOLD: HoldTime = match HoldTime::new(9) {
     Some(hold) => hold,

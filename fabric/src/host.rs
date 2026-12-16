@@ -16,8 +16,7 @@ use netlink_packet_route::route::{
 };
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use virtax_fabric_maps::{
-    ENDPOINTS, ENDPOINTS_ENTRIES, ENDPOINTS_FLAGS, LEARNED, LEARNED_ENTRIES, LEARNED_FLAGS,
-    MOST_WAYS, Reached, Way, Ways,
+    ENDPOINTS, ENDPOINTS_SHAPE, LEARNED, LEARNED_SHAPE, MOST_WAYS, Reached, Shape, Way, Ways,
 };
 
 use crate::config::{Card, Cards, EndpointAddress, Link, Master};
@@ -208,17 +207,40 @@ pub trait PinnedMap: Sized {
     }
 }
 
-fn made(pins: &Path, name: &'static str, shape: aya_obj::Map) -> io::Result<MapData> {
-    let data = MapData::create(shape, name, None).map_err(not_open)?;
-    data.pin(pins.join(name)).map_err(io::Error::other)?;
+fn made(pins: &Path, shape: Shape) -> io::Result<MapData> {
+    let made = aya_obj::Map::new_from_params(
+        shape.kind,
+        shape.key,
+        shape.value,
+        shape.entries,
+        shape.flags,
+    );
+    let data = MapData::create(made, shape.name, None).map_err(not_open)?;
+    data.pin(pins.join(shape.name)).map_err(io::Error::other)?;
     Ok(data)
+}
+
+/// The id of `data` once it is a map of `shape`, judged as the worker's
+/// loader judges it.
+fn judged(data: &MapData, shape: Shape) -> io::Result<u32> {
+    let info = data.info().map_err(not_open)?;
+    shape.judge_map(&info).map_err(|unlike| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the pinned map {} is of another shape: its {} is {}, not {}",
+                shape.name, unlike.property, unlike.actual, unlike.expected
+            ),
+        )
+    })?;
+    Ok(info.id())
 }
 
 impl PinnedMap for LearnedMap {
     const NAME: &'static str = LEARNED;
 
     fn of(data: MapData) -> io::Result<Self> {
-        let id = data.info().map_err(not_open)?.id();
+        let id = judged(&data, LEARNED_SHAPE)?;
         let map = LpmTrie::try_from(aya::maps::Map::LpmTrie(data)).map_err(not_open)?;
         Ok(Self { map, id })
     }
@@ -228,14 +250,7 @@ impl PinnedMap for LearnedMap {
     }
 
     fn make(pins: &Path) -> io::Result<Self> {
-        let shape = aya_obj::Map::new_from_params(
-            LPM_TRIE,
-            u32::try_from(size_of::<Key<Reached>>()).unwrap_or(u32::MAX),
-            u32::try_from(size_of::<Ways>()).unwrap_or(u32::MAX),
-            LEARNED_ENTRIES,
-            LEARNED_FLAGS,
-        );
-        Self::of(made(pins, LEARNED, shape)?)
+        Self::of(made(pins, LEARNED_SHAPE)?)
     }
 }
 
@@ -248,7 +263,7 @@ impl PinnedMap for EndpointsMap {
     const NAME: &'static str = ENDPOINTS;
 
     fn of(data: MapData) -> io::Result<Self> {
-        let id = data.info().map_err(not_open)?.id();
+        let id = judged(&data, ENDPOINTS_SHAPE)?;
         let map = HashMap::try_from(aya::maps::Map::HashMap(data)).map_err(not_open)?;
         Ok(Self { map, id })
     }
@@ -258,14 +273,7 @@ impl PinnedMap for EndpointsMap {
     }
 
     fn make(pins: &Path) -> io::Result<Self> {
-        let shape = aya_obj::Map::new_from_params(
-            HASH,
-            u32::try_from(size_of::<[u8; 4]>()).unwrap_or(u32::MAX),
-            u32::try_from(size_of::<u8>()).unwrap_or(u32::MAX),
-            ENDPOINTS_ENTRIES,
-            ENDPOINTS_FLAGS,
-        );
-        Self::of(made(pins, ENDPOINTS, shape)?)
+        Self::of(made(pins, ENDPOINTS_SHAPE)?)
     }
 }
 
@@ -293,7 +301,7 @@ impl FarEndpoints for EndpointsMap {
     fn put(&mut self, endpoint: Ipv4Addr) -> io::Result<()> {
         self.map
             .insert(&endpoint.octets(), &1, 0)
-            .map_err(|error| refused(error, ENDPOINTS_ENTRIES))
+            .map_err(|error| refused(error, ENDPOINTS_SHAPE.entries))
     }
 
     fn take(&mut self, endpoint: Ipv4Addr) -> io::Result<()> {
@@ -307,11 +315,6 @@ impl FarEndpoints for EndpointsMap {
         Ok(false)
     }
 }
-
-// The kernel's map type number for a hash map (BPF_MAP_TYPE_HASH).
-const HASH: u32 = 1;
-// The kernel's map type number for an LPM trie (BPF_MAP_TYPE_LPM_TRIE).
-const LPM_TRIE: u32 = 11;
 
 fn key(vni: Vni, block: Ipv4Net) -> Key<Reached> {
     Key::new(
@@ -371,7 +374,7 @@ impl Learned for LearnedMap {
     ) -> io::Result<()> {
         self.map
             .insert(&key(vni, block), &ways_of(reaching), 0)
-            .map_err(|error| refused(error, LEARNED_ENTRIES))
+            .map_err(|error| refused(error, LEARNED_SHAPE.entries))
     }
 
     fn take(&mut self, (vni, block): (Vni, Ipv4Net)) -> io::Result<()> {
