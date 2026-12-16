@@ -5319,6 +5319,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tracing",
+ "virtax-fabric-endpoint",
  "virtax-fabric-maps",
  "virtax-machine",
  "virtax-program",
