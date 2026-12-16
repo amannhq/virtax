@@ -2560,7 +2560,7 @@ impl Cluster for Real {
         if let (Some((said, configured)), Some(usage)) = (self.speaks.get(), request.usage.as_mut())
         {
             let (endpoint, networks) = crate::speaker::reported(said.borrow().as_ref(), configured);
-            usage.endpoint = Some(endpoint);
+            usage.endpoint = endpoint;
             usage.networks = networks;
         }
         let controls = match self.cluster.leader() {

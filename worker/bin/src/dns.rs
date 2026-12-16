@@ -351,23 +351,25 @@ async fn over_tcp(question: &[u8], id: &[u8], server: SocketAddr) -> io::Result<
 type Current = watch::Receiver<Arc<Directory>>;
 
 /// Answers names at `gateway`: the cluster's own nets' questions on the
-/// worker's own device `device`, and each routed network's with a net here
+/// worker's own device `device`, or by any device on a worker whose host has
+/// no endpoint, as before there were routed networks, and each routed
+/// network's with a net here
 /// on that routed network's own device, once the network has made it. A
 /// socket hears only what arrives by its device, so a question is answered
 /// in the scope it was asked in, and its answer leaves by the same device.
 pub async fn serve<C: Cluster>(
     gateway: Ipv4Addr,
-    device: String,
+    device: Option<String>,
     upstream: Vec<SocketAddr>,
     cluster: Arc<C>,
     stop: CancellationToken,
 ) {
     let at = SocketAddr::new(IpAddr::V4(gateway), PORT);
-    let Some((udp, tcp)) = bind(at, &device, &stop).await else {
+    let Some((udp, tcp)) = bind(at, device.as_deref(), &stop).await else {
         return;
     };
     let current = follow(cluster, stop.clone());
-    tracing::info!(%at, %device, ?upstream, "answering names for the machines");
+    tracing::info!(%at, device = device.as_deref().unwrap_or("any"), ?upstream, "answering names for the machines");
     let upstream: Arc<[SocketAddr]> = upstream.into();
     tokio::join!(
         answer(
@@ -414,7 +416,7 @@ async fn scopes(
                 continue;
             }
             let device = virtax_network::names_device(*vni);
-            match bound(at, &device) {
+            match bound(at, Some(&device)) {
                 Ok((udp, tcp)) => {
                     let serves = stop.child_token();
                     tokio::spawn(answer(
@@ -463,7 +465,7 @@ async fn answer(
 
 /// A UDP socket and a TCP listener at `at`, each bound to `device` before it
 /// is bound to the address.
-fn bound(at: SocketAddr, device: &str) -> io::Result<(UdpSocket, TcpListener)> {
+fn bound(at: SocketAddr, device: Option<&str>) -> io::Result<(UdpSocket, TcpListener)> {
     let udp = to_device(libc::SOCK_DGRAM, at, device)?;
     let tcp = to_device(libc::SOCK_STREAM, at, device)?;
     // SAFETY: tcp is a socket of ours, bound and not yet listening.
@@ -477,7 +479,7 @@ fn bound(at: SocketAddr, device: &str) -> io::Result<(UdpSocket, TcpListener)> {
     Ok((UdpSocket::from_std(udp)?, TcpListener::from_std(tcp)?))
 }
 
-fn to_device(kind: libc::c_int, at: SocketAddr, device: &str) -> io::Result<OwnedFd> {
+fn to_device(kind: libc::c_int, at: SocketAddr, device: Option<&str>) -> io::Result<OwnedFd> {
     let SocketAddr::V4(at) = at else {
         return Err(io::Error::from(io::ErrorKind::Unsupported));
     };
@@ -488,19 +490,21 @@ fn to_device(kind: libc::c_int, at: SocketAddr, device: &str) -> io::Result<Owne
     }
     // SAFETY: raw is a socket just made and owned by nothing else.
     let socket = unsafe { OwnedFd::from_raw_fd(raw) };
-    let name = device.as_bytes();
-    // SAFETY: the option is the device's name, of the length given, living across the call.
-    let set = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_BINDTODEVICE,
-            name.as_ptr().cast(),
-            libc::socklen_t::try_from(name.len()).unwrap_or(libc::socklen_t::MAX),
-        )
-    };
-    if set < 0 {
-        return Err(io::Error::last_os_error());
+    if let Some(device) = device {
+        let name = device.as_bytes();
+        // SAFETY: the option is the device's name, of the length given, living across the call.
+        let set = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                name.as_ptr().cast(),
+                libc::socklen_t::try_from(name.len()).unwrap_or(libc::socklen_t::MAX),
+            )
+        };
+        if set < 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
     let address = libc::sockaddr_in {
         sin_family: libc::AF_INET as libc::sa_family_t,
@@ -526,7 +530,7 @@ fn to_device(kind: libc::c_int, at: SocketAddr, device: &str) -> io::Result<Owne
 
 async fn bind(
     at: SocketAddr,
-    device: &str,
+    device: Option<&str>,
     stop: &CancellationToken,
 ) -> Option<(UdpSocket, TcpListener)> {
     let mut told = false;
@@ -534,11 +538,11 @@ async fn bind(
         match bound(at, device) {
             Ok(both) => return Some(both),
             Err(error) if !told => {
-                tracing::warn!(%at, %device, error = %error, "cannot listen for names yet; trying again every second");
+                tracing::warn!(%at, device = device.unwrap_or("any"), error = %error, "cannot listen for names yet; trying again every second");
                 told = true;
             }
             Err(error) => {
-                tracing::debug!(%at, %device, error = %error, "cannot listen for names yet")
+                tracing::debug!(%at, device = device.unwrap_or("any"), error = %error, "cannot listen for names yet")
             }
         }
         tokio::select! {
