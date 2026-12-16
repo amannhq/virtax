@@ -160,10 +160,14 @@ async fn establish_on<S: AsyncRead + AsyncWrite + Unpin>(
     leaf.send(leaf_open(65201, 3)).await;
     assert_eq!(leaf.next().await, Some(Message::KeepAlive));
     leaf.send(Message::KeepAlive).await;
-    let Some(Event::Up(agreed)) = speaker.events.recv().await else {
-        panic!("up")
+    let Some(Event::Agreed(agreed)) = speaker.events.recv().await else {
+        panic!("agreed first, for collisions")
     };
     assert_eq!(agreed.peer_id, LEAF_ID);
+    let Some(Event::Up(up)) = speaker.events.recv().await else {
+        panic!("up")
+    };
+    assert_eq!(up, agreed);
     (speaker, leaf, agreed)
 }
 
@@ -279,7 +283,7 @@ async fn a_session_comes_up_with_the_shorter_hold_and_hears_routes() {
     );
     speaker
         .commands
-        .send(Command::Send(vec![end_of_rib(Family::Evpn)]))
+        .send(Command::Send(vec![end_of_rib(Family::Evpn)], None))
         .expect("sent");
     assert_eq!(
         leaf.next_but_keepalives().await,
@@ -303,6 +307,9 @@ async fn the_peers_restart_is_said_with_what_it_kept() {
     leaf.send(Message::Open(theirs)).await;
     leaf.send(Message::KeepAlive).await;
     let mut speaker = speaker;
+    let Some(Event::Agreed(_)) = speaker.events.recv().await else {
+        panic!("agreed")
+    };
     let Some(Event::Up(agreed)) = speaker.events.recv().await else {
         panic!("up")
     };
@@ -370,7 +377,7 @@ async fn a_malformed_attribute_withdraws_the_routes_of_its_update_and_the_sessio
     ));
     speaker
         .commands
-        .send(Command::Send(vec![end_of_rib(Family::Ipv4)]))
+        .send(Command::Send(vec![end_of_rib(Family::Ipv4)], None))
         .expect("sent");
     assert_eq!(
         leaf.next_but_keepalives().await,
@@ -440,6 +447,9 @@ async fn a_peer_with_a_four_octet_number_says_as_trans_in_the_two_octet_field() 
         .await;
     assert_eq!(leaf.next().await, Some(Message::KeepAlive));
     leaf.send(Message::KeepAlive).await;
+    let Some(Event::Agreed(_)) = speaker.events.recv().await else {
+        panic!("agreed")
+    };
     let Some(Event::Up(agreed)) = speaker.events.recv().await else {
         panic!("up")
     };
@@ -652,7 +662,10 @@ async fn a_peer_that_stops_reading_ends_the_session_within_the_hold_time() {
         })
         .collect();
     let began = Instant::now();
-    speaker.commands.send(Command::Send(many)).expect("sent");
+    speaker
+        .commands
+        .send(Command::Send(many, None))
+        .expect("sent");
     let ended = timeout(Duration::from_secs(30), speaker.ended)
         .await
         .expect("ended within the hold time")
@@ -740,7 +753,10 @@ async fn a_peer_that_reads_a_few_bytes_at_a_time_still_meets_the_hold_time() {
         }
     });
     let many: Vec<Message> = (0..2000).map(|_| end_of_rib(Family::Evpn)).collect();
-    speaker.commands.send(Command::Send(many)).expect("sent");
+    speaker
+        .commands
+        .send(Command::Send(many, None))
+        .expect("sent");
     let ended = timeout(Duration::from_secs(60), speaker.ended)
         .await
         .expect("ended")
@@ -760,7 +776,10 @@ async fn more_waiting_to_be_sent_than_a_session_may_hold_ends_it() {
     let (speaker, leaf) = start_with(settings(), 4096);
     let (speaker, _leaf, _) = establish_on(speaker, leaf).await;
     let flood: Vec<Message> = (0..300_000).map(|_| end_of_rib(Family::Evpn)).collect();
-    speaker.commands.send(Command::Send(flood)).expect("sent");
+    speaker
+        .commands
+        .send(Command::Send(flood, None))
+        .expect("sent");
     assert_eq!(
         speaker.ended.await.expect("ended"),
         Ended::WeNotified(Notification::of(Fault::Cease(Cease::OutOfResources)))
@@ -785,6 +804,44 @@ async fn events_nobody_takes_for_the_hold_time_end_the_session() {
         ended,
         Ended::WeNotified(Notification::of(Fault::Cease(Cease::OutOfResources)))
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_consumer_keeps_the_session_and_one_that_stops_ends_it_within_one_hold() {
+    let (mut speaker, leaf, _) = establish(settings()).await;
+    let (_reading, mut writing) = tokio::io::split(leaf.io);
+    let refresh = encoded(&Message::RouteRefresh(RouteRefresh {
+        family: AfiSafi::EVPN,
+        subtype: 0,
+    }));
+    let talking = tokio::spawn(async move {
+        loop {
+            if writing.write_all(&refresh).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let _ = speaker.events.try_recv();
+        assert!(!speaker.ended.is_finished(), "taken every 2 s: kept");
+    }
+    let stopped = Instant::now();
+    let ended = timeout(Duration::from_secs(30), &mut speaker.ended)
+        .await
+        .expect("ended")
+        .expect("ended");
+    assert_eq!(
+        ended,
+        Ended::WeNotified(Notification::of(Fault::Cease(Cease::OutOfResources)))
+    );
+    assert!(
+        stopped.elapsed() <= Duration::from_secs(4),
+        "within one hold of 3 s from the pause: {:?}",
+        stopped.elapsed()
+    );
+    talking.abort();
 }
 
 #[tokio::test]
@@ -841,4 +898,31 @@ async fn an_update_with_two_mp_reach_attributes_resets_the_session() {
             ..
         }
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_is_acknowledged_once_written_and_not_before() {
+    let (speaker, leaf) = start_with(settings(), 4096);
+    let (speaker, mut leaf, _) = establish_on(speaker, leaf).await;
+    let (sent, mut acknowledged) = oneshot::channel();
+    speaker
+        .commands
+        .send(Command::Send(vec![end_of_rib(Family::Evpn)], Some(sent)))
+        .expect("sent");
+    assert_eq!(
+        leaf.next_but_keepalives().await,
+        Some(end_of_rib(Family::Evpn))
+    );
+    assert_eq!(acknowledged.try_recv(), Ok(()));
+    let many: Vec<Message> = (0..200).map(|_| end_of_rib(Family::Evpn)).collect();
+    let (sent, mut acknowledged) = oneshot::channel();
+    speaker
+        .commands
+        .send(Command::Send(many, Some(sent)))
+        .expect("sent");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        acknowledged.try_recv().is_err(),
+        "not acknowledged while the peer reads nothing"
+    );
 }

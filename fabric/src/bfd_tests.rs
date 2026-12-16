@@ -35,6 +35,7 @@ fn a_peer_that_says_up_does_not_bring_a_down_end_up() {
         state: State::Up,
         poll: false,
         fin: false,
+        demand: false,
         multiplier: 3,
         mine: 9,
         yours: 1,
@@ -113,6 +114,7 @@ fn the_rate_is_the_slower_of_ours_and_what_the_peer_can_take() {
         state: State::Down,
         poll: false,
         fin: false,
+        demand: false,
         multiplier: 5,
         mine: 9,
         yours: 0,
@@ -154,6 +156,7 @@ fn peer(state: State, yours: u32) -> Packet {
         state,
         poll: false,
         fin: false,
+        demand: false,
         multiplier: 3,
         mine: 9,
         yours,
@@ -175,7 +178,10 @@ fn each_flag_is_read_for_what_it_is() {
         "C: the peer's BFD does not share fate with its control plane"
     );
     assert_eq!(with(0x04), None, "A: no authentication is used");
-    assert_eq!(with(0x02), None, "D: demand mode is not offered");
+    assert!(
+        with(0x02).is_some_and(|packet| packet.demand),
+        "D: the peer asks for demand mode"
+    );
     assert_eq!(with(0x01), None, "M: reserved for multipoint");
     assert!(with(0x20).is_some_and(|packet| packet.poll && !packet.fin));
     assert!(with(0x10).is_some_and(|packet| packet.fin && !packet.poll));
@@ -282,4 +288,30 @@ fn a_final_without_a_poll_changes_nothing() {
     assert_eq!(a.received(&fin, now), None);
     assert_eq!(a.state(), State::Up);
     assert!(!a.packet().poll);
+}
+
+#[test]
+fn a_peer_in_demand_mode_is_sent_nothing_periodic_once_both_are_up_and_still_answered() {
+    let now = Instant::now();
+    let (mut a, mut b) = up_pair(now);
+    for _ in 0..3 {
+        talk(&mut a, &mut b, now);
+    }
+    assert!(a.interval().is_some());
+    let mut demanding = b.packet();
+    demanding.demand = true;
+    demanding.poll = true;
+    assert_eq!(a.received(&demanding, now), None);
+    assert_eq!(a.state(), State::Up);
+    assert_eq!(a.interval(), None, "nothing periodic while both are up");
+    assert!(a.must_answer(), "a Poll is answered all the same");
+    assert!(a.packet().fin);
+    let mut down = b.packet();
+    down.demand = true;
+    down.state = State::Down;
+    a.received(&down, now);
+    assert!(
+        a.interval().is_some(),
+        "periodic again once not both are up"
+    );
 }

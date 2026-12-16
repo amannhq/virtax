@@ -13,6 +13,7 @@ members = [
     "fabric",
     "fabric/endpoint",
     "fabric/maps",
+    "fabric/try",
     "guest/init",
     "guest/init/proto",
     "guest/program",
@@ -27,7 +28,6 @@ members = [
     "worker/kernel",
     "worker/network",
     "worker/network/maps",
-    "fabric/maps",
     "worker/network/try",
     "worker/storage",
     "worker/storage/pool",
@@ -61,9 +61,10 @@ virtax-host-module = { path = "worker/kernel" }
 virtax-images = { path = "worker/images" }
 virtax-license = { path = "control/license" }
 virtax-init-proto = { path = "guest/init/proto" }
+virtax-fabric = { path = "fabric" }
+virtax-fabric-maps = { path = "fabric/maps" }
 virtax-network = { path = "worker/network" }
 virtax-network-maps = { path = "worker/network/maps" }
-virtax-fabric-maps = { path = "fabric/maps" }
 virtax-machine = { path = "machine" }
 virtax-pool = { path = "worker/storage/pool" }
 virtax-program = { path = "program" }
@@ -76,6 +77,7 @@ aes-gcm = "0.10"
 hkdf = "0.13"
 anyhow = "1"
 aya = "0.16"
+aya-obj = "0.6"
 base64 = "0.22"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 bytes = "1"
@@ -120,6 +122,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "for
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+socket2 = { version = "0.6", features = ["all"] }
 rpds = "1"
 smallvec = "1"
 ssh-key = { version = "0.6", features = ["ed25519", "getrandom", "std"] }

@@ -1973,6 +1973,9 @@ name = "ipnet"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "is_executable"
@@ -5292,14 +5295,33 @@ dependencies = [
 name = "virtax-fabric"
 version = "0.0.0"
 dependencies = [
+ "aya",
+ "aya-obj",
  "bytes",
  "ipnet",
+ "libc",
+ "netlink-packet-core",
+ "netlink-packet-route",
+ "netlink-sys",
+ "nix 0.32.0",
+ "prost",
+ "protox",
  "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-stream",
  "tokio-util",
  "toml",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tracing",
+ "virtax-fabric-maps",
+ "virtax-machine",
+ "virtax-program",
 ]
 
 [[package]]
@@ -5314,6 +5336,17 @@ name = "virtax-fabric-maps"
 version = "0.0.0"
 dependencies = [
  "aya",
+]
+
+[[package]]
+name = "virtax-fabric-try"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "tokio",
+ "virtax-fabric",
+ "virtax-program",
 ]
 
 [[package]]
@@ -5763,6 +5796,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "virtax-cluster",
+ "virtax-fabric",
  "virtax-host-module",
  "virtax-images",
  "virtax-init-proto",
