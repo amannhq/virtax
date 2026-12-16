@@ -52,26 +52,38 @@ impl Need {
     }
 }
 
+/// Whom the words of a refusal for the fabric speak of: every worker that
+/// could take the machine, or the one worker named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Of {
+    Any,
+    Named,
+}
+
 /// Why only the fabric keeps a machine of `need` off `workers` that could
-/// take it: no session up, or, where one is up, no build that applies the
-/// seventh rules.
-fn fabric_why(state: &State, workers: &[&proto::Member], need: Need) -> &'static str {
+/// take it, in the spec's words: no session up, or, where one is up, no
+/// build that knows connected networks.
+fn fabric_why(state: &State, workers: &[&proto::Member], need: Need, of: Of) -> &'static str {
     let session = workers.iter().any(|member| {
         room(state, member, need.anywhere()).is_some() && super::fabric::session_up(member)
     });
-    match session {
-        false => "no worker's host has an endpoint in the fabric with a session up",
-        true => {
-            "no worker whose host has an endpoint in the fabric with a session up runs a build that applies rules 7"
+    match (of, session) {
+        (Of::Any, false) => {
+            "no worker that could take it has an endpoint in the fabric with a session up"
         }
+        (Of::Any, true) => {
+            "no worker that could take it runs a build that knows connected networks"
+        }
+        (Of::Named, false) => "its host has no endpoint in the fabric with a session up",
+        (Of::Named, true) => "it runs a build that does not know connected networks",
     }
 }
 
 /// The answer when only the fabric keeps a machine off every worker that
 /// could take it: NoRoom, its why saying which.
-fn no_session(state: &State, workers: &[&proto::Member], need: Need) -> Refusal {
+fn no_session(state: &State, workers: &[&proto::Member], need: Need, of: Of) -> Refusal {
     model::NoRoom {
-        why: Some(String::from(fabric_why(state, workers, need))),
+        why: Some(String::from(fabric_why(state, workers, need, of))),
     }
     .into()
 }
@@ -98,7 +110,11 @@ pub fn only_the_fabric_why(state: &State, named: &str, need: Need) -> Option<&'s
         && workers
             .iter()
             .any(|member| room(state, member, need.anywhere()).is_some());
-    blocked.then(|| fabric_why(state, &workers, need))
+    let of = match named.is_empty() {
+        true => Of::Any,
+        false => Of::Named,
+    };
+    blocked.then(|| fabric_why(state, &workers, need, of))
 }
 
 pub use crate::state::takes_machines;
@@ -226,7 +242,7 @@ pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refu
             true => {
                 let workers: Vec<&proto::Member> =
                     candidates.iter().map(|(_, member)| *member).collect();
-                no_session(state, &workers, need)
+                no_session(state, &workers, need, Of::Any)
             }
             false => model::NoRoom { why: None }.into(),
         }
@@ -249,7 +265,7 @@ pub fn check(state: &State, worker: &str, need: Need) -> Result<(), Refusal> {
         room(state, member, need.anywhere()),
     ) {
         (Some(_), _) => Ok(()),
-        (None, Some(_)) => Err(no_session(state, &[member], need)),
+        (None, Some(_)) => Err(no_session(state, &[member], need, Of::Named)),
         (None, None) => Err(model::NoRoom { why: None }.into()),
     }
 }

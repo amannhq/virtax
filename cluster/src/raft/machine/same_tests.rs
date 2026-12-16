@@ -254,6 +254,7 @@ async fn through_a_node_along(
             (false, 0) => readers.push(Arc::clone(&current.state)),
             (false, 1) => readers.clear(),
             (true, _) | (false, 2) => {
+                let held = machine.shared().current();
                 machine.keep().expect("kept");
                 drop(machine);
                 drop(log);
@@ -265,6 +266,23 @@ async fn through_a_node_along(
                         next - 1
                     ));
                     break;
+                }
+                if forced.is_some() {
+                    let anew = crate::state::State::decode(&afresh[next - 1].0.written)
+                        .expect("decoded anew");
+                    let index = |state: &crate::state::State| {
+                        state
+                            .table::<crate::state::Machines>()
+                            .entries::<crate::state::MachineAddress>()
+                    };
+                    let wanted = index(&anew);
+                    if index(&held.state) != wanted || index(&opened.state) != wanted {
+                        differ.push(format!(
+                            "seed {seed}, rules {rules}: the address index after change {} is not the one of the state decoded anew",
+                            next - 1
+                        ));
+                        break;
+                    }
                 }
             }
             _ => {}

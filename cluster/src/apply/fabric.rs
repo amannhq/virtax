@@ -78,7 +78,7 @@ pub fn is_target(target: &str) -> bool {
     (before <= short && after <= long) || (before <= long && after <= short)
 }
 
-fn targets(given: &[String], missing: model::no_targets::Missing) -> Result<(), Refusal> {
+pub fn targets(given: &[String], missing: model::no_targets::Missing) -> Result<(), Refusal> {
     if given.is_empty() {
         return Err(model::NoTargets {
             missing: missing as i32,
@@ -130,6 +130,22 @@ pub fn connecting(extern_: Option<&model::Extern>) -> Result<Option<&model::Evpn
     }
 }
 
+/// A change of a connected network's targets judged for its form, by the
+/// door and by apply alike: each list given holds at least one target,
+/// every one a target. A change of no kind gives neither list.
+pub fn change_form(change: &model::ExternChange) -> Result<(), Refusal> {
+    let Some(model::extern_change::Kind::Evpn(change)) = change.kind.as_ref() else {
+        return Ok(());
+    };
+    if let Some(import) = &change.import {
+        targets(&import.targets, model::no_targets::Missing::Import)?;
+    }
+    if let Some(export) = &change.export {
+        targets(&export.targets, model::no_targets::Missing::Export)?;
+    }
+    Ok(())
+}
+
 /// The targets a connected network takes from now on, `change` laid over
 /// what it has: each list given replaces the one it had.
 pub fn reconnected(
@@ -146,17 +162,15 @@ pub fn reconnected(
         }
         .into());
     };
-    let Some(model::extern_change::Kind::Evpn(change)) = change.kind.as_ref() else {
-        return Err(malformed("what the network's targets change to"));
-    };
+    change_form(change)?;
     let mut evpn = had.clone();
-    if let Some(import) = &change.import {
-        targets(&import.targets, model::no_targets::Missing::Import)?;
-        evpn.import.clone_from(&import.targets);
-    }
-    if let Some(export) = &change.export {
-        targets(&export.targets, model::no_targets::Missing::Export)?;
-        evpn.export.clone_from(&export.targets);
+    if let Some(model::extern_change::Kind::Evpn(change)) = change.kind.as_ref() {
+        if let Some(import) = &change.import {
+            evpn.import.clone_from(&import.targets);
+        }
+        if let Some(export) = &change.export {
+            evpn.export.clone_from(&export.targets);
+        }
     }
     Ok(model::Extern {
         kind: Some(model::extern_::Kind::Evpn(evpn)),

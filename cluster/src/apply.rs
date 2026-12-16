@@ -5156,7 +5156,7 @@ mod order_tests;
 mod overlap_tests;
 mod place;
 
-pub(crate) mod fabric;
+pub mod fabric;
 
 #[cfg(test)]
 mod fabric_tests;

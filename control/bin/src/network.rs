@@ -6,14 +6,9 @@ use virtax_control_api::network::{
 };
 use virtax_machine::proto::{Network, NoSuchNetwork, NotInAddresses};
 
-use crate::api::{Api, Kind, new_id, now};
+use crate::api::{Agrees, Api, Kind, new_id, now};
 use crate::failure;
 use crate::things::matches;
-
-/// The rules that know networks connected to a fabric: until the cluster
-/// agrees them, a network is never made or changed connected, and this
-/// build does not apply them yet.
-const CONNECTED: u32 = 7;
 
 pub fn no_such_network(network: &str) -> Status {
     failure::failure(
@@ -58,7 +53,7 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         if request.extern_.is_some() {
-            return Err(self.rules_not_agreed(&self.state(), CONNECTED));
+            return self.create_connected(request).await;
         }
         if let Some(range) = &request.range {
             let addresses = self.cluster.common().addresses.as_str();
@@ -89,34 +84,30 @@ impl Service for Api {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Network>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        self.state()
+        let figures = self.cluster.fabric_seen().await;
+        let state = self.state();
+        state
             .table::<virtax_cluster::state::Networks>()
             .get(&request.network)
-            .map(virtax_cluster::state::answered)
+            .map(|row| seen(&state, row, &figures))
             .map(Response::new)
             .ok_or_else(|| no_such_network(&request.network))
     }
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
+        let figures = self.cluster.fabric_seen().await;
         Ok(Response::new(ListAnswer {
-            networks: listed(&self.state(), &request),
+            networks: listed(&self.state(), &request, &figures),
         }))
     }
 
     async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Network>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        if request.extern_.is_some() {
-            return Err(self.rules_not_agreed(&self.state(), CONNECTED));
-        }
-        self.propose(Change::UpdateNetwork(UpdateNetwork {
-            extern_: None,
-            network: request.network,
-            described: request.described,
-        }))
-        .await
-        .map(Response::new)
+        updated(self, &self.control_names(), request)
+            .await
+            .map(Response::new)
     }
 
     async fn remove(
@@ -137,14 +128,135 @@ impl Service for Api {
     }
 }
 
+impl Api {
+    async fn create_connected(&self, request: CreateRequest) -> Result<Response<Network>, Status> {
+        let own = self.cluster.common().addresses.as_str().to_owned();
+        connected(self, &self.control_names(), &own, request)
+            .await
+            .map(Response::new)
+    }
+}
+
+/// A network connected to a fabric, as the door makes it: refused while the
+/// cluster's rules do not know connected networks, since below them the
+/// cluster would make an ordinary network of it; what the caller says of
+/// the fabric judged for its form by apply's own function, before anything
+/// is proposed; and the change carrying `own`, the addresses the cluster
+/// gives its own machines, which its range shares none of.
+pub(crate) async fn connected(
+    agrees: &impl Agrees,
+    controls: &[String],
+    own: &str,
+    request: CreateRequest,
+) -> Result<Network, Status> {
+    let state = agrees.state();
+    if !virtax_cluster::rules::seventh(&state) {
+        return Err(crate::api::rules_not_agreed(
+            &state,
+            controls,
+            virtax_cluster::rules::SEVENTH,
+        ));
+    }
+    drop(state);
+    virtax_cluster::apply::fabric::connecting(request.extern_.as_ref())
+        .map_err(failure::of_refusal)?;
+    agrees
+        .propose(Change::CreateNetwork(CreateNetwork {
+            extern_: request.extern_,
+            own: Some(own.to_owned()),
+            id: new_id(Kind::Network)?,
+            made: Some(now()),
+            described: request.described,
+            range: request.range,
+        }))
+        .await
+}
+
+/// A network's update, as the door proposes it: a change of its targets is
+/// refused while the cluster's rules do not know connected networks, and is
+/// judged for its form by apply's own function before anything is proposed.
+pub(crate) async fn updated(
+    agrees: &impl Agrees,
+    controls: &[String],
+    request: UpdateRequest,
+) -> Result<Network, Status> {
+    if let Some(change) = &request.extern_ {
+        let state = agrees.state();
+        if !virtax_cluster::rules::seventh(&state) {
+            return Err(crate::api::rules_not_agreed(
+                &state,
+                controls,
+                virtax_cluster::rules::SEVENTH,
+            ));
+        }
+        drop(state);
+        virtax_cluster::apply::fabric::change_form(change).map_err(failure::of_refusal)?;
+    }
+    agrees
+        .propose(Change::UpdateNetwork(UpdateNetwork {
+            extern_: request.extern_,
+            network: request.network,
+            described: request.described,
+        }))
+        .await
+}
+
+type Figures = std::collections::BTreeMap<String, virtax_cluster::fabric::Figures>;
+
+/// A network as a caller reads it: as the state keeps it, and a connected
+/// one with what the cluster's hosts last said of it: the routes from the
+/// leader's figures, none until a worker has spoken of it, and the sessions
+/// counted from the workers' endpoints in the state.
+pub fn seen(
+    state: &virtax_cluster::state::State,
+    row: &virtax_cluster::proto::KeptNetwork,
+    figures: &Figures,
+) -> Network {
+    use virtax_machine::proto::{Routes, Sessions, extern_seen::Kind};
+    let mut network = virtax_cluster::state::answered(row);
+    let Some(Kind::Evpn(evpn)) = network
+        .extern_
+        .as_mut()
+        .and_then(|extern_| extern_.kind.as_mut())
+    else {
+        return network;
+    };
+    let figure = figures.get(&row.id).copied().unwrap_or_default();
+    evpn.routes = Some(Routes {
+        learned: figure.learned,
+        announced: figure.announced,
+    });
+    let links = state
+        .table::<virtax_cluster::state::Members>()
+        .in_order()
+        .filter_map(|member| member.endpoint.as_ref())
+        .flat_map(|endpoint| endpoint.links.iter());
+    let (up, of) = links.fold((0u32, 0u32), |(up, of), link| {
+        (up.saturating_add(u32::from(link.up)), of.saturating_add(1))
+    });
+    evpn.sessions = Some(Sessions { up, of });
+    evpn.said = figure.said.map(prost_types::Timestamp::from);
+    network
+}
+
 #[cfg(test)]
 mod range_tests;
 
+#[cfg(test)]
+mod seen_tests;
+
+#[cfg(test)]
+mod door_tests;
+
 /// The networks a list answers, in the order they were made.
-fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Network> {
+fn listed(
+    state: &virtax_cluster::state::State,
+    request: &ListRequest,
+    figures: &Figures,
+) -> Vec<Network> {
     state
         .taken_order::<virtax_cluster::state::Networks>()
-        .map(virtax_cluster::state::answered)
+        .map(|row| seen(state, row, figures))
         .filter(|network| matches(network, request.matching.as_ref()))
         .collect()
 }

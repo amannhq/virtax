@@ -493,16 +493,23 @@ fn no_port_host_or_gateway_is_pointed_at_a_net_of_a_connected_network() {
     );
 }
 
-/// NoRoom, keeping its reason, its why saying that no worker's host has an
-/// endpoint in the fabric with a session up.
+/// NoRoom, keeping its reason, its why saying in the spec's words that no
+/// session is up: of every worker that could take it, or of the one named.
 fn no_session(outcome: &Outcome) {
     let refusal = refused(outcome);
     assert_eq!(refusal.detail_type, "virtax.machine.NoRoom");
     assert_eq!(refusal.reason, "no worker has room for the machine");
     let detail: model::NoRoom = refusal.decode().expect("its detail");
-    assert_eq!(
-        detail.why.as_deref(),
-        Some("no worker's host has an endpoint in the fabric with a session up")
+    assert!(
+        matches!(
+            detail.why.as_deref(),
+            Some(
+                "no worker that could take it has an endpoint in the fabric with a session up"
+                    | "its host has no endpoint in the fabric with a session up"
+            )
+        ),
+        "{:?}",
+        detail.why
     );
 }
 
@@ -806,9 +813,7 @@ fn a_worker_whose_build_cannot_follow_the_seventh_rules_is_never_named_for_a_con
     let detail: model::NoRoom = refusal.decode().expect("its detail");
     assert_eq!(
         detail.why.as_deref(),
-        Some(
-            "no worker whose host has an endpoint in the fabric with a session up runs a build that applies rules 7"
-        )
+        Some("it runs a build that does not know connected networks")
     );
 
     done::<proto::Placed>(&apply_to(
@@ -856,6 +861,11 @@ fn a_worker_whose_build_cannot_follow_the_seventh_rules_is_never_named_for_a_con
         refused(&nowhere).detail_type,
         "virtax.machine.NoRoom",
         "a worker put back to an older build takes no more of them"
+    );
+    let detail: model::NoRoom = refused(&nowhere).decode().expect("its detail");
+    assert_eq!(
+        detail.why.as_deref(),
+        Some("no worker that could take it runs a build that knows connected networks")
     );
     let member = state
         .table::<Members>()
@@ -930,9 +940,7 @@ fn a_machine_waiting_for_a_named_worker_says_the_session_and_is_settled_there_on
     assert_eq!(machine(&state).on, None);
     assert_eq!(
         machine(&state).waiting.as_deref(),
-        Some(
-            "w-2 has no room for it: no worker's host has an endpoint in the fabric with a session up"
-        ),
+        Some("w-2 has no room for it: its host has no endpoint in the fabric with a session up"),
         "its waiting words say the session"
     );
     done::<proto::Noted>(&endpoint(&mut state, "w-2", true));

@@ -2704,11 +2704,14 @@ async fn networks_ranges_ports_and_gateways_are_answered_from_the_state_held() {
     .expect("the test finishes within two minutes");
 }
 
-/// Until the cluster agrees the rules that know networks connected to a
-/// fabric, a create or an update that says what a network is connected to
-/// is refused as rules not agreed, and nothing is proposed for it.
+/// A network connected to a fabric through the control API: what the
+/// caller says of the fabric is judged for its form where the request comes
+/// in and nothing is proposed for a wrong one; a range is needed and is
+/// judged by the cluster; the network is answered with what is seen of it,
+/// nothing yet; its targets change; a network of the cluster's own is never
+/// connected afterwards.
 #[tokio::test]
-async fn a_network_is_not_made_or_changed_connected_before_the_rules_know_it() {
+async fn a_network_is_connected_to_a_fabric_through_the_api_and_judged_where_the_spec_says() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
         let directory = tempfile::tempdir().unwrap();
         let address = loopback();
@@ -2721,61 +2724,110 @@ async fn a_network_is_not_made_or_changed_connected_before_the_rules_know_it() {
         let proof = common::operator(&config).await;
         led(&api, &proof).await;
         let mut networks = NetworkClient::with_interceptor(api.clone(), proof.clone());
-        let evpn = virtax_machine::proto::Extern {
+        let evpn = |vni: u32, import: &str| virtax_machine::proto::Extern {
             kind: Some(virtax_machine::proto::extern_::Kind::Evpn(
                 virtax_machine::proto::Evpn {
-                    vni: 10042,
-                    import: vec!["65000:10042".to_owned()],
+                    vni,
+                    import: vec![import.to_owned()],
                     export: vec!["65000:10042".to_owned()],
                 },
             )),
         };
-        let not_agreed = |status: tonic::Status| {
-            assert_eq!(status.code(), Code::Unavailable, "{status:?}");
-            virtax_program::failure_detail::<virtax_control_api::machine::RulesNotAgreed>(
-                &status,
-                "virtax.control.machine.RulesNotAgreed",
-            )
-            .expect("the rules not agreed, in its detail")
+        let create = |extern_, range: Option<&str>| network::CreateRequest {
+            described: None,
+            range: range.map(str::to_owned),
+            extern_: Some(extern_),
         };
-        let refused = networks
-            .create(network::CreateRequest {
-                described: None,
-                range: Some("172.16.4.0/24".to_owned()),
-                extern_: Some(evpn),
-            })
-            .await
-            .expect_err("refused");
-        assert_eq!(not_agreed(refused).needs, 7);
-        let listed = networks
+        let names = |status: &tonic::Status, name: &str| {
+            virtax_program::failure_detail::<virtax_machine::proto::NoRangeGiven>(status, name)
+                .is_some()
+        };
+        for (request, failure) in [
+            (
+                create(evpn(0, "65000:1"), Some("172.16.4.0/24")),
+                "virtax.machine.NotAVni",
+            ),
+            (
+                create(evpn(10042, "nope"), Some("172.16.4.0/24")),
+                "virtax.machine.NotATarget",
+            ),
+        ] {
+            let refused = networks.create(request).await.expect_err("refused");
+            assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+            assert!(names(&refused, failure), "{refused:?}");
+        }
+        let none = networks
             .list(network::ListRequest::default())
             .await
             .expect("the networks")
             .into_inner();
-        assert!(listed.networks.is_empty(), "nothing was made");
+        assert!(
+            none.networks.is_empty(),
+            "nothing was proposed for a wrong form"
+        );
+        let refused = networks
+            .create(create(evpn(10042, "65000:1"), None))
+            .await
+            .expect_err("a connected network needs a range");
+        assert!(
+            names(&refused, "virtax.machine.NoRangeGiven"),
+            "{refused:?}"
+        );
+        let made = networks
+            .create(create(evpn(10042, "65000:1"), Some("172.16.4.0/24")))
+            .await
+            .expect("connected")
+            .into_inner();
+        let read = networks
+            .get(network::GetRequest {
+                network: made.id.clone(),
+            })
+            .await
+            .expect("read back")
+            .into_inner();
+        let Some(virtax_machine::proto::extern_seen::Kind::Evpn(seen)) =
+            read.extern_.and_then(|extern_| extern_.kind)
+        else {
+            panic!("read as connected");
+        };
+        assert_eq!(seen.vni, 10042);
+        assert_eq!(
+            seen.routes,
+            Some(virtax_machine::proto::Routes::default()),
+            "no host has spoken of it: 0 routes"
+        );
+        assert_eq!(seen.said, None, "and no time");
+        let retarget = |network: String| network::UpdateRequest {
+            network,
+            described: None,
+            extern_: Some(virtax_machine::proto::ExternChange {
+                kind: Some(virtax_machine::proto::extern_change::Kind::Evpn(
+                    virtax_machine::proto::EvpnChange {
+                        import: Some(virtax_machine::proto::Targets {
+                            targets: vec!["65000:7".to_owned()],
+                        }),
+                        export: None,
+                    },
+                )),
+            }),
+        };
+        networks
+            .update(retarget(made.id.clone()))
+            .await
+            .expect("its targets change");
         let own = networks
             .create(network::CreateRequest::default())
             .await
             .expect("a network of the cluster's own")
             .into_inner();
         let refused = networks
-            .update(network::UpdateRequest {
-                network: own.id.clone(),
-                described: None,
-                extern_: Some(virtax_machine::proto::ExternChange {
-                    kind: Some(virtax_machine::proto::extern_change::Kind::Evpn(
-                        virtax_machine::proto::EvpnChange {
-                            import: Some(virtax_machine::proto::Targets {
-                                targets: vec!["65000:1".to_owned()],
-                            }),
-                            export: None,
-                        },
-                    )),
-                }),
-            })
+            .update(retarget(own.id.clone()))
             .await
-            .expect_err("refused");
-        assert_eq!(not_agreed(refused).needs, 7);
+            .expect_err("never connected afterwards");
+        assert!(
+            names(&refused, "virtax.machine.NotConnected"),
+            "{refused:?}"
+        );
         drop(running);
     })
     .await
