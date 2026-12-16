@@ -63,14 +63,9 @@ fn the_speaker_begins_in_a_namespace_speaks_to_a_switch_and_serves_only_its_user
         ),
         "a fresh link takes from its switch's advertisements: {refused:?}"
     );
-    run_here(
-        "sysctl",
-        &[
-            "-qw",
-            "net.ipv6.conf.left.accept_ra_defrtr=0",
-            "net.ipv6.conf.left.accept_ra_pinfo=0",
-        ],
-    );
+    for setting in ["accept_ra_defrtr", "accept_ra_pinfo"] {
+        std::fs::write(format!("/proc/sys/net/ipv6/conf/left/{setting}"), "0").expect("set");
+    }
     runtime().block_on(async {
         let stop = CancellationToken::new();
         let speaking = tokio::spawn({

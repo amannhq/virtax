@@ -139,7 +139,7 @@ fn routes_taken_from_advertisements_are_never_read_back_or_touched_as_the_speake
         return;
     }
     run_here("ip", &["link", "set", "lo", "up"]);
-    run_here("sysctl", &["-qw", "net.ipv6.conf.default.accept_dad=0"]);
+    std::fs::write("/proc/sys/net/ipv6/conf/default/accept_dad", "0").expect("set");
     run_here(
         "ip",
         &[
