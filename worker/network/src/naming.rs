@@ -39,25 +39,40 @@ pub(crate) fn there(netlink: &mut Netlink) -> Result<BTreeMap<Vni, u32>, Error> 
     Ok(netlink
         .devices()?
         .into_iter()
-        .filter_map(|(index, name, said)| {
-            let vni = vni_of(&name)?;
-            (said.as_deref() == Some(alias(vni).as_str())).then_some((vni, index))
+        .filter_map(|device| {
+            let vni = vni_of(&device.name)?;
+            (device.alias.as_deref() == Some(alias(vni).as_str())).then_some((vni, device.index))
         })
         .collect())
 }
 
-/// Whether the worker's own device for names of `vni` is on this host now:
-/// what the names' sockets of that routed network are bound to.
+/// The devices for names of the worker's own that are up: [`make`] brings
+/// one up only once its program is attached, so up means ready to answer.
+fn up(netlink: &mut Netlink) -> Result<BTreeMap<Vni, u32>, Error> {
+    Ok(netlink
+        .devices()?
+        .into_iter()
+        .filter_map(|device| {
+            let vni = vni_of(&device.name)?;
+            (device.up && device.alias.as_deref() == Some(alias(vni).as_str()))
+                .then_some((vni, device.index))
+        })
+        .collect())
+}
+
+/// Whether the worker's own device for names of `vni` is on this host now,
+/// up with its program: what the names' sockets of that routed network are
+/// bound to.
 pub fn ready(vni: Vni) -> bool {
-    all_ready().contains(&vni)
+    all_ready().contains_key(&vni)
 }
 
 /// The routed networks whose device for names of the worker's own is on
-/// this host now, from one look at the host's devices.
-pub fn all_ready() -> BTreeSet<Vni> {
+/// this host now, up with its program, with the device's index, from one
+/// look at the host's devices: a device made anew has another.
+pub fn all_ready() -> BTreeMap<Vni, u32> {
     Netlink::open()
-        .and_then(|mut netlink| there(&mut netlink))
-        .map(|there| there.into_keys().collect())
+        .and_then(|mut netlink| up(&mut netlink))
         .unwrap_or_default()
 }
 
@@ -70,8 +85,9 @@ pub(crate) enum Made {
 /// Makes the device for names of `vni`, or takes the one of the worker's
 /// own that is there: a tap no machine opens, with no ARP, the gateway's
 /// hardware address and `mtu`, brought up only once `attach` has given it
-/// its program. A device of that name that is not the worker's own is never
-/// taken over.
+/// its program. One that is there is set so again, every setting and its
+/// program, since a make cut short after the alias leaves one half made. A
+/// device of that name that is not the worker's own is never taken over.
 pub(crate) fn make(
     netlink: &mut Netlink,
     vni: Vni,
@@ -85,21 +101,33 @@ pub(crate) fn make(
             error!(device = %name, %vni, "a device of the name of a device for names is not the worker's: the names of that routed network are not answered here");
             return Ok(Made::NotOurs);
         }
-        attach(index)?;
+        set_up(netlink, index, gateway, mtu, attach)?;
         return Ok(Made::Ready(index));
     }
     let tap: TapName = name.parse()?;
     system::make_tap(&tap)?;
     let index = system::index(&name).ok_or(Error::NoTap(tap))?;
     netlink.set(index, Change::Alias(alias(vni)))?;
+    set_up(netlink, index, gateway, mtu, attach)?;
+    info!(device = %name, %vni, index, "a device for names of a routed network with a net here");
+    Ok(Made::Ready(index))
+}
+
+/// Gives the device for names `index` every setting it has, then its
+/// program, then brings it up: each again, if it has it already.
+fn set_up(
+    netlink: &mut Netlink,
+    index: u32,
+    gateway: [u8; 6],
+    mtu: u16,
+    attach: impl FnOnce(u32) -> Result<(), Error>,
+) -> Result<(), Error> {
     netlink.set(index, Change::NoArp)?;
     netlink.set(index, Change::Hardware(gateway))?;
     netlink.set(index, Change::Mtu(mtu))?;
     netlink.set(index, Change::NoIpv6)?;
     attach(index)?;
-    netlink.set(index, Change::Up)?;
-    info!(device = %name, %vni, index, "a device for names of a routed network with a net here");
-    Ok(Made::Ready(index))
+    netlink.set(index, Change::Up)
 }
 
 /// Takes the worker's own device for names of `vni` away, and its pin.

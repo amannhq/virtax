@@ -168,6 +168,10 @@ pub struct Network {
     /// The devices for names this program has made or taken and given its
     /// program, by their routed networks.
     names_made: BTreeMap<Vni, u32>,
+    /// Whether the devices for names left from an earlier run were looked
+    /// for: once, after which the host's devices are listed only while a
+    /// routed network has a net here or a device for names is the worker's.
+    names_swept: bool,
     /// The machine each address belonged to at the last apply.
     owners: HashMap<Ipv4Addr, String>,
     /// The nets here that let nothing out because their rules cannot be
@@ -301,6 +305,7 @@ impl Network {
             fabric_links: Vec::new(),
             links_unwritten: false,
             names_made: BTreeMap::new(),
+            names_swept: false,
             settings,
             owners: HashMap::new(),
             shut: crate::shut::Shut::default(),
@@ -364,11 +369,16 @@ impl Network {
             (None, _) => None,
         };
         if made.is_none() {
+            // A fabric made before left its tunnel or its pin, and its rules;
+            // a host that never had one is left alone, nft not run at all.
+            let had = system::index(FABRIC_TUNNEL).is_some() || pin.exists();
             if let Some(index) = system::index(FABRIC_TUNNEL) {
                 self.netlink.remove(index)?;
             }
             unpin(&pin)?;
-            boundary::remove()?;
+            if had {
+                boundary::remove()?;
+            }
         }
         let fabric = match &made {
             Some((device, endpoint)) => maps::Fabric {
@@ -650,10 +660,11 @@ impl Network {
     /// away after the last. The maps say which device is which routed
     /// network's, for those that are the worker's own and have its program.
     fn bring_names(&mut self, here: &BTreeSet<Vni>) -> Result<(), Error> {
-        if !self.connected {
+        if !self.connected || (self.names_swept && here.is_empty() && self.names_made.is_empty()) {
             return Ok(());
         }
         let there = naming::there(&mut self.netlink)?;
+        self.names_swept = true;
         let (_, stale) = naming::changes(here, &there);
         for (vni, index) in stale {
             naming::remove(
@@ -999,6 +1010,14 @@ impl Network {
         if self.settings.outside.is_some() {
             outside::translate(own.iter().map(|net| net.address))?;
         }
+        // The scopes before their nets: a net of a scope not yet known is
+        // dropped as of no scope, by what comes from the fabric for it.
+        let scopes: HashMap<u32, u8> = routes
+            .connected
+            .iter()
+            .map(|connected| (connected.vni.get(), 1))
+            .collect();
+        bring(&mut self.ebpf, names::SCOPES, &scopes, entries::always)?;
         bring(
             &mut self.ebpf,
             names::SCOPED_NETS,
@@ -1022,12 +1041,6 @@ impl Network {
             })
             .collect();
         self.bring_names(&here)?;
-        let scopes: HashMap<u32, u8> = routes
-            .connected
-            .iter()
-            .map(|connected| (connected.vni.get(), 1))
-            .collect();
-        bring(&mut self.ebpf, names::SCOPES, &scopes, entries::always)?;
         self.bring_ranges(&routes.connected)?;
         match untapped {
             Some(tap) => Err(Error::NoTap(tap)),

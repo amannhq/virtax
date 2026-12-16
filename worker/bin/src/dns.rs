@@ -394,15 +394,21 @@ async fn scopes(
     upstream: Arc<[SocketAddr]>,
     stop: CancellationToken,
 ) {
-    let mut serving: BTreeMap<Vni, CancellationToken> = BTreeMap::new();
+    // By routed network, the device the sockets are bound to and what ends
+    // them: a device made anew has another index, and sockets bound to the
+    // one before hear nothing, so they are bound again.
+    let mut serving: BTreeMap<Vni, (u32, CancellationToken)> = BTreeMap::new();
     loop {
         let here = current.borrow_and_update().here.clone();
         let ready = virtax_network::names_devices_ready();
-        serving.retain(|vni, serves| {
-            let keep = here.contains(vni) && ready.contains(vni);
+        serving.retain(|vni, (index, serves)| {
+            let keep = here.contains(vni) && ready.get(vni) == Some(index);
             if !keep {
                 serves.cancel();
-                tracing::info!(%vni, "names of a routed network with no net here any more are no longer answered");
+                match ready.get(vni) {
+                    Some(_) if here.contains(vni) => tracing::info!(%vni, "the device for names of a routed network was made anew: its names are answered on the new one"),
+                    _ => tracing::info!(%vni, "names of a routed network with no net here any more are no longer answered"),
+                }
             }
             keep
         });
@@ -412,9 +418,9 @@ async fn scopes(
             .copied()
             .collect();
         for vni in &missing {
-            if !ready.contains(vni) {
+            let Some(index) = ready.get(vni).copied() else {
                 continue;
-            }
+            };
             let device = virtax_network::names_device(*vni);
             match bound(at, Some(&device)) {
                 Ok((udp, tcp)) => {
@@ -428,7 +434,7 @@ async fn scopes(
                         serves.clone(),
                     ));
                     tracing::info!(%vni, %device, "answering names of a routed network with a net here");
-                    serving.insert(*vni, serves);
+                    serving.insert(*vni, (index, serves));
                 }
                 Err(error) => {
                     tracing::warn!(%vni, %device, error = %error, "cannot listen for names of a routed network yet");
