@@ -736,14 +736,14 @@ fn as_root_a_link_dropped_from_a_host_that_keeps_its_endpoint_is_taken_back() {
     )
     .expect("kept");
     assert!(!unit.contains("ens-b"), "{unit}");
-    let rules = std::fs::read_to_string(
+    let udev = std::fs::read_to_string(
         root.path()
             .join("etc/udev/rules.d/99-virtax-endpoint.rules"),
     )
     .expect("kept");
     assert!(
-        rules.contains("NAME==\"ens-a\"") && !rules.contains("ens-b"),
-        "{rules}"
+        udev.contains("NAME==\"ens-a\"") && !udev.contains("ens-b"),
+        "{udev}"
     );
     assert_eq!(
         std::fs::read_to_string(
