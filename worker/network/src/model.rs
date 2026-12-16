@@ -21,9 +21,23 @@ pub struct Settings {
     /// worker: a worker sends answers out under no other public address, and
     /// an ingress node asks it to only for public ports in them.
     pub answered_from: Vec<Block>,
+    /// This host's endpoint in a fabric, when it is one: what makes the
+    /// worker send what machines of connected networks send beyond their
+    /// network into the fabric, and take what the fabric sends.
+    pub endpoint: Option<Endpoint>,
     /// Each block of this node's ranges for ports, with the largest TCP
     /// segment a caller may offer a machine through its public ports.
     pub largest_segments: Vec<(Block, u16)>,
+}
+
+/// This host as one of a fabric's tunnel endpoints: the address the fabric
+/// carries for it, the hardware address written as the sender inside what it
+/// wraps for the fabric, and the cards cabled to the fabric's switches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub address: Ipv4Addr,
+    pub router: [u8; 6],
+    pub links: Vec<CardName>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +176,19 @@ pub struct Routes {
     pub nodes: Vec<Ipv4Addr>,
     pub replies: Vec<ReplyRoute>,
     pub public: Vec<PublicRoute>,
+    /// Every connected network of the cluster, whether or not a net of it
+    /// is here.
+    pub connected: Vec<ConnectedRoute>,
+}
+
+/// A network connected to a routed network of a fabric: what of the fabric
+/// arrives under that number is taken, and what a net of the network sends
+/// within its range is never sought in the fabric.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectedRoute {
+    pub vni: Vni,
+    pub network: NetworkId,
+    pub range: Block,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

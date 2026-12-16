@@ -298,6 +298,7 @@ pub fn placed(id: &str, phase: model::Phase) -> cluster::Placed {
                 },
                 model::Device {
                     kind: Some(model::device::Kind::Net(model::NetDevice {
+                        scope: None,
                         name: "main".to_owned(),
                         network: "net_1".to_owned(),
                         address: Some("10.0.0.2".to_owned()),

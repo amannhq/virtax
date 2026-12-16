@@ -1,3 +1,4 @@
+mod boundary;
 mod edge;
 mod flows_cost;
 mod geneve;
@@ -9,9 +10,13 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use aya::maps::Array;
+use aya::maps::lpm_trie::LpmTrie;
 use aya::programs::tc::{SchedClassifier, TcAttachType};
 use netlink_packet_core::Nla;
-use netlink_packet_route::link::{InfoData, InfoTun, LinkAttribute, LinkFlags, LinkInfo};
+use netlink_packet_route::link::{
+    InfoData, InfoTun, InfoVxlan, LinkAttribute, LinkFlags, LinkInfo,
+};
 use virtax_network_maps::{self as maps, Address, names};
 
 use crate::netlink::{Change, Netlink};
@@ -89,6 +94,7 @@ fn isolated<T: Send>(name: &str, test: impl FnOnce(Settings) -> T + Send) -> T {
         edges: Vec::new(),
         answered_from: Vec::new(),
         largest_segments: Vec::new(),
+        endpoint: None,
     };
     std::thread::scope(|scope| {
         scope
@@ -274,6 +280,7 @@ fn the_network_opens_only_with_a_gateway_among_the_hosts_of_the_range() {
             edges: Vec::new(),
             answered_from: Vec::new(),
             largest_segments: Vec::new(),
+            endpoint: None,
         });
         assert!(
             matches!(opened, Err(Error::Gateway { .. })),
@@ -594,6 +601,7 @@ fn routes(first: &TapName) -> Routes {
             ingress: INGRESS,
         }],
         public: vec![],
+        connected: Vec::new(),
     }
 }
 
@@ -2826,5 +2834,425 @@ fn when_a_net_of_a_connected_network_was_last_seen_goes_with_the_net() {
         assert_eq!(kept, vec![(scoped(address), 1)]);
         network.untap(&first).expect("untap");
         assert!(read::<maps::Scoped, u64>(&mut network, names::SCOPED_SEEN).is_empty());
+    });
+}
+
+fn endpoint() -> crate::Endpoint {
+    crate::Endpoint {
+        address: Ipv4Addr::new(192, 0, 2, 50),
+        router: [2, 0, 0, 0, 0, 0xaa],
+        links: vec!["vx-link0".parse().expect("a card's name")],
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_host_that_is_an_endpoint_has_a_tunnel_to_the_fabric_and_one_that_is_not_has_none() {
+    isolated("fabric", |settings| {
+        let mut with = settings.clone();
+        with.endpoint = Some(endpoint());
+        let mut network = Network::open(with).expect("the network opens");
+        let index = system::index(crate::FABRIC_TUNNEL).expect("the tunnel to the fabric");
+        let link = network.netlink.link(index).expect("its link");
+        let vxlan: Vec<InfoVxlan> = link
+            .attributes
+            .iter()
+            .filter_map(|attribute| match attribute {
+                LinkAttribute::LinkInfo(infos) => Some(infos),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|info| match info {
+                LinkInfo::Data(InfoData::Vxlan(vxlan)) => Some(vxlan.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for wanted in [
+            InfoVxlan::CollectMetadata(true),
+            InfoVxlan::Port(maps::VXLAN_PORT),
+            InfoVxlan::Learning(false),
+        ] {
+            assert!(vxlan.contains(&wanted), "{wanted:?} in {vxlan:?}");
+        }
+        assert_eq!(
+            attached(index, TcAttachType::Ingress),
+            vec![kernel_name("from_the_fabric")]
+        );
+        let fabric: maps::Fabric = Array::<_, maps::Fabric>::try_from(
+            network.ebpf.map_mut(names::FABRIC).expect("the map"),
+        )
+        .expect("an array")
+        .get(&0, 0)
+        .expect("the fabric");
+        assert_eq!(
+            fabric,
+            maps::Fabric {
+                device: index,
+                endpoint: [192, 0, 2, 50],
+                router: [2, 0, 0, 0, 0, 0xaa],
+                _pad: [0; 2],
+            }
+        );
+        drop(network);
+
+        let mut network = Network::open(settings).expect("the network opens again");
+        assert_eq!(system::index(crate::FABRIC_TUNNEL), None);
+        let fabric: maps::Fabric = Array::<_, maps::Fabric>::try_from(
+            network.ebpf.map_mut(names::FABRIC).expect("the map"),
+        )
+        .expect("an array")
+        .get(&0, 0)
+        .expect("the fabric");
+        assert_eq!(fabric.device, 0);
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn apply_brings_the_connected_networks_and_the_rules_of_their_nets() {
+    isolated("connected", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-conn");
+        let address = Ipv4Addr::new(10, 9, 0, 3);
+        network.tap(&first, evpn(), address).expect("the tap");
+        let mut given = routes(&first);
+        given.nets.truncate(1);
+        given.nets[0].scope = evpn();
+        given.nets[0].address = address;
+        given.nets[0].egress = Egress::Nothing;
+        given.connected = vec![crate::ConnectedRoute {
+            vni: crate::Vni::new(10042).expect("a number"),
+            network: NetworkId::new("network-a"),
+            range: Block::new(Ipv4Addr::new(10, 9, 0, 0), 24).expect("a block"),
+        }];
+        network.apply(&given).expect("apply");
+        assert_eq!(
+            read::<u32, u8>(&mut network, names::SCOPES),
+            vec![(10042, 1)]
+        );
+        let egress: Vec<(maps::Scoped, maps::Egress)> = read(&mut network, names::SCOPED_EGRESS);
+        assert_eq!(egress.len(), 1);
+        assert_eq!(
+            (egress[0].0, egress[0].1.verdict),
+            (scoped(address), maps::verdict::NOTHING)
+        );
+        let ranges = |network: &mut Network| -> Vec<(u32, maps::Range, u64)> {
+            let ranges: LpmTrie<_, maps::Range, u64> =
+                LpmTrie::try_from(network.ebpf.map_mut(names::RANGES).expect("the map"))
+                    .expect("a trie");
+            ranges
+                .iter()
+                .map(|entry| entry.map(|(key, network)| (key.prefix_len(), key.data(), network)))
+                .collect::<Result<_, _>>()
+                .expect("the ranges")
+        };
+        assert_eq!(
+            ranges(&mut network),
+            vec![(
+                56,
+                maps::Range {
+                    vni: 10042,
+                    address: [10, 9, 0, 0],
+                },
+                entries::number(&NetworkId::new("network-a")),
+            )]
+        );
+
+        given.connected.clear();
+        given.nets.clear();
+        network.apply(&given).expect("apply without them");
+        assert!(read::<u32, u8>(&mut network, names::SCOPES).is_empty());
+        assert!(read::<maps::Scoped, maps::Egress>(&mut network, names::SCOPED_EGRESS).is_empty());
+        assert!(ranges(&mut network).is_empty());
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_restarted_worker_keeps_its_tunnel_to_the_fabric_and_gives_it_the_program_anew() {
+    isolated("fabric-again", |mut settings| {
+        settings.endpoint = Some(endpoint());
+        let network = Network::open(settings.clone()).expect("the network opens");
+        let index = system::index(crate::FABRIC_TUNNEL).expect("the tunnel to the fabric");
+        let before = programs(&[(index, TcAttachType::Ingress)]);
+        drop(network);
+        let _network = Network::open(settings).expect("the network opens again");
+        assert_eq!(system::index(crate::FABRIC_TUNNEL), Some(index));
+        let after = programs(&[(index, TcAttachType::Ingress)]);
+        assert_eq!(after.len(), 1);
+        assert_ne!(
+            after, before,
+            "the program loaded anew runs on the kept link"
+        );
+        assert_eq!(
+            attached(index, TcAttachType::Ingress),
+            vec![kernel_name("from_the_fabric")]
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_pinned_map_of_learned_routes_of_another_shape_is_made_anew_with_the_crates() {
+    const MAP_CREATE: libc::c_long = 0;
+    const OBJ_PIN: libc::c_long = 6;
+    const LPM_TRIE: u32 = 11;
+    const NO_PREALLOC: u32 = 1;
+    isolated("learned-shape", |settings| {
+        let pins = settings.pins.clone();
+        std::fs::create_dir_all(&pins).expect("the pin directory");
+        let path = pins.join(virtax_fabric_maps::LEARNED);
+        let mut create = [0u32; 32];
+        create[..5].copy_from_slice(&[LPM_TRIE, 12, 96, 16, NO_PREALLOC]);
+        // SAFETY: create is a BPF_MAP_CREATE request of the size given, all zero but its type, sizes and flags.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_bpf,
+                MAP_CREATE,
+                create.as_mut_ptr(),
+                size_of_val(&create),
+            )
+        };
+        assert!(fd >= 0, "a map: {}", io::Error::last_os_error());
+        let name = CString::new(path.as_os_str().as_encoded_bytes()).expect("no NUL");
+        let mut pin = [0u64; 4];
+        pin[0] = name.as_ptr() as u64;
+        pin[1] = u64::try_from(fd).expect("a descriptor");
+        // SAFETY: pin is a BPF_OBJ_PIN request naming a live path and the map's descriptor.
+        let pinned =
+            unsafe { libc::syscall(libc::SYS_bpf, OBJ_PIN, pin.as_mut_ptr(), size_of_val(&pin)) };
+        assert_eq!(pinned, 0, "pinning: {}", io::Error::last_os_error());
+        // SAFETY: fd is the map's descriptor, owned here; the pin keeps the map.
+        unsafe { libc::close(i32::try_from(fd).expect("a descriptor")) };
+
+        let _network = Network::open(settings).expect("the network opens over the old map");
+        let info = aya::maps::MapData::from_pin(&path)
+            .expect("the map is pinned")
+            .info()
+            .expect("its shape");
+        assert_eq!(
+            (info.key_size(), info.value_size()),
+            (
+                u32::try_from(4 + size_of::<virtax_fabric_maps::Reached>()).expect("a size"),
+                u32::try_from(size_of::<virtax_fabric_maps::Ways>()).expect("a size"),
+            )
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_tunnel_to_the_fabric_over_a_taken_port_leaves_the_clusters_own_carried() {
+    isolated("fabric-taken", |mut settings| {
+        let status = std::process::Command::new("ip")
+            .args([
+                "link",
+                "add",
+                "other-vxlan",
+                "type",
+                "vxlan",
+                "external",
+                "dstport",
+                "4789",
+            ])
+            .status()
+            .expect("ip runs");
+        assert!(status.success(), "another external VXLAN device on 4789");
+        settings.endpoint = Some(endpoint());
+        let mut network = Network::open(settings).expect("the network opens all the same");
+        assert_eq!(system::index(crate::FABRIC_TUNNEL), None);
+        let fabric: maps::Fabric = Array::<_, maps::Fabric>::try_from(
+            network.ebpf.map_mut(names::FABRIC).expect("the map"),
+        )
+        .expect("an array")
+        .get(&0, 0)
+        .expect("the fabric");
+        assert_eq!(fabric.device, 0);
+        let first = tap("vx-taken");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap of the cluster's own");
+        network.apply(&routes(&first)).expect("apply");
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_device_of_the_tunnels_name_and_another_kind_is_made_anew_as_the_tunnel() {
+    isolated("fabric-other-kind", |mut settings| {
+        let status = std::process::Command::new("ip")
+            .args([
+                "link",
+                "add",
+                crate::FABRIC_TUNNEL,
+                "type",
+                "veth",
+                "peer",
+                "name",
+                "vx-fab-peer",
+            ])
+            .status()
+            .expect("ip runs");
+        assert!(status.success(), "a pair of cards of the tunnel's name");
+        settings.endpoint = Some(endpoint());
+        let mut network = Network::open(settings).expect("the network opens");
+        let index = system::index(crate::FABRIC_TUNNEL).expect("the tunnel to the fabric");
+        assert!(
+            network
+                .netlink
+                .is_made_as(
+                    index,
+                    crate::netlink::Kind::Fabric {
+                        port: maps::VXLAN_PORT
+                    }
+                )
+                .expect("its link")
+        );
+        assert_eq!(
+            attached(index, TcAttachType::Ingress),
+            vec![kernel_name("from_the_fabric")]
+        );
+    });
+}
+
+/// Pins at `path` a map of `kind` with the sizes, count and flags given, as
+/// a program other than the worker's makes one.
+fn pin_a_map_of(path: &Path, kind: u32, sizes: (u32, u32), entries: u32, flags: u32) {
+    const MAP_CREATE: libc::c_long = 0;
+    const OBJ_PIN: libc::c_long = 6;
+    let mut create = [0u32; 32];
+    create[..5].copy_from_slice(&[kind, sizes.0, sizes.1, entries, flags]);
+    // SAFETY: create is a BPF_MAP_CREATE request of the size given, all zero but its type, sizes, count and flags.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            MAP_CREATE,
+            create.as_mut_ptr(),
+            size_of_val(&create),
+        )
+    };
+    assert!(fd >= 0, "a map: {}", io::Error::last_os_error());
+    let name = CString::new(path.as_os_str().as_encoded_bytes()).expect("no NUL");
+    let mut pin = [0u64; 4];
+    pin[0] = name.as_ptr() as u64;
+    pin[1] = u64::try_from(fd).expect("a descriptor");
+    // SAFETY: pin is a BPF_OBJ_PIN request naming a live path and the map's descriptor.
+    let pinned =
+        unsafe { libc::syscall(libc::SYS_bpf, OBJ_PIN, pin.as_mut_ptr(), size_of_val(&pin)) };
+    assert_eq!(pinned, 0, "pinning: {}", io::Error::last_os_error());
+    // SAFETY: fd is the map's descriptor, owned here; the pin keeps the map.
+    unsafe { libc::close(i32::try_from(fd).expect("a descriptor")) };
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_fabrics_maps_the_speaker_makes_are_kept_and_those_the_worker_makes_are_the_crates() {
+    const HASH: u32 = 1;
+    const LPM_TRIE: u32 = 11;
+    let learned_sizes = (
+        u32::try_from(4 + size_of::<virtax_fabric_maps::Reached>()).expect("a size"),
+        u32::try_from(size_of::<virtax_fabric_maps::Ways>()).expect("a size"),
+    );
+    let endpoints_sizes = (4, 1);
+    isolated("fabric-maps", |settings| {
+        let pins = settings.pins.clone();
+        std::fs::create_dir_all(&pins).expect("the pin directory");
+        let learned = pins.join(virtax_fabric_maps::LEARNED);
+        let endpoints = pins.join(virtax_fabric_maps::ENDPOINTS);
+        pin_a_map_of(
+            &learned,
+            LPM_TRIE,
+            learned_sizes,
+            virtax_fabric_maps::LEARNED_ENTRIES,
+            virtax_fabric_maps::LEARNED_FLAGS,
+        );
+        pin_a_map_of(
+            &endpoints,
+            HASH,
+            endpoints_sizes,
+            virtax_fabric_maps::ENDPOINTS_ENTRIES,
+            virtax_fabric_maps::ENDPOINTS_FLAGS,
+        );
+        let key = aya::maps::lpm_trie::Key::new(
+            32 + 16,
+            virtax_fabric_maps::Reached {
+                vni: 10042,
+                address: [172, 16, 0, 0],
+            },
+        );
+        LpmTrie::<_, virtax_fabric_maps::Reached, virtax_fabric_maps::Ways>::try_from(
+            aya::maps::Map::LpmTrie(aya::maps::MapData::from_pin(&learned).expect("pinned")),
+        )
+        .expect("a trie")
+        .insert(&key, &virtax_fabric_maps::Ways::default(), 0)
+        .expect("a route the speaker learned");
+        aya::maps::HashMap::<_, [u8; 4], u8>::try_from(aya::maps::Map::HashMap(
+            aya::maps::MapData::from_pin(&endpoints).expect("pinned"),
+        ))
+        .expect("a hash")
+        .insert(&[192, 0, 2, 61], &1, 0)
+        .expect("a far endpoint the speaker knows");
+
+        let mut network = Network::open(settings.clone()).expect("the network opens over them");
+        let kept = LpmTrie::<_, virtax_fabric_maps::Reached, virtax_fabric_maps::Ways>::try_from(
+            network
+                .ebpf
+                .map_mut(virtax_fabric_maps::LEARNED)
+                .expect("the map"),
+        )
+        .expect("a trie")
+        .get(&key, 0)
+        .is_ok();
+        assert!(kept, "the loader keeps the learned routes the speaker made");
+        let kept = aya::maps::HashMap::<_, [u8; 4], u8>::try_from(
+            network
+                .ebpf
+                .map_mut(virtax_fabric_maps::ENDPOINTS)
+                .expect("the map"),
+        )
+        .expect("a hash")
+        .get(&[192, 0, 2, 61], 0)
+        .is_ok();
+        assert!(kept, "the loader keeps the far endpoints the speaker made");
+        drop(network);
+
+        for path in [&learned, &endpoints] {
+            std::fs::remove_file(path).expect("the speaker's map unpinned");
+        }
+        let _network = Network::open(settings).expect("the network makes them");
+        for (path, kind, sizes, entries, flags) in [
+            (
+                &learned,
+                LPM_TRIE,
+                learned_sizes,
+                virtax_fabric_maps::LEARNED_ENTRIES,
+                virtax_fabric_maps::LEARNED_FLAGS,
+            ),
+            (
+                &endpoints,
+                HASH,
+                endpoints_sizes,
+                virtax_fabric_maps::ENDPOINTS_ENTRIES,
+                virtax_fabric_maps::ENDPOINTS_FLAGS,
+            ),
+        ] {
+            let info = aya::maps::MapData::from_pin(path)
+                .expect("pinned by the loader")
+                .info()
+                .expect("its shape");
+            assert_eq!(
+                (
+                    info.map_type().expect("a kind of map") as u32,
+                    info.key_size(),
+                    info.value_size(),
+                    info.max_entries(),
+                    info.map_flags()
+                ),
+                (kind, sizes.0, sizes.1, entries, flags),
+                "{} is the shape the speaker keeps",
+                path.display()
+            );
+        }
     });
 }

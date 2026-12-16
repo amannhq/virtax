@@ -939,6 +939,8 @@ fn logged(
         }));
     }
     log.push(C::CreateNetwork(proto::CreateNetwork {
+        extern_: None,
+        own: None,
         id: String::from("n1"),
         made: None,
         described: None,
@@ -1148,6 +1150,8 @@ impl Log {
                 let id = self.another(NETWORKS);
                 let described = self.described();
                 self.push(C::CreateNetwork(proto::CreateNetwork {
+                    extern_: None,
+                    own: None,
                     id: format!("n{id}"),
                     made: self.time(),
                     described,
@@ -1158,6 +1162,7 @@ impl Log {
                 let network = self.some(NETWORKS);
                 let described = self.described();
                 self.push(C::UpdateNetwork(proto::UpdateNetwork {
+                    extern_: None,
                     network: format!("n{network}"),
                     described,
                 }));
@@ -2508,6 +2513,10 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
     reason = "read by same_state alone of the generator's users"
 )]
 pub const NOT_MADE: &[(&str, &str)] = &[
+    (
+        "EndpointSaid",
+        "of the seventh rules, which this build does not apply yet: below them it is refused as an empty change",
+    ),
     (
         "Identify",
         "made only in a log at the sixth rules (covered_sixth), and the fixtures are logs at rules 5 the build before applied; agreeing.rs sends it to a learner at 6, sixth_rules.rs applies it at 5 against the fifth rules",

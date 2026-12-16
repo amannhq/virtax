@@ -126,6 +126,7 @@ fn address(dice: &mut Dice) -> String {
 fn net(address: String) -> model::Device {
     model::Device {
         kind: Some(model::device::Kind::Net(model::NetDevice {
+            scope: None,
             name: String::from("eth0"),
             network: String::from("n"),
             address: Some(address),
@@ -159,7 +160,7 @@ fn state(dice: &mut Dice) -> State {
         .enumerate()
     {
         if dice.roll(3) != 0 {
-            let Ok(_) = state.put::<Networks>(model::Network {
+            let Ok(_) = state.put::<Networks>(crate::proto::KeptNetwork {
                 id: format!("n{n}"),
                 range: Some(String::from(*range)),
                 ..Default::default()
@@ -389,6 +390,8 @@ fn over_a_random_run_of_changes_drains_and_free_addresses_are_as_before_after_ev
             applied(
                 &mut state,
                 Change::CreateNetwork(proto::CreateNetwork {
+                    extern_: None,
+                    own: None,
                     id: String::from(id),
                     made: None,
                     described: None,

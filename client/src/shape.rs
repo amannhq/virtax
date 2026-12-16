@@ -1103,6 +1103,7 @@ mod tests {
                     },
                     machine::Device {
                         kind: Some(machine::device::Kind::Net(machine::NetDevice {
+                            scope: None,
                             name: "eth0".into(),
                             network: "net-1".into(),
                             address: Some("10.0.0.2".into()),

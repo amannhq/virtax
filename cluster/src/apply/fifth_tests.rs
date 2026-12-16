@@ -180,7 +180,7 @@ fn a_frozen_layer_another_disk_has_open_is_not_recorded_when_one_is_let_go() {
 /// then net_a: from the fifth rules the refusal names the first by key.
 #[test]
 fn a_range_taken_by_several_networks_names_the_first_by_key_from_the_fifth_rules() {
-    let network = |id: &str, range: &str| model::Network {
+    let network = |id: &str, range: &str| proto::KeptNetwork {
         id: String::from(id),
         range: Some(String::from(range)),
         ..Default::default()

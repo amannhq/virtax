@@ -182,6 +182,7 @@ async fn a_network_is_made(api: &Channel, proof: &Proof) {
         async move {
             networks
                 .create(network::CreateRequest {
+                    extern_: None,
                     described: None,
                     range: None,
                 })
