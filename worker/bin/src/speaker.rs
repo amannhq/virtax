@@ -16,8 +16,6 @@ use tonic::transport::{Channel, Endpoint, Uri};
 use virtax_fabric::service::proto;
 use virtax_fabric::service::proto::speaker_client::SpeakerClient;
 
-pub mod program;
-
 /// How long a link's session is up before it is said to be up.
 pub const HELD: Duration = Duration::from_secs(10);
 const AGAIN: Duration = Duration::from_secs(1);

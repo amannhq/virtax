@@ -666,7 +666,6 @@ fn vmm_program(given: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 const GUEST_SERVICES: &str = "services/guest";
 const HOST_SERVICES: &str = "services/host";
 const HOST_SERVICE_PIDS: &str = "services/host-pids";
-const SPEAKER_PID: &str = "worker/speaker.pid";
 
 async fn run(flags: NodeFlags) -> ExitCode {
     let loaded = flags
@@ -788,7 +787,7 @@ async fn run_loaded(
                         &answered_from,
                         endpoint.as_ref(),
                     )?)),
-                    speaker: endpoint.as_ref().and(flags.config.clone()),
+                    speaks: endpoint.is_some(),
                 }),
                 false => None,
             };
@@ -810,11 +809,11 @@ async fn run_loaded(
     Ok(())
 }
 
-/// The worker's network, and the configuration its host's speaker is
-/// started with when the host has an endpoint.
+/// The worker's network, and whether its host has an endpoint, whose
+/// speaker the worker then keeps told.
 struct Networked {
     network: Arc<std::sync::Mutex<virtax_network::Network>>,
-    speaker: Option<PathBuf>,
+    speaks: bool,
 }
 
 async fn serve<C: cluster::Cluster>(
@@ -828,8 +827,8 @@ async fn serve<C: cluster::Cluster>(
 ) -> anyhow::Result<()> {
     use tower::Layer;
     let (network, speaks) = match networked {
-        Some(Networked { network, speaker }) => (Some(network), speaker),
-        None => (None, None),
+        Some(Networked { network, speaks }) => (Some(network), speaks),
+        None => (None, false),
     };
     let proof = virtax_cluster::proof::NodeProof::new(nodes.common().node_key.as_ref());
     let sockets = work::Sockets::default();
@@ -1006,18 +1005,8 @@ async fn serve<C: cluster::Cluster>(
     .with_vmm_telemetry(vmm_telemetry)
     .with_showing(showing);
     let worker = match speaks {
-        Some(config) => {
+        true => {
             let (told, telling) = tokio::sync::watch::channel(speaker::Told::new());
-            tokio::spawn(
-                speaker::program::Program {
-                    program: std::env::current_exe()?,
-                    config,
-                    socket: PathBuf::from(virtax_fabric::run::SOCKET),
-                    pins: PathBuf::from(virtax_fabric::run::PINS),
-                    pid: own.keep.join(SPEAKER_PID),
-                }
-                .keep(stop.clone()),
-            );
             tokio::spawn(speaker::tell(
                 PathBuf::from(virtax_fabric::run::SOCKET),
                 telling,
@@ -1025,10 +1014,7 @@ async fn serve<C: cluster::Cluster>(
             ));
             worker.with_speaker(told)
         }
-        None => {
-            speaker::program::end_any(&own.keep.join(SPEAKER_PID));
-            worker
-        }
+        false => worker,
     };
     let worker = worker.answering(asked);
     tokio::try_join!(
