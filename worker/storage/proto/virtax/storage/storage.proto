@@ -98,6 +98,14 @@ message AskVolume {
 
 message AskSegment {
   AnyLayer layer = 1;
+  // Asked by a live layer at a short pool for the segments its log lacks up
+  // to its end, all of them or none: `lend` of them, out of what the worker
+  // keeps for what is new, to be given back by the `returns` segments it
+  // holds that its map no longer reaches, once they are pushed and a
+  // checkpoint follows. 0 from a storage server of a build before, and for
+  // an ordinary grant.
+  uint32 lend = 2;
+  uint32 returns = 3;
 }
 
 message AskLayer {
@@ -115,6 +123,16 @@ message AskState {
   bool writing = 2;
 }
 
+// How much room the worker has in the pool for live layers: its free
+// segments, and those it keeps for what is new. A worker of a build before
+// answers PoolFull: no answer, and the storage server goes on as before.
+message AskRoom {}
+
+message RoomAnswer {
+  uint64 free = 1;
+  uint64 kept = 2;
+}
+
 message Asked {
   uint64 question = 1;
   oneof ask {
@@ -122,6 +140,7 @@ message Asked {
     AskSegment segment = 3;
     AskLayer layer = 4;
     AskState state = 5;
+    AskRoom room = 6;
   }
 }
 
@@ -299,6 +318,12 @@ message SegmentAnswer {
   Segment segment = 1;
 }
 
+// The segments lent for an AskSegment with `lend`: as many as were granted,
+// which the storage server gives back unless they are all it asked for.
+message SegmentsAnswer {
+  repeated Segment segments = 1;
+}
+
 message LayerAnswer {
   string layer = 1;
   repeated Segment segments = 2;
@@ -328,6 +353,8 @@ message Answered {
     NoSuchLayer missing_layer = 7;
     StateAnswer state = 8;
     NoSuchPoint missing_point = 9;
+    SegmentsAnswer lent = 10;
+    RoomAnswer room = 11;
   }
 }
 
