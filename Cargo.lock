@@ -5319,6 +5319,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tracing",
+ "virtax-fabric-endpoint",
  "virtax-fabric-maps",
  "virtax-machine",
  "virtax-program",
@@ -5344,8 +5345,13 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "tokio",
+ "tracing-subscriber",
  "virtax-fabric",
+ "virtax-fabric-maps",
+ "virtax-network",
+ "virtax-network-maps",
  "virtax-program",
 ]
 
