@@ -3212,6 +3212,7 @@ fn eth0(address: &str) -> Vec<Net> {
     vec![Net {
         name: "eth0".into(),
         address: address.into(),
+        scope: None,
     }]
 }
 
@@ -6882,4 +6883,83 @@ async fn a_give_up_pass_that_forgets_nothing_orders_the_storage_server_nothing()
     );
     drop(told);
     stop.cancel();
+}
+
+#[test]
+fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
+    let net = |name: &str, address: &str, scope: Option<u32>| crate::state::Net {
+        name: name.into(),
+        address: address.into(),
+        scope,
+    };
+    let machine = Machine {
+        most: None,
+        shape: Shape {
+            cpus: 1,
+            memory: 64 * MIB,
+            boot: "root".into(),
+            nets: vec![
+                net("own", "10.9.0.7", None),
+                net("connected", "10.9.0.7", Some(10042)),
+                net("unreadable", "10.9.0.8", Some(0)),
+            ],
+        },
+        boot: Boot::Kernel {
+            kernel: "/kernel".into(),
+            command_line: String::new(),
+            assets: None,
+        },
+        disks: Vec::new(),
+        on: None,
+        phase: Phase::Running,
+        wanted: Phase::Running,
+        from: None,
+        begin: None,
+        regions: Vec::new(),
+        moving: None,
+        gently: None,
+        held_still_at_most: None,
+        arriving: None,
+    };
+    let id = MachineId::from("m");
+    let nets = crate::work::nets_with_scopes("vx-", &id, &machine);
+    let scopes: Vec<(std::net::Ipv4Addr, virtax_network::Scope)> = nets
+        .iter()
+        .map(|(_, address, scope)| (*address, *scope))
+        .collect();
+    let shared = std::net::Ipv4Addr::new(10, 9, 0, 7);
+    assert_eq!(
+        scopes,
+        [
+            (shared, virtax_network::Scope::Cluster),
+            (
+                shared,
+                virtax_network::Scope::Evpn(virtax_network::Vni::new(10042).expect("a number"))
+            ),
+        ],
+        "two nets of two scopes at one address each keep their own, and one whose scope cannot be read is left out"
+    );
+    assert_ne!(nets[0].0, nets[1].0, "each its own tap");
+}
+
+#[test]
+fn connections_are_carried_only_for_the_machines_own_nets_of_the_clusters_scope() {
+    let id = MachineId::from("m");
+    let own = vec![
+        (
+            String::from("vx-own"),
+            std::net::Ipv4Addr::new(10, 9, 0, 7),
+            virtax_network::Scope::Cluster,
+        ),
+        (
+            String::from("vx-connected"),
+            std::net::Ipv4Addr::new(10, 9, 0, 8),
+            virtax_network::Scope::Evpn(virtax_network::Vni::new(10042).expect("a number")),
+        ),
+    ];
+    let sent = ["10.9.0.7", "10.9.0.8", "10.9.0.9", "no address"].map(String::from);
+    assert_eq!(
+        super::redirect::carried_for(&id, "w2", &sent, &own),
+        [std::net::Ipv4Addr::new(10, 9, 0, 7)]
+    );
 }

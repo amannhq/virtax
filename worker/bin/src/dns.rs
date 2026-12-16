@@ -83,11 +83,15 @@ fn name(text: &str) -> Option<LowerName> {
 }
 
 impl Directory {
+    /// The names of the cluster's own nets, by the address each asks from.
+    /// A net of a connected network is no part of it: its address may be
+    /// another scope's too, and it asks nothing here, since its questions
+    /// are dropped where they enter the host.
     pub fn new(state: &virtax_cluster::state::State) -> Self {
         let mut directory = Self::default();
         for machine in state.taken_order::<virtax_cluster::state::Machines>() {
             let answering = answers(machine);
-            for net in nets(machine) {
+            for net in nets(machine).filter(|net| net.scope.is_none()) {
                 let Some(address) = net
                     .address
                     .as_deref()
@@ -562,6 +566,52 @@ mod tests {
                 machine("mch_e", Running, "net_a", "10.64.0.6", &[]),
             ],
         ))
+    }
+
+    #[test]
+    fn a_machine_of_the_clusters_own_reads_no_names_of_a_connected_network_at_its_address() {
+        use model::Phase::Running;
+        let shared = Ipv4Addr::new(10, 9, 0, 7);
+        let mut connected = machine("mch_con", Running, "net_c", "10.9.0.7", &["secret"]);
+        let mut shut = machine("mch_shut", Running, "net_c", "10.9.0.8", &["secret"]);
+        for placed in [&mut connected, &mut shut] {
+            if let Some(model::device::Kind::Net(net)) = placed
+                .shape
+                .as_mut()
+                .and_then(|shape| shape.devices.first_mut())
+                .and_then(|device| device.kind.as_mut())
+            {
+                net.scope = Some(10042);
+                net.egress = Some(model::Egress {
+                    egress: Some(model::egress::Egress::Everything(false)),
+                });
+            }
+        }
+        let directory = Directory::new(&crate::machines_held::with(
+            cluster::State::default(),
+            vec![
+                machine("mch_own", Running, "net_a", "10.9.0.7", &[]),
+                machine("mch_db", Running, "net_a", "10.9.0.2", &["db"]),
+                connected,
+                shut,
+            ],
+        ));
+        assert_eq!(directory.network(shared), Some("net_a"));
+        assert_eq!(
+            directory.addresses_of(shared, "db"),
+            Some(vec![Ipv4Addr::new(10, 9, 0, 2)]),
+            "its own network's name"
+        );
+        assert_eq!(
+            directory.addresses_of(shared, "secret"),
+            None,
+            "never the connected network's"
+        );
+        assert!(
+            !directory.shut.contains(&shared),
+            "nor shut for a connected net that lets nothing out"
+        );
+        assert_eq!(directory.network(Ipv4Addr::new(10, 9, 0, 8)), None);
     }
 
     fn looked_up(from: Ipv4Addr, asked: &str) -> Option<Vec<Ipv4Addr>> {
