@@ -5,13 +5,15 @@ use virtax_network_maps::{Config, Scoped, Trace, hardware, host, reason, scope, 
 use crate::decision::{Decision, Reason};
 use crate::egress::{self, Leaving};
 use crate::packet::{ARP, Frame, IPV4, Packet, same};
-use crate::{arp, deliver, dhcp, fabric, machine, maps, nodes};
+use crate::{arp, deliver, dhcp, fabric, machine, maps, names, nodes};
 
 /// What a machine sends through the net of a connected network that `tap`
 /// is: its questions of where an address is and for its settings answered
 /// as on any net, the rest sent within its own network as any net's, and
-/// what is for neither its network nor anything of the cluster's into the
-/// fabric, after its rules for what it may send out.
+/// what is for neither its network nor a host service, a node or this host
+/// sought in the fabric by its scope alone, after its rules for what it may
+/// send out: an address a machine of the cluster's own has is, to it, one of
+/// its routed network's like any other.
 pub fn at_the_machine(mut ctx: TcContext, config: &Config, ifindex: u32, tap: Scoped) -> i32 {
     let Some(frame) = Frame::headers(&ctx) else {
         return Decision::Drop(Reason::Short).conclude(&ctx, config);
@@ -52,6 +54,7 @@ pub fn at_the_machine(mut ctx: TcContext, config: &Config, ifindex: u32, tap: Sc
             Toward::Fabric { destination } => {
                 return fabric::send(&ctx, frame, config, tap.vni, destination);
             }
+            Toward::Names { device } => return names::asked(&ctx, frame, config, device),
         }
     } else {
         Decision::Drop(Reason::Short)
@@ -62,6 +65,7 @@ pub fn at_the_machine(mut ctx: TcContext, config: &Config, ifindex: u32, tap: Sc
 enum Toward {
     Decided(Decision),
     Fabric { destination: [u8; 4] },
+    Names { device: u32 },
 }
 
 impl From<Decision> for Toward {
@@ -81,12 +85,18 @@ fn route(frame: Frame, config: &Config, tap: Scoped) -> Toward {
         return Decision::Drop(Reason::Spoofed).into();
     }
     let destination = packet.ip.destination;
-    if nodes::reaches_many(destination, config) {
+    if nodes::never_outside(destination) {
         return Decision::Drop(Reason::Node).into();
     }
     maps::seen_in(tap.vni, source);
     if same(&destination, &config.gateway) {
-        return Decision::Drop(Reason::Node).into();
+        if !nodes::asks_names(&packet) {
+            return Decision::Drop(Reason::Node).into();
+        }
+        return match maps::names_device(tap.vni) {
+            Some(device) => Toward::Names { device },
+            None => Decision::Drop(Reason::NoNames).into(),
+        };
     }
     let Some(sender) = maps::scoped_net(tap) else {
         return Decision::Drop(Reason::NoTap).into();
@@ -101,12 +111,8 @@ fn route(frame: Frame, config: &Config, tap: Scoped) -> Toward {
     if maps::range_of(tap.vni, destination) == Some(sender.network) {
         return Decision::Drop(Reason::NoRoute).into();
     }
-    if maps::net(destination).is_some() {
-        return Decision::Drop(Reason::OtherNetwork).into();
-    }
     if maps::is_service(destination)
         || maps::node_kind(destination) != 0
-        || nodes::never_outside(destination)
         || maps::in_a_wide_range_here(destination)
     {
         return Decision::Drop(Reason::Node).into();

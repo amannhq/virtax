@@ -22,6 +22,7 @@ pub(crate) fn keep(endpoint: Ipv4Addr, links: &[CardName], indexes: &[u32]) -> R
         let separator = if names.is_empty() { "" } else { ", " };
         write!(names, "{separator}\"{link}\"").map_err(|_| Error::Nft(String::new()))?;
     }
+    let names_devices = crate::naming::ANY;
     let mut by_index = String::new();
     if !indexes.is_empty() {
         let list = indexes
@@ -48,6 +49,8 @@ pub(crate) fn keep(endpoint: Ipv4Addr, links: &[CardName], indexes: &[u32]) -> R
          \t\ttype filter hook forward priority filter - 10; policy accept;\n\
          \t\tiifname {{ {names} }} drop\n\
          \t\toifname {{ {names} }} drop\n\
+         \t\tiifname \"{names_devices}\" drop\n\
+         \t\toifname \"{names_devices}\" drop\n\
          {by_index}\
          \t}}\n\
          \tchain sent {{\n\
@@ -62,10 +65,12 @@ pub(crate) fn remove() -> Result<(), Error> {
     outside::nft(&format!("table {TABLE} {{}}\ndelete table {TABLE}\n"))
 }
 
-/// Says in the log when the host's own rules drop what comes in by default
-/// and none of them lets the fabric's wrapped packets in: the worker touches
-/// no rule of the host's, so the honest path is then dropped too. Reads
-/// only.
+/// Says in the log when the host's own rules may drop the fabric's wrapped
+/// packets: a chain of the host's on input drops by default and no rule of
+/// the host's names the port. The worker touches no rule of the host's, so
+/// the honest path would then be dropped too. A guess from the rules' text,
+/// read only: it sees no iptables-legacy rule and no rule that drops without
+/// a policy of drop, so its silence promises nothing.
 pub(crate) fn look_at_the_hosts_rules() {
     let Ok(listed) = std::process::Command::new("nft")
         .args(["list", "ruleset"])
@@ -93,7 +98,7 @@ pub(crate) fn look_at_the_hosts_rules() {
     if drops && !lets_in {
         tracing::warn!(
             port = VXLAN_PORT,
-            "the host's own rules drop what comes in, and none lets in what the fabric wraps: let in UDP {VXLAN_PORT}, the sessions with the switches and the checks of the links on the links to the fabric, or nothing of the fabric is taken"
+            "the host's own rules may drop what the fabric wraps: a chain of them drops what comes in by default and none names UDP {VXLAN_PORT}; let in UDP {VXLAN_PORT}, the sessions with the switches and the checks of the links on the links to the fabric, or nothing of the fabric is taken"
         );
     }
 }

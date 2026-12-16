@@ -2467,7 +2467,7 @@ impl Cluster for Real {
     }
 
     fn directory(&self) -> crate::dns::Directory {
-        crate::dns::Directory::new(&self.cluster.repository().merged())
+        crate::dns::Directory::new(&self.cluster.repository().merged(), &self.node().0)
     }
 
     async fn usage(&self, usage: Usage) {
@@ -2547,6 +2547,7 @@ fn shape(shape: Option<&model::Shape>) -> (Shape, Vec<Disk>) {
             Some(device::Kind::Net(net)) => Some(Net {
                 name: net.name.as_str().into(),
                 address: net.address.clone().unwrap_or_default(),
+                scope: net.scope,
             }),
             Some(device::Kind::Block(_)) | None => None,
         })

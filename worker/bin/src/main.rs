@@ -305,6 +305,7 @@ fn net(text: &str) -> Result<Net, String> {
     Ok(Net {
         name: name.into(),
         address: address.to_owned(),
+        scope: None,
     })
 }
 
@@ -899,7 +900,13 @@ async fn serve<C: cluster::Cluster>(
             .into_iter()
             .map(|server| SocketAddr::new(server.into(), dns::PORT))
             .collect();
-        dns::serve(gateway, upstream, cluster.clone(), stop.clone())
+        dns::serve(
+            gateway,
+            virtax_network::DEVICE.to_owned(),
+            upstream,
+            cluster.clone(),
+            stop.clone(),
+        )
     });
     let move_reader = own.move_reader()?;
     let move_self_check = own.move_self_check()?;
