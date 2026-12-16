@@ -72,6 +72,12 @@ fn dummies() -> bool {
 }
 
 fn isolated<T: Send>(name: &str, test: impl FnOnce(Settings) -> T + Send) -> T {
+    checked_for_all("1", name, test)
+}
+
+/// [`isolated`] in a namespace whose check of a packet's way back for every
+/// device is `all`.
+fn checked_for_all<T: Send>(all: &str, name: &str, test: impl FnOnce(Settings) -> T + Send) -> T {
     mount_bpf();
     let pins = Pins(PathBuf::from(format!(
         "/sys/fs/bpf/virtax-net-test-{}-{name}",
@@ -96,8 +102,8 @@ fn isolated<T: Send>(name: &str, test: impl FnOnce(Settings) -> T + Send) -> T {
                 // SAFETY: unshare touches no memory; CLONE_NEWNET moves only this thread to a network namespace of its own.
                 let unshared = unsafe { libc::unshare(libc::CLONE_NEWNET) };
                 assert_eq!(unshared, 0, "unshare: {}", io::Error::last_os_error());
-                std::fs::write("/proc/sys/net/ipv4/conf/all/rp_filter", "1")
-                    .expect("the namespace checks every packet's way back strictly");
+                std::fs::write("/proc/sys/net/ipv4/conf/all/rp_filter", all)
+                    .expect("the namespace's check of a packet's way back");
                 let mut netlink = Netlink::open().expect("a netlink socket");
                 let lo = system::index("lo").expect("lo");
                 netlink.set(lo, Change::Up).expect("lo up");
@@ -451,21 +457,47 @@ fn a_tap_set_up_as_asked_is_left_as_it_is_and_anything_else_is_set_up_again() {
 
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
-fn the_hosts_check_of_a_packets_way_back_is_off_for_the_taps_and_the_tunnel() {
-    isolated("unchecked", |settings| {
-        let mut network = Network::open(settings).expect("the network opens");
-        network
-            .tap(&tap("vx-unchecked"), Ipv4Addr::new(10, 1, 2, 4))
-            .expect("the tap");
-        let checked = |device: &str| {
-            std::fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{device}/rp_filter"))
-                .expect("the device's check")
-                .trim()
-                .to_owned()
-        };
-        assert_eq!(checked("vx-unchecked"), "0");
-        assert_eq!(checked(TUNNEL), "0");
-    });
+fn the_hosts_check_of_a_packets_way_back_is_off_for_the_taps_and_the_tunnel_and_nothing_else() {
+    for all in ["0", "1", "2"] {
+        checked_for_all(all, &format!("unchecked-{all}"), |settings| {
+            let read = |path: &str| {
+                std::fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{path}/rp_filter"))
+                    .expect("the check")
+                    .trim()
+                    .to_owned()
+            };
+            let default = read("default");
+            let lo = read("lo");
+            let mut network = Network::open(settings).expect("the network opens");
+            network
+                .tap(&tap("vx-unchecked"), Ipv4Addr::new(10, 1, 2, 4))
+                .expect("the tap");
+            assert_eq!(read("vx-unchecked"), "0", "the tap, with all at {all}");
+            assert_eq!(read(TUNNEL), "0", "the tunnel, with all at {all}");
+            assert_eq!(read("all"), all, "every device's check is left as it was");
+            assert_eq!(
+                read("default"),
+                default,
+                "the one new devices are given too"
+            );
+            assert_eq!(read("lo"), lo, "and a device not the worker's own");
+            std::fs::write("/proc/sys/net/ipv4/conf/vx-unchecked/rp_filter", "1")
+                .expect("the tap's check set on again");
+            network
+                .tap(&tap("vx-unchecked"), Ipv4Addr::new(10, 1, 2, 4))
+                .expect("the tap found as it was");
+            assert_eq!(
+                read("vx-unchecked"),
+                "0",
+                "a tap found as it was is set off too"
+            );
+            assert_eq!(
+                system::strict(Some(all)),
+                all == "1",
+                "only the strict check for every device is said"
+            );
+        });
+    }
 }
 
 #[test]

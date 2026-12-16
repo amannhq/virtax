@@ -355,6 +355,7 @@ impl Network {
             && tapped.address == address
             && there == Some(tapped.index)
         {
+            system::unchecked(name.as_str());
             info!(tap = %name, index = tapped.index, %address, took_us = started.elapsed().as_micros(), "the tap carries its net as it was set up: nothing is done again");
             return Ok(tapped.index);
         }
