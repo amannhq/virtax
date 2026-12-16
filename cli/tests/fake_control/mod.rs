@@ -234,15 +234,15 @@ impl Cluster for Answers {
             });
         }
         if name == "w-4" {
-            found.endpoint = Some(virtax_cluster::proto::EndpointSeen {
+            found.endpoint = Some(virtax_cluster_proto::EndpointSeen {
                 r#as: 4_200_001_021,
                 endpoint: "192.0.2.21".to_owned(),
                 links: vec![
-                    virtax_cluster::proto::LinkSeen {
+                    virtax_cluster_proto::LinkSeen {
                         link: "ens6f0np0".to_owned(),
                         up: true,
                     },
-                    virtax_cluster::proto::LinkSeen {
+                    virtax_cluster_proto::LinkSeen {
                         link: "ens6f1np1".to_owned(),
                         up: false,
                     },
