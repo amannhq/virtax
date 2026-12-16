@@ -96,3 +96,23 @@ test("a worker's endpoint in a fabric is read with each link's session", async (
   });
   expect((await c.node.get("w-1")).endpoint).toEqual(endpoint);
 });
+
+test("a network connected by a kind this SDK does not know reads as unknown, never as connected to nothing", async () => {
+  // A newer cluster's extern decodes here with no member this build knows: the extern is there, its kind is not.
+  const c = await serve({ handlers: { "Network.Get": () => ({ id: "net_n", range: "10.200.0.0/24", extern: {} }), "Network.List": () => ({ networks: [{ id: "net_n", extern: {} }, { id: "net_o" }] }) } });
+  const read = await c.network.get("net_n");
+  expect(read.extern).toEqual({ kind: "unknown" });
+  expect((await c.network.list()).map((one) => one.extern)).toEqual([{ kind: "unknown" }, undefined]);
+});
+
+test("a reader narrows by kind before it reads a kind's own object, and a network read back is no change to send", async () => {
+  const c = await serve();
+  const network = await c.network.create({ range: "10.200.0.0/24", extern: fabric });
+  // @ts-expect-error with a kind this SDK does not know beside evpn, evpn is there only once the kind says so
+  expect(network.extern?.evpn.vni).toBe(10042);
+  if (network.extern?.kind === "evpn") expect(network.extern.evpn.vni).toBe(10042);
+  const seen = network.extern;
+  if (seen?.kind !== "evpn") throw new Error("connected to evpn");
+  // @ts-expect-error what the cluster has seen of a network is not what of it can be said anew
+  await c.network.update(network, { extern: seen }).catch(() => undefined);
+});

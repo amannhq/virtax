@@ -98,15 +98,28 @@ pub fn reconnecting(flags: Reconnect) -> Option<virtax::ExternChange> {
     }))
 }
 
-/// A route target, written as two numbers with a colon between, as it was
-/// written; whether the numbers are of the sizes a target allows is the
-/// control API's to say.
+/// A route target as it was written: two whole numbers with a colon between,
+/// either a number up to 65535 and then one up to 4294967295, or a number up to
+/// 4294967295 and then one up to 65535.
 pub fn target(word: &str) -> Result<String, String> {
-    let number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
-    match word.split_once(':') {
-        Some((one, other)) if number(one) && number(other) => Ok(word.to_owned()),
+    const SHORT: u64 = 65_535;
+    const LONG: u64 = 4_294_967_295;
+    let number = |part: &str| {
+        (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse::<u64>().ok())
+            .flatten()
+    };
+    match word
+        .split_once(':')
+        .map(|(one, other)| (number(one), number(other)))
+    {
+        Some((Some(one), Some(other)))
+            if (one <= SHORT && other <= LONG) || (one <= LONG && other <= SHORT) =>
+        {
+            Ok(word.to_owned())
+        }
         _ => Err(format!(
-            "'{word}' is not a route target, written as two numbers with a colon between, such as 65000:10042"
+            "'{word}' is not a route target: two whole numbers with a colon between, a number up to 65535 and then one up to 4294967295 or a number up to 4294967295 and then one up to 65535, such as 65000:10042"
         )),
     }
 }

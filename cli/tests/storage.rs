@@ -363,7 +363,7 @@ async fn registry_credentials_are_saved_shown_and_removed() {
         .await;
     assert_eq!(
         text(&output.stdout),
-        "ID     REGISTRY   USER   NAME\nrgc-2  docker.io  robot  \n"
+        "ID     REGISTRY   USER   NAME\nrgc-2  docker.io  robot\n"
     );
     let output = fake.vx(&["registry-credential", "remove", "rgc-2"]).await;
     assert_eq!(
@@ -427,15 +427,20 @@ async fn a_connected_network_shows_what_it_is_connected_to_and_what_its_hosts_sa
     );
     let output = fake.vx(&["network", "list"]).await;
     let listed = text(&output.stdout);
-    let lines: Vec<&str> = listed.lines().map(str::trim_end).collect();
     assert_eq!(
-        lines,
-        [
-            "ID   NAME    CONNECTED   LEARNED",
-            "n-1  office",
-            "n-c  fabric  evpn 10042  12",
-        ]
+        listed,
+        "ID   NAME    CONNECTED   LEARNED\nn-1  office\nn-c  fabric  evpn 10042  12\nn-u  newer   unknown\n",
+        "no row ends in spaces"
     );
+    let output = fake.vx(&["network", "get", "n-u"]).await;
+    assert_eq!(
+        text(&output.stdout),
+        "          ID: n-u\n        Name: newer\n       Range: 10.201.0.0/24\nConnected to: unknown\n\n",
+        "a kind this build does not know is connected, to unknown, and has none of a kind's own lines"
+    );
+    let output = fake.vx(&["network", "get", "n-u", "--json"]).await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(answer["extern"], serde_json::json!({ "kind": "unknown" }));
     let output = fake.vx(&["network", "get", "n-c", "--json"]).await;
     let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
     assert_eq!(
@@ -561,10 +566,24 @@ fn a_route_target_is_two_numbers_with_a_colon_between() {
     let reason = invalid(&["network", "create", "--evpn-import", "65000-1"]);
     assert!(
         reason.contains(
-            "'65000-1' is not a route target, written as two numbers with a colon between, such as 65000:10042"
+            "'65000-1' is not a route target: two whole numbers with a colon between, a number up to 65535 and then one up to 4294967295 or a number up to 4294967295 and then one up to 65535, such as 65000:10042"
         ),
         "{reason}"
     );
+    for wrong in ["65536:65536", "4294967296:1", "1:4294967296"] {
+        let reason = invalid(&["network", "create", "--evpn-import", wrong]);
+        assert!(
+            reason.contains(&format!("'{wrong}' is not a route target")),
+            "{wrong}: {reason}"
+        );
+    }
+    for right in ["65535:4294967295", "4294967295:65535", "0:0"] {
+        let output = vx(&["network", "create", "--evpn-import", right]);
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("is not a route target"),
+            "{right}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

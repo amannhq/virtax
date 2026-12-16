@@ -27,8 +27,9 @@ export function networkOut(wire: W): Network {
 }
 
 function externOut(wire: W | null | undefined): ExternSeen | undefined {
-  const evpn: W | undefined = wire?.["kind"] === "evpn" ? wire["evpn"] : undefined;
-  if (!evpn) return undefined;
+  if (wire === null || wire === undefined) return undefined;
+  const evpn: W | undefined = wire["kind"] === "evpn" ? wire["evpn"] : undefined;
+  if (!evpn) return { kind: "unknown" };
   return {
     kind: "evpn",
     evpn: {

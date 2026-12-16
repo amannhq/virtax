@@ -46,11 +46,21 @@ export interface EvpnSeen {
 /** What a network is connected to outside the cluster, by its kind, as a caller says it when it makes the network: the kind's own object is under the kind's own name. */
 export type Extern = { readonly kind: "evpn"; readonly evpn: Evpn };
 
-/** What a network is connected to, as it is read back: narrow by `kind`, then read the kind's own object. */
-export type ExternSeen = { readonly kind: "evpn"; readonly evpn: EvpnSeen };
+/** What a network is connected to, as it is read back: narrow by `kind`, then read the kind's own object. `unknown` is a kind this SDK does not know, of a cluster newer than it: the network is connected, to something it cannot read, and nothing is beside the kind. No build sends it and a caller cannot give it. */
+export type ExternSeen = { readonly kind: "evpn"; readonly evpn: EvpnSeen } | { readonly kind: "unknown" };
 
 /** What of a connected network can be said anew after it is made: for evpn the targets it imports, those it exports, or both, each list whole in place of the one it had; what is not given stays. */
-export type ExternChange = { readonly kind: "evpn"; readonly evpn: { readonly import?: readonly RouteTarget[]; readonly export?: readonly RouteTarget[] } };
+export type ExternChange = {
+  readonly kind: "evpn";
+  readonly evpn: {
+    readonly import?: readonly RouteTarget[];
+    readonly export?: readonly RouteTarget[];
+    readonly vni?: never;
+    readonly routes?: never;
+    readonly sessions?: never;
+    readonly said?: never;
+  };
+};
 
 export interface Rule {
   readonly action: "allow" | "deny";

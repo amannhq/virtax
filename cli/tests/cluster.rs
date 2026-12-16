@@ -208,7 +208,7 @@ async fn the_pool_shows_each_volume_and_what_is_kept() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
-        "VOLUME  SIZE   USED     HANDED   FREE     WORKERS\nvast-0  4 TiB  100 GiB  128 GiB  3.9 TiB  w-1 60 GiB of 64 GiB, w-2 40 GiB of 64 GiB\nvast-1  4 TiB  0 B      0 B      4 TiB    \nKept for new disks, points and memory: 256 GiB.\n"
+        "VOLUME  SIZE   USED     HANDED   FREE     WORKERS\nvast-0  4 TiB  100 GiB  128 GiB  3.9 TiB  w-1 60 GiB of 64 GiB, w-2 40 GiB of 64 GiB\nvast-1  4 TiB  0 B      0 B      4 TiB\nKept for new disks, points and memory: 256 GiB.\n"
     );
     let output = fake.vx(&["--json", "cluster", "pool"]).await;
     let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");

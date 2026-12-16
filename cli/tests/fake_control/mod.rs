@@ -682,8 +682,9 @@ impl RegistryCredential for Answers {
 }
 
 /// A network: n-c is connected to a routed network of an EVPN fabric and its
-/// hosts have said what they learned and announced; every other is the
-/// cluster's own.
+/// hosts have said what they learned and announced; n-u is connected by a kind
+/// of a newer cluster, its oneof member at a field number this build has none
+/// for; every other is the cluster's own.
 pub fn network(id: &str) -> model::Network {
     let mut network = model::Network {
         id: id.to_owned(),
@@ -706,6 +707,16 @@ pub fn network(id: &str) -> model::Network {
                 said: Some(moment(1_800_000_000)),
             })),
         });
+    }
+    if id == "n-u" {
+        use prost::Message;
+        network.name = "newer".to_owned();
+        network.range = Some("10.201.0.0/24".to_owned());
+        // Field 99, length-delimited, holding a message whose field 1 is 1.
+        network.extern_ = Some(
+            model::ExternSeen::decode(&[0x9a, 0x06, 0x02, 0x08, 0x01][..])
+                .expect("an extern of a newer kind"),
+        );
     }
     network
 }
@@ -751,7 +762,7 @@ impl Network for Answers {
         _: Request<networks::ListRequest>,
     ) -> Result<Response<networks::ListAnswer>, Status> {
         Ok(Response::new(networks::ListAnswer {
-            networks: vec![network("n-1"), network("n-c")],
+            networks: vec![network("n-1"), network("n-c"), network("n-u")],
         }))
     }
 
