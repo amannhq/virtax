@@ -162,7 +162,10 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
         .filter_map(|port| {
             let to = port.to.as_ref()?;
             let machine = view.machine(&to.machine)?;
-            let net = machine.nets.iter().find(|net| net.name == to.net)?;
+            let Some(net) = machine.nets.iter().find(|net| net.name == to.net) else {
+                tracing::warn!(address = %port.address, port = port.port, machine = %to.machine, net = %to.net, "a public port points at a net this node does not see, one of a connected network or none of that name; it is not carried");
+                return None;
+            };
             let from = port.from.as_ref().map(|blocks| {
                 blocks
                     .iter()

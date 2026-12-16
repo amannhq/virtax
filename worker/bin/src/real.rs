@@ -2547,6 +2547,7 @@ fn shape(shape: Option<&model::Shape>) -> (Shape, Vec<Disk>) {
             Some(device::Kind::Net(net)) => Some(Net {
                 name: net.name.as_str().into(),
                 address: net.address.clone().unwrap_or_default(),
+                scope: net.scope,
             }),
             Some(device::Kind::Block(_)) | None => None,
         })
