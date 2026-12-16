@@ -36,3 +36,13 @@ fn check_config_says_ok_for_a_configuration_control_starts_with_and_names_the_ke
     );
     assert!(!said.contains("hunter2"), "{said}");
 }
+
+#[test]
+fn a_control_node_s_file_that_gives_an_endpoint_in_a_fabric_is_refused() {
+    let output = checked(&format!(
+        "{CONTROL}\n[own.evpn]\nas = 4200001021\nendpoint = \"192.0.2.21\"\nlinks = [\"ens6f0np0\"]\n"
+    ));
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("only a worker's configuration has"), "{said}");
+}

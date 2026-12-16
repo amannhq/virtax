@@ -5179,6 +5179,7 @@ dependencies = [
  "url",
  "virtax-cluster",
  "virtax-cluster-proto",
+ "virtax-fabric-endpoint",
  "virtax-machine",
  "virtax-program",
 ]
@@ -5320,6 +5321,13 @@ dependencies = [
  "virtax-fabric-maps",
  "virtax-machine",
  "virtax-program",
+]
+
+[[package]]
+name = "virtax-fabric-endpoint"
+version = "0.0.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]
