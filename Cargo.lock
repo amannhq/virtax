@@ -5292,12 +5292,18 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "ipnet",
+ "netlink-packet-core",
+ "netlink-packet-route",
+ "netlink-sys",
+ "nix 0.32.0",
  "serde",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-stream",
  "tokio-util",
  "toml",
+ "tracing",
 ]
 
 [[package]]

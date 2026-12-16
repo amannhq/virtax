@@ -160,10 +160,14 @@ async fn establish_on<S: AsyncRead + AsyncWrite + Unpin>(
     leaf.send(leaf_open(65201, 3)).await;
     assert_eq!(leaf.next().await, Some(Message::KeepAlive));
     leaf.send(Message::KeepAlive).await;
-    let Some(Event::Up(agreed)) = speaker.events.recv().await else {
-        panic!("up")
+    let Some(Event::Agreed(agreed)) = speaker.events.recv().await else {
+        panic!("agreed first, for collisions")
     };
     assert_eq!(agreed.peer_id, LEAF_ID);
+    let Some(Event::Up(up)) = speaker.events.recv().await else {
+        panic!("up")
+    };
+    assert_eq!(up, agreed);
     (speaker, leaf, agreed)
 }
 
@@ -303,6 +307,9 @@ async fn the_peers_restart_is_said_with_what_it_kept() {
     leaf.send(Message::Open(theirs)).await;
     leaf.send(Message::KeepAlive).await;
     let mut speaker = speaker;
+    let Some(Event::Agreed(_)) = speaker.events.recv().await else {
+        panic!("agreed")
+    };
     let Some(Event::Up(agreed)) = speaker.events.recv().await else {
         panic!("up")
     };
@@ -440,6 +447,9 @@ async fn a_peer_with_a_four_octet_number_says_as_trans_in_the_two_octet_field() 
         .await;
     assert_eq!(leaf.next().await, Some(Message::KeepAlive));
     leaf.send(Message::KeepAlive).await;
+    let Some(Event::Agreed(_)) = speaker.events.recv().await else {
+        panic!("agreed")
+    };
     let Some(Event::Up(agreed)) = speaker.events.recv().await else {
         panic!("up")
     };
@@ -785,6 +795,44 @@ async fn events_nobody_takes_for_the_hold_time_end_the_session() {
         ended,
         Ended::WeNotified(Notification::of(Fault::Cease(Cease::OutOfResources)))
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_consumer_keeps_the_session_and_one_that_stops_ends_it_within_one_hold() {
+    let (mut speaker, leaf, _) = establish(settings()).await;
+    let (_reading, mut writing) = tokio::io::split(leaf.io);
+    let refresh = encoded(&Message::RouteRefresh(RouteRefresh {
+        family: AfiSafi::EVPN,
+        subtype: 0,
+    }));
+    let talking = tokio::spawn(async move {
+        loop {
+            if writing.write_all(&refresh).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let _ = speaker.events.try_recv();
+        assert!(!speaker.ended.is_finished(), "taken every 2 s: kept");
+    }
+    let stopped = Instant::now();
+    let ended = timeout(Duration::from_secs(30), &mut speaker.ended)
+        .await
+        .expect("ended")
+        .expect("ended");
+    assert_eq!(
+        ended,
+        Ended::WeNotified(Notification::of(Fault::Cease(Cease::OutOfResources)))
+    );
+    assert!(
+        stopped.elapsed() <= Duration::from_secs(4),
+        "within one hold of 3 s from the pause: {:?}",
+        stopped.elapsed()
+    );
+    talking.abort();
 }
 
 #[tokio::test]

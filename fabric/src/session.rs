@@ -111,6 +111,8 @@ pub enum Ended {
     TheyNotified(Notification),
     Closed,
     Asked,
+    Collision,
+    CheckFailed,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -362,10 +364,13 @@ pub fn keeps_the_one_it_opened(own_id: Ipv4Addr, their_id: Ipv4Addr) -> bool {
 pub enum Command {
     Send(Vec<Message>),
     Close,
+    Collision,
+    CheckFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    Agreed(Agreed),
     Up(Agreed),
     Heard(Heard),
     TreatedAsWithdrawn(String),
@@ -441,6 +446,16 @@ async fn give_up<W: AsyncWrite + Unpin>(mut out: Outgoing, writer: &mut W) -> En
     Ended::WeNotified(notification)
 }
 
+fn closing(command: Option<Command>) -> (Cease, Ended) {
+    match command {
+        Some(Command::Collision) => (Cease::CollisionResolution, Ended::Collision),
+        Some(Command::CheckFailed) => (Cease::BfdDown, Ended::CheckFailed),
+        Some(Command::Close | Command::Send(_)) | None => {
+            (Cease::AdministrativeShutdown, Ended::Asked)
+        }
+    }
+}
+
 fn read(
     session: &mut Session,
     read: Option<std::io::Result<Result<Decoded, Notification>>>,
@@ -494,10 +509,11 @@ where
             }
             command = commands.recv() => match command {
                 Some(Command::Send(messages)) => messages.into_iter().map(Step::Send).collect(),
-                Some(Command::Close) | None => {
-                    out.push(&Message::Notification(Notification::of(Fault::Cease(Cease::AdministrativeShutdown))));
+                other => {
+                    let (cease, ended) = closing(other);
+                    out.push(&Message::Notification(Notification::of(Fault::Cease(cease))));
                     out.finish(&mut writer).await;
-                    return Ended::Asked;
+                    return ended;
                 }
             },
             permit = events.reserve(), if !reading => {
@@ -508,7 +524,9 @@ where
                 if let Some(event) = waiting.pop_front() {
                     permit.send(event);
                 }
-                waiting_since = (!waiting.is_empty()).then(Instant::now);
+                if waiting.is_empty() {
+                    waiting_since = None;
+                }
                 if waiting.is_empty() {
                     deadline = Instant::now() + hold;
                 }
@@ -526,6 +544,7 @@ where
                     out.push(&message);
                 }
                 Step::Agreed(agreed) => {
+                    waiting.push_back(Event::Agreed(agreed));
                     hold = agreed.hold;
                     deadline = Instant::now() + hold;
                     keepalive_at = Some(Instant::now() + hold / 3);
