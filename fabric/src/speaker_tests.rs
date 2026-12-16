@@ -126,7 +126,7 @@ fn drain(receiver: &mut UnboundedReceiver<Carried>) -> Vec<(Vec<Message>, bool)>
 fn evpn_blocks(messages: &[Message]) -> (Vec<Ipv4Net>, Vec<Ipv4Net>) {
     let block_of = |route: &EvpnRoute| match route {
         EvpnRoute::Prefix(prefix) => Some(prefix.block),
-        EvpnRoute::Host(_) => None,
+        EvpnRoute::Host(_) | EvpnRoute::Other { .. } => None,
     };
     let (mut announced, mut withdrawn) = (Vec::new(), Vec::new());
     for message in messages {
