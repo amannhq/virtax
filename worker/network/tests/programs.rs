@@ -3421,6 +3421,26 @@ fn two_networks_of_one_routed_network_on_one_worker_never_seek_their_own_range_i
     );
 }
 
+/// The value of the DHCP option `wanted` in an answer the programs wrote.
+fn option_of(answer: &[u8], wanted: u8) -> Option<Vec<u8>> {
+    const OPTIONS: usize = 14 + 20 + 8 + 236 + 4;
+    let mut at = OPTIONS;
+    while let Some(&code) = answer.get(at) {
+        match code {
+            255 => return None,
+            0 => at += 1,
+            code => {
+                let length = usize::from(answer[at + 1]);
+                if code == wanted {
+                    return Some(answer[at + 2..at + 2 + length].to_vec());
+                }
+                at += 2 + length;
+            }
+        }
+    }
+    None
+}
+
 /// The DHCP options of an answer the programs wrote, by their codes.
 fn options_of(answer: &[u8]) -> Vec<u8> {
     const OPTIONS: usize = 14 + 20 + 8 + 236 + 4;
@@ -3443,7 +3463,8 @@ fn options_of(answer: &[u8]) -> Vec<u8> {
 
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
-fn a_machine_of_a_connected_network_is_offered_no_name_server_it_cannot_reach() {
+fn a_machine_of_a_connected_network_is_offered_its_way_to_the_gateway_and_no_name_server_it_cannot_reach()
+ {
     const DOMAIN_NAME_SERVER: u8 = 6;
     const ROUTER: u8 = 3;
     let discover = |sender: Address| {
@@ -3476,6 +3497,27 @@ fn a_machine_of_a_connected_network_is_offered_no_name_server_it_cannot_reach() 
     let options = options_of(&run.packet);
     assert!(options.contains(&ROUTER), "{options:?}");
     assert!(!options.contains(&DOMAIN_NAME_SERVER), "{options:?}");
+    const SUBNET_MASK: u8 = 1;
+    const CLASSLESS_ROUTES: u8 = 121;
+    assert_eq!(
+        option_of(&run.packet, SUBNET_MASK),
+        Some(vec![255; 4]),
+        "alone on its link"
+    );
+    let mut routes = vec![32];
+    routes.extend(GATEWAY);
+    routes.extend([0, 0, 0, 0, 0]);
+    routes.extend(GATEWAY);
+    assert_eq!(
+        option_of(&run.packet, CLASSLESS_ROUTES),
+        Some(routes),
+        "the gateway on the link, and every address by it"
+    );
+    assert_eq!(
+        option_of(&offered.packet, SUBNET_MASK),
+        Some(vec![255, 192, 0, 0])
+    );
+    assert_eq!(option_of(&offered.packet, CLASSLESS_ROUTES), None);
 }
 
 #[test]

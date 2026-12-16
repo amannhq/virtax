@@ -21,11 +21,11 @@ fn lines(text: &str) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn updates() -> Vec<Vec<u8>> {
+pub(crate) fn updates() -> Vec<Vec<u8>> {
     lines(include_str!("captured/switch-updates.hex"))
 }
 
-fn others() -> Vec<Vec<u8>> {
+pub(crate) fn others() -> Vec<Vec<u8>> {
     lines(include_str!("captured/switch-others.hex"))
 }
 
@@ -309,7 +309,7 @@ fn a_next_hop_of_no_known_length_withdraws_what_it_names() {
 }
 
 #[test]
-fn another_family_and_other_route_types_are_passed_over_by_their_length() {
+fn another_family_and_other_route_types_are_kept_by_their_length_and_passed_over() {
     let ipv6 = attribute(
         0x80,
         14,
@@ -329,7 +329,16 @@ fn another_family_and_other_route_types_are_passed_over_by_their_length() {
         taken(&wire).reach,
         Some(MpReach::Evpn {
             next_hop: IpAddr::V4(Ipv4Addr::new(10, 255, 0, 1)),
-            routes: vec![],
+            routes: vec![
+                EvpnRoute::Other {
+                    kind: 9,
+                    value: vec![1, 2, 3],
+                },
+                EvpnRoute::Other {
+                    kind: PREFIX_ROUTE,
+                    value: vec![0; 58],
+                },
+            ],
         })
     );
 }
@@ -438,7 +447,7 @@ fn an_open_of_another_version_or_with_other_parameters_is_refused() {
     );
 }
 
-struct Seeded(u64);
+pub(crate) struct Seeded(pub(crate) u64);
 
 impl Seeded {
     fn next(&mut self) -> u64 {
@@ -448,12 +457,12 @@ impl Seeded {
         self.0
     }
 
-    fn below(&mut self, most: usize) -> usize {
+    pub(crate) fn below(&mut self, most: usize) -> usize {
         usize::try_from(self.next() % u64::try_from(most.max(1)).unwrap_or(1)).unwrap_or(0)
     }
 }
 
-fn mutated(seeded: &mut Seeded, source: &[u8]) -> Vec<u8> {
+pub(crate) fn mutated(seeded: &mut Seeded, source: &[u8]) -> Vec<u8> {
     let mut wire = source.to_vec();
     for _ in 0..=seeded.below(4) {
         match seeded.below(5) {
@@ -530,5 +539,102 @@ fn a_bounded_run_of_mutated_messages_never_panics() {
     assert!(
         read > 0 && withdrew > 0 && refused > 0,
         "every outcome reached: {read} read, {withdrew} withdrawn, {refused} refused"
+    );
+}
+
+fn hand_open(parameters: &str) -> Vec<u8> {
+    let body = hex(&format!("04 fde9 005a 0a000001 {parameters}"));
+    let mut wire = vec![0xff; 16];
+    wire.extend(u16::try_from(19 + body.len()).expect("short").to_be_bytes());
+    wire.push(1);
+    wire.extend(body);
+    wire
+}
+
+#[test]
+fn an_open_with_rfc_9072_extended_parameters_is_read_as_the_same_open() {
+    let wanted = Message::Open(Open {
+        my_as: 65001,
+        hold: 90,
+        id: Ipv4Addr::new(10, 0, 0, 1),
+        capabilities: vec![Capability::FourOctetAs(65001), Capability::RouteRefresh],
+    });
+    let classic = hand_open("0a 02 08 41 04 0000fde9 02 00");
+    assert_eq!(message(&classic), wanted);
+    let extended = hand_open("ff ff 000b 02 0008 41 04 0000fde9 02 00");
+    assert_eq!(message(&extended), wanted, "RFC 9072's form");
+    let two = hand_open("ff ff 000e 02 0006 41 04 0000fde9 02 0002 02 00");
+    assert_eq!(
+        message(&two),
+        wanted,
+        "two parameters, each of a two-byte length"
+    );
+    let past = hand_open("ff ff 000c 02 0008 41 04 0000fde9 02 00");
+    assert_eq!(
+        reset_for(&past),
+        Fault::Open(OpenFault::Unspecific),
+        "a length past the message"
+    );
+    let overlong = hand_open("ff ff 000b 02 0009 41 04 0000fde9 02 00");
+    assert_eq!(reset_for(&overlong), Fault::Open(OpenFault::Unspecific));
+    let other = hand_open("ff ff 0003 07 0000");
+    assert_eq!(
+        reset_for(&other),
+        Fault::Open(OpenFault::UnsupportedParameter)
+    );
+    let short = hand_open("ff ff 00");
+    assert_eq!(reset_for(&short), Fault::Open(OpenFault::Unspecific));
+}
+
+#[test]
+fn a_classic_parameter_of_255_bytes_is_not_taken_for_rfc_9072s_form() {
+    let mut capabilities = String::from("02 fd");
+    for _ in 0..125 {
+        capabilities.push_str(" 02 00");
+    }
+    capabilities.push_str(" 47 01 00");
+    let Ok(Decoded::Message(Message::Open(open))) =
+        decode(&hand_open(&format!("ff {capabilities}")))
+    else {
+        panic!("read")
+    };
+    assert_eq!(open.capabilities.len(), 126);
+}
+
+#[test]
+fn a_route_of_another_type_or_a_prefix_route_of_another_length_is_kept_as_it_came() {
+    let routes = vec![
+        EvpnRoute::Other {
+            kind: PREFIX_ROUTE,
+            value: vec![7; 40],
+        },
+        EvpnRoute::Other {
+            kind: PREFIX_ROUTE,
+            value: vec![7; 58],
+        },
+        EvpnRoute::Other {
+            kind: 3,
+            value: vec![7; 17],
+        },
+    ];
+    let update = Message::Update(Update {
+        withdrawn: Vec::new(),
+        origin: None,
+        path: None,
+        reach: None,
+        unreach: Some(MpUnreach::Evpn(routes.clone())),
+        communities: Vec::new(),
+        announced: Vec::new(),
+    });
+    assert_eq!(
+        message(&encoded(&update)),
+        update,
+        "read back as it was written"
+    );
+    let misshapen: Vec<bool> = routes.iter().map(EvpnRoute::is_misshapen_prefix).collect();
+    assert_eq!(
+        misshapen,
+        [true, false, false],
+        "58 bytes is an IPv6 prefix route"
     );
 }

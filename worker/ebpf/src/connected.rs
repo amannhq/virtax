@@ -32,7 +32,7 @@ pub fn at_the_machine(mut ctx: TcContext, config: &Config, ifindex: u32, tap: Sc
                 config,
                 ifindex,
                 tap.address,
-                dhcp::Names::Withheld,
+                dhcp::Asking::Connected,
             );
             maps::trace(
                 config,

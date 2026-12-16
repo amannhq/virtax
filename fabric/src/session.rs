@@ -6,15 +6,15 @@ use std::time::Duration;
 use bytes::{Buf, BytesMut};
 use ipnet::Ipv4Net;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_stream::StreamExt;
 use tokio_util::codec::{Decoder, FramedRead};
 
 use crate::codec::{
-    AfiSafi, Capability, Cease, Decoded, Fault, GracefulRestart, LONGEST, Message, NextHopEncoding,
-    Notification, Open, OpenFault, StateFault, Update, UpdateFault, capability_bytes, decode,
-    encoded, frame_length,
+    AfiSafi, Capability, Cease, Decoded, Fault, GracefulRestart, LONGEST, Message, MpReach,
+    MpUnreach, NextHopEncoding, Notification, Open, OpenFault, StateFault, Update, UpdateFault,
+    capability_bytes, decode, encoded, frame_length,
 };
 use crate::config::AsNumber;
 use crate::wire::{Change, EvpnKey, Family, Heard, hear, withdrawn};
@@ -73,6 +73,16 @@ pub struct PeerRestart {
 }
 
 impl PeerRestart {
+    #[cfg(test)]
+    pub(crate) const fn fresh() -> Self {
+        Self {
+            restarted: false,
+            time: Duration::from_secs(120),
+            ipv4_kept: false,
+            evpn_kept: false,
+        }
+    }
+
     fn from(capability: &GracefulRestart) -> Self {
         let kept = |wanted: AfiSafi| {
             capability
@@ -111,6 +121,8 @@ pub enum Ended {
     TheyNotified(Notification),
     Closed,
     Asked,
+    Collision,
+    CheckFailed,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -145,6 +157,24 @@ enum State {
 pub struct Session {
     settings: Settings,
     state: State,
+    misshapen: u64,
+}
+
+fn misshapen_in(update: &Update) -> u64 {
+    let reached = match &update.reach {
+        Some(MpReach::Evpn { routes, .. }) => routes.as_slice(),
+        _ => &[],
+    };
+    let unreached = match &update.unreach {
+        Some(MpUnreach::Evpn(routes)) => routes.as_slice(),
+        _ => &[],
+    };
+    let count = reached
+        .iter()
+        .chain(unreached)
+        .filter(|route| route.is_misshapen_prefix())
+        .count();
+    u64::try_from(count).unwrap_or(u64::MAX)
 }
 
 fn notify(notification: Notification) -> Vec<Step> {
@@ -177,6 +207,7 @@ impl Session {
         Self {
             settings,
             state: State::OpenSent,
+            misshapen: 0,
         }
     }
 
@@ -297,6 +328,27 @@ impl Session {
         steps
     }
 
+    /// How many prefix routes of neither length RFC 9136 gives one this session
+    /// has passed over.
+    #[must_use]
+    pub const fn misshapen(&self) -> u64 {
+        self.misshapen
+    }
+
+    fn passes_over(&mut self, update: &Update) {
+        let found = misshapen_in(update);
+        if found == 0 {
+            return;
+        }
+        if self.misshapen == 0 {
+            tracing::warn!(
+                found,
+                "a prefix route of neither length RFC 9136 gives one (34 or 58 bytes) is passed over: said once for the session, counted after"
+            );
+        }
+        self.misshapen = self.misshapen.saturating_add(found);
+    }
+
     pub fn received(&mut self, message: Message) -> Vec<Step> {
         let steps = match (&self.state, message) {
             (State::Ended, _) => vec![],
@@ -322,6 +374,7 @@ impl Session {
             (State::Established { .. }, Message::RouteRefresh(_)) => vec![Step::Refresh],
             (State::Established { peer, .. }, Message::Update(update)) => {
                 let heard = hear(&update, self.settings.as_number, *peer);
+                self.passes_over(&update);
                 self.heard(heard)
             }
             (state, _) => notify(unexpected(state)),
@@ -333,6 +386,7 @@ impl Session {
         let steps = match &self.state {
             State::Ended => vec![],
             State::Established { .. } => {
+                self.passes_over(update);
                 let mut steps = self.heard(Heard::Changes(withdrawn(update)));
                 steps.push(Step::TreatedAsWithdrawn(format!("{why:?}")));
                 steps
@@ -360,12 +414,15 @@ pub fn keeps_the_one_it_opened(own_id: Ipv4Addr, their_id: Ipv4Addr) -> bool {
 
 #[derive(Debug)]
 pub enum Command {
-    Send(Vec<Message>),
+    Send(Vec<Message>, Option<oneshot::Sender<()>>),
     Close,
+    Collision,
+    CheckFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    Agreed(Agreed),
     Up(Agreed),
     Heard(Heard),
     TreatedAsWithdrawn(String),
@@ -395,23 +452,44 @@ struct Outgoing {
     bytes: BytesMut,
     stalled_since: Option<Instant>,
     progress: usize,
+    pushed: u64,
+    written: u64,
+    acks: VecDeque<(u64, oneshot::Sender<()>)>,
 }
 
 impl Outgoing {
     fn push(&mut self, message: &Message) {
-        self.bytes.extend_from_slice(&encoded(message));
+        let written = encoded(message);
+        self.pushed += written.len() as u64;
+        self.bytes.extend_from_slice(&written);
         self.stalled_since.get_or_insert_with(Instant::now);
+    }
+
+    fn ack(&mut self, sent: oneshot::Sender<()>) {
+        if self.written == self.pushed {
+            let _ = sent.send(());
+        } else {
+            self.acks.push_back((self.pushed, sent));
+        }
     }
 
     fn wrote(&mut self, count: usize) {
         self.bytes.advance(count);
         self.progress += count;
+        self.written += count as u64;
         if self.bytes.is_empty() {
             self.stalled_since = None;
             self.progress = 0;
         } else if self.progress >= LONGEST {
             self.stalled_since = Some(Instant::now());
             self.progress = 0;
+        }
+        while let Some((at, _)) = self.acks.front()
+            && *at <= self.written
+        {
+            if let Some((_, sent)) = self.acks.pop_front() {
+                let _ = sent.send(());
+            }
         }
     }
 
@@ -439,6 +517,16 @@ async fn give_up<W: AsyncWrite + Unpin>(mut out: Outgoing, writer: &mut W) -> En
     out.push(&Message::Notification(notification.clone()));
     out.finish(writer).await;
     Ended::WeNotified(notification)
+}
+
+fn closing(command: Option<Command>) -> (Cease, Ended) {
+    match command {
+        Some(Command::Collision) => (Cease::CollisionResolution, Ended::Collision),
+        Some(Command::CheckFailed) => (Cease::BfdDown, Ended::CheckFailed),
+        Some(Command::Close | Command::Send(..)) | None => {
+            (Cease::AdministrativeShutdown, Ended::Asked)
+        }
+    }
 }
 
 fn read(
@@ -493,11 +581,20 @@ where
                 read(&mut session, frame)
             }
             command = commands.recv() => match command {
-                Some(Command::Send(messages)) => messages.into_iter().map(Step::Send).collect(),
-                Some(Command::Close) | None => {
-                    out.push(&Message::Notification(Notification::of(Fault::Cease(Cease::AdministrativeShutdown))));
+                Some(Command::Send(messages, sent)) => {
+                    for message in &messages {
+                        out.push(message);
+                    }
+                    if let Some(sent) = sent {
+                        out.ack(sent);
+                    }
+                    vec![]
+                }
+                other => {
+                    let (cease, ended) = closing(other);
+                    out.push(&Message::Notification(Notification::of(Fault::Cease(cease))));
                     out.finish(&mut writer).await;
-                    return Ended::Asked;
+                    return ended;
                 }
             },
             permit = events.reserve(), if !reading => {
@@ -508,7 +605,9 @@ where
                 if let Some(event) = waiting.pop_front() {
                     permit.send(event);
                 }
-                waiting_since = (!waiting.is_empty()).then(Instant::now);
+                if waiting.is_empty() {
+                    waiting_since = None;
+                }
                 if waiting.is_empty() {
                     deadline = Instant::now() + hold;
                 }
@@ -526,6 +625,7 @@ where
                     out.push(&message);
                 }
                 Step::Agreed(agreed) => {
+                    waiting.push_back(Event::Agreed(agreed));
                     hold = agreed.hold;
                     deadline = Instant::now() + hold;
                     keepalive_at = Some(Instant::now() + hold / 3);

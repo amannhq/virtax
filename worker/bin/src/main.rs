@@ -69,6 +69,8 @@ struct Flags {
 #[derive(Subcommand)]
 enum Started {
     Storage(StorageFlags),
+    /// Speak for this host's endpoint in a fabric, as a process of its own beside the worker
+    Speaker(SpeakerFlags),
     Want(WantFlags),
     Type(TypeFlags),
     /// Read a configuration as a start does, and say "ok" or why it cannot be used, with none of its values
@@ -163,6 +165,16 @@ struct StorageFlags {
     blocks: PathBuf,
     #[arg(long, default_value = virtax_storage::LINK)]
     link: PathBuf,
+}
+
+#[derive(Args)]
+struct SpeakerFlags {
+    #[arg(long)]
+    config: PathBuf,
+    #[arg(long, default_value = virtax_fabric::run::SOCKET)]
+    at: PathBuf,
+    #[arg(long, default_value = virtax_fabric::run::PINS)]
+    pins: PathBuf,
 }
 
 #[derive(Args)]
@@ -427,6 +439,7 @@ async fn main() -> ExitCode {
     let flags = Flags::parse();
     let ran = match (flags.started, flags.node) {
         (Some(Started::Storage(storage)), _) => return storage_server(storage).await,
+        (Some(Started::Speaker(flags)), _) => return speaker(flags).await,
         (Some(Started::CheckConfig(flags)), _) => return check_config(&flags),
         (Some(Started::Serving(flags)), _) => return serving(&flags).await,
         (Some(Started::Want(want)), _) => {
@@ -458,9 +471,9 @@ async fn main() -> ExitCode {
 
 fn check_config(flags: &CheckConfigFlags) -> ExitCode {
     match flags.read_as {
-        ReadAs::Worker => {
-            virtax_program::checked::config_checked(Configuration::load(&flags.config).map(drop))
-        }
+        ReadAs::Worker => virtax_program::checked::config_checked(
+            Configuration::load_worker(&flags.config).map(drop),
+        ),
         ReadAs::Storage => virtax_program::checked::config_checked(
             virtax_storage::Config::load(&flags.config).map(drop),
         ),
@@ -469,7 +482,7 @@ fn check_config(flags: &CheckConfigFlags) -> ExitCode {
 
 async fn typed(flags: TypeFlags) -> anyhow::Result<()> {
     let key = match &flags.config {
-        Some(config) => Configuration::load(config)?.common.node_key,
+        Some(config) => Configuration::load_worker(config)?.common.node_key,
         None => None,
     };
     let lines = console::typed(
@@ -516,6 +529,28 @@ async fn storage_server(flags: StorageFlags) -> ExitCode {
             link: flags.link,
         };
         virtax_storage::serve(config, virtax_storage::memory::module(), &sockets, stop).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    telemetry.ended(ran)
+}
+
+async fn speaker(flags: SpeakerFlags) -> ExitCode {
+    let seen = match virtax_cluster::Configuration::telemetry_only(&flags.config) {
+        Ok(seen) => seen,
+        Err(error) => return refused(anyhow::Error::from(error)),
+    };
+    let telemetry = match virtax_program::telemetry::init(
+        virtax_program::telemetry::Service::Speaker,
+        Some(seen.node.as_str()),
+        seen.telemetry.as_ref(),
+    ) {
+        Ok(telemetry) => telemetry,
+        Err(error) => return refused(anyhow::Error::from(error)),
+    };
+    let ran = async {
+        let stop = virtax_program::stop_on_signals()?;
+        virtax_fabric::run::run(&flags.config, &flags.at, &flags.pins, stop).await?;
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -618,7 +653,7 @@ async fn run(flags: NodeFlags) -> ExitCode {
         .config
         .clone()
         .context("the node's configuration")
-        .and_then(|config| Ok(Configuration::load(&config)?));
+        .and_then(|config| Ok(Configuration::load_worker(&config)?));
     let Configuration { common, own } = match loaded {
         Ok(loaded) => loaded,
         Err(error) => return refused(error),
