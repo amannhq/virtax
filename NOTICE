@@ -8,6 +8,10 @@ The license of each part of this repository is set out in LICENSE.
 Third-party software in Virtax releases
 =======================================
 
+The license texts named below are in LICENSES/ in every archive and package of
+a release. In this repository, those of the licenses no file of it is under
+are kept in release/licenses/.
+
 Linux kernel (the guest kernel, bzImage)
   Version 6.18.66, built unmodified from
   https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.66.tar.xz

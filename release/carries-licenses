@@ -65,7 +65,10 @@ fault() {
 # What every archive and package must hold, as the commit has it.
 want="$scratch/want"
 mkdir -p "$want/repository" "$want/module/c" "$want/module/zig"
+# LICENSES/ is the repository's LICENSES/ and release/licenses/ together, as release/license-files writes it.
 git -C "$repo" archive --format=tar HEAD LICENSE LICENSES NOTICE | tar -x -C "$want/repository"
+git -C "$repo" archive --format=tar HEAD release/licenses | tar -x -C "$scratch"
+cp "$scratch"/release/licenses/* "$want/repository/LICENSES/"
 git -C "$repo" show HEAD:worker/kernel/c/LICENSE >"$want/module/c/LICENSE"
 git -C "$repo" show HEAD:worker/kernel/zig/LICENSE >"$want/module/zig/LICENSE"
 cp -R "$want/repository"/. "$want/module/"
