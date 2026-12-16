@@ -451,6 +451,25 @@ fn a_tap_set_up_as_asked_is_left_as_it_is_and_anything_else_is_set_up_again() {
 
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_hosts_check_of_a_packets_way_back_is_off_for_the_taps_and_the_tunnel() {
+    isolated("unchecked", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        network
+            .tap(&tap("vx-unchecked"), Ipv4Addr::new(10, 1, 2, 4))
+            .expect("the tap");
+        let checked = |device: &str| {
+            std::fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{device}/rp_filter"))
+                .expect("the device's check")
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(checked("vx-unchecked"), "0");
+        assert_eq!(checked(TUNNEL), "0");
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn a_tap_carries_its_net_and_untap_takes_it_all_away() {
     isolated("tap", |settings| {
         let pins = settings.pins.clone();

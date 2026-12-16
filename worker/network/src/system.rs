@@ -23,6 +23,22 @@ pub(crate) fn look_at_the_host() {
     if read("/proc/sys/net/ipv4/ip_forward").as_deref() != Some("1") {
         tracing::warn!("ip forwarding is off: machines cannot reach the outside through this host");
     }
+    if read("/proc/sys/net/ipv4/conf/all/rp_filter").as_deref() == Some("1") {
+        tracing::warn!(
+            "the host checks every packet's way back strictly (net.ipv4.conf.all.rp_filter = 1), which the taps' and the tunnel's own setting cannot loosen: what machines send to host services, to this host and to the outside is dropped by the host"
+        );
+    }
+}
+
+/// Turns the host's check of a packet's way back off for `device`, a tap or
+/// the tunnel: a machine's packet comes in by its tap while the way back to
+/// its address goes by the worker's own device, and the packet programs
+/// check a machine's source themselves.
+pub(crate) fn unchecked(device: &str) {
+    let path = format!("/proc/sys/net/ipv4/conf/{device}/rp_filter");
+    if let Err(error) = std::fs::write(&path, "0") {
+        tracing::warn!(path, %error, "the host's check of a packet's way back stays on for this device");
+    }
 }
 
 pub(crate) fn look_at_the_tunnel(device: &str) {
