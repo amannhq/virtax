@@ -3223,6 +3223,8 @@ fn nothing_of_the_clusters_own_is_reached_through_the_fabric_even_by_its_default
         (GATEWAY, reason::NODE),
         ([198, 18, 4, 4], reason::NODE),
         ([127, 0, 0, 1], reason::NODE),
+        ([169, 254, 169, 254], reason::NODE),
+        ([169, 254, 0, 1], reason::NODE),
     ] {
         let run = kernel.sent_by_the_connected_machine(&tcp_from_sender(destination, 443));
         assert_eq!(
