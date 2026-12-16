@@ -481,7 +481,11 @@ fn the_hosts_check_of_a_packets_way_back_is_off_for_the_taps_and_the_tunnel_and_
             let lo = read("lo");
             let mut network = Network::open(settings).expect("the network opens");
             network
-                .tap(&tap("vx-unchecked"), Ipv4Addr::new(10, 1, 2, 4))
+                .tap(
+                    &tap("vx-unchecked"),
+                    crate::Scope::Cluster,
+                    Ipv4Addr::new(10, 1, 2, 4),
+                )
                 .expect("the tap");
             assert_eq!(read("vx-unchecked"), "0", "the tap, with all at {all}");
             assert_eq!(read(TUNNEL), "0", "the tunnel, with all at {all}");
@@ -495,7 +499,11 @@ fn the_hosts_check_of_a_packets_way_back_is_off_for_the_taps_and_the_tunnel_and_
             std::fs::write("/proc/sys/net/ipv4/conf/vx-unchecked/rp_filter", "1")
                 .expect("the tap's check set on again");
             network
-                .tap(&tap("vx-unchecked"), Ipv4Addr::new(10, 1, 2, 4))
+                .tap(
+                    &tap("vx-unchecked"),
+                    crate::Scope::Cluster,
+                    Ipv4Addr::new(10, 1, 2, 4),
+                )
                 .expect("the tap found as it was");
             assert_eq!(
                 read("vx-unchecked"),
