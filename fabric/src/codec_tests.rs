@@ -675,3 +675,37 @@ fn a_length_too_great_for_its_field_is_refused_never_cut_short() {
         "nor longer than a message may be"
     );
 }
+
+#[test]
+fn a_reach_or_unreach_with_flags_other_than_optional_ends_the_session() {
+    let reach = reach_ipv4();
+    for flags in [0xc0, 0x40, 0xe0] {
+        let mut flagged = reach.clone();
+        flagged[0] = flags;
+        assert_eq!(
+            reset_for(&update_of(&[], &[origin(), path(), flagged], &[])),
+            Fault::Update(UpdateFault::AttributeFlags),
+            "MP_REACH with flags {flags:#04x}"
+        );
+    }
+    for flags in [0xc0, 0x40] {
+        assert_eq!(
+            reset_for(&update_of(
+                &[],
+                &[origin(), path(), attribute(flags, 15, &hex("0001 01"))],
+                &[]
+            )),
+            Fault::Update(UpdateFault::AttributeFlags),
+            "MP_UNREACH with flags {flags:#04x}"
+        );
+    }
+}
+
+#[test]
+fn a_repeated_unreach_ends_the_session() {
+    let unreach = attribute(0x80, 15, &hex("0001 01"));
+    assert_eq!(
+        reset_for(&update_of(&[], &[unreach.clone(), unreach], &[])),
+        Fault::Update(UpdateFault::MalformedAttributeList)
+    );
+}

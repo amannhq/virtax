@@ -436,3 +436,43 @@ fn a_link_taken_down_and_up_says_its_carrier_again_when_it_begins_again() {
         );
     });
 }
+
+#[test]
+fn a_link_that_begins_to_take_from_advertisements_after_begin_is_found_at_the_next_look() {
+    if !namespaced(
+        "a_link_that_begins_to_take_from_advertisements_after_begin_is_found_at_the_next_look",
+    ) {
+        return;
+    }
+    run_here(
+        "ip",
+        &["link", "add", "d0", "type", "veth", "peer", "name", "d1"],
+    );
+    for setting in [
+        "accept_ra",
+        "accept_ra_defrtr",
+        "accept_ra_pinfo",
+        "autoconf",
+        "accept_ra_mtu",
+        "accept_ra_rt_info_max_plen",
+    ] {
+        set_here(&format!("net.ipv6.conf.d0.{setting}"), "0");
+    }
+    let link = Link::new("d0");
+    let mut taken = BTreeSet::new();
+    assert!(
+        crate::link::begun_to_take(&link, &mut taken).is_empty(),
+        "as the installer leaves it"
+    );
+    set_here("net.ipv6.conf.d0.accept_ra", "1");
+    set_here("net.ipv6.conf.d0.accept_ra_mtu", "1");
+    assert_eq!(
+        crate::link::begun_to_take(&link, &mut taken),
+        [crate::host::Advertised::Mtu],
+        "its MTU, begun after begin"
+    );
+    assert!(
+        crate::link::begun_to_take(&link, &mut taken).is_empty(),
+        "said once, not at every look"
+    );
+}
