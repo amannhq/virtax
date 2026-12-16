@@ -57,7 +57,7 @@ if [ "$no_latest" -eq 0 ]; then
     if [ -e "${latest_bins[0]}" ]; then
         printf 'publish: updating %s/latest/virtax-install-*\n' "$gcs_base"
         gcloud storage cp --cache-control="no-cache, max-age=0" \
-            "$src"/virtax-install-* "$src/SHA256SUMS" "$gcs_base/latest/"
+            "$src"/virtax-install-* "$src/LICENSE" "$src/NOTICE" "$src/LICENSES.tar.gz" "$src/SHA256SUMS" "$gcs_base/latest/"
     fi
 fi
 
@@ -65,6 +65,9 @@ sed "s|^DEFAULT_BASE_URL=.*|DEFAULT_BASE_URL=\"$public_base\"|" "$here/install-v
 printf 'publish: uploading %s/install-vx.sh\n' "$gcs_base"
 gcloud storage cp --cache-control="no-cache, max-age=0" --content-type="text/x-shellscript" \
     "$scratch/install-vx.sh" "$gcs_base/install-vx.sh"
+printf 'publish: uploading the license texts beside it\n'
+gcloud storage cp --cache-control="no-cache, max-age=0" \
+    "$src/LICENSE" "$src/NOTICE" "$src/LICENSES.tar.gz" "$gcs_base/"
 
 sdk_published=""
 if [ -f "$src/virtax-typescript-sdk.meta.json" ]; then

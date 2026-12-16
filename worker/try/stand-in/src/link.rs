@@ -9,7 +9,7 @@ use virtax_storage::storage_link_client::StorageLinkClient;
 
 use crate::cluster::{Cluster, Served};
 use crate::names::*;
-use crate::record::{AnyLayer, Change, Saved, segment};
+use crate::record::{AnyLayer, Change, Record, Saved, segment};
 
 const AGAIN: Duration = Duration::from_millis(500);
 
@@ -310,6 +310,10 @@ pub fn answer(cluster: &Cluster, asked: wire::Asked) -> wire::Answered {
                 }
             }
         }
+        Some(wire::asked::Ask::Room(_)) => To::Room(wire::RoomAnswer {
+            free: cluster.read(Record::free_segments),
+            kept: 0,
+        }),
         Some(wire::asked::Ask::Segment(ask)) => match layer(ask.layer) {
             Some(wanted) => {
                 let node = cluster.node.clone();
@@ -476,6 +480,8 @@ mod tests {
                 8,
                 wire::asked::Ask::Segment(wire::AskSegment {
                     layer: Some(crate::record::wire_layer(&AnyLayer::Disk(live.clone()))),
+                    lend: 0,
+                    returns: 0,
                 }),
             )))
             .await

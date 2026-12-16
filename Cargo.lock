@@ -5113,7 +5113,7 @@ dependencies = [
  "tonic",
  "virtax",
  "virtax-client",
- "virtax-cluster",
+ "virtax-cluster-proto",
  "virtax-control-api",
  "virtax-machine",
  "virtax-program",
@@ -5236,6 +5236,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "clap",
+ "ed25519-dalek 3.0.0",
  "flate2",
  "getrandom 0.4.3",
  "hickory-proto",
@@ -5503,7 +5504,9 @@ name = "virtax-install"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
+ "ed25519-dalek 3.0.0",
  "getrandom 0.4.3",
  "prost",
  "rcgen",

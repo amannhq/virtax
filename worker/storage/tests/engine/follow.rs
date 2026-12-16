@@ -352,22 +352,28 @@ fn a_disk_refused_for_less_than_was_left_leaves_nothing_behind_and_stays_refused
     let segment = 4 * MIB;
     let size = 16 * MIB;
     let place = Place::new(128 * MIB, segment, 2 * MIB);
-    place.record.state.lock().expect("record").segments.clear();
     let volume = VolumeName::from("v");
     place
         .record
         .put("v", size, &[], Some("v-0"), Some("worker-0"));
     let mut model = Model::new(size);
     let source = place.worker("worker-0");
+    // Nothing is cleaned: the log grows past its bound, though the pool has
+    // room, and the writes stop as soon as it has.
+    source.hold_cleaning(true);
     let disk = source.warm(&volume).expect("warm");
     let mut state = 13u64;
-    for _ in 0..256 {
+    for _ in 0..1024 {
         state = next(state);
         let at = (state >> 33) % (size / (256 << 10)) * (256 << 10);
         model.write(&disk, at, &pattern(state, 256 << 10));
+        let log = stats(&source, "v-0");
+        let reached: u64 = log.live.values().sum();
+        if log.live.len() as u64 * segment > reached / 100 * LOG_BOUND_PERCENT + 2 * segment {
+            break;
+        }
     }
     disk.flush().expect("a flush");
-    place.record.free("pool-a", 0, 128 * MIB, segment);
     let released = source
         .release(&volume, Duration::from_secs(30))
         .expect("a release");
@@ -596,16 +602,11 @@ fn a_copy_a_crashed_open_held_aside_never_replaces_what_was_written_after_it() {
         .take_over(&volume, &released.tail, false)
         .expect("a take over");
     source.give_up_volume(&volume).expect("given up");
-    place
-        .record
-        .state
-        .lock()
-        .expect("record")
-        .segments
-        .retain(|segment| segment.usage != Use::Free);
+    place.pool.set_delay(Duration::from_millis(200));
     scribble(&mut model, &taken, 15, 300);
     taken.flush().expect("a flush");
     destination.stop();
+    place.pool.set_delay(Duration::ZERO);
     let again = place.worker("worker-1");
     model.check(&again.warm(&volume).expect("warm again after a restart"));
     assert!(
@@ -638,16 +639,12 @@ fn written_and_stopped(place: &Place, model: &mut Model, engine: &Arc<Engine>, d
     scribble(model, disk, 17, 50);
     disk.flush().expect("a flush");
     settle(engine);
-    place
-        .record
-        .state
-        .lock()
-        .expect("record")
-        .segments
-        .retain(|segment| segment.usage != Use::Free);
+    // The pool answers late: what is written next is not in it at the stop.
+    place.pool.set_delay(Duration::from_millis(200));
     scribble(model, disk, 18, 300);
     disk.flush().expect("a flush");
     engine.stop();
+    place.pool.set_delay(Duration::ZERO);
 }
 
 #[test]
@@ -1540,7 +1537,6 @@ fn a_held_open_pushes_nothing_further_until_it_is_resumed() {
     let engine = place.worker("worker-1");
     let disk = engine.warm(&volume).expect("warm");
     written_and_stopped(&place, &mut model, &engine, &disk);
-    place.record.free("pool-a", 0, 512 * MIB, place.segment);
     let again = place.worker("worker-1");
     let held = again.warm_until_resumed(&volume).expect("a held open");
     assert!(held.held());
@@ -2846,46 +2842,102 @@ fn tokio_free_until<T>(within: Duration, mut step: impl FnMut() -> Option<T>) ->
     None
 }
 
-/// A pool with no free segment never makes the guest's writes wait for the
-/// log kept for a follower: the push gives the kept log back first, and
-/// writes go on, the disk's bytes exact.
+/// A short pool gives back the log kept for a follower first: the guest's
+/// writes are never held up by it. The pool is kept at the worker's reserve
+/// by another layer that takes every free segment above it, so it is short
+/// for as long as the test needs; then room comes back from outside, and
+/// the writes end, the disk's bytes exact.
 #[test]
 fn a_short_pool_gives_the_log_kept_for_a_follower_back_before_writes_wait() {
-    let place = Place::new(48 * MIB, 4 * MIB, 2 * MIB);
+    let place = Place::new(128 * MIB, 4 * MIB, 2 * MIB);
+    place.record.state.lock().expect("record").kept = 4;
     let volume = VolumeName::from("v");
+    let live = LayerName::from("v-0");
     place
         .record
         .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
     let mut model = Model::new(8 * MIB);
     let source = place.worker("worker-0");
     let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "the kept log at a short pool",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
     scribble(&mut model, &disk, 6, 50);
     disk.flush().expect("a flush");
     settle(&source);
-    let since = Instant::now();
-    for _ in 0..30 {
-        // A follower some segments behind, within what is kept for one: the
-        // pool, not that bound, runs short.
+    for _ in 0..12 {
+        // A follower some segments behind, within what is kept for one.
         let from = pushed(&place, "v-0").saturating_sub(7 * 4 * MIB);
-        assert!(source.keep_log_for(
-            &volume,
-            &LayerName::from("v-0"),
-            from,
-            Duration::from_secs(600)
-        ));
+        assert!(source.keep_log_for(&volume, &live, from, Duration::from_secs(600)));
         overwrite(&mut model, &disk, 1, 2 * MIB);
         disk.flush().expect("a flush");
     }
     settle(&source);
-    let took = since.elapsed();
+    let from = pushed(&place, "v-0");
+    assert!(source.keep_log_for(&volume, &live, from, Duration::from_secs(600)));
+    // Another layer takes every free segment above the reserve, again and
+    // again: what this layer gives back does not lift the pool out of short.
+    let other = AnyLayer::Disk(LayerName::from("other-0"));
+    let fill = || {
+        let mut state = place.record.state.lock().expect("record");
+        let mut free = state.free();
+        let kept = state.kept;
+        for segment in &mut state.segments {
+            if free <= kept {
+                break;
+            }
+            if segment.usage == Use::Free {
+                segment.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: other.clone(),
+                };
+                free -= 1;
+            }
+        }
+    };
+    fill();
+    let writing = {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            for _ in 0..6 {
+                overwrite(&mut model, &disk, 1, 2 * MIB);
+                disk.flush().expect("a flush");
+            }
+            model
+        })
+    };
+    let since = Instant::now();
+    while stats(&source, "v-0").kept_given_back_for_room == 0 && !writing.is_finished() {
+        assert!(
+            since.elapsed() < Duration::from_secs(120),
+            "the pool ran short: {:?}",
+            stats(&source, "v-0")
+        );
+        fill();
+        thread::sleep(Duration::from_millis(10));
+    }
     let now = stats(&source, "v-0");
     assert!(
         now.kept_given_back_for_room > 0,
         "the pool ran short, and the log kept for the follower was given back: {now:?}"
     );
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.layer() == Some(&other) {
+                segment.usage = Use::Free;
+            }
+        }
+    }
+    let model = writing.join().expect("the writes once room came");
+    settle(&source);
+    let now = stats(&source, "v-0");
     assert!(
         now.escapes == 0,
-        "no write waited the longest a write waits: {now:?} in {took:?}"
+        "no write waited the longest a write waits: {now:?}"
     );
     model.check(&disk);
 }

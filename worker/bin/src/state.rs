@@ -415,6 +415,10 @@ pub enum Refused {
         "the pool has {free} segments free and keeps {kept} for what is new: a disk that exists already waits for room"
     )]
     Reserved { free: u64, kept: u64 },
+    #[error(
+        "a loan of {count} segments to a layer that would give back {returns} is not lent: a layer is lent at most what it gives back"
+    )]
+    NotLent { count: u32, returns: u32 },
     #[error("{0}")]
     Wrong(String),
 }
@@ -788,7 +792,8 @@ impl State {
     /// to be taken, and its position. `free` is how many places `taken` does
     /// not hold: the writes of a disk that exists already are refused while
     /// they are down to what is kept for what is new. Nothing in the state
-    /// changes.
+    /// changes. `lending`, a place lent to a live layer at a short pool (see
+    /// [`may_lend`]), may come out of what is kept for what is new.
     pub fn place_for(
         &self,
         layer: &AnyLayer,
@@ -796,8 +801,9 @@ impl State {
         from: usize,
         free: u64,
         taken: &dyn Fn(&PoolVolumeName, u64) -> bool,
+        lending: bool,
     ) -> Result<((PoolVolumeName, u64), usize), Refused> {
-        if self.writes_of_an_existing_disk(layer) {
+        if self.writes_of_an_existing_disk(layer) && !lending {
             let (free, kept) = (free + self.unhanded(), self.kept(node));
             if free <= kept {
                 return Err(Refused::Reserved { free, kept });
@@ -1061,13 +1067,46 @@ impl State {
         self.grant_avoiding(layer, by, &BTreeSet::new())
     }
 
+    /// Lends live layer `layer`, at a short pool, `count` places out of what
+    /// is kept for what is new, as [`may_lend`] allows: all of them, or none.
+    pub fn lend(
+        &mut self,
+        layer: &AnyLayer,
+        by: &NodeName,
+        count: u32,
+        returns: u32,
+    ) -> Result<Vec<Placed>, Refused> {
+        if !may_lend(self.writes_of_an_existing_disk(layer), count, returns) {
+            return Err(Refused::NotLent { count, returns });
+        }
+        let free = self.free_count(&BTreeSet::new(), by);
+        if free < u64::from(count) {
+            return Err(Refused::PoolFull);
+        }
+        let mut lent = Vec::new();
+        for _ in 0..count {
+            lent.push(self.grant_as(layer, by, &BTreeSet::new(), true)?);
+        }
+        Ok(lent)
+    }
+
     pub fn grant_avoiding(
         &mut self,
         layer: &AnyLayer,
         by: &NodeName,
         also: &BTreeSet<(PoolVolumeName, u64)>,
     ) -> Result<Placed, Refused> {
-        if self.writes_of_an_existing_disk(layer) {
+        self.grant_as(layer, by, also, false)
+    }
+
+    fn grant_as(
+        &mut self,
+        layer: &AnyLayer,
+        by: &NodeName,
+        also: &BTreeSet<(PoolVolumeName, u64)>,
+        lending: bool,
+    ) -> Result<Placed, Refused> {
+        if self.writes_of_an_existing_disk(layer) && !lending {
             let (free, kept) = (self.free_count(also, by), self.kept(by));
             if free <= kept {
                 return Err(Refused::Reserved { free, kept });
@@ -1707,12 +1746,89 @@ mod hex {
     }
 }
 
+/// Whether a live layer of a disk that exists already may be lent `count`
+/// segments out of what its worker keeps for what is new: the segments its
+/// log lacks up to its end, at most as many as the `returns` it holds that
+/// its map no longer reaches, which go back once they are pushed and a
+/// checkpoint follows. So a loan never leaves the worker with less kept than
+/// before it, once repaid; a layer that only grows holds nothing it would
+/// give back, and is lent nothing.
+pub fn may_lend(existing_disk: bool, count: u32, returns: u32) -> bool {
+    existing_disk && count > 0 && count <= returns
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
+
+    /// At the reserve a live layer of a disk that exists is lent at most what
+    /// it gives back, all of a loan or none, out of what is kept; a layer that
+    /// gives back nothing, or another kind of layer, is lent nothing.
+    #[test]
+    fn a_live_layer_at_the_reserve_is_lent_at_most_what_it_gives_back_and_all_or_none() {
+        let mut state = State::new(
+            GIB,
+            vec![Stretch {
+                on: "pool".into(),
+                from: 0,
+                to: 200 * GIB,
+            }],
+        );
+        let live = LayerName::from("lyr_live");
+        state.volumes.insert(
+            VolumeName::from("dsk_old"),
+            Volume {
+                size: 10 * GIB,
+                frozen: Vec::new(),
+                live: Some(live.clone()),
+                open: None,
+                held: None,
+                left: None,
+            },
+        );
+        state.layers.insert(
+            live.clone(),
+            Layer {
+                is: LayerIs::Live { pushed: 0 },
+                segments: Vec::new(),
+            },
+        );
+        let existing = AnyLayer::Disk(live);
+        while state.grant(&existing, &node()).is_ok() {}
+        assert_eq!(
+            state.grant(&existing, &node()),
+            Err(Refused::Reserved { free: 64, kept: 64 })
+        );
+        assert_eq!(
+            state.lend(&existing, &node(), 3, 2),
+            Err(Refused::NotLent {
+                count: 3,
+                returns: 2
+            }),
+            "lent no more than it gives back"
+        );
+        assert!(
+            state.lend(&existing, &node(), 1, 0).is_err(),
+            "a layer that only grows"
+        );
+        let lent = state.lend(&existing, &node(), 3, 5).expect("a loan");
+        assert_eq!(lent.len(), 3, "all of it");
+        assert_eq!(state.free_count(&BTreeSet::new(), &node()), 61);
+        assert_eq!(
+            state.lend(&existing, &node(), 62, 62),
+            Err(Refused::PoolFull),
+            "none of a loan the pool cannot give all of"
+        );
+        assert_eq!(state.free_count(&BTreeSet::new(), &node()), 61);
+        let other = AnyLayer::Disk(LayerName::from("lyr_other"));
+        assert!(
+            state.lend(&other, &node(), 1, 1).is_err(),
+            "only a live layer of a disk that exists"
+        );
+    }
 
     #[test]
     fn an_existing_disk_s_writes_stop_taking_the_pool_at_what_is_kept_for_what_is_new() {

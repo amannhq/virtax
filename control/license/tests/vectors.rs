@@ -8,6 +8,7 @@ const NONCOMMERCIAL: &str = include_str!("vectors/noncommercial.txt");
 const UNKNOWN_FEATURE: &str = include_str!("vectors/unknown-feature.txt");
 const BOUND_CLUSTER: &str = include_str!("vectors/bound-cluster.txt");
 const EXPIRED: &str = include_str!("vectors/expired.txt");
+const EXPIRED_BOUND: &str = include_str!("vectors/expired-bound.txt");
 const UNKNOWN_TERMS: &str = include_str!("vectors/unknown-terms.txt");
 const NO_TERMS: &str = include_str!("vectors/no-terms.txt");
 const ISSUED: At = At(1_797_206_400);
@@ -101,22 +102,51 @@ fn a_bound_license_is_taken_only_in_its_cluster() {
 }
 
 #[test]
-fn an_expired_license_reads_and_stands_expired() {
-    let license = read(EXPIRED);
+fn the_expired_vector_is_an_evaluation_that_names_no_cluster_and_is_taken_nowhere() {
+    for cluster in [Some(&bound()), None] {
+        assert_eq!(
+            Keys::DEBUG.read(EXPIRED, cluster),
+            Err(Rejection::UnboundEvaluation)
+        );
+        assert_eq!(
+            Keys::DEBUG.licensed(Some(EXPIRED), cluster, At(1_769_817_600)),
+            Licensed::Rejected(Rejection::UnboundEvaluation)
+        );
+    }
+    assert_eq!(
+        Keys::DEBUG.read_for_any_cluster(EXPIRED),
+        Err(Rejection::UnboundEvaluation)
+    );
+}
+
+#[test]
+fn an_expired_evaluation_bound_to_its_cluster_reads_there_and_stands_expired() {
+    let license = Keys::DEBUG
+        .read(EXPIRED_BOUND, Some(&bound()))
+        .expect("taken in its own cluster");
     assert_eq!(license.id.to_string(), "0f0e0d0c0b0a09080706050403020100");
+    assert_eq!(license.licensee, "Example-Ltd");
     assert_eq!(
         (license.issued, license.expires),
         (At(1_767_225_600), At(1_769_817_599))
     );
     assert_eq!(license.grace_days, 0);
     assert_eq!(license.terms, Some(Terms::Evaluation));
+    assert_eq!(license.cluster, Some(bound()));
     assert!(license.features.is_empty());
     assert_eq!(
-        Keys::DEBUG.licensed(Some(EXPIRED), None, At(1_769_817_599)),
+        Keys::DEBUG.licensed(Some(EXPIRED_BOUND), Some(&bound()), At(1_769_817_599)),
         Licensed::ExpiringSoon(license.clone())
     );
     assert_eq!(
-        Keys::DEBUG.licensed(Some(EXPIRED), None, At(1_769_817_600)),
+        Keys::DEBUG.licensed(Some(EXPIRED_BOUND), Some(&bound()), At(1_769_817_600)),
         Licensed::Expired(license)
     );
+    let elsewhere: ClusterId = "0123456789abcdef0123456789abcdef".parse().expect("an id");
+    for cluster in [Some(&elsewhere), None] {
+        assert_eq!(
+            Keys::DEBUG.read(EXPIRED_BOUND, cluster),
+            Err(Rejection::OtherCluster)
+        );
+    }
 }

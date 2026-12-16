@@ -45,6 +45,10 @@ for tool in dpkg-deb rpmbuild zig; do
     }
 done
 
+# The packages' files are dated by the commit they are built from (none newer, as SOURCE_DATE_EPOCH clamps them), so the
+# same commit gives the same packages on any builder, and no file is dated 1970.
+epoch=$(git -C "$here/.." log -1 --format=%ct)
+
 # The packages' modes are their own, whatever the builder's umask.
 umask 022
 scratch=$(mktemp -d)
@@ -73,6 +77,11 @@ find "$stage" -type d -exec chmod 0755 {} + -o -type f ! -name compiler -exec ch
 install -m 0644 "$scratch/source.sha256" "$stage/$source_dir/source.sha256"
 source_sha=$(sha256sum <"$scratch/source.sha256" | cut -d' ' -f1)
 sed "s/@VERSION@/$version/" "$dkms/dkms.conf" >"$stage/$source_dir/dkms.conf"
+# The license texts, beside the source and in the package's own place for them: the repository's, and the module's
+# own (c/LICENSE, zig/LICENSE). No part of the source's sha256 (worker/kernel/dkms/source), as version.h is not.
+licenses="$scratch/licenses"
+"$here/license-files" --module "$licenses"
+cp -R "$licenses"/. "$stage/$source_dir/"
 # The release's version, and the sha256 of the source it was built from, which
 # a host reads of the module it runs (modinfo -F virtax_source); neither is
 # part of that source.
@@ -88,6 +97,7 @@ deb="$scratch/deb"
 mkdir -p "$deb/DEBIAN" "$deb/usr/share/doc/$name-dkms"
 cp -R "$stage/usr" "$deb/"
 install -m 0644 "$dkms/copyright" "$deb/usr/share/doc/$name-dkms/copyright"
+cp -R "$licenses"/. "$deb/usr/share/doc/$name-dkms/"
 cat >"$deb/DEBIAN/control" <<CONTROL
 Package: $name-dkms
 Version: $package_version
@@ -112,7 +122,7 @@ sed 1d "$scratch/after-install" >>"$deb/DEBIAN/postinst"
 } >"$deb/DEBIAN/prerm"
 chmod 0755 "$deb/DEBIAN/postinst" "$deb/DEBIAN/prerm"
 deb_file="$out/${name}-dkms_${package_version}_all.deb"
-SOURCE_DATE_EPOCH=0 dpkg-deb --root-owner-group -Zxz --build "$deb" "$deb_file" >/dev/null
+SOURCE_DATE_EPOCH=$epoch dpkg-deb --root-owner-group -Zxz --build "$deb" "$deb_file" >/dev/null
 
 rpm="$scratch/rpm"
 mkdir -p "$rpm/SPECS"
@@ -135,6 +145,7 @@ $(printf '%s\n' "$description" | fold -s -w 78 | sed 's/ *$//')
 mkdir -p %{buildroot}
 cp -R "$stage/usr" %{buildroot}/
 install -D -m 0644 "$dkms/copyright" %{buildroot}%{_defaultlicensedir}/%{name}/copyright
+cp -R "$licenses"/. %{buildroot}%{_defaultlicensedir}/%{name}/
 
 %post
 $(sed 1d "$scratch/after-install")
@@ -148,9 +159,10 @@ fi
 
 %files
 %license %{_defaultlicensedir}/%{name}/copyright
+$(cd "$licenses" && find . -type f -printf '%%license %%{_defaultlicensedir}/%%{name}/%P\n' | LC_ALL=C sort)
 /$source_dir
 SPEC
-SOURCE_DATE_EPOCH=0 rpmbuild --quiet -bb \
+SOURCE_DATE_EPOCH=$epoch rpmbuild --quiet -bb \
     --define "_topdir $rpm" \
     --define "_build_id_links none" \
     --define "_buildhost virtax" \

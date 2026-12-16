@@ -1,0 +1,2 @@
+The text of a license, kept as its authors wrote it, so that it is given with the software that comes under it.
+Its authors allow it to be copied and given on verbatim; it is not to be changed.
