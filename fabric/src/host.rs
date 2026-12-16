@@ -612,6 +612,8 @@ pub enum Advertised {
     Address,
     OnLinkRoutes,
     Routes,
+    Mtu,
+    HopLimit,
 }
 
 impl fmt::Display for Advertised {
@@ -621,6 +623,8 @@ impl fmt::Display for Advertised {
             Self::Address => "an address (autoconf)",
             Self::OnLinkRoutes => "routes to its prefixes (accept_ra_pinfo)",
             Self::Routes => "routes it names (accept_ra_rt_info_max_plen)",
+            Self::Mtu => "its IPv6 MTU (accept_ra_mtu)",
+            Self::HopLimit => "its hop limit (accept_ra_min_hop_limit)",
         })
     }
 }
@@ -633,6 +637,8 @@ pub struct Advertisements {
     pub prefixes: bool,
     pub autoconf: bool,
     pub route_length: u8,
+    pub mtu: bool,
+    pub least_hop_limit: u16,
 }
 
 impl Advertisements {
@@ -663,10 +669,14 @@ impl Advertisements {
             prefixes: read("accept_ra_pinfo")? != 0,
             autoconf: read("autoconf")? != 0,
             route_length,
+            mtu: read("accept_ra_mtu")? != 0,
+            least_hop_limit: u16::try_from(read("accept_ra_min_hop_limit")?.max(0))
+                .unwrap_or(u16::MAX),
         })
     }
 
-    // As the kernel's ipv6_accept_ra: a forwarding link reads RAs only at accept_ra 2.
+    // As the kernel's ipv6_accept_ra: a forwarding link reads RAs only at accept_ra 2. As its
+    // ndisc_router_discovery: the hop limit is taken only with a default route, and from 256 never.
     #[must_use]
     pub fn taken(&self) -> BTreeSet<Advertised> {
         let read = if self.forwarding {
@@ -689,6 +699,12 @@ impl Advertisements {
         }
         if self.route_length > 0 {
             taken.insert(Advertised::Routes);
+        }
+        if self.mtu {
+            taken.insert(Advertised::Mtu);
+        }
+        if self.default_router && self.least_hop_limit < 256 {
+            taken.insert(Advertised::HopLimit);
         }
         taken
     }

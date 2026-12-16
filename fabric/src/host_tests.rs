@@ -61,24 +61,56 @@ fn a_link_takes_from_advertisements_only_what_its_settings_let_it() {
         prefixes: true,
         autoconf: true,
         route_length: 0,
+        mtu: true,
+        least_hop_limit: 1,
     };
     assert_eq!(
         defaults.taken().into_iter().collect::<Vec<_>>(),
         [
             Advertised::DefaultRoute,
             Advertised::Address,
-            Advertised::OnLinkRoutes
+            Advertised::OnLinkRoutes,
+            Advertised::Mtu,
+            Advertised::HopLimit,
         ],
-        "a fresh link takes a default route, an address and routes"
+        "a fresh link takes a default route, an address, routes, its MTU and its hop limit"
     );
     let installed = Advertisements {
         default_router: false,
         prefixes: false,
+        mtu: false,
         ..defaults
     };
     assert!(
+        Advertisements {
+            accept: 0,
+            ..defaults
+        }
+        .taken()
+        .is_empty(),
+        "as the installer leaves a link: accept_ra 0"
+    );
+    assert!(
+        !Advertisements {
+            least_hop_limit: 256,
+            ..defaults
+        }
+        .taken()
+        .contains(&Advertised::HopLimit),
+        "from 256 no hop limit is taken"
+    );
+    assert!(
+        !Advertisements {
+            default_router: false,
+            ..defaults
+        }
+        .taken()
+        .contains(&Advertised::HopLimit),
+        "nor without a default route"
+    );
+    assert!(
         installed.taken().is_empty(),
-        "as the installer leaves a link"
+        "a link that reads advertisements and takes nothing from them"
     );
     assert_eq!(
         Advertisements {
@@ -88,7 +120,12 @@ fn a_link_takes_from_advertisements_only_what_its_settings_let_it() {
         .taken()
         .into_iter()
         .collect::<Vec<_>>(),
-        [Advertised::DefaultRoute, Advertised::OnLinkRoutes]
+        [
+            Advertised::DefaultRoute,
+            Advertised::OnLinkRoutes,
+            Advertised::Mtu,
+            Advertised::HopLimit
+        ]
     );
     assert_eq!(
         Advertisements {

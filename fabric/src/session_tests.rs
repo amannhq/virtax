@@ -926,3 +926,126 @@ async fn a_send_is_acknowledged_once_written_and_not_before() {
         "not acknowledged while the peer reads nothing"
     );
 }
+
+#[tokio::test]
+async fn an_open_with_our_own_identifier_is_refused() {
+    let (speaker, mut leaf) = start(settings());
+    opened(&mut leaf).await;
+    leaf.send(Message::Open(Open {
+        my_as: 65201,
+        hold: 9,
+        id: settings().router_id,
+        capabilities: leaf_capabilities(65201),
+    }))
+    .await;
+    assert!(matches!(
+        refused(&mut leaf, speaker).await,
+        Notification {
+            fault: Fault::Open(OpenFault::BadIdentifier),
+            ..
+        }
+    ));
+}
+
+fn misshapen_update(count: usize) -> Message {
+    Message::Update(Update {
+        withdrawn: Vec::new(),
+        origin: None,
+        path: None,
+        reach: None,
+        unreach: Some(crate::codec::MpUnreach::Evpn(
+            (0..count)
+                .map(|_| crate::codec::EvpnRoute::Other {
+                    kind: 5,
+                    value: vec![0; 40],
+                })
+                .collect(),
+        )),
+        communities: Vec::new(),
+        announced: Vec::new(),
+    })
+}
+
+#[test]
+fn a_prefix_route_of_another_length_is_counted_for_the_session() {
+    let mut session = Session::new(settings());
+    session.received(leaf_open(65201, 9));
+    session.received(Message::KeepAlive);
+    assert!(matches!(session.state, State::Established { .. }));
+    session.received(misshapen_update(2));
+    assert_eq!(session.misshapen(), 2);
+    session.received(misshapen_update(1));
+    assert_eq!(session.misshapen(), 3, "counted after being said once");
+    assert_eq!(
+        Session::new(settings()).misshapen(),
+        0,
+        "a new session counts anew"
+    );
+}
+
+fn roomy() -> Settings {
+    Settings {
+        most_routes: 100_000,
+        ..settings()
+    }
+}
+
+async fn events_of(chunks: &[&[u8]]) -> Vec<Event> {
+    let (mut speaker, mut leaf) = start(roomy());
+    for chunk in chunks {
+        if leaf.io.write_all(chunk).await.is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let mut events = Vec::new();
+    while let Ok(Some(event)) =
+        tokio::time::timeout(Duration::from_millis(50), speaker.events.recv()).await
+    {
+        events.push(event);
+    }
+    drop(leaf);
+    let _ = speaker
+        .ended
+        .await
+        .expect("the session's task did not panic");
+    events
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_byte_stream_cut_at_any_place_is_heard_as_the_whole() {
+    let mut stream = encoded(&leaf_open(65201, 9));
+    stream.extend(encoded(&Message::KeepAlive));
+    for update in crate::codec::tests::updates().iter().take(3) {
+        stream.extend(update);
+    }
+    let whole = events_of(&[&stream]).await;
+    assert!(
+        whole.iter().any(|event| matches!(event, Event::Up(_)))
+            && whole.iter().any(|event| matches!(event, Event::Heard(_))),
+        "up, and something heard: {whole:?}"
+    );
+    for cut in 1..stream.len() {
+        let (first, second) = stream.split_at(cut);
+        assert_eq!(events_of(&[first, second]).await, whole, "cut at {cut}");
+    }
+    let bytes: Vec<&[u8]> = stream.chunks(1).collect();
+    assert_eq!(events_of(&bytes).await, whole, "a byte at a time");
+}
+
+#[tokio::test(start_paused = true)]
+async fn mutated_messages_after_the_open_never_panic_the_session() {
+    use crate::codec::tests::{Seeded, mutated, others, updates};
+    let mut sources = updates();
+    sources.extend(others());
+    let mut seeded = Seeded(0x0c07_5eed_1e55);
+    let mut opening = encoded(&leaf_open(65201, 9));
+    opening.extend(encoded(&Message::KeepAlive));
+    for _ in 0..300 {
+        let source = &sources[seeded.below(sources.len())];
+        let wire = mutated(&mut seeded, source);
+        let cut = seeded.below(wire.len() + 1);
+        let (first, second) = wire.split_at(cut);
+        events_of(&[&opening, first, second]).await;
+    }
+}

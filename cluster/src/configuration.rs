@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::apply::public::Block;
+
+mod endpoint;
 use crate::node::{Control, NodeAddress, NodeName};
+pub use endpoint::{AsNumber, Endpoint, EvpnSaid, EvpnUnusable, Link, NotAnEndpoint};
 
 macro_rules! name {
     ($($name:ident),* $(,)?) => {$(
@@ -655,6 +658,8 @@ pub struct Own {
     pub overcommit: Overcommit,
     #[serde(default)]
     pub put_away: Option<PutAway>,
+    /// The endpoint of this worker's host in a fabric: see [`Own::evpn`].
+    evpn: Option<EvpnSaid>,
     /// How many layers a region of a machine's memory may have before the
     /// worker merges some of them into one; 8 unless given.
     pub longest: Option<u32>,
@@ -872,6 +877,17 @@ pub enum Unreadable {
         #[source]
         source: OnlyMissing,
     },
+    #[error("{} does not describe an endpoint in a fabric", path.display())]
+    NotAnEndpoint {
+        path: PathBuf,
+        #[source]
+        source: EvpnUnusable,
+    },
+    #[error(
+        "{} gives an endpoint in a fabric under [own.evpn], which only a worker's configuration has",
+        path.display()
+    )]
+    OnlyAWorker { path: PathBuf },
     #[error("invalid telemetry configuration in {}", path.display())]
     Telemetry {
         path: PathBuf,
@@ -971,7 +987,32 @@ impl Configuration {
         })
     }
 
+    /// A control node's configuration, or any but a worker's: one that gives
+    /// an endpoint in a fabric is refused, as a key it does not know is.
     pub fn load(path: &Path) -> Result<Self, Unreadable> {
+        let configuration = Self::loaded(path)?;
+        if configuration.gives_an_endpoint() {
+            return Err(Unreadable::OnlyAWorker {
+                path: path.to_owned(),
+            });
+        }
+        Ok(configuration)
+    }
+
+    /// A worker's configuration, which may give its host's endpoint in a
+    /// fabric: judged here, and the configuration refused when it cannot be.
+    pub fn load_worker(path: &Path) -> Result<Self, Unreadable> {
+        let configuration = Self::loaded(path)?;
+        configuration
+            .evpn()
+            .map_err(|source| Unreadable::NotAnEndpoint {
+                path: path.to_owned(),
+                source,
+            })?;
+        Ok(configuration)
+    }
+
+    fn loaded(path: &Path) -> Result<Self, Unreadable> {
         let text = std::fs::read_to_string(path).map_err(|source| Unreadable::Read {
             path: path.to_owned(),
             source,
@@ -992,6 +1033,21 @@ impl Configuration {
                 source,
             })?;
         Ok(configuration)
+    }
+
+    /// Whether the file gives an endpoint in a fabric: only a worker's may.
+    pub fn gives_an_endpoint(&self) -> bool {
+        self.own.evpn.is_some()
+    }
+
+    /// The endpoint of this node's host in a fabric, when its configuration
+    /// gives one, judged by everything the configuration alone tells.
+    pub fn evpn(&self) -> Result<Option<Endpoint>, EvpnUnusable> {
+        self.own
+            .evpn
+            .as_ref()
+            .map(|said| said.endpoint(self.own.at.as_str(), self.common.addresses.as_str()))
+            .transpose()
     }
 
     pub fn check(&self) -> Result<(), OnlyMissing> {
