@@ -8,6 +8,7 @@ use kvm_ioctls::{Cap, Kvm, VcpuFd, VmFd};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use super::cpu;
+use super::shown::Shown;
 use crate::proto::saved;
 
 const CHUNK: usize = 128;
@@ -134,32 +135,29 @@ pub fn save_processor(vcpu: &VcpuFd, host: &Host) -> anyhow::Result<saved::Proce
     })
 }
 
-fn supported(host: &CpuId, function: u32, index: u32) -> Option<&kvm_cpuid_entry2> {
-    host.as_slice()
+fn entries(saved: &saved::Processor) -> anyhow::Result<Vec<kvm_cpuid_entry2>> {
+    saved
+        .cpuid
         .iter()
-        .find(|entry| entry.function == function && entry.index == index)
+        .map(|entry| read::<kvm_cpuid_entry2>(entry, "CPUID entry"))
+        .collect()
+}
+
+/// What the machine whose processor `saved` is was shown, kept by it for
+/// life: on whichever host it is restored, it is shown this again.
+pub fn shown_saved(saved: &saved::Processor) -> anyhow::Result<Shown> {
+    Ok(Shown::of_machine(&entries(saved)?))
+}
+
+/// What a machine started here with `count` processors is shown.
+pub fn shown_here(kvm: &Kvm, count: u8) -> anyhow::Result<Shown> {
+    Ok(Shown::of_machine(
+        cpu::cpuid(kvm, 0, u32::from(count))?.as_slice(),
+    ))
 }
 
 fn check_features(saved: &[kvm_cpuid_entry2], host: &CpuId) -> anyhow::Result<()> {
-    let mut missing = Vec::new();
-    for entry in saved {
-        for (register, mask) in cpu::FEATURES
-            .iter()
-            .filter(|feature| feature.function == entry.function && feature.index == entry.index)
-            .flat_map(|feature| feature.registers.iter())
-        {
-            let wanted = register.of(entry) & mask;
-            let offered =
-                supported(host, entry.function, entry.index).map_or(0, |host| register.of(host));
-            let lacking = wanted & !offered;
-            if lacking != 0 {
-                missing.push(format!(
-                    "leaf {:#x}.{} {register:?} {lacking:#x}",
-                    entry.function, entry.index
-                ));
-            }
-        }
-    }
+    let missing = Shown::of_machine(saved).lacks(&Shown::of_host(host));
     anyhow::ensure!(
         missing.is_empty(),
         "this host's processor lacks features the machine uses: {}",
@@ -173,11 +171,7 @@ pub fn restore_processor(
     saved: &saved::Processor,
     host: &Host,
 ) -> anyhow::Result<()> {
-    let entries = saved
-        .cpuid
-        .iter()
-        .map(|entry| read::<kvm_cpuid_entry2>(entry, "CPUID entry"))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let entries = entries(saved)?;
     check_features(&entries, &host.cpuid)?;
     let cpuid = CpuId::from_entries(&entries).map_err(|error| anyhow::anyhow!("{error:?}"))?;
     vcpu.set_cpuid2(&cpuid)
@@ -288,6 +282,20 @@ mod tests {
         let refused =
             check_features(&[entry(1, 0b1010, 0)], &host).expect_err("the host lacks bit 3");
         assert!(refused.to_string().contains("0x8"), "{refused}");
+    }
+
+    #[test]
+    fn a_machine_restored_keeps_what_it_was_shown_where_it_started_not_what_this_host_shows() {
+        let older = [entry(1, 0b0010, 0)];
+        let saved = saved::Processor {
+            cpuid: older.iter().map(bytes).collect(),
+            ..Default::default()
+        };
+        let host = CpuId::from_entries(&[entry(1, 0b0110, 0b1)]).expect("a CPUID fits");
+        let kept = shown_saved(&saved).expect("its CPUID reads");
+        assert_eq!(kept, Shown::of_machine(&older));
+        assert_ne!(kept, Shown::of_machine(host.as_slice()));
+        assert!(kept.lacks(&Shown::of_host(&host)).is_empty());
     }
 
     #[test]

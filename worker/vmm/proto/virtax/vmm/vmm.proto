@@ -77,6 +77,11 @@ message AsBuilt {
   repeated BlockQueues blocks = 7;
   // The name of the assets the machine sees, when it has any.
   optional string assets = 8;
+  // What the machine's processors show it of themselves, kept from where it
+  // started: each leaf's register's bits it may use, as "leaf 0x7.0 Ecx
+  // 0x80" joined by ", ". Empty from a vmm that does not say: then it is not
+  // compared before the restore.
+  string shown = 9;
 }
 
 message BlockQueues {
@@ -243,6 +248,12 @@ message SeenRequest {}
 message Seen {
   string assets = 1;
   string file = 2;
+}
+
+// This host's processors lack what the machine's processors show it.
+message CannotShow {
+  // Each thing the machine was shown that this host cannot show.
+  repeated string lacks = 1;
 }
 
 message OtherAssets {

@@ -659,3 +659,29 @@ async fn a_panic_while_a_machine_that_ended_itself_is_let_go_leaves_it_stopped_a
     assert!(!held.ending, "the machine is no longer ending");
     assert_eq!(held.phase, Phase::Stopped);
 }
+
+#[test]
+fn a_host_that_shows_less_than_the_machine_was_shown_refuses_it_naming_what_it_lacks() {
+    let shown: crate::vm::arch::Shown = "leaf 0x7.0 Ecx 0x80, leaf 0x80000008.0 Ebx 0x100000"
+        .parse()
+        .expect("it reads");
+    let more = "leaf 0x7.0 Ecx 0xff, leaf 0x80000008.0 Ebx 0x300000"
+        .parse()
+        .expect("it reads");
+    assert!(shows(&shown, &more).is_ok());
+    let less = "leaf 0x80000008.0 Ebx 0x100000".parse().expect("it reads");
+    let refused = shows(&shown, &less).expect_err("the host lacks bit 7 of leaf 7");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    let detail: proto::CannotShow =
+        virtax_program::failure_detail(&refused, "virtax.vmm.CannotShow").expect("it says what");
+    assert_eq!(detail.lacks, ["leaf 0x7.0 Ecx 0x80 (bit 7)"]);
+}
+
+/// A later build may write what a machine is shown in a form this one cannot
+/// read: it is not compared, and the restore decides.
+#[test]
+fn what_a_machine_is_shown_that_cannot_be_read_is_not_compared() {
+    for later in ["leaf seven", "leaf 0x7.0 Ecx 0x80 avx512f", "cpu model 85"] {
+        assert!(shows_here(later).is_ok(), "{later}");
+    }
+}
