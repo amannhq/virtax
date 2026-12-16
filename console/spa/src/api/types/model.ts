@@ -205,6 +205,9 @@ export type InOwnAddresses = Invalid<"the range of a connected network shares ad
 export type NotConnected = Conflict<"the network is not connected to anything outside the cluster", { network: NetworkId }>;
 export type NetConnected = Conflict<"the net is on a connected network, which the outside reaches through the fabric it is connected to", { machine: MachineId; net: NetName }>;
 export type NoEndpointThere = Conflict<"the worker the machine is on has no endpoint in the fabric with a session up", { node: string }>;
+export type RuleNotRead = Invalid<"a part of a rule cannot be read", { rule: number; what: "action" | "to" | "protocol" | "ports" }>;
+export type NeverReady = Conflict<"the disk could not be made, and never becomes ready", { disk: DiskId; why: string }>;
+export type NoAddressFree = Exhausted<"no address of the machines' block is free", { block: AddressBlock }>;
 
 export type SecretStore = {
   id: StoreId;

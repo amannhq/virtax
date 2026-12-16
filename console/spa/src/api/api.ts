@@ -94,6 +94,9 @@ import type {
   NotSmaller,
   OtherRegistry,
   OverLimit,
+  RuleNotRead,
+  NeverReady,
+  NoAddressFree,
   Point,
   RegistryCredential,
   RegistryName,
@@ -222,7 +225,7 @@ export type Api = {
     resize(request: { machine: MachineId; cpus?: number; memory?: Bytes }): Answer<Placed | NoSuchMachine | WrongPhase | OverMost | NoLeader>;
     plug(
       request: { machine: MachineId; device: Device },
-    ): Answer<Placed | NoSuchMachine | WrongPhase | NameInUse | NoSuchDisk | NotReady | DiskInUse | DiskNotLetGo | DiskFrozen | NoSuchNetwork | AddressTaken | NotOfTheNetwork | NoEndpointThere | NetConnected | NoLeader>;
+    ): Answer<Placed | NoSuchMachine | WrongPhase | NameInUse | OverLimit | RuleNotRead | NoSuchDisk | NotReady | NeverReady | DiskInUse | DiskNotLetGo | DiskFrozen | NoSuchNetwork | AddressTaken | NotOfTheNetwork | NoAddressFree | NoEndpointThere | NetConnected | NoLeader>;
     unplug(request: { machine: MachineId; name: BlockName | NetName }): Answer<Placed | NoSuchMachine | WrongPhase | NoSuchDevice | BootBlockStays | NetConnected | NoLeader>;
     egress(request: { machine: MachineId; net: NetName; egress: Egress }): Answer<Placed | NoSuchMachine | NoSuchDevice | NoLeader>;
     names(request: { machine: MachineId; net: NetName; names: InternalName[] }): Answer<Placed | NoSuchMachine | NoSuchDevice | OverLimit | NoLeader>;
@@ -245,7 +248,7 @@ export type Api = {
   port: {
     allocate(
       request: { range: RangeName; protocol: Protocol; address?: OutsideAddress; port?: PortNumber | Ports; to?: Target; from?: AddressBlock[] } & Described,
-    ): Answer<PublicPort | NotGiven | NotAPort | NotABlock | NoSuchRange | NotInRange | NotForPorts | PortNotGiven | PortTaken | NoFreePort | NoSuchMachine | NoSuchDevice | NetConnected | NoLeader>;
+    ): Answer<PublicPort | NotGiven | NotAPort | NotABlock | NoSuchRange | NotInRange | NotForPorts | PortNotGiven | PortTaken | NoFreePort | NoSuchMachine | NoSuchDevice | OverLimit | NetConnected | NoLeader>;
     get(request: { port: PortId }): Answer<PublicPort | NoSuchPort>;
     list(request: { range?: RangeName; machine?: MachineId } & Matching): Answer<{ ports: PublicPort[] }>;
     update(request: { port: PortId } & Described): Answer<PublicPort | NoSuchPort | NoLeader>;
@@ -285,11 +288,11 @@ export type Api = {
         from?: AddressBlock[];
         proxyProtocol?: boolean;
       } & Described,
-    ): Answer<Host | NotGiven | NotAPort | NotABlock | HostNameTaken | NoSuchMachine | NetConnected | NoSuchCertificate | NoSuchIssuer | NotCovered | CannotProveWildcard | OutsideZones | NoIssuer | Unneeded | NoLeader>;
+    ): Answer<Host | NotGiven | NotAPort | NotABlock | HostNameTaken | NoSuchMachine | NoSuchCertificate | NoSuchIssuer | NotCovered | CannotProveWildcard | OutsideZones | NoIssuer | Unneeded | RulesNotAgreed | OverLimit | NetConnected | NoLeader>;
     get(request: { host: HostId }): Answer<Host | NoSuchHost>;
     list(request: { machine?: MachineId; certificate?: CertificateId } & Matching): Answer<{ hosts: Host[] }>;
     update(request: { host: HostId } & Described): Answer<Host | NoSuchHost | NoLeader>;
-    point(request: { host: HostId; to: HostTarget }): Answer<Host | NotGiven | NotAPort | NoSuchHost | NoSuchMachine | NetConnected | NoLeader>;
+    point(request: { host: HostId; to: HostTarget }): Answer<Host | NotGiven | NotAPort | NoSuchHost | NoSuchMachine | RulesNotAgreed | NetConnected | NoLeader>;
     certify(
       request: { host: HostId; certificate: CertificateId | { issuer: IssuerName } },
     ): Answer<Host | NoSuchHost | NoSuchCertificate | NoSuchIssuer | NotCovered | CannotProveWildcard | OutsideZones | Unneeded | NoLeader>;

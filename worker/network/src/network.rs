@@ -252,6 +252,7 @@ impl Network {
         let mut netlink = Netlink::open()?;
         system::look_at_the_host();
         let tunnel = device(&mut netlink, TUNNEL, Kind::Tunnel { port: GENEVE_PORT })?;
+        system::unchecked(TUNNEL);
         let device = device(&mut netlink, DEVICE, Kind::Dummy)?;
         netlink.set(
             device,
@@ -556,6 +557,7 @@ impl Network {
             && tapped.scope == scope
             && there == Some(tapped.index)
         {
+            system::unchecked(name.as_str());
             info!(tap = %name, index = tapped.index, ?scope, %address, took_us = started.elapsed().as_micros(), "the tap carries its net as it was set up: nothing is done again");
             return Ok(tapped.index);
         }
@@ -568,6 +570,7 @@ impl Network {
             system::make_tap(name)?;
         }
         let index = system::index(name.as_str()).ok_or_else(|| Error::NoTap(name.clone()))?;
+        system::unchecked(name.as_str());
         let made = started.elapsed();
         self.netlink.set(
             index,

@@ -36,7 +36,7 @@ function taken(id: NetworkId): boolean {
 }
 
 export function NetworkSheet({ id }: { id: NetworkId }) {
-  const network = useKept(() => api.network.get({ network: id }), [...about.network, { changed: "node" }], [id]);
+  const network = useKept(() => api.network.get({ network: id }), [...about.oneNetwork, { changed: "node" }], [id]);
   const [describing, setDescribing] = useState<boolean>(() => taken(id));
   const machines = useKept(
     () => api.machine.list({ network: id }),
