@@ -230,7 +230,11 @@ fn a_connected_network_needs_a_range_outside_the_cluster_s_own_addresses() {
             vec![String::from("65000:2")]
         )
     );
-    assert_eq!(seen.routes, None, "nothing seen is ever in what is agreed");
+    assert_eq!(
+        (seen.routes, seen.said),
+        (Some(model::Routes::default()), None),
+        "nothing seen is ever in what is agreed: zeros, and no time"
+    );
 }
 
 #[test]
@@ -936,5 +940,106 @@ fn a_machine_waiting_for_a_named_worker_says_the_session_and_is_settled_there_on
         machine(&state).on.as_deref(),
         Some("w-2"),
         "settled on the worker it named once its session is up"
+    );
+}
+
+#[test]
+fn a_hibernated_machine_of_a_connected_network_wakes_only_where_a_session_is_up() {
+    let mut state = at(7);
+    worker(&mut state, "w-1");
+    worker(&mut state, "w-2");
+    done::<proto::Noted>(&endpoint(&mut state, "w-1", true));
+    done::<model::Network>(&connected(&mut state, "a", Some("172.16.4.0/24"), 10042));
+    done::<proto::Placed>(&machine(&mut state, "m-1", vec![net("a", "")], ""));
+    let report = |state: &mut State, reported: proto::reported::Reported| {
+        apply_to(
+            state,
+            change(Change::Reported(proto::Reported {
+                reported: Some(reported),
+                ..Default::default()
+            })),
+        )
+    };
+    let to = |phase: Phase| {
+        proto::reported::Reported::Transition(proto::Transition {
+            machine: String::from("m-1"),
+            to: phase as i32,
+            on: String::from("w-1"),
+        })
+    };
+    done::<proto::Placed>(&report(&mut state, to(Phase::Running)));
+    done::<proto::Wanted>(&apply_to(
+        &mut state,
+        change(Change::HibernateMachine(proto::HibernateMachine {
+            machine: String::from("m-1"),
+        })),
+    ));
+    done::<proto::Noted>(&report(
+        &mut state,
+        proto::reported::Reported::Taken(proto::TakenHere {
+            point: String::from("m-1.hibernate.1"),
+            of: Some(proto::Taken {
+                memory: vec![proto::MemoryRegion {
+                    at: 0,
+                    size: 1 << 20,
+                    layers: vec![String::from("m-1.a")],
+                }],
+                disks: Vec::new(),
+            }),
+            machine: String::from("m-1"),
+        }),
+    ));
+    done::<proto::Noted>(&report(
+        &mut state,
+        proto::reported::Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
+            granted: Some(proto::Segment {
+                on: String::from("pool-a"),
+                at: 0,
+                r#use: None,
+            }),
+            to: Some(proto::StoredLayerName {
+                name: Some(proto::stored_layer_name::Name::State(String::from(
+                    "m-1.hibernate.1",
+                ))),
+            }),
+            by: String::from("w-1"),
+            also: Vec::new(),
+        }),
+    ));
+    done::<proto::Noted>(&report(
+        &mut state,
+        proto::reported::Reported::Kept(String::from("m-1.hibernate.1")),
+    ));
+    done::<proto::Placed>(&report(&mut state, to(Phase::Hibernated)));
+    let _ = report(
+        &mut state,
+        proto::reported::Reported::Dropped(proto::reported::Dropped {
+            node: String::from("w-1"),
+            volumes: vec![String::from("m-1-disk")],
+        }),
+    );
+    done::<proto::Noted>(&endpoint(&mut state, "w-1", false));
+    let wake = |state: &mut State, on: &str| {
+        apply_to(
+            state,
+            change(Change::WakeMachine(proto::WakeMachine {
+                machine: String::from("m-1"),
+                on: String::from(on),
+            })),
+        )
+    };
+    no_session(&wake(&mut state, ""));
+    no_session(&wake(&mut state, "w-2"));
+    done::<proto::Noted>(&endpoint(&mut state, "w-2", true));
+    let _ = wake(&mut state, "");
+    let woken = state
+        .table::<Machines>()
+        .get(&String::from("m-1"))
+        .and_then(|machine| machine.on.clone());
+    assert_eq!(
+        woken.as_deref(),
+        Some("w-2"),
+        "woken where a session is up and the build follows the seventh rules"
     );
 }

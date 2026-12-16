@@ -1309,14 +1309,39 @@ impl Log {
         }
     }
 
+    /// What a build of the seventh rules may put in a network's making
+    /// below them, by the network's number and no dice, so that the log is
+    /// otherwise the one it always was: what it is connected to and the
+    /// addresses it is judged against, the latter alone, or neither. A build
+    /// below the seventh drops both; the fixtures, written by the build
+    /// before, hold this build to that.
+    fn said_of_a_fabric_below_seventh(&self, id: u64) -> (Option<model::Extern>, Option<String>) {
+        if self.rules >= 7 {
+            return (None, None);
+        }
+        let evpn = || model::Extern {
+            kind: Some(model::extern_::Kind::Evpn(model::Evpn {
+                vni: 10_042,
+                import: vec![String::from("65000:10042")],
+                export: vec![String::from("65000:10042")],
+            })),
+        };
+        match id % 3 {
+            1 => (Some(evpn()), Some(String::from("10.64.0.0/10"))),
+            2 => (None, Some(String::from("10.64.0.0/10"))),
+            _ => (None, None),
+        }
+    }
+
     fn networks(&mut self) {
         match self.dice.roll(4) {
             0 | 1 => {
                 let id = self.another(NETWORKS);
                 let described = self.described();
+                let (extern_, own) = self.said_of_a_fabric_below_seventh(id);
                 self.push(C::CreateNetwork(proto::CreateNetwork {
-                    extern_: None,
-                    own: None,
+                    extern_,
+                    own,
                     id: format!("n{id}"),
                     made: self.time(),
                     described,
@@ -1326,8 +1351,16 @@ impl Log {
             2 => {
                 let network = self.some(NETWORKS);
                 let described = self.described();
+                let extern_ = (self.rules < 7 && network % 2 == 1).then(|| model::ExternChange {
+                    kind: Some(model::extern_change::Kind::Evpn(model::EvpnChange {
+                        import: Some(model::Targets {
+                            targets: vec![String::from("65000:1")],
+                        }),
+                        export: None,
+                    })),
+                });
                 self.push(C::UpdateNetwork(proto::UpdateNetwork {
-                    extern_: None,
+                    extern_,
                     network: format!("n{network}"),
                     described,
                 }));
