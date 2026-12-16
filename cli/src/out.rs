@@ -537,6 +537,7 @@ fn render_table(table: &Table, stream: Stream) -> String {
                 text.push_str(&" ".repeat(width.saturating_sub(value.chars().count()) + 2));
             }
         }
+        text.truncate(text.trim_end_matches(' ').len());
         text.push('\n');
         text
     };
