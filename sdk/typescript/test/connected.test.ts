@@ -116,3 +116,25 @@ test("a reader narrows by kind before it reads a kind's own object, and a networ
   // @ts-expect-error what the cluster has seen of a network is not what of it can be said anew
   await c.network.update(network, { extern: seen }).catch(() => undefined);
 });
+
+test("a connected network is judged in control's order: its form, its range given, free in its scope, then clear of the cluster's own", async () => {
+  const c = await serve();
+  const evpn = (over: Partial<Evpn>): Extern => ({ kind: "evpn", evpn: { ...fabric.evpn, ...over } });
+  const seventeen = Array.from({ length: 17 }, (_, at) => `65000:${at}`);
+  // The form before the range: no range given, and still the number is what is said.
+  expect((await refusal(c.network.create({ extern: evpn({ vni: 0 }) }))).code).toBe("not-a-vni");
+  // Each list on its own, import first: empty, then over its limit, then the first that is no target.
+  expect(await refusal(c.network.create({ extern: evpn({ import: ["bad"], export: [] }) }))).toMatchObject({ code: "not-a-target", target: "bad" });
+  expect(await refusal(c.network.create({ extern: evpn({ import: [], export: ["bad"] }) }))).toMatchObject({ code: "no-targets", missing: "import" });
+  expect(await refusal(c.network.create({ extern: evpn({ import: seventeen }) }))).toMatchObject({ code: "over-limit", what: "targets" });
+  expect(await refusal(c.network.create({ extern: evpn({ export: seventeen }) }))).toMatchObject({ code: "over-limit", what: "targets" });
+  await c.network.create({ range: "10.200.0.0/24", extern: evpn({ import: seventeen.slice(1) }) });
+  // A range taken in the scope is said before one in the cluster's own addresses.
+  await c.network.create({ range: "10.64.4.0/24" });
+  expect((await refusal(c.network.create({ range: "10.200.0.0/25", extern: fabric }))).code).toBe("range-taken");
+  expect((await refusal(c.network.create({ range: "10.64.4.0/24", extern: fabric }))).code).toBe("in-own-addresses");
+
+  const made = await c.network.list().then((all) => all.find((one) => one.range === "10.200.0.0/24")!);
+  expect(await refusal(c.network.update(made, { extern: { kind: "evpn", evpn: { export: seventeen } } }))).toMatchObject({ code: "over-limit", what: "targets" });
+  expect(await refusal(c.network.update(made, { extern: { kind: "evpn", evpn: { import: [] } } }))).toMatchObject({ code: "no-targets", missing: "import" });
+});
