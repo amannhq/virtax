@@ -107,6 +107,7 @@ install -m 0755 "$repo/installer/node/install-node.sh" "$server_stage/install-no
 for unit in "$repo"/installer/node/systemd/*.service; do
     install -m 0644 "$unit" "$server_stage/systemd/$(basename "$unit")"
 done
+"$here/license-files" "$server_stage"
 tar -C "$server_stage" -czf "$out/virtax-server-linux-x86_64.tar.gz" .
 
 say "building guest kernel and assets"
@@ -178,14 +179,45 @@ PYTHON
 )
 say "guest: $guest_change"
 
+# The license texts go in only now: they are no part of the guest's files (guest_files above, which a release compares
+# with the release before and the rollout tool with its own build) and the worker reads none of them.
 say "packaging virtax-guest-x86_64.tar.gz"
+"$here/license-files" "$guest_stage"
 tar -C "$guest_stage" -czf "$out/virtax-guest-x86_64.tar.gz" .
+
+# The guest kernel is GPL-2.0-only: its source goes beside every release, the very tarball the build used (its sha256
+# checked again against the pin of guest/linux/build at this commit), with the configuration and the script it was
+# built with.
+say "packaging virtax-guest-linux-source.tar, the guest kernel's source"
+linux_sha256=$(git show HEAD:guest/linux/build | sed -n 's/^sha256=//p')
+linux_archive="$guest_linux_dir/linux-$guest_linux_version.tar.xz"
+echo "$linux_sha256  $linux_archive" | sha256sum --check --quiet ||
+    { echo "release: $linux_archive is not the tarball guest/linux/build pins (sha256 $linux_sha256)" >&2; exit 1; }
+linux_stage="$scratch/linux-source"
+mkdir -p "$linux_stage/guest/linux"
+install -m 0644 "$linux_archive" "$linux_stage/linux-$guest_linux_version.tar.xz"
+git show HEAD:guest/linux/config >"$linux_stage/guest/linux/config"
+git show HEAD:guest/linux/build >"$linux_stage/guest/linux/build"
+chmod 0644 "$linux_stage/guest/linux/config"
+chmod 0755 "$linux_stage/guest/linux/build"
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$linux_stage" \
+    -cf "$out/virtax-guest-linux-source.tar" "linux-$guest_linux_version.tar.xz" guest
+
+# The guest's init is shipped with the C library (LGPL-2.1+) and the compiler's runtime library (GPL-3.0+ with the GCC
+# Runtime Library Exception) of the builder's Ubuntu: the source of the very packages they come from, pinned in
+# release/guest-libraries, goes beside every release too.
+say "packaging virtax-guest-libraries-source.tar, the source of the guest's C and runtime libraries"
+guest_libraries_cache="$target_dir/release-cache/guest-libraries"
+mapfile -t guest_libraries_source < <("$here/guest-libraries-fetch" "$here/guest-libraries" "$guest_libraries_cache" source)
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$guest_libraries_cache" \
+    -cf "$out/virtax-guest-libraries-source.tar" "${guest_libraries_source[@]##*/}"
 
 say "packaging vx and virtax-install for linux-x86_64"
 cli_stage="$scratch/cli"
 mkdir -p "$cli_stage"
 install -m 0755 "$bin_dir/vx" "$cli_stage/vx"
-tar -C "$cli_stage" -czf "$out/vx-linux-x86_64.tar.gz" vx
+"$here/license-files" "$cli_stage"
+tar -C "$cli_stage" -czf "$out/vx-linux-x86_64.tar.gz" vx LICENSE LICENSES NOTICE
 install -m 0755 "$bin_dir/virtax-install" "$out/virtax-install-linux-x86_64"
 
 say "packaging virtax (TypeScript)"
@@ -193,6 +225,10 @@ say "packaging virtax (TypeScript)"
 
 say "packaging virtax, the Rust SDK"
 "$here/build-rust-sdk" "$version"
+
+# What a release publishes bare (virtax-install-<os>-<arch>, and install-vx.sh, which release/publish puts out) has the
+# texts beside it as files of the release, in SHA256SUMS with the rest.
+"$here/license-files" --bare "$out"
 
 say "writing manifest.json and SHA256SUMS"
 VIRTAX_APPLIES=$applies python3 - "$out/manifest.json" "$version" "$commit" "$cluster" \
@@ -227,6 +263,17 @@ PYTHON
         sha256sum "$file"
     done | LC_ALL=C sort -k2 >SHA256SUMS
 )
+
+say "proving every archive and package carries the license texts, and the guest kernel's source is beside them"
+# What release/published-files traces each SDK package's files to, and the binary packages the guest's libraries are
+# compared with, kept for the workflow's own run of the check on every file (where the SDK cannot be built, and the
+# snapshot need not be reached); beside the release's directory, never published.
+check_dir="$repo/dist/check-$version"
+rm -rf "$check_dir"
+mkdir -p "$check_dir/guest-libraries"
+"$here/published-files" --sources >"$check_dir/package-sources.json"
+"$here/guest-libraries-fetch" "$here/guest-libraries" "$guest_libraries_cache" binary | xargs -d '\n' cp -t "$check_dir/guest-libraries"
+VIRTAX_GUEST_LIBRARIES_CACHE=$check_dir/guest-libraries "$here/carries-licenses" --sources "$check_dir/package-sources.json" "$out"
 
 say "done: $out"
 ls -lh "$out"

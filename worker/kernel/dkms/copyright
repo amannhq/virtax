@@ -3,9 +3,13 @@ Upstream-Name: virtax
 Source: https://github.com/boxd-sh/virtax
 
 Files: *
+Copyright: 2026 Azin Tech Operating Company B.V.
 License: GPL-2.0-only
  The host module declares MODULE_LICENSE("GPL"), which a kernel reads as the
  GNU General Public License, version 2.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
 
 Files: zig-kernel/*
 Copyright: Zig contributors

@@ -2,11 +2,13 @@
 # Every file a published package carries comes from a directory under the Apache license by REUSE.toml: each file of
 # the TypeScript SDK's packed tarball, the protocol definitions it copies traced to the directories they are copied
 # from, and each file of the five crates release/build-rust-sdk makes, by the path in the repository it says each is
-# made from. A file traced to nothing is refused as well.
+# made from. A file traced to nothing is refused as well. With --sources it prints, as JSON, what it found: for each
+# package, under "npm <name>" or "crate <name>", each file's paths in the repository and their licenses, which
+# release/carries-licenses holds the very packages a release publishes to.
 #
-# usage: release/published-files
-#        release/published-files --root DIR --packages FILE   (a made-up repository and its packages, for the test:
-#                                                              {"package": {"file in it": "its path in DIR" or null}})
+# usage: release/published-files [--sources]
+#        release/published-files --root DIR --packages FILE [--sources]   (a made-up repository and its packages, for
+#                                                              the test: {"package": {"file in it": "its path in DIR" or null}})
 
 import importlib.machinery
 import importlib.util
@@ -51,7 +53,9 @@ def typescript(root: str) -> dict:
                     if f.read() == carried:
                         same.append(candidate)
         traced[file] = same
-    return {"the TypeScript SDK's package": traced}
+    with open(os.path.join(package, "package.json"), encoding="utf-8") as f:
+        name = json.load(f)["name"]
+    return {f"npm {name}": traced}
 
 
 def crates(root: str) -> dict:
@@ -70,12 +74,14 @@ def crates(root: str) -> dict:
             with tarfile.open(os.path.join(out, crate)) as tar:
                 files = [member.name.split("/", 1)[1] for member in tar.getmembers() if member.isfile()]
             said = sources.get(crate, {})
-            packages[crate] = {file: [said[file]] if file in said else [] for file in files}
+            packages[f"crate {crate[: -len('-0.0.0.crate')]}"] = {file: [said[file]] if file in said else [] for file in files}
         return packages
 
 
 def main() -> int:
     args = sys.argv[1:]
+    show = "--sources" in args
+    args = [arg for arg in args if arg != "--sources"]
     if args[:1] == ["--root"] and len(args) == 4 and args[2] == "--packages":
         root = os.path.abspath(args[1])
         with open(args[3], encoding="utf-8") as f:
@@ -107,7 +113,21 @@ def main() -> int:
         print(f"published-files: {fault}", file=sys.stderr)
     if faults:
         return 1
-    print(f"published-files: {len(packages)} packages, {counted} files, every one from a directory under {APACHE}: {', '.join(packages)}")
+    said = f"published-files: {len(packages)} packages, {counted} files, every one from a directory under {APACHE}: {', '.join(packages)}"
+    if show:
+        print(said, file=sys.stderr)
+        json.dump(
+            {
+                package: {file: [{"path": source, "license": license_of(source)} for source in sources] for file, sources in files.items()}
+                for package, files in packages.items()
+            },
+            sys.stdout,
+            indent=1,
+            sort_keys=True,
+        )
+        print()
+    else:
+        print(said)
     return 0
 
 
