@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Placed } from "@/api/types/cluster";
-import { evpnOf, type Network } from "@/api/types/model";
+import { connected, evpnOf, type Network } from "@/api/types/model";
 import { Button } from "@/ui/button";
 import { CopyText } from "@/ui/copy";
 import { Labels } from "@/ui/labels";
@@ -19,7 +19,8 @@ import { NetworkSheet, describeOn } from "./sheet";
 
 function connectedTo(network: Network): string | undefined {
   const evpn = evpnOf(network);
-  return evpn && `EVPN ${evpn.vni}`;
+  if (evpn) return `EVPN ${evpn.vni}`;
+  return connected(network) ? "Connected" : undefined;
 }
 
 export function Networks({ place }: { place: Extract<Place, { at: "networks" }> }) {

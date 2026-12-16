@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { Placed } from "@/api/types/cluster";
-import { evpnOf, type EvpnSeen, type NetDevice, type Network, type NetworkId } from "@/api/types/model";
+import { connected as isConnected, evpnOf, kindOf, type EvpnSeen, type NetDevice, type Network, type NetworkId } from "@/api/types/model";
 import { Callout } from "@/ui/callout";
 import { CopyText } from "@/ui/copy";
 import { Details } from "@/ui/details";
@@ -50,7 +50,7 @@ export function NetworkSheet({ id }: { id: NetworkId }) {
         )
       : [];
   const [order, setOrder] = useState<Order>({ by: "Machine", going: "up" });
-  const connected = network.state === "ready" && evpnOf(network.value) !== undefined;
+  const connected = network.state === "ready" && isConnected(network.value);
   const { refresh } = network;
   useEffect(() => {
     if (!connected) return;
@@ -131,10 +131,18 @@ export function NetworkSheet({ id }: { id: NetworkId }) {
               </div>
             </Section>
           )}
+          {shown && !evpn && isConnected(shown) && (
+            <Section
+              title="Connected outside the cluster"
+              says="This network is connected to something outside the cluster, of a kind this console does not know. A console of the cluster's own release shows what it has learned."
+            >
+              <Details<Network> of={shown} fields={{ Kind: (one) => kindOf(one) }} />
+            </Section>
+          )}
           <Section
             title="Machines on it"
             says={
-              evpn
+              shown && isConnected(shown)
                 ? "Each machine's net on this network, with its address. Addresses are unique among the networks connected to the same routed network."
                 : "Each machine's net on this network, with its address. Addresses are unique across the whole cluster."
             }

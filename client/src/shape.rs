@@ -29,6 +29,8 @@ pub enum ShapeError {
     Unknown(String),
     #[error("{field} cannot be {case}")]
     NoSuchCase { field: String, case: String },
+    #[error("{field} is {kind} and no {kind} is given beside it: the kind's own object is missing")]
+    NoBody { field: String, kind: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -527,7 +529,7 @@ fn fields(message: &DynamicMessage, out: &mut Map<String, Value>) {
             }
             (Style::Keyed, Wire::Message(inner)) => {
                 out.insert(name, kebab(case.name()).into());
-                out.insert(case.json_name().to_owned(), write(inner));
+                out.insert(kebab(case.name()), write(inner));
             }
             (Style::Nested(tag), Wire::Message(inner)) => {
                 let mut nested = Map::new();
@@ -754,9 +756,13 @@ fn take(
             Style::Keyed => {
                 if let Some(tag) = given.remove(&name) {
                     let (case, inner) = tagged_case(&oneof, &name, &tag)?;
-                    let said = given
-                        .remove(case.json_name())
-                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    let said =
+                        given
+                            .remove(&kebab(case.name()))
+                            .ok_or_else(|| ShapeError::NoBody {
+                                field: name.clone(),
+                                kind: kebab(case.name()),
+                            })?;
                     message.set_field(&case, Wire::Message(read(&inner, &said)?));
                 }
             }
@@ -2128,5 +2134,18 @@ mod tests {
             "virtax.control.network.CreateRequest",
         );
         assert!(refused.is_err());
+    }
+
+    #[test]
+    fn a_kind_said_without_its_object_is_refused_by_what_is_missing() {
+        let refused = request(
+            &json!({ "range": "10.50.8.0/24", "extern": { "kind": "evpn" } }),
+            "virtax.control.network.CreateRequest",
+        )
+        .expect_err("a kind without its object is no request");
+        assert_eq!(
+            refused.to_string(),
+            "kind is evpn and no evpn is given beside it: the kind's own object is missing"
+        );
     }
 }

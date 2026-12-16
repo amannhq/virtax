@@ -17,7 +17,7 @@ export type Made = { made: Rfc3339 };
 
 export type Matching = { name?: string; labels?: Labels; tags?: string[] };
 
-export const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63 } as const;
+export const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63, targets: 16 } as const;
 
 export type OverLimit = Invalid<"a name, a label or a tag is longer than it may be, or there are too many of something", { what: "name" | "labels" | "key" | "value" | "tags" | "tag" | "rules" | "from" | "names" | "targets" }>;
 
@@ -41,11 +41,29 @@ export type ExternChange = { kind: "evpn"; evpn: Partial<Pick<Evpn, "import" | "
 
 export type Network = { id: NetworkId; range?: AddressBlock; extern?: ExternSeen } & Described & Made;
 
-export function evpnOf(network: Pick<Network, "extern">): EvpnSeen | undefined {
+export function connected(network: Pick<Network, "extern">): boolean {
   const extern: unknown = network.extern;
-  if (typeof extern !== "object" || extern === null) return undefined;
-  const { kind, evpn } = extern as { kind?: unknown; evpn?: unknown };
-  return kind === "evpn" && typeof evpn === "object" && evpn !== null ? (evpn as EvpnSeen) : undefined;
+  return typeof extern === "object" && extern !== null;
+}
+
+export function kindOf(network: Pick<Network, "extern">): string | undefined {
+  if (!connected(network)) return undefined;
+  const { kind } = network.extern as { kind?: unknown };
+  return typeof kind === "string" ? kind : undefined;
+}
+
+export function evpnOf(network: Pick<Network, "extern">): EvpnSeen | undefined {
+  if (kindOf(network) !== "evpn") return undefined;
+  const evpn: unknown = (network.extern as { evpn?: unknown }).evpn;
+  if (typeof evpn !== "object" || evpn === null) return undefined;
+  const said = evpn as Partial<EvpnSeen>;
+  return {
+    ...(said as EvpnSeen),
+    import: said.import ?? [],
+    export: said.export ?? [],
+    routes: { learned: said.routes?.learned ?? 0, announced: said.routes?.announced ?? 0 },
+    sessions: { up: said.sessions?.up ?? 0, of: said.sessions?.of ?? 0 },
+  };
 }
 
 export type ImageSays = {

@@ -1,6 +1,7 @@
 import type { Api } from "../api";
 import type { Member } from "../types/cluster";
-import type { Evpn, ExternSeen, NoSuchNetwork, NoTargets, NotATarget, NotAVni, NotConnected } from "../types/model";
+import type { RulesNotAgreed } from "../types/license";
+import { limits, type Evpn, type ExternSeen, type NoSuchNetwork, type NoTargets, type NotATarget, type NotAVni, type NotConnected, type OverLimit, type RangeTaken, type ReservedInTheFabric } from "../types/model";
 import { read, write, type Ctx } from "./answer";
 import { describe, described, emit, id, matches, now, changed, type World } from "./state";
 
@@ -15,7 +16,35 @@ function target(text: string): boolean {
   return (one <= 65535 && two <= 4294967295) || (one <= 4294967295 && two <= 65535);
 }
 
-function judged(evpn: Partial<Evpn>): NotAVni | NotATarget | NoTargets | undefined {
+function notAgreed(world: World): RulesNotAgreed | undefined {
+  if (world.rules >= 7) return undefined;
+  return { failure: "unavailable", reason: "the cluster's nodes do not all run a build that can do this yet", needs: 7, agreed: world.rules, waitsFor: [] };
+}
+
+function reserved(world: World, evpn: Partial<Evpn>): ReservedInTheFabric | undefined {
+  const vni = evpn.vni !== undefined && world.reserved.vnis.includes(evpn.vni) ? evpn.vni : undefined;
+  const targets = [...(evpn.import ?? []), ...(evpn.export ?? [])].filter((one, at, all) => world.reserved.targets.includes(one) && all.indexOf(one) === at);
+  if (vni === undefined && targets.length === 0) return undefined;
+  return {
+    failure: "forbidden",
+    reason: "the routed network or one of the route targets is reserved in the cluster's configuration, and no network may name it",
+    ...(vni !== undefined ? { vni } : {}),
+    targets,
+  };
+}
+
+function taken(world: World, vni: number, range: string): RangeTaken | undefined {
+  const mine = block(range);
+  if (!mine) return undefined;
+  const other = world.networks.find((network) => {
+    if (network.extern?.evpn.vni !== vni || network.range === undefined) return false;
+    const theirs = block(network.range);
+    return theirs !== undefined && mine.base < theirs.base + theirs.size && theirs.base < mine.base + mine.size;
+  });
+  return other && { failure: "conflict", reason: "the range shares addresses with another network's range, or holds an address a net already has", range, network: other.id };
+}
+
+function judged(evpn: Partial<Evpn>): NotAVni | NotATarget | NoTargets | OverLimit | undefined {
   if (evpn.vni !== undefined && !(Number.isInteger(evpn.vni) && evpn.vni >= 1 && evpn.vni <= 16777215)) {
     return { failure: "invalid", reason: "this is not a number a fabric knows a routed network by", vni: evpn.vni };
   }
@@ -26,6 +55,9 @@ function judged(evpn: Partial<Evpn>): NotAVni | NotATarget | NoTargets | undefin
     if (list !== undefined && list.length === 0) {
       return { failure: "invalid", reason: "a connected network imports at least one route target and exports at least one", missing };
     }
+  }
+  if ((evpn.import ?? []).length > limits.targets || (evpn.export ?? []).length > limits.targets) {
+    return { failure: "invalid", reason: "a name, a label or a tag is longer than it may be, or there are too many of something", what: "targets" };
   }
   return undefined;
 }
@@ -57,9 +89,11 @@ export function networkArea(ctx: Ctx): Api["network"] {
       write(ctx, (world) => {
         const evpn = request.extern?.evpn;
         if (evpn) {
-          const wrong = judged({ vni: evpn.vni, import: evpn.import, export: evpn.export });
-          if (wrong) return wrong;
+          const refused = notAgreed(world) ?? judged({ vni: evpn.vni, import: evpn.import, export: evpn.export }) ?? reserved(world, evpn);
+          if (refused) return refused;
           if (request.range === undefined) return { failure: "invalid" as const, reason: "a connected network needs a range of its own" as const };
+          const other = taken(world, evpn.vni, request.range);
+          if (other) return other;
           if (overlaps(request.range)) {
             return {
               failure: "invalid" as const,
@@ -88,7 +122,7 @@ export function networkArea(ctx: Ctx): Api["network"] {
         if (!network) return noSuchNetwork(request.network);
         const change = request.extern?.evpn;
         if (change) {
-          const wrong = judged(change) as NotATarget | NoTargets | undefined;
+          const wrong = notAgreed(world) ?? (judged(change) as NotATarget | NoTargets | OverLimit | undefined) ?? reserved(world, change);
           if (wrong) return wrong;
           if (!network.extern) {
             const refused: NotConnected = { failure: "conflict", reason: "the network is not connected to anything outside the cluster", network: network.id };

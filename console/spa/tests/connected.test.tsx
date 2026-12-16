@@ -129,16 +129,17 @@ describe("a network's sheet", () => {
     await sheet.done();
   });
 
-  test("a network of the cluster's own shows nothing of a fabric", async () => {
+  test("a network of the cluster's own shows nothing outside the cluster", async () => {
     answering("network", { get: async () => own });
     answering("machine", { list: async () => ({ machines: [] }) });
     const { done } = await shown(kit.React.createElement(kit.NetworkSheet, { id: "net_own" }));
+    expect(words()).not.toContain("Connected outside the cluster");
     expect(words()).not.toContain("Connected to a fabric");
     expect(words()).toContain("Addresses are unique across the whole cluster.");
     await done();
   });
 
-  test("a kind this page does not know is shown as connected to nothing, and nothing breaks", async () => {
+  test("a network of a kind this page does not know is connected, and nothing breaks", async () => {
     const later = { ...own, extern: { kind: "other", other: { id: 7 } } } as unknown as Network;
     expect(kit.evpnOf(later)).toBeUndefined();
     answering("network", { get: async () => later });
@@ -146,7 +147,30 @@ describe("a network's sheet", () => {
     const { done } = await shown(kit.React.createElement(kit.NetworkSheet, { id: "net_own" }));
     expect(words()).toContain("prod");
     expect(words()).not.toContain("Connected to a fabric");
+    expect(words()).toContain("Connected outside the cluster");
+    expect(words()).toContain("This network is connected to something outside the cluster, of a kind this console does not know. A console of the cluster's own release shows what it has learned.");
+    expect(words()).toContain("Kind");
+    expect(words()).toContain("other");
+    expect(words()).not.toContain("No host has a session with the fabric up");
+    expect(words()).toContain("Addresses are unique among the networks connected to the same routed network.");
+    expect(words()).not.toContain("Addresses are unique across the whole cluster.");
     await done();
+  });
+
+  test("an EVPN network that says no routes or sessions shows what nothing said yet shows", async () => {
+    const bare = { ...own, range: "10.50.8.0/24", extern: { kind: "evpn", evpn: { vni: 10042, import: ["65000:1"], export: ["65000:1"] } } } as unknown as Network;
+    answering("network", { get: async () => bare });
+    answering("machine", { list: async () => ({ machines: [] }) });
+    const { done } = await shown(kit.React.createElement(kit.NetworkSheet, { id: "net_own" }));
+    expect(words()).toContain("Connected to a fabric");
+    expect(words()).toContain("0 of 0 up");
+    expect(words()).toContain("No host has a session with the fabric up");
+    expect(words()).toContain("Not yet");
+    await done();
+    answering("network", { list: async () => ({ networks: [bare] }) });
+    const list = await shown(kit.React.createElement(kit.Networks, { place: { at: "networks" } }));
+    expect(words()).toContain("EVPN 10042");
+    await list.done();
   });
 });
 
@@ -159,6 +183,17 @@ describe("the networks' list", () => {
     expect(said).toContain("Connected to");
     expect(said).toContain("Routes learned");
     expect(said).toContain("EVPN 10042");
+    await done();
+  });
+
+  test("a network of a kind this page does not know reads Connected, with no routes", async () => {
+    const later = { ...own, id: "net_later", name: "later", extern: { kind: "other", other: { id: 7 } } } as unknown as Network;
+    answering("network", { list: async () => ({ networks: [later, own] }) });
+    answering("machine", { list: async () => ({ machines: [] }) });
+    const { page, done } = await shown(kit.React.createElement(kit.Networks, { place: { at: "networks" } }));
+    const row = [...page.querySelectorAll("tr")].find((each) => each.textContent?.includes("later"));
+    expect(row?.textContent).toContain("Connected");
+    expect(row?.textContent).not.toContain("EVPN");
     await done();
   });
 });
@@ -231,6 +266,47 @@ describe("a node's sheet", () => {
 });
 
 describe("the fake control plane's connected networks", () => {
+  const evpn = { vni: 10042, import: ["65000:10042"], export: ["65000:10042"] };
+  const many = Array.from({ length: 17 }, (_, at) => `65000:${at + 1}`);
+
+  async function refusals(): Promise<Record<string, unknown>> {
+    const fake = kit.fakeApi(() => "rows", { reserved: { vnis: [4000], targets: ["65000:9"] } }).network;
+    const below = kit.fakeApi(() => "rows", { rules: 6 }).network;
+    return {
+      "no range": await fake.create({ extern: { kind: "evpn", evpn } }),
+      "not a vni": await fake.create({ range: "10.50.8.0/24", extern: { kind: "evpn", evpn: { ...evpn, vni: 0 } } }),
+      "not a target": await fake.create({ range: "10.50.8.0/24", extern: { kind: "evpn", evpn: { ...evpn, import: ["65000"] } } }),
+      "no targets": await fake.create({ range: "10.50.8.0/24", extern: { kind: "evpn", evpn: { ...evpn, export: [] } } }),
+      "own addresses": await fake.create({ range: "10.64.1.0/24", extern: { kind: "evpn", evpn } }),
+      "over the limit": await fake.create({ range: "10.50.8.0/24", extern: { kind: "evpn", evpn: { ...evpn, import: many } } }),
+      reserved: await fake.create({ range: "10.50.8.0/24", extern: { kind: "evpn", evpn: { ...evpn, vni: 4000, export: ["65000:9"] } } }),
+      "range taken": await fake.create({ range: "10.50.8.128/25", extern: { kind: "evpn", evpn } }),
+      "rules not agreed": await below.create({ range: "10.50.8.0/24", extern: { kind: "evpn", evpn } }),
+    };
+  }
+
+  test("refuse each as control does, with the failure's fields", async () => {
+    const got = await refusals();
+    expect(got["over the limit"]).toMatchObject({ failure: "invalid", what: "targets" });
+    expect(got.reserved).toMatchObject({ failure: "forbidden", vni: 4000, targets: ["65000:9"] });
+    expect(got["range taken"]).toMatchObject({ failure: "conflict", range: "10.50.8.128/25" });
+    expect(got["rules not agreed"]).toMatchObject({ failure: "unavailable", needs: 7, agreed: 6 });
+    const fake = kit.fakeApi(() => "rows").network;
+    expect(await fake.create({ range: "10.50.8.0/24", extern: { kind: "evpn", evpn: { ...evpn, vni: 20042 } } })).toHaveProperty("id");
+  }, 30000);
+
+  test("the new network's form shows each of them in the API's own words", async () => {
+    for (const [what, answer] of Object.entries(await refusals())) {
+      answering("network", { create: async () => answer });
+      const { done } = await shown(kit.React.createElement(kit.NewNetwork, { made: () => {}, close: () => {} }));
+      const send = [...document.querySelectorAll("button")].find((each) => each.textContent?.trim() === "Create network")!;
+      await kit.act(async () => send.click());
+      await kit.act(async () => new Promise((later) => setTimeout(later, 20)));
+      expect(words(), what).toContain((answer as { reason: string }).reason);
+      await done();
+    }
+  }, 30000);
+
   test("refuse what control refuses, and say nothing seen yet of a new one", async () => {
     const fake = kit.fakeApi(() => "rows").network;
     const evpn = { vni: 10042, import: ["65000:10042"], export: ["65000:10042"] };
