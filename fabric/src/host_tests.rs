@@ -44,8 +44,8 @@ fn as_root_the_learned_map_the_speaker_makes_is_the_shape_the_loader_keeps() {
         (
             u32::try_from(size_of::<Key<Reached>>()).expect("small"),
             u32::try_from(size_of::<Ways>()).expect("small"),
-            LEARNED_ENTRIES,
-            LEARNED_FLAGS
+            LEARNED_SHAPE.entries,
+            LEARNED_SHAPE.flags
         ),
         "the crate's shape, which the worker's loader keeps"
     );
@@ -278,7 +278,7 @@ fn as_root_the_far_endpoints_map_the_speaker_makes_is_the_shape_the_loader_keeps
             info.max_entries(),
             info.map_flags()
         ),
-        (4, 1, ENDPOINTS_ENTRIES, ENDPOINTS_FLAGS),
+        (4, 1, ENDPOINTS_SHAPE.entries, ENDPOINTS_SHAPE.flags),
         "the crate's shape, which the worker's loader keeps"
     );
     assert!(matches!(info.map_type(), Ok(aya::maps::MapType::Hash)));

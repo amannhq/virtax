@@ -39,14 +39,14 @@ static FABRIC: Array<Fabric> = Array::pinned(1, 0);
 
 #[map(name = "fabric_learned")]
 static LEARNED: LpmTrie<Reached, Ways> = LpmTrie::pinned(
-    virtax_fabric_maps::LEARNED_ENTRIES,
-    virtax_fabric_maps::LEARNED_FLAGS,
+    virtax_fabric_maps::LEARNED_SHAPE.entries,
+    virtax_fabric_maps::LEARNED_SHAPE.flags,
 );
 
 #[map(name = "fabric_endpoints")]
 static ENDPOINTS: HashMap<Address, u8> = HashMap::pinned(
-    virtax_fabric_maps::ENDPOINTS_ENTRIES,
-    virtax_fabric_maps::ENDPOINTS_FLAGS,
+    virtax_fabric_maps::ENDPOINTS_SHAPE.entries,
+    virtax_fabric_maps::ENDPOINTS_SHAPE.flags,
 );
 
 #[map(name = "VIRTAX_NDEVS")]

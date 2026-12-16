@@ -30,6 +30,7 @@ tracing.workspace = true
 virtax-fabric-endpoint.workspace = true
 virtax-fabric-names.workspace = true
 virtax-fabric-maps = { workspace = true, features = ["user"] }
+virtax-network-maps.workspace = true
 virtax-machine.workspace = true
 virtax-program.workspace = true
 
