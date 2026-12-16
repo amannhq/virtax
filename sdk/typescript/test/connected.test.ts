@@ -1,0 +1,118 @@
+import { afterEach, expect, test } from "bun:test";
+import { connect, VirtaxError, type Client, type Evpn, type EvpnSeen, type Extern, type Network } from "virtax";
+import { control, type Control } from "../src/testing/control.js";
+
+let cluster: Control | undefined;
+let client: Client | undefined;
+
+afterEach(async () => {
+  await client?.close();
+  await cluster?.close();
+  cluster = undefined;
+  client = undefined;
+});
+
+async function serve(handlers: Parameters<typeof control>[0] = {}): Promise<Client> {
+  cluster = await control(handlers);
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  return client;
+}
+
+async function refusal(promise: Promise<unknown>): Promise<VirtaxError["failure"]> {
+  const error = await promise.then(
+    () => undefined,
+    (caught: unknown) => caught,
+  );
+  expect(error).toBeInstanceOf(VirtaxError);
+  return (error as VirtaxError).failure;
+}
+
+const fabric: Extern = { kind: "evpn", evpn: { vni: 10042, import: ["65000:10042", "65000:1"], export: ["65000:10042"] } };
+
+/** The kind's own object, once the kind is known: the only way to it. */
+function evpnOf(network: Network): EvpnSeen {
+  if (network.extern?.kind !== "evpn") throw new Error("not connected to an EVPN fabric");
+  return network.extern.evpn;
+}
+
+test("a connected network is made with its fabric, read back with what its hosts said, and its targets changed", async () => {
+  const c = await serve();
+  const made = await c.network.create({ name: "fabric", range: "10.200.0.0/24", extern: fabric });
+  expect(made.range).toBe("10.200.0.0/24");
+  expect(made.extern).toEqual({
+    kind: "evpn",
+    evpn: { vni: 10042, import: ["65000:10042", "65000:1"], export: ["65000:10042"], routes: { learned: 0, announced: 0 }, sessions: { up: 0, of: 0 } },
+  });
+  expect("said" in evpnOf(made)).toBe(false);
+  expect(evpnOf(await c.network.get(made))).toEqual(evpnOf(made));
+  expect((await c.network.list()).map((one) => one.extern?.kind)).toEqual(["evpn"]);
+
+  const changed = await c.network.update(made, { extern: { kind: "evpn", evpn: { export: ["65000:7"] } } });
+  expect(evpnOf(changed).import).toEqual(["65000:10042", "65000:1"]);
+  expect(evpnOf(changed).export).toEqual(["65000:7"]);
+
+  const own = await c.network.create({ name: "own" });
+  expect("extern" in own).toBe(false);
+  expect(await refusal(c.network.update(own, { extern: { kind: "evpn", evpn: { import: ["65000:1"] } } }))).toEqual({
+    class: "conflict",
+    code: "not-connected",
+    network: own.id,
+    message: "the network is not connected to anything outside the cluster",
+  });
+});
+
+test("what a connected network is refused, as control refuses it", async () => {
+  const c = await serve();
+  expect((await refusal(c.network.create({ extern: fabric }))).code).toBe("no-range-given");
+  expect(await refusal(c.network.create({ range: "10.64.4.0/24", extern: fabric }))).toMatchObject({ code: "in-own-addresses", range: "10.64.4.0/24", addresses: "10.64.0.0/10" });
+  expect(await refusal(c.network.create({ range: "10.200.0.0/24", extern: { kind: "evpn", evpn: { ...fabric.evpn, vni: 16777216 } } }))).toMatchObject({ code: "not-a-vni", vni: 16777216 });
+  expect(await refusal(c.network.create({ range: "10.200.0.0/24", extern: { kind: "evpn", evpn: { ...fabric.evpn, export: ["65536:4294967296"] } } }))).toMatchObject({
+    code: "not-a-target",
+    target: "65536:4294967296",
+  });
+  expect(await refusal(c.network.create({ range: "10.200.0.0/24", extern: { kind: "evpn", evpn: { ...fabric.evpn, import: [] } } }))).toMatchObject({ code: "no-targets", missing: "import" });
+
+  // Two routed networks are two scopes: the very same range is no hindrance, and within one it is.
+  await c.network.create({ range: "10.200.0.0/24", extern: fabric });
+  await c.network.create({ range: "10.200.0.0/24", extern: { kind: "evpn", evpn: { ...fabric.evpn, vni: 20000 } } });
+  expect((await refusal(c.network.create({ range: "10.200.0.0/25", extern: fabric }))).code).toBe("range-taken");
+});
+
+test("what only the cluster can know cannot be sent: a network read back is no network to make", () => {
+  const seen: EvpnSeen = { ...fabric.evpn, routes: { learned: 1, announced: 1 }, sessions: { up: 1, of: 1 } };
+  // @ts-expect-error an EvpnSeen carries what the cluster has seen, and an Evpn cannot
+  const sent: Evpn = seen;
+  expect(sent).toBeDefined();
+});
+
+test("a worker's endpoint in a fabric is read with each link's session", async () => {
+  const endpoint = { as: 4200001021, endpoint: "192.0.2.21", links: [{ link: "ens6f0np0", up: true }, { link: "ens6f1np1", up: false }] };
+  const c = await serve({
+    handlers: {
+      "Cluster.Node": () => ({
+        member: { node: { worker: { name: "w-1", at: "10.0.0.1" } }, membership: "MEMBERSHIP_SERVING", health: "HEALTH_ALIVE", endpoint },
+      }),
+    },
+  });
+  expect((await c.node.get("w-1")).endpoint).toEqual(endpoint);
+});
+
+test("a network connected by a kind this SDK does not know reads as unknown, never as connected to nothing", async () => {
+  // A newer cluster's extern decodes here with no member this build knows: the extern is there, its kind is not.
+  const c = await serve({ handlers: { "Network.Get": () => ({ id: "net_n", range: "10.200.0.0/24", extern: {} }), "Network.List": () => ({ networks: [{ id: "net_n", extern: {} }, { id: "net_o" }] }) } });
+  const read = await c.network.get("net_n");
+  expect(read.extern).toEqual({ kind: "unknown" });
+  expect((await c.network.list()).map((one) => one.extern)).toEqual([{ kind: "unknown" }, undefined]);
+});
+
+test("a reader narrows by kind before it reads a kind's own object, and a network read back is no change to send", async () => {
+  const c = await serve();
+  const network = await c.network.create({ range: "10.200.0.0/24", extern: fabric });
+  // @ts-expect-error with a kind this SDK does not know beside evpn, evpn is there only once the kind says so
+  expect(network.extern?.evpn.vni).toBe(10042);
+  if (network.extern?.kind === "evpn") expect(network.extern.evpn.vni).toBe(10042);
+  const seen = network.extern;
+  if (seen?.kind !== "evpn") throw new Error("connected to evpn");
+  // @ts-expect-error what the cluster has seen of a network is not what of it can be said anew
+  await c.network.update(network, { extern: seen }).catch(() => undefined);
+});

@@ -109,3 +109,31 @@ fn an_endpoint_is_never_judged_against_a_node_address_or_a_block_that_cannot_be_
         Err(EvpnUnusable::AddressesNotABlock(_))
     ));
 }
+
+#[test]
+fn a_number_that_is_not_whole_is_no_as_number_and_an_empty_endpoint_no_address() {
+    for (evpn, why) in [
+        (
+            "as = 65000.5\nendpoint = \"192.0.2.21\"\nlinks = [\"a\"]\n",
+            "as-not-a-number",
+        ),
+        (
+            "as = 65000.0\nendpoint = \"192.0.2.21\"\nlinks = [\"a\"]\n",
+            "as-not-a-number",
+        ),
+        (
+            "as = 65000\nendpoint = \"\"\nlinks = [\"a\"]\n",
+            "endpoint-not-an-address",
+        ),
+    ] {
+        let (_directory, path) = file(&format!("{BASE}\n[own.evpn]\n{evpn}"));
+        let Err(Unreadable::NotAnEndpoint {
+            source: EvpnUnusable::NotAnEndpoint(fault),
+            ..
+        }) = Configuration::load_worker(&path)
+        else {
+            panic!("{evpn}: refused as no endpoint");
+        };
+        assert_eq!(fault.why(), why, "{evpn}");
+    }
+}

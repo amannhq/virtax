@@ -50,11 +50,24 @@ fn below_the_rules_that_know_a_fabric_its_fields_are_dropped_as_a_build_of_the_s
             ..plain.clone()
         };
         let made = applied(&state, change(Change::CreateNetwork(connected.clone())));
-        assert_eq!(
-            made,
-            applied(&state, change(Change::CreateNetwork(plain))),
-            "rules {rules}: made plain, answered as ever"
-        );
+        let as_ever = applied(&state, change(Change::CreateNetwork(plain.clone())));
+        assert_eq!(made, as_ever, "rules {rules}: made plain, answered as ever");
+        for alone in [
+            proto::CreateNetwork {
+                own: Some(String::from("10.64.0.0/10")),
+                ..plain.clone()
+            },
+            proto::CreateNetwork {
+                extern_: Some(evpn()),
+                ..plain.clone()
+            },
+        ] {
+            assert_eq!(
+                applied(&state, change(Change::CreateNetwork(alone))),
+                as_ever,
+                "rules {rules}: each of the two alone is dropped too"
+            );
+        }
         assert!(made.0.starts_with("done"), "rules {rules}: {}", made.0);
         let Outcome::Done(_) = apply_to(&mut state, change(Change::CreateNetwork(connected)))
         else {

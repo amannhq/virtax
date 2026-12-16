@@ -11,8 +11,8 @@ use super::{
     KEEPALIVE, LARGE_COMMUNITIES, LOCAL_PREFERENCE, LONGEST, Label, MARKER, MP_REACH, MP_UNREACH,
     MULTI_EXIT, MULTIPROTOCOL, Message, MpReach, MpUnreach, NEXT_HOP, NOTIFICATION,
     NextHopEncoding, Notification, OPEN, OPTIONAL, ORIGIN, ORIGINATOR, Open, OpenFault, Origin,
-    PREFIX_ROUTE, PrefixRoute, REFRESH, ROUTE_REFRESH, ROUTER_MAC, RouteRefresh, Segment,
-    SegmentKind, TRANSITIVE, TWO_OCTET_TARGET, UPDATE, Update, UpdateFault, VERSION,
+    PREFIX_ROUTE, PREFIX_ROUTE_V4, PrefixRoute, REFRESH, ROUTE_REFRESH, ROUTER_MAC, RouteRefresh,
+    Segment, SegmentKind, TRANSITIVE, TWO_OCTET_TARGET, UPDATE, Update, UpdateFault, VERSION,
 };
 use crate::wire::{Distinguisher, RouteTarget};
 
@@ -21,8 +21,6 @@ const LEAST_OPEN: usize = 29;
 const LEAST_UPDATE: usize = 23;
 const LEAST_NOTIFICATION: usize = 21;
 const ROUTE_REFRESH_LENGTH: usize = 23;
-// RFC 9136 3.1: an IPv4 prefix route; 58 bytes is the IPv6 one, passed over.
-const PREFIX_ROUTE_V4: usize = 34;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decoded {
@@ -136,6 +134,8 @@ pub fn decode(frame: &[u8]) -> Result<Decoded, Notification> {
     Ok(Decoded::Message(message))
 }
 
+const EXTENDED_PARAMETERS: u8 = 255;
+
 fn open(body: &[u8]) -> Result<Open, Notification> {
     let unspecific = || Notification::of(Fault::Open(OpenFault::Unspecific));
     let mut reader = Reader(body);
@@ -151,15 +151,28 @@ fn open(body: &[u8]) -> Result<Open, Notification> {
     else {
         return Err(unspecific());
     };
+    // RFC 9072: a length of 255 then a parameter type of 255 says the parameters'
+    // length is in the next two bytes, and each parameter's length in two.
+    let extended = length == EXTENDED_PARAMETERS && reader.0.first() == Some(&EXTENDED_PARAMETERS);
+    let length = if extended {
+        reader.u8();
+        reader.u16().ok_or_else(unspecific)?
+    } else {
+        u16::from(length)
+    };
     let mut parameters = Reader(reader.take(usize::from(length)).ok_or_else(unspecific)?);
     if !reader.is_empty() {
         return Err(unspecific());
     }
     let mut capabilities = Vec::new();
     while !parameters.is_empty() {
-        let (Some(kind), Some(length)) = (parameters.u8(), parameters.u8()) else {
-            return Err(unspecific());
-        };
+        let kind = parameters.u8().ok_or_else(unspecific)?;
+        let length = if extended {
+            parameters.u16()
+        } else {
+            parameters.u8().map(u16::from)
+        }
+        .ok_or_else(unspecific)?;
         let value = parameters
             .take(usize::from(length))
             .ok_or_else(unspecific)?;
@@ -367,7 +380,10 @@ fn evpn_routes(bytes: &[u8]) -> Option<Vec<EvpnRoute>> {
                 routes.push(EvpnRoute::Prefix(prefix_route(value)?));
             }
             HOST_ROUTE => routes.push(EvpnRoute::Host(host_route(value)?)),
-            _ => {}
+            kind => routes.push(EvpnRoute::Other {
+                kind,
+                value: value.to_vec(),
+            }),
         }
     }
     Some(routes)
