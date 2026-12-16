@@ -300,15 +300,15 @@ fn segment_length(segment: &Segment) -> usize {
 }
 
 // AS4_PATH is never read: a peer must offer four-octet numbers (the session refuses
-// one that does not), so its AS_PATH carries every number whole.
-fn attributes_of(update: &Update, own: AsNumber, peer: AsNumber) -> Attributes {
+// one that does not), so its AS_PATH carries every number whole. Our own number in
+// the path refuses nothing: a cluster may give every host one number, no loop forms
+// through a host that passes nothing on, and what is our own is told by our endpoint
+// (rib.rs), never by the number.
+fn attributes_of(update: &Update, peer: AsNumber) -> Attributes {
     let path = update.path.as_deref().unwrap_or_default();
     let from_peer = path.first().is_some_and(|first| {
         first.kind == SegmentKind::Sequence && first.numbers.first() == Some(&peer.get())
     });
-    let loops = path
-        .iter()
-        .any(|segment| segment.numbers.contains(&own.get()));
     let mut targets = BTreeSet::new();
     let mut router = None;
     for community in &update.communities {
@@ -322,7 +322,7 @@ fn attributes_of(update: &Update, own: AsNumber, peer: AsNumber) -> Attributes {
     }
     Attributes {
         path_length: path.iter().map(segment_length).sum(),
-        usable: update.origin.is_some() && update.path.is_some() && from_peer && !loops,
+        usable: update.origin.is_some() && update.path.is_some() && from_peer,
         targets,
         router,
     }
@@ -386,11 +386,11 @@ fn withdrawn_evpn(routes: &[EvpnRoute]) -> impl Iterator<Item = Change> + '_ {
 /// whose AS_PATH does not begin with the peer's number (RFC 4271 6.3), or that holds
 /// our own, is taken as withdrawn (RFC 7606 3(d), 7.2).
 #[must_use]
-pub fn hear(update: &Update, own: AsNumber, peer: AsNumber) -> Heard {
+pub fn hear(update: &Update, peer: AsNumber) -> Heard {
     if let Some(family) = is_end_of_rib(update) {
         return Heard::EndOfRib(family);
     }
-    let read = attributes_of(update, own, peer);
+    let read = attributes_of(update, peer);
     let endpoint = |block: &Ipv4Net, way: Option<Way>| Change::Endpoint { block: *block, way };
     let mut changes: Vec<Change> = update
         .withdrawn

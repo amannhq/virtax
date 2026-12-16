@@ -373,7 +373,7 @@ impl Session {
             (State::Established { .. }, Message::KeepAlive) => vec![],
             (State::Established { .. }, Message::RouteRefresh(_)) => vec![Step::Refresh],
             (State::Established { peer, .. }, Message::Update(update)) => {
-                let heard = hear(&update, self.settings.as_number, *peer);
+                let heard = hear(&update, *peer);
                 self.passes_over(&update);
                 self.heard(heard)
             }

@@ -503,7 +503,6 @@ pub(crate) fn mutated(seeded: &mut Seeded, source: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_bounded_run_of_mutated_messages_never_panics() {
-    let own = AsNumber::new(NonZeroU32::new(65012).expect("not zero"));
     let peer = AsNumber::new(NonZeroU32::new(65201).expect("not zero"));
     let mut sources = updates();
     sources.extend(others());
@@ -518,7 +517,7 @@ fn a_bounded_run_of_mutated_messages_never_panics() {
         match decode(&wire) {
             Ok(Decoded::Message(Message::Update(update))) => {
                 read += 1;
-                if let Heard::Changes(changes) = hear(&update, own, peer) {
+                if let Heard::Changes(changes) = hear(&update, peer) {
                     let _ = changes.len();
                 }
                 let _ = encoded(&Message::Update(update));

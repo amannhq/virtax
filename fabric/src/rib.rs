@@ -4,7 +4,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use ipnet::Ipv4Net;
 
 use crate::config::{EndpointAddress, Link};
-use crate::wire::{Change, EvpnKey, Family, Heard, Reach, RouteTarget, RouterAddress, Vni, Way};
+use crate::wire::{
+    Change, Distinguisher, EvpnKey, Family, Heard, Reach, RouteTarget, RouterAddress, Vni, Way,
+};
 
 pub type Hops = BTreeSet<(u32, Ipv6Addr)>;
 
@@ -47,7 +49,6 @@ struct LinkRoutes {
     endpoints: BTreeMap<Ipv4Net, Way>,
     evpn: BTreeMap<EvpnKey, Reach>,
     said_all: BTreeSet<Family>,
-    restarts: bool,
     passed_over: BTreeSet<Ipv4Net>,
     warned: bool,
 }
@@ -55,7 +56,7 @@ struct LinkRoutes {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkSession {
     Down,
-    Up { restarts: bool },
+    Up,
 }
 
 impl LinkRoutes {
@@ -70,15 +71,17 @@ impl LinkRoutes {
             endpoints: BTreeMap::new(),
             evpn: BTreeMap::new(),
             said_all: BTreeSet::new(),
-            restarts: false,
             passed_over: BTreeSet::new(),
             warned: false,
         }
     }
 
+    /// Only its End-of-RIB for both families says a switch has told all: one that
+    /// did not agree to restart support is waited for as one that did, up to the
+    /// time the speaker asked the switches for, so that nothing kept is taken away
+    /// before it is told again.
     fn has_said_all(&self) -> bool {
-        let both = self.said_all.contains(&Family::Ipv4) && self.said_all.contains(&Family::Evpn);
-        both || (self.alive.session && !self.restarts)
+        self.said_all.contains(&Family::Ipv4) && self.said_all.contains(&Family::Evpn)
     }
 }
 
@@ -115,13 +118,11 @@ impl Rib {
     pub fn session(&mut self, link: &Link, index: u32, session: LinkSession) {
         let heard = self.link(link, index);
         match session {
-            LinkSession::Up { restarts } => {
+            LinkSession::Up => {
                 heard.alive.session = true;
-                heard.restarts = restarts;
             }
             LinkSession::Down => {
                 heard.alive.session = false;
-                heard.restarts = false;
                 heard.endpoints.clear();
                 heard.evpn.clear();
                 heard.said_all.clear();
@@ -140,6 +141,7 @@ impl Rib {
     }
 
     pub fn heard(&mut self, link: &Link, index: u32, heard: Heard) {
+        let ours = self.own;
         let own = Ipv4Net::from(self.own.get());
         let routes = self.link(link, index);
         let changes = match heard {
@@ -179,7 +181,9 @@ impl Rib {
                     key,
                     reach: Some(reach),
                 } => {
-                    heard.evpn.insert(key, reach);
+                    if !named_ours(&key, ours) {
+                        heard.evpn.insert(key, reach);
+                    }
                 }
                 Change::Evpn { key, reach: None } => {
                     heard.evpn.remove(&key);
@@ -188,9 +192,7 @@ impl Rib {
         }
     }
 
-    /// Every configured link's switch has said all it holds, in both families; a
-    /// switch that did not agree to restart support is not waited for once its
-    /// session is up.
+    /// Every configured link's switch has said all it holds, in both families.
     #[must_use]
     pub fn all_said(&self) -> bool {
         !self.links.is_empty() && self.links.values().all(LinkRoutes::has_said_all)
@@ -279,3 +281,16 @@ impl Rib {
 #[cfg(test)]
 #[path = "rib_tests.rs"]
 mod tests;
+
+/// What is our own is told by our endpoint, never by our number: an EVPN route
+/// under a distinguisher of our endpoint's address is ours coming back (as is one
+/// whose next hop is our endpoint, and a route to our endpoint's address), and is
+/// not learned.
+fn named_ours(key: &EvpnKey, own: EndpointAddress) -> bool {
+    let distinguisher = match key {
+        EvpnKey::Prefix { distinguisher, .. } | EvpnKey::Host { distinguisher, .. } => {
+            distinguisher
+        }
+    };
+    matches!(distinguisher, Distinguisher::Ipv4 { address, .. } if *address == own.get())
+}
