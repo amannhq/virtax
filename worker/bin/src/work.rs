@@ -872,6 +872,8 @@ struct Shared<C, P> {
     /// at most once at a time.
     in_background: Mutex<BTreeSet<Background>>,
     routed: Mutex<Option<virtax_network::Routes>>,
+    /// What the host's speaker is to be told, when this host has an endpoint.
+    speaker: Option<tokio::sync::watch::Sender<crate::speaker::Told>>,
     untapped: Mutex<Option<virtax_network::TapName>>,
     called_off: Mutex<BTreeMap<MachineId, PointId>>,
     bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
@@ -1938,6 +1940,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 using: Mutex::default(),
                 in_background: Mutex::default(),
                 routed: Mutex::default(),
+                speaker: None,
                 untapped: Mutex::default(),
                 called_off: Mutex::default(),
                 bringing: Mutex::default(),
@@ -2034,6 +2037,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     pub fn with_steps(mut self, steps: Arc<dyn durable::Steps>) -> Self {
         runs::written_with(&self.shared_mut().runs, Arc::clone(&steps));
         self.shared_mut().steps = steps;
+        self
+    }
+
+    /// Keeps `told` to what the host's speaker is to be told: every connected
+    /// network and every net of one at this host.
+    pub fn with_speaker(mut self, told: tokio::sync::watch::Sender<crate::speaker::Told>) -> Self {
+        self.shared_mut().speaker = Some(told);
         self
     }
 
@@ -3503,6 +3513,20 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         else {
             return;
         };
+        if let Some(speaker) = &self.shared.speaker {
+            let connected = self.shared.parts.cluster.connected();
+            let wanted = {
+                let network = network.lock().expect("the network is not poisoned");
+                crate::speaker::wanted(connected, &routes, &|tap| network.is_tapped(tap))
+            };
+            speaker.send_if_modified(|told| {
+                let changed = *told != wanted;
+                if changed {
+                    *told = wanted;
+                }
+                changed
+            });
+        }
         let again = network
             .lock()
             .expect("the network is not poisoned")

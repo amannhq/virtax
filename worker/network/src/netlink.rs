@@ -246,6 +246,38 @@ impl Netlink {
         )
     }
 
+    /// Every device of the host, by its index, with its name and alias.
+    pub(crate) fn devices(&mut self) -> Result<Vec<(u32, String, Option<String>)>, Error> {
+        let answers = self.dump(
+            "listing the devices",
+            RouteNetlinkMessage::GetLink(LinkMessage::default()),
+        )?;
+        Ok(answers
+            .into_iter()
+            .filter_map(|answer| match answer {
+                RouteNetlinkMessage::NewLink(link) => Some(link),
+                _ => None,
+            })
+            .filter_map(|link| {
+                let name = link
+                    .attributes
+                    .iter()
+                    .find_map(|attribute| match attribute {
+                        LinkAttribute::IfName(name) => Some(name.clone()),
+                        _ => None,
+                    })?;
+                let alias = link
+                    .attributes
+                    .iter()
+                    .find_map(|attribute| match attribute {
+                        LinkAttribute::IfAlias(alias) => Some(alias.clone()),
+                        _ => None,
+                    });
+                Some((link.header.index, name, alias))
+            })
+            .collect())
+    }
+
     pub(crate) fn link(&mut self, index: u32) -> Result<LinkMessage, Error> {
         let mut request = LinkMessage::default();
         request.header.index = index;
@@ -287,6 +319,11 @@ impl Netlink {
                         vec![AfSpecInet6::AddrGenMode(In6AddrGenMode::None)],
                     )]))
             }
+            Change::NoArp => {
+                link.header.flags = LinkFlags::Noarp;
+                link.header.change_mask = LinkFlags::Noarp;
+            }
+            Change::Alias(ref alias) => link.attributes.push(LinkAttribute::IfAlias(alias.clone())),
         }
         self.ack(
             || format!("setting {change:?} on device {index}"),
@@ -505,7 +542,7 @@ impl Netlink {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Change {
     Up,
     Mtu(u16),
@@ -513,6 +550,9 @@ pub(crate) enum Change {
     QueueLength(u32),
     Hardware(virtax_network_maps::Hardware),
     NoIpv6,
+    NoArp,
+    /// The device's alias: what marks a device as the worker's own.
+    Alias(String),
 }
 
 /// The host's address and route changes, as the kernel tells them: subscribed before

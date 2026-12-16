@@ -2,6 +2,7 @@ mod boundary;
 mod edge;
 mod flows_cost;
 mod geneve;
+mod naming;
 
 use std::collections::BTreeSet;
 use std::ffi::CString;

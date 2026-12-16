@@ -4,6 +4,7 @@ mod entries;
 mod error;
 mod here;
 mod model;
+mod naming;
 mod netlink;
 mod network;
 mod outside;
@@ -21,6 +22,9 @@ pub use model::{
     HostRoute, NetRoute, NetworkId, Outside, OutsideFlow, Place, Ports, Position, Protocol,
     PublicFlow, PublicRoute, ReplyRoute, Routes, Rule, Scope, Settings, TapName, Target, Transport,
     Vni,
+};
+pub use naming::{
+    all_ready as names_devices_ready, device as names_device, ready as names_device_ready,
 };
 pub use network::{Carried, Counted, DEVICE, FABRIC_TUNNEL, Network, TUNNEL};
 pub use programs::programs;

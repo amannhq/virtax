@@ -345,6 +345,12 @@ pub mod names {
     /// one's network.
     pub const RANGES: &str = "VIRTAX_RANGES";
     pub const FABRIC: &str = "VIRTAX_FABRIC";
+    /// For each routed network with a net on this worker, the device its
+    /// machines' questions for names are handed to.
+    pub const NAMES_DEVICES: &str = "VIRTAX_NDEVS";
+    /// For each such device, its routed network: what an answer leaving by it
+    /// is for.
+    pub const NAMES_SCOPES: &str = "VIRTAX_NSCOPE";
     pub const FLOWS: &str = "VIRTAX_FLOWS";
     pub const PUBLIC: &str = "VIRTAX_PUBLIC";
     pub const ENTERED: &str = "VIRTAX_ENTERED";
@@ -390,6 +396,7 @@ pub mod most {
     pub const WIDE: u32 = 1_024;
     pub const SCOPES: u32 = 4_096;
     pub const RANGES: u32 = 4_096;
+    pub const NAMES_DEVICES: u32 = 4_096;
 }
 
 pub mod reason {
@@ -447,6 +454,12 @@ pub mod reason {
     /// Something arrived wrapped the fabric's way from an address that is no
     /// far endpoint the fabric told this host the way to.
     pub const NOT_AN_ENDPOINT: u32 = 26;
+    /// A machine of a connected network asked for names, and its routed
+    /// network has no device for names here (yet, or one not the worker's).
+    pub const NO_NAMES: u32 = 27;
+    /// What left a device for names was no answer from the gateway to a net
+    /// of its routed network on this worker.
+    pub const NOT_AN_ANSWER: u32 = 28;
     /// How many reasons the drops' counts have room for.
     pub const MOST: u32 = 32;
 
@@ -490,6 +503,8 @@ pub mod reason {
             NOT_REACHED => "not-reached-in-the-fabric",
             UNKNOWN_SCOPE => "unknown-routed-network",
             NOT_AN_ENDPOINT => "not-a-far-endpoint",
+            NO_NAMES => "no-names-for-the-routed-network",
+            NOT_AN_ANSWER => "not-an-answer-of-names",
             _ => "other",
         }
     }

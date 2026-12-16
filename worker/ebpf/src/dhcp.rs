@@ -88,8 +88,9 @@ struct Question {
 /// The net that asks, as its settings differ: one of the cluster's own has
 /// its address in the cluster's block with the gateway, and is offered the
 /// name servers; one of a connected network has an address of its routed
-/// network's, alone on its link, and reaches the gateway by a route given
-/// with the settings, with no name server it could not reach.
+/// network's, alone on its link, reaches the gateway by a route given with
+/// the settings, and asks the gateway for names, which answers it in its
+/// own routed network.
 #[derive(Clone, Copy)]
 pub enum Asking {
     OfTheCluster,
@@ -295,7 +296,9 @@ fn vendor(config: &Config, answer: Answer, asking: Asking) -> [u8; VENDOR] {
             vendor[42..46].copy_from_slice(&ON_THE_LINK);
             vendor[46] = 0;
             vendor[47..51].copy_from_slice(&config.gateway);
-            51
+            vendor[51..53].copy_from_slice(&[DOMAIN_NAME_SERVER, 4]);
+            vendor[53..57].copy_from_slice(&config.gateway);
+            57
         }
     };
     if let Some(last) = vendor.get_mut(end) {

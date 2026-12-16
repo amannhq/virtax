@@ -23,6 +23,7 @@ mod reported;
 mod resolved;
 mod room;
 mod services;
+mod speaker;
 mod state;
 mod triggers;
 mod vmm;
@@ -591,6 +592,7 @@ fn network(
     own: &virtax_cluster::Own,
     addresses: &str,
     answered_from: &[String],
+    endpoint: Option<&virtax_cluster::configuration::Endpoint>,
 ) -> anyhow::Result<virtax_network::Network> {
     let underlay: std::net::Ipv4Addr = own.at.as_str().parse().with_context(|| {
         format!(
@@ -618,8 +620,25 @@ fn network(
         edges: Vec::new(),
         answered_from: answered_from_worker(answered_from)?,
         largest_segments: Vec::new(),
-        endpoint: None,
+        endpoint: endpoint.map(fabric_endpoint).transpose()?,
     })?)
+}
+
+/// This host's endpoint as the packet programs take it: its address, the
+/// hardware address it writes as the sender into what it wraps for the
+/// fabric, and its links.
+fn fabric_endpoint(
+    endpoint: &virtax_cluster::configuration::Endpoint,
+) -> anyhow::Result<virtax_network::Endpoint> {
+    Ok(virtax_network::Endpoint {
+        address: endpoint.address,
+        router: virtax_fabric_maps::router_address(endpoint.address.octets()),
+        links: endpoint
+            .links
+            .iter()
+            .map(|link| link.as_str().parse())
+            .collect::<Result<_, _>>()?,
+    })
 }
 
 /// The IPv4 blocks among `blocks`, the blocks of the ranges whose answers
@@ -654,10 +673,15 @@ async fn run(flags: NodeFlags) -> ExitCode {
         .clone()
         .context("the node's configuration")
         .and_then(|config| Ok(Configuration::load_worker(&config)?));
-    let Configuration { common, own } = match loaded {
+    let configuration = match loaded {
         Ok(loaded) => loaded,
         Err(error) => return refused(error),
     };
+    let endpoint = match configuration.evpn() {
+        Ok(endpoint) => endpoint,
+        Err(error) => return refused(error),
+    };
+    let Configuration { common, own } = configuration;
     if let Err(error) = virtax_host_module::known_abi() {
         return refused(error);
     }
@@ -675,7 +699,7 @@ async fn run(flags: NodeFlags) -> ExitCode {
             .map_err(|error| anyhow::anyhow!("listening for the signals to stop: {error}"))?;
         tracing::debug!(go = %virtax_images::go_version(), "image converter linked in");
         let stop = virtax_program::stop_on_signals()?;
-        run_loaded(flags, common, own, vmm_telemetry, stop).await
+        run_loaded(flags, common, own, endpoint, vmm_telemetry, stop).await
     }
     .await;
     telemetry.ended(ran)
@@ -705,6 +729,7 @@ async fn run_loaded(
     flags: NodeFlags,
     common: virtax_cluster::Common,
     own: virtax_cluster::Own,
+    endpoint: Option<virtax_cluster::configuration::Endpoint>,
     vmm_telemetry: Option<virtax_program::telemetry::VmmForwarder>,
     stop: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
@@ -754,12 +779,16 @@ async fn run_loaded(
             .await?;
             real.overcommits(own.overcommit);
             let network = match flags.network {
-                true => Some(Arc::new(std::sync::Mutex::new(network(
-                    &flags,
-                    &own,
-                    addresses.as_str(),
-                    &answered_from,
-                )?))),
+                true => Some(Networked {
+                    network: Arc::new(std::sync::Mutex::new(network(
+                        &flags,
+                        &own,
+                        addresses.as_str(),
+                        &answered_from,
+                        endpoint.as_ref(),
+                    )?)),
+                    speaks: endpoint.is_some(),
+                }),
                 false => None,
             };
             let nodes = real.clone();
@@ -780,9 +809,16 @@ async fn run_loaded(
     Ok(())
 }
 
+/// The worker's network, and whether its host has an endpoint, whose
+/// speaker the worker then keeps told.
+struct Networked {
+    network: Arc<std::sync::Mutex<virtax_network::Network>>,
+    speaks: bool,
+}
+
 async fn serve<C: cluster::Cluster>(
     cluster: Arc<C>,
-    network: Option<Arc<std::sync::Mutex<virtax_network::Network>>>,
+    networked: Option<Networked>,
     nodes: &virtax_cluster::Cluster,
     own: &virtax_cluster::Own,
     flags: NodeFlags,
@@ -790,6 +826,10 @@ async fn serve<C: cluster::Cluster>(
     stop: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
     use tower::Layer;
+    let (network, speaks) = match networked {
+        Some(Networked { network, speaks }) => (Some(network), speaks),
+        None => (None, false),
+    };
     let proof = virtax_cluster::proof::NodeProof::new(nodes.common().node_key.as_ref());
     let sockets = work::Sockets::default();
     let landing = work::Landing::default();
@@ -900,7 +940,13 @@ async fn serve<C: cluster::Cluster>(
             .into_iter()
             .map(|server| SocketAddr::new(server.into(), dns::PORT))
             .collect();
-        dns::serve(gateway, upstream, cluster.clone(), stop.clone())
+        dns::serve(
+            gateway,
+            virtax_network::DEVICE.to_owned(),
+            upstream,
+            cluster.clone(),
+            stop.clone(),
+        )
     });
     let move_reader = own.move_reader()?;
     let move_self_check = own.move_self_check()?;
@@ -964,6 +1010,18 @@ async fn serve<C: cluster::Cluster>(
     )
     .with_vmm_telemetry(vmm_telemetry)
     .with_showing(showing);
+    let worker = match speaks {
+        true => {
+            let (told, telling) = tokio::sync::watch::channel(speaker::Told::new());
+            tokio::spawn(speaker::tell(
+                PathBuf::from(virtax_fabric::run::SOCKET),
+                telling,
+                stop.clone(),
+            ));
+            worker.with_speaker(told)
+        }
+        false => worker,
+    };
     let worker = worker.answering(asked);
     tokio::try_join!(
         async { replica.await?.map_err(anyhow::Error::from) },
