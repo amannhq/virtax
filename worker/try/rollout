@@ -329,6 +329,11 @@ build_now() {
         --package virtax-console --package virtax-ingress --package virtax-cli)
     local program
     for program in "${programs[@]}"; do install -m 0755 "$target/release/$program" "$out.part/$program"; done
+    # The speaker's unit as the installer writes it (installer/node/install-node.sh's endpoint_speaker_unit), so that a
+    # worker with an endpoint runs its speaker as an installed host does; a commit from before has none.
+    if grep -q '^endpoint_speaker_unit() {' "$src/installer/node/install-node.sh" 2>/dev/null; then
+        sed -n '/^endpoint_speaker_unit() {/,/^}$/p' "$src/installer/node/install-node.sh" >"$out.part/speaker-unit.sh"
+    fi
     # The cluster build these programs apply the cluster's changes with, as
     # the cluster crate's build script gives it to the compiler.
     local cluster
@@ -1464,6 +1469,26 @@ verify_worker() {
         ;;
     *) echo "DIFFERS: ${sha:0:12} has no module for kernel $(uname -r) and no package of the module's source: $(module_loaded_from "$bin")" ;;
     esac
+    if speaker_wanted "$node_dir/run/$host/worker/node.toml"; then
+        pid=$(systemctl show -p MainPID --value "virtax-speaker-$host" 2>/dev/null || echo 0)
+        if [ "${pid:-0}" = 0 ]; then
+            echo "DIFFERS: $host names an endpoint, and virtax-speaker-$host does not run"
+        else
+            now=$(sha256sum "/proc/$pid/exe" | cut -d' ' -f1)
+            [ "$now" = "$want" ] && echo "ok: virtax-speaker-$host (pid $pid) runs ${sha:0:12}'s virtax-worker speaker" ||
+                echo "DIFFERS: virtax-speaker-$host (pid $pid) runs ${now:0:16}, not ${sha:0:12}'s virtax-worker"
+            local seen
+            if seen=$("$bin/virtax-worker" speaker-seen 2>&1); then
+                python3 -c '
+import json, sys
+seen = json.loads(sys.argv[1])
+links = ", ".join("%s %s" % (l["link"], "up" if l.get("up") else "down") for l in seen.get("links", [])) or "none"
+print("ok: the speaker answers seen: endpoint %s, AS %s, sessions: %s; connected networks: %d" % (seen.get("endpoint"), seen.get("as"), links, len(seen.get("connected", []))))' "$seen"
+            else
+                echo "DIFFERS: the speaker does not answer seen: ${seen:0:300}"
+            fi
+        fi
+    fi
     local library running
     library=$(sed -n 's/^library=//p' "$new/manifest")
     running=$(systemctl show -p ExecStart --value "virtax-worker-$host" | grep -o -- '--library [0-9a-f]*' | cut -d' ' -f2)
@@ -1537,7 +1562,7 @@ verify() {
     for host in "${workers[@]}"; do
         named "$host" || continue
         say "$host against ${sha:0:12}"
-        shown=$(ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named verify_worker node_holds module_way module_differs module_loaded_from); verify_worker $host $node_dir $sha") || shown="DIFFERS: $host could not be read"
+        shown=$(ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named speaker_wanted verify_worker node_holds module_way module_differs module_loaded_from); verify_worker $host $node_dir $sha") || shown="DIFFERS: $host could not be read"
         # What control places here now, through its API (its kept state lags
         # what it has agreed by up to a keep).
         listed=$(machines "$sha" 2>/dev/null) || listed="?"
@@ -1607,7 +1632,7 @@ on() {
     if [ -n "$dry_run" ]; then
         printf '  on %-9s %s\n' "$host:" "$call"
     else
-        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight marks_cleared worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
+        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight marks_cleared speaker_wanted speaker_up speaker_down worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
     fi
 }
 
@@ -1948,6 +1973,14 @@ worker_plan() {
     done
     printf '  %s: guest-bzImage %s, firmware.fd %s\n' "$host" "$(cmp -s "$new/guest-bzImage" "$bin/guest-bzImage" && echo same || echo replaced)" \
         "$(cmp -s "$new/firmware.fd" "$bin/firmware.fd" && echo same || echo replaced)"
+    if speaker_wanted "$node_dir/run/$host/worker/node.toml"; then
+        if [ -f "$new/speaker-unit.sh" ]; then
+            printf '  %s: names an endpoint: its speaker (virtax-speaker-%s, the build'"'"'s virtax-worker speaker, the unit as the build'"'"'s installer writes it, in /run/systemd/system) is stopped after the worker and started before it; the host is brought to its endpoint first (virtax-install endpoint up), virtax-endpoint.service: %s\n' \
+                "$host" "$host" "$(systemctl is-active virtax-endpoint.service 2>/dev/null || echo "not there: virtax-install endpoint up first")"
+        else
+            printf '  %s: REFUSED: names an endpoint, and the build has no speaker'"'"'s unit (from before the speaker)\n' "$host"
+        fi
+    fi
 }
 
 # The init libraries a worker's assets dir holds, one per line.
@@ -2031,6 +2064,7 @@ print(struct.unpack("<5Q", buf)[4])' 2>/dev/null || echo 0)
     fi
     systemctl stop "virtax-worker-$host"
     systemctl stop "virtax-storage-$host"
+    speaker_down "$host"
     local pid left
     for pid in $(pids_named virtax-vmm); do kill -TERM "$pid" 2>/dev/null || :; done
     for _ in $(seq 50); do
@@ -2246,6 +2280,62 @@ marks_cleared() {
     done
 }
 
+# On a worker: whether its node configuration NODE_TOML names an endpoint in a fabric ([own] evpn).
+speaker_wanted() {
+    python3 - "$1" <<'PYTHON'
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    sys.exit(0 if "evpn" in tomllib.load(f).get("own", {}) else 1)
+PYTHON
+}
+
+# On a worker that names an endpoint: its speaker started before the worker, as the build's installer writes the
+# speaker's unit (SHA's speaker-unit.sh) with this node's program, configuration and worker unit, under
+# /run/systemd/system as the other units are transient. It waits for the speaker to answer on its socket. A worker
+# that names none: nothing.
+speaker_up() {
+    local host=$1 node_dir=$2 sha=$3
+    local toml=$node_dir/run/$host/worker/node.toml unit=virtax-speaker-$host
+    speaker_wanted "$toml" || return 0
+    local function=${VIRTAX_STAGED:-/var/tmp}/virtax-$sha/speaker-unit.sh written=${VIRTAX_UNITS:-/run/systemd/system}/$unit.service
+    [ -f "$function" ] || { echo "$host names an endpoint, and ${sha:0:12}'s build has no speaker's unit (speaker-unit.sh): it is from before the speaker" >&2; return 1; }
+    # shellcheck source=/dev/null
+    . "$function"
+    endpoint_speaker_unit "$node_dir/bin/virtax-worker" "$toml" "virtax-worker-$host.service" >"$written.new"
+    if ! cmp -s "$written.new" "$written"; then
+        mv "$written.new" "$written"
+        systemctl daemon-reload
+    else
+        rm -f "$written.new"
+    fi
+    systemctl reset-failed "$unit" 2>/dev/null || :
+    systemctl restart "$unit" || {
+        echo "the speaker of $host does not start:" >&2
+        journalctl -u "$unit" -n 10 --no-pager -o cat >&2 || :
+        return 1
+    }
+    local socket=/run/virtax/speaker/speaker.sock
+    for _ in $(seq 300); do
+        ss -xln | grep -q " $socket " && break
+        [ "$(systemctl show -p ActiveState --value "$unit")" = active ] || break
+        sleep 0.1
+    done
+    ss -xln | grep -q " $socket " || {
+        echo "the speaker of $host does not answer on $socket (its begin refuses a host not brought to its endpoint: virtax-install endpoint up); what it said:" >&2
+        journalctl -u "$unit" -n 10 --no-pager -o cat >&2 || :
+        return 1
+    }
+    echo "$host's speaker runs (pid $(systemctl show -p MainPID --value "$unit")), before its worker"
+}
+
+# On a worker: its speaker stopped, once the worker is; nothing on a worker that has none.
+speaker_down() {
+    local host=$1 unit=virtax-speaker-$1
+    [ "$(systemctl show -p LoadState --value "$unit" 2>/dev/null)" = loaded ] || return 0
+    systemctl stop "$unit"
+    echo "$host's speaker is stopped, after its worker"
+}
+
 # Starts the storage server, then the worker, with the arguments of the
 # units kept by worker_down, the worker's --library turned to the build's
 # when ARGV is "new" and as they were when it is "before". The worker's unit
@@ -2276,6 +2366,7 @@ worker_up() {
     socket=$(grep -o -- '--link [^ ]*' <<<"$storage" | cut -d' ' -f2)
     for _ in $(seq 600); do ss -xln | grep -q " $socket " && break; sleep 0.1; done
     ss -xln | grep -q " $socket " || { echo "nothing listens on $socket" >&2; tail -n 20 "$run/storage.log" >&2; return 1; }
+    speaker_up "$host" "$node_dir" "$sha" || return 1
     unit_started "virtax-worker-$host" "$run/worker/worker.log" 60 "$worker" || return 1
     local pid="" listening=""
     for _ in $(seq 600); do
@@ -2362,6 +2453,7 @@ worker_restore() {
     fi
     systemctl stop "virtax-worker-$host" 2>/dev/null || :
     systemctl stop "virtax-storage-$host" 2>/dev/null || :
+    speaker_down "$host" || :
     local name pid
     if [ -z "$quiet" ]; then
         for pid in $(pids_named virtax-vmm); do kill -TERM "$pid" 2>/dev/null || :; done
@@ -3165,7 +3257,7 @@ roll() {
     if [ -n "$dry_run" ]; then
         printf '\n----- what changes -----\n'
         for node in "${rolling[@]}"; do
-            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan module_way module_differs module_loaded_from package_needs package_module_ready); worker_plan $node $node_dir $sha '$module'$(own_args)"
+            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan speaker_wanted module_way module_differs module_loaded_from package_needs package_module_ready); worker_plan $node $node_dir $sha '$module'$(own_args)"
         done
         if [ -n "$cluster_order" ]; then
             ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named); for name in virtax-control virtax-console virtax-ingress; do pid=\$(pids_named \$name | tail -n 1); printf '  ctl-0: %s %s -> %s, same command line, directory, user and environment\n' \$name \"\$(sha256sum /proc/\$pid/exe | cut -c1-12)\" \"\$(sha256sum /var/tmp/virtax-$sha/\$name | cut -c1-12)\"; done"
@@ -3595,7 +3687,7 @@ roll_one_by_one() {
     if [ -n "$dry_run" ]; then
         printf '\n----- what changes -----\n'
         for node in "${rolling[@]}"; do
-            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan module_way module_differs module_loaded_from package_needs package_module_ready); worker_plan $node $node_dir $sha module$(own_args)"
+            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan speaker_wanted module_way module_differs module_loaded_from package_needs package_module_ready); worker_plan $node $node_dir $sha module$(own_args)"
         done
         printf '\n----- the calls, in order -----\n'
     fi

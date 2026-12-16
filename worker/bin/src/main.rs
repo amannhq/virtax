@@ -76,8 +76,16 @@ enum Started {
     Type(TypeFlags),
     /// Read a configuration as a start does, and say "ok" or why it cannot be used, with none of its values
     CheckConfig(CheckConfigFlags),
+    /// Ask this host's speaker what it has seen, as one line of JSON: {"as":...,"endpoint":"...","links":[{"link":"...","up":true}],"connected":[{"network":"...","learned":N,"announced":N}]}; it exits 0 when the speaker answers, 1 when it does not
+    SpeakerSeen(SpeakerSeenFlags),
     /// Ask the storage server what it serves and follows now, as one line of JSON: {"warm":[...],"followed":[...],"attached":[...]}; it exits 0 when it serves and follows nothing, 3 when it does, 1 when the storage server does not answer
     Serving(ServingFlags),
+}
+
+#[derive(Args)]
+struct SpeakerSeenFlags {
+    #[arg(long, default_value = virtax_fabric::run::SOCKET)]
+    at: PathBuf,
 }
 
 #[derive(Args)]
@@ -394,6 +402,59 @@ impl From<Want> for Request {
 
 /// What the storage server serves and follows, printed as one line of
 /// JSON; 0 when nothing, 3 when something, 1 when it does not answer.
+async fn speaker_seen(flags: &SpeakerSeenFlags) -> ExitCode {
+    let answered = async {
+        let mut speaker = virtax_fabric::service::proto::speaker_client::SpeakerClient::new(
+            virtax_program::unix_channel(&flags.at),
+        );
+        anyhow::Ok(
+            speaker
+                .seen(virtax_fabric::service::proto::SeenRequest {})
+                .await?
+                .into_inner(),
+        )
+    }
+    .await;
+    match answered {
+        Ok(seen) => {
+            let endpoint = seen.endpoint.unwrap_or_default();
+            let links: Vec<_> = endpoint
+                .links
+                .iter()
+                .map(|link| serde_json::json!({"link": link.link, "up": link.up}))
+                .collect();
+            let connected: Vec<_> = seen
+                .connected
+                .iter()
+                .map(|network| {
+                    serde_json::json!({
+                        "network": network.network,
+                        "learned": network.learned,
+                        "announced": network.announced,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "as": endpoint.r#as,
+                    "endpoint": endpoint.endpoint,
+                    "links": links,
+                    "connected": connected,
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!(
+                "the speaker at {} does not answer: {error:#}",
+                flags.at.display()
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
 async fn serving(flags: &ServingFlags) -> ExitCode {
     let answered = async {
         let mut storage = virtax_storage::storage_client::StorageClient::new(
@@ -443,6 +504,7 @@ async fn main() -> ExitCode {
         (Some(Started::Speaker(flags)), _) => return speaker(flags).await,
         (Some(Started::CheckConfig(flags)), _) => return check_config(&flags),
         (Some(Started::Serving(flags)), _) => return serving(&flags).await,
+        (Some(Started::SpeakerSeen(flags)), _) => return speaker_seen(&flags).await,
         (Some(Started::Want(want)), _) => {
             virtax_program::logs();
             if let Err(error) = ending::within(ending::STOPPING_AT_MOST) {
