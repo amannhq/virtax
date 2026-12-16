@@ -19,7 +19,8 @@ pub use layout::{COMEBACK, GENERATION, Stretch, ram};
 pub use legacy::Clock;
 pub use shown::{NotShown, Shown};
 pub use state::{
-    Host, restore_chips, restore_processor, save_chips, save_processor, shown_here, shown_saved,
+    Host, processor_as, restore_chips, restore_processor, save_chips, save_processor, shown_here,
+    shown_saved,
 };
 
 pub const ARCHITECTURE: crate::proto::saved::Architecture =
