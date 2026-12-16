@@ -12,9 +12,9 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::{Decoder, FramedRead};
 
 use crate::codec::{
-    AfiSafi, Capability, Cease, Decoded, Fault, GracefulRestart, LONGEST, Message, NextHopEncoding,
-    Notification, Open, OpenFault, StateFault, Update, UpdateFault, capability_bytes, decode,
-    encoded, frame_length,
+    AfiSafi, Capability, Cease, Decoded, Fault, GracefulRestart, LONGEST, Message, MpReach,
+    MpUnreach, NextHopEncoding, Notification, Open, OpenFault, StateFault, Update, UpdateFault,
+    capability_bytes, decode, encoded, frame_length,
 };
 use crate::config::AsNumber;
 use crate::wire::{Change, EvpnKey, Family, Heard, hear, withdrawn};
@@ -157,6 +157,24 @@ enum State {
 pub struct Session {
     settings: Settings,
     state: State,
+    misshapen: u64,
+}
+
+fn misshapen_in(update: &Update) -> u64 {
+    let reached = match &update.reach {
+        Some(MpReach::Evpn { routes, .. }) => routes.as_slice(),
+        _ => &[],
+    };
+    let unreached = match &update.unreach {
+        Some(MpUnreach::Evpn(routes)) => routes.as_slice(),
+        _ => &[],
+    };
+    let count = reached
+        .iter()
+        .chain(unreached)
+        .filter(|route| route.is_misshapen_prefix())
+        .count();
+    u64::try_from(count).unwrap_or(u64::MAX)
 }
 
 fn notify(notification: Notification) -> Vec<Step> {
@@ -189,6 +207,7 @@ impl Session {
         Self {
             settings,
             state: State::OpenSent,
+            misshapen: 0,
         }
     }
 
@@ -309,6 +328,27 @@ impl Session {
         steps
     }
 
+    /// How many prefix routes of neither length RFC 9136 gives one this session
+    /// has passed over.
+    #[must_use]
+    pub const fn misshapen(&self) -> u64 {
+        self.misshapen
+    }
+
+    fn passes_over(&mut self, update: &Update) {
+        let found = misshapen_in(update);
+        if found == 0 {
+            return;
+        }
+        if self.misshapen == 0 {
+            tracing::warn!(
+                found,
+                "a prefix route of neither length RFC 9136 gives one (34 or 58 bytes) is passed over: said once for the session, counted after"
+            );
+        }
+        self.misshapen = self.misshapen.saturating_add(found);
+    }
+
     pub fn received(&mut self, message: Message) -> Vec<Step> {
         let steps = match (&self.state, message) {
             (State::Ended, _) => vec![],
@@ -334,6 +374,7 @@ impl Session {
             (State::Established { .. }, Message::RouteRefresh(_)) => vec![Step::Refresh],
             (State::Established { peer, .. }, Message::Update(update)) => {
                 let heard = hear(&update, self.settings.as_number, *peer);
+                self.passes_over(&update);
                 self.heard(heard)
             }
             (state, _) => notify(unexpected(state)),
@@ -345,6 +386,7 @@ impl Session {
         let steps = match &self.state {
             State::Ended => vec![],
             State::Established { .. } => {
+                self.passes_over(update);
                 let mut steps = self.heard(Heard::Changes(withdrawn(update)));
                 steps.push(Step::TreatedAsWithdrawn(format!("{why:?}")));
                 steps

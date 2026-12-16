@@ -419,6 +419,7 @@ fn evpn_key(route: &EvpnRoute) -> Option<(EvpnKey, Option<(Ipv4Net, Vni)>)> {
             )),
             Some(IpAddr::V6(_)) | None => None,
         },
+        EvpnRoute::Other { .. } => None,
     }
 }
 
