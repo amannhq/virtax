@@ -373,7 +373,12 @@ impl Cluster {
     pub async fn fabric_seen(&self) -> std::collections::BTreeMap<String, fabric::Figures> {
         if let Some(raft) = self.raft.as_ref().filter(|raft| raft.is_leader()) {
             let term = raft.metrics().borrow_watched().current_term;
-            return self.fabric.figures(term);
+            let agreed = self.repository.agreed().1;
+            return self
+                .fabric
+                .figures(term, std::time::SystemTime::now(), |worker| {
+                    fabric::alive_worker(&agreed, worker)
+                });
         }
         match self.leader_seen().await {
             Ok(figures) => {

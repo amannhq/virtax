@@ -1210,9 +1210,12 @@ impl nodes_server::Nodes for Nodes {
             return Err(Status::unavailable("the control node asked does not lead"));
         };
         let term = raft.metrics().borrow_watched().current_term;
-        Ok(Response::new(crate::fabric::answer(
-            &self.fabric.figures(term),
-        )))
+        let agreed = self.repository.agreed().1;
+        Ok(Response::new(crate::fabric::answer(&self.fabric.figures(
+            term,
+            std::time::SystemTime::now(),
+            |worker| crate::fabric::alive_worker(&agreed, worker),
+        ))))
     }
 
     async fn usage_reports(

@@ -6,7 +6,7 @@ use virtax_control_api::network::{
 };
 use virtax_machine::proto::{Network, NoSuchNetwork, NotInAddresses};
 
-use crate::api::{Api, Kind, new_id, now};
+use crate::api::{Agrees, Api, Kind, new_id, now};
 use crate::failure;
 use crate::things::matches;
 
@@ -105,20 +105,9 @@ impl Service for Api {
     async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Network>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        if let Some(change) = &request.extern_ {
-            let state = self.state();
-            if !virtax_cluster::rules::seventh(&state) {
-                return Err(self.rules_not_agreed(&state, virtax_cluster::rules::SEVENTH));
-            }
-            reconnecting(change)?;
-        }
-        self.propose(Change::UpdateNetwork(UpdateNetwork {
-            extern_: request.extern_,
-            network: request.network,
-            described: request.described,
-        }))
-        .await
-        .map(Response::new)
+        updated(self, &self.control_names(), request)
+            .await
+            .map(Response::new)
     }
 
     async fn remove(
@@ -140,49 +129,76 @@ impl Service for Api {
 }
 
 impl Api {
-    /// A network connected to a fabric: what the caller says of the fabric is
-    /// judged for its form here, before anything is proposed, and the change
-    /// carries the addresses the cluster gives its own machines, which its
-    /// range shares none of.
     async fn create_connected(&self, request: CreateRequest) -> Result<Response<Network>, Status> {
-        let state = self.state();
-        if !virtax_cluster::rules::seventh(&state) {
-            return Err(self.rules_not_agreed(&state, virtax_cluster::rules::SEVENTH));
-        }
-        drop(state);
-        virtax_cluster::apply::fabric::connecting(request.extern_.as_ref())
-            .map_err(failure::of_refusal)?;
-        self.propose(Change::CreateNetwork(CreateNetwork {
+        let own = self.cluster.common().addresses.as_str().to_owned();
+        connected(self, &self.control_names(), &own, request)
+            .await
+            .map(Response::new)
+    }
+}
+
+/// A network connected to a fabric, as the door makes it: refused while the
+/// cluster's rules do not know connected networks, since below them the
+/// cluster would make an ordinary network of it; what the caller says of
+/// the fabric judged for its form by apply's own function, before anything
+/// is proposed; and the change carrying `own`, the addresses the cluster
+/// gives its own machines, which its range shares none of.
+pub(crate) async fn connected(
+    agrees: &impl Agrees,
+    controls: &[String],
+    own: &str,
+    request: CreateRequest,
+) -> Result<Network, Status> {
+    let state = agrees.state();
+    if !virtax_cluster::rules::seventh(&state) {
+        return Err(crate::api::rules_not_agreed(
+            &state,
+            controls,
+            virtax_cluster::rules::SEVENTH,
+        ));
+    }
+    drop(state);
+    virtax_cluster::apply::fabric::connecting(request.extern_.as_ref())
+        .map_err(failure::of_refusal)?;
+    agrees
+        .propose(Change::CreateNetwork(CreateNetwork {
             extern_: request.extern_,
-            own: Some(self.cluster.common().addresses.as_str().to_owned()),
+            own: Some(own.to_owned()),
             id: new_id(Kind::Network)?,
             made: Some(now()),
             described: request.described,
             range: request.range,
         }))
         .await
-        .map(Response::new)
-    }
 }
 
-/// A change of a connected network's targets, judged for its form: each
-/// list given holds at least one target, every one of them a target.
-fn reconnecting(change: &virtax_machine::proto::ExternChange) -> Result<(), Status> {
-    use virtax_cluster::apply::fabric::targets;
-    use virtax_machine::proto::extern_change::Kind;
-    use virtax_machine::proto::no_targets::Missing;
-    let Some(Kind::Evpn(evpn)) = change.kind.as_ref() else {
-        return Ok(());
-    };
-    for (given, missing) in [
-        (evpn.import.as_ref(), Missing::Import),
-        (evpn.export.as_ref(), Missing::Export),
-    ] {
-        if let Some(given) = given {
-            targets(&given.targets, missing).map_err(failure::of_refusal)?;
+/// A network's update, as the door proposes it: a change of its targets is
+/// refused while the cluster's rules do not know connected networks, and is
+/// judged for its form by apply's own function before anything is proposed.
+pub(crate) async fn updated(
+    agrees: &impl Agrees,
+    controls: &[String],
+    request: UpdateRequest,
+) -> Result<Network, Status> {
+    if let Some(change) = &request.extern_ {
+        let state = agrees.state();
+        if !virtax_cluster::rules::seventh(&state) {
+            return Err(crate::api::rules_not_agreed(
+                &state,
+                controls,
+                virtax_cluster::rules::SEVENTH,
+            ));
         }
+        drop(state);
+        virtax_cluster::apply::fabric::change_form(change).map_err(failure::of_refusal)?;
     }
-    Ok(())
+    agrees
+        .propose(Change::UpdateNetwork(UpdateNetwork {
+            extern_: request.extern_,
+            network: request.network,
+            described: request.described,
+        }))
+        .await
 }
 
 type Figures = std::collections::BTreeMap<String, virtax_cluster::fabric::Figures>;
@@ -228,6 +244,9 @@ mod range_tests;
 
 #[cfg(test)]
 mod seen_tests;
+
+#[cfg(test)]
+mod door_tests;
 
 /// The networks a list answers, in the order they were made.
 fn listed(

@@ -28,6 +28,21 @@ pub struct Figures {
     pub said: Option<SystemTime>,
 }
 
+/// How long a worker's figures count after its last report: three of its
+/// reports, which come every ten seconds.
+pub const STALE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether `worker` is an alive worker of the cluster in `state`: only its
+/// figures count.
+pub fn alive_worker(state: &crate::state::State, worker: &str) -> bool {
+    state
+        .table::<crate::state::Members>()
+        .get(&String::from(worker))
+        .is_some_and(|member| {
+            crate::state::is_worker(member) && member.health() == crate::proto::Health::Alive
+        })
+}
+
 #[derive(Debug, Default)]
 pub struct Fabric {
     heard: Mutex<BTreeMap<String, Heard>>,
@@ -37,9 +52,20 @@ pub struct Fabric {
 impl Fabric {
     /// Keeps what `worker` said of the connected networks, heard in `term`.
     pub fn heard(&self, worker: &str, term: u64, networks: Vec<proto::NetworkSeen>) {
+        self.heard_at(worker, term, SystemTime::now(), networks);
+    }
+
+    /// [`Fabric::heard`] at `said`.
+    pub fn heard_at(
+        &self,
+        worker: &str,
+        term: u64,
+        said: SystemTime,
+        networks: Vec<proto::NetworkSeen>,
+    ) {
         let heard = Heard {
             term,
-            said: SystemTime::now(),
+            said,
             networks,
         };
         self.heard
@@ -48,18 +74,29 @@ impl Fabric {
             .insert(String::from(worker), heard);
     }
 
-    /// The figures of every connected network any worker spoke of in
-    /// `term`: a worker not heard since this leader began to lead counts for
-    /// nothing yet.
-    pub fn figures(&self, term: u64) -> BTreeMap<String, Figures> {
-        let heard: Vec<Heard> = self
+    /// The figures of every connected network a worker spoke of in `term`,
+    /// at `now`: a worker not heard since this leader began to lead counts
+    /// for nothing yet, nor one that has missed three of its reports, nor one
+    /// `alive` does not say is an alive worker of the cluster; their last
+    /// figures are dropped.
+    pub fn figures(
+        &self,
+        term: u64,
+        now: SystemTime,
+        alive: impl Fn(&str) -> bool,
+    ) -> BTreeMap<String, Figures> {
+        let mut heard = self
             .heard
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .filter(|heard| heard.term == term)
-            .cloned()
-            .collect();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        heard.retain(|worker, said| {
+            said.term == term
+                && now
+                    .duration_since(said.said)
+                    .is_ok_and(|since| since < STALE)
+                && alive(worker)
+        });
+        let heard: Vec<Heard> = heard.values().cloned().collect();
         let mut figures: BTreeMap<String, Figures> = BTreeMap::new();
         for heard in heard {
             for network in heard.networks {
