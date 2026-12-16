@@ -165,6 +165,10 @@ fn prefix_route(endpoint: EndpointAddress, prefix: &Prefix) -> EvpnRoute {
     })
 }
 
+/// Our endpoint, reached by the link's own address, written as the switches
+/// write theirs: the 32-byte next hop with the link-local address in both
+/// halves. The 16-byte form would be read as a global address (RFC 8950) holding
+/// a link-local one, the very thing to avoid; FRR takes both.
 #[must_use]
 pub fn announce_endpoint(own: Own, next_hop: Ipv6Addr) -> Message {
     Message::Update(Update {

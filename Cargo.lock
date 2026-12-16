@@ -5115,6 +5115,7 @@ dependencies = [
  "virtax-client",
  "virtax-cluster-proto",
  "virtax-control-api",
+ "virtax-fabric-names",
  "virtax-machine",
  "virtax-program",
 ]

@@ -360,3 +360,29 @@ fn a_route_under_a_distinguisher_of_our_endpoint_is_ours_and_not_learned() {
         "by another next hop, but marked as ours"
     );
 }
+
+#[test]
+fn a_target_of_the_four_octet_type_meets_the_same_numbers_written() {
+    let mut rib = Rib::new(own(), [(link("up1"), 4, true)]);
+    rib.session(&link("up1"), 4, LinkSession::Up);
+    let Change::Evpn { key, reach } = prefix("10.60.8.0/24", [10, 255, 0, 21], &[]) else {
+        panic!("a prefix route")
+    };
+    let reach = reach.map(|mut reach| {
+        reach.targets = BTreeSet::from([RouteTarget::FourOctetAs {
+            asn: 65100,
+            number: 1001,
+        }]);
+        reach
+    });
+    rib.heard(
+        &link("up1"),
+        4,
+        Heard::Changes(vec![Change::Evpn { key, reach }]),
+    );
+    assert_eq!(
+        rib.wanted(&[network()]).learned.len(),
+        1,
+        "imported by the written 65100:1001"
+    );
+}
