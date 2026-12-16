@@ -17,7 +17,7 @@ function now(): { seconds: number; nanos: number } {
   return { seconds: Math.floor(Date.now() / 1000), nanos: 0 };
 }
 
-const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63, rules: 32, names: 16 } as const;
+const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63, rules: 32, names: 16, targets: 16 } as const;
 
 const overLimit = (what: string) => new Failed("invalid", "a name, a label or a tag is longer than it may be, or there are too many of something", { what }, "virtax.machine.OverLimit");
 
@@ -1010,18 +1010,21 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       const evpn: W | undefined = request["extern"]?.["evpn"] ?? undefined;
       // A network's scope: the cluster's own, or the routed network a connected one is part of (machine/model.ts scope).
       const scope = (network: W) => network["extern"]?.["evpn"]?.["vni"] ?? "cluster";
+      // In control's order (cluster/src/apply.rs create_network): the routed network's form, the range given, the range free in its scope, then clear of the cluster's own addresses.
+      // What the cluster's configuration reserves of a fabric (ReservedInTheFabric) is not judged: this control has no configuration.
+      if (evpn !== undefined) {
+        const vni = Number(evpn["vni"] ?? 0);
+        if (!(vni >= 1 && vni <= 16777215)) throw new Failed("invalid", "this is not a number a fabric knows a routed network by", { vni }, "virtax.machine.NotAVni");
+        targetsGiven(evpn["import"] ?? [], "MISSING_IMPORT");
+        targetsGiven(evpn["export"] ?? [], "MISSING_EXPORT");
+        if (range === undefined) throw new Failed("invalid", "a connected network needs a range of its own", {}, "virtax.machine.NoRangeGiven");
+      }
       if (range !== undefined) {
         const taken = [...state.networks.values()].find((other) => scope(other) === (evpn?.["vni"] ?? "cluster") && other["range"] !== undefined && overlap(other["range"], range));
         if (taken !== undefined) throw new Failed("conflict", "the range shares addresses with another network's range, or holds an address a net already has", { range, network: taken["id"] });
       }
-      if (evpn !== undefined) {
-        if (range === undefined) throw new Failed("invalid", "a connected network needs a range of its own", {}, "virtax.machine.NoRangeGiven");
-        if (overlap(range, ownAddresses)) {
-          throw new Failed("invalid", "the range of a connected network shares addresses with the addresses the cluster gives its own machines", { range, addresses: ownAddresses }, "virtax.machine.InOwnAddresses");
-        }
-        const vni = Number(evpn["vni"] ?? 0);
-        if (!(vni >= 1 && vni <= 16777215)) throw new Failed("invalid", "this is not a number a fabric knows a routed network by", { vni }, "virtax.machine.NotAVni");
-        targetsGiven(evpn["import"] ?? [], evpn["export"] ?? []);
+      if (evpn !== undefined && range !== undefined && overlap(range, ownAddresses)) {
+        throw new Failed("invalid", "the range of a connected network shares addresses with the addresses the cluster gives its own machines", { range, addresses: ownAddresses }, "virtax.machine.InOwnAddresses");
       }
       const network = {
         id: newId("net"),
@@ -1044,7 +1047,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
         if (evpn === undefined) throw new Failed("conflict", "the network is not connected to anything outside the cluster", { network: request["network"] }, "virtax.machine.NotConnected");
         const imported: string[] = change["import"] ? (change["import"]["targets"] ?? []) : evpn["import"];
         const exported: string[] = change["export"] ? (change["export"]["targets"] ?? []) : evpn["export"];
-        targetsGiven(imported, exported);
+        if (change["import"]) targetsGiven(imported, "MISSING_IMPORT");
+        if (change["export"]) targetsGiven(exported, "MISSING_EXPORT");
         evpn["import"] = imported;
         evpn["export"] = exported;
       }
@@ -1950,12 +1954,12 @@ function isTarget(target: string): boolean {
   return (one <= 65535 && other <= 4294967295) || (one <= 4294967295 && other <= 65535);
 }
 
-/** What control refuses of a connected network's targets: the first that is not one, then a list that has none. */
-function targetsGiven(imported: readonly string[], exported: readonly string[]): void {
-  const wrong = [...imported, ...exported].find((target) => !isTarget(target));
+/** What control refuses of one list of a connected network's targets (cluster/src/apply/fabric.rs targets): none, more than limits.targets, then the first that is not one. */
+function targetsGiven(given: readonly string[], missing: "MISSING_IMPORT" | "MISSING_EXPORT"): void {
+  if (given.length === 0) throw new Failed("invalid", "a connected network imports at least one route target and exports at least one", { missing }, "virtax.machine.NoTargets");
+  if (given.length > limits.targets) throw overLimit("WHAT_TARGETS");
+  const wrong = given.find((target) => !isTarget(target));
   if (wrong !== undefined) throw new Failed("invalid", "this is not a route target", { target: wrong }, "virtax.machine.NotATarget");
-  if (imported.length === 0) throw new Failed("invalid", "a connected network imports at least one route target and exports at least one", { missing: "MISSING_IMPORT" }, "virtax.machine.NoTargets");
-  if (exported.length === 0) throw new Failed("invalid", "a connected network imports at least one route target and exports at least one", { missing: "MISSING_EXPORT" }, "virtax.machine.NoTargets");
 }
 
 function overlap(one: string, other: string): boolean {
