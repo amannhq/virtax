@@ -7769,6 +7769,32 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         Ok(held)
     }
 
+    /// Drops from the record the regions held for `id` that the host module
+    /// no longer has, as after the host started again: a later move would
+    /// otherwise read their layers, which are gone with them. A module that
+    /// cannot list its regions leaves the record as it is.
+    fn drop_regions_gone(&self, id: &MachineId) {
+        let listed: BTreeSet<RegionName> = match self.parts.memory.regions() {
+            Ok(Some(listed)) => listed.into_iter().map(|(name, _)| name).collect(),
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%id, "the host module does not list its regions: the regions held for the machine stay recorded: {error:#}");
+                return;
+            }
+        };
+        let mut held = lock(&self.held);
+        let Some(machine) = held.0.get_mut(id) else {
+            return;
+        };
+        machine.regions.retain(|region| {
+            let there = listed.contains(&region.name);
+            if !there {
+                tracing::warn!(%id, region = %region.name, "a region held for the machine is no longer the host module's, as after the host started again: it is dropped from the record");
+            }
+            there
+        });
+    }
+
     fn make(
         &mut self,
         id: &MachineId,
@@ -7781,6 +7807,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .map(|disk| disk.volume.clone())
             .collect();
+        self.drop_regions_gone(id);
         let memory = memory_name(id);
         for region in regions {
             let own = MemoryLayerName::from(fresh(&id.0));
