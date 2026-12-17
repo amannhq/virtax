@@ -5750,14 +5750,17 @@ fn a_live_layer_open_here_with_writes_only_in_an_emptied_store_is_refused_never_
     place
         .record
         .put("v", size, &[], Some("v-0"), Some("worker-0"));
-    place.record.state.lock().expect("record").kept = usize::MAX;
     let written = pattern(7, 64 * 1024);
+    let gated = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
     {
-        let engine = place.worker("worker-0");
+        let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
         let disk = engine.warm(&volume).expect("warm");
         disk.write(0, &written).expect("a write");
         disk.flush().expect("a flush");
         drop(disk);
+        // Nothing of the writes reaches the pool: a push of them waiting on
+        // the held pool fails and gives up, so the stop does not wait on it.
+        gated.fail();
         engine.stop();
     }
     let local = place.dir.path().join("worker-0");
