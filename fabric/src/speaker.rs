@@ -210,8 +210,14 @@ impl Record {
         file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&fresh, &self.path)?;
-        if let Some(directory) = self.path.parent() {
-            std::fs::File::open(directory)?.sync_all()?;
+        // Once renamed, the record is the new one for any start that follows; a
+        // directory that cannot be synced leaves only a power loss in doubt, which
+        // may bring back the record before, whole. So the change is recorded, and
+        // the answer says so.
+        if let Some(directory) = self.path.parent()
+            && let Err(error) = std::fs::File::open(directory).and_then(|opened| opened.sync_all())
+        {
+            tracing::warn!(path = %self.path.display(), %error, "the record's directory was not synced: a power loss now may bring back the record before");
         }
         Ok(())
     }

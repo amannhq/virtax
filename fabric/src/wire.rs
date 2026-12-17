@@ -10,7 +10,10 @@ use crate::codec::{
 };
 use crate::config::{AsNumber, EndpointAddress};
 
-pub const MOST_TARGETS: usize = 400;
+/// The most export targets one UPDATE can carry beside a prefix route: what a
+/// message of 4096 bytes fits. Not what a network may name, which is the names'
+/// MOST_TARGETS (16).
+pub const TARGETS_A_MESSAGE_FITS: usize = 400;
 // RFC 9012 and IANA: the BGP tunnel encapsulation type of VXLAN.
 const VXLAN: u16 = 8;
 
@@ -42,9 +45,9 @@ pub struct TooManyTargets;
 impl Targets {
     /// # Errors
     ///
-    /// When there are more than [`MOST_TARGETS`].
+    /// When there are more than [`TARGETS_A_MESSAGE_FITS`].
     pub fn new(targets: BTreeSet<RouteTarget>) -> Result<Self, TooManyTargets> {
-        if targets.len() > MOST_TARGETS {
+        if targets.len() > TARGETS_A_MESSAGE_FITS {
             return Err(TooManyTargets);
         }
         Ok(Self(targets))
@@ -388,8 +391,8 @@ fn withdrawn_evpn(routes: &[EvpnRoute]) -> impl Iterator<Item = Change> + '_ {
 }
 
 /// What an UPDATE from the peer of number `peer` says. A route without ORIGIN, or
-/// whose AS_PATH does not begin with the peer's number (RFC 4271 6.3), or that holds
-/// our own, is taken as withdrawn (RFC 7606 3(d), 7.2).
+/// whose AS_PATH does not begin with the peer's number (RFC 4271 6.3), is taken as
+/// withdrawn (RFC 7606 3(d), 7.2). Our own number in the path refuses nothing.
 #[must_use]
 pub fn hear(update: &Update, peer: AsNumber) -> Heard {
     if let Some(family) = is_end_of_rib(update) {

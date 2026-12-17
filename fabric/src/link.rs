@@ -384,13 +384,26 @@ fn no_later(next: Option<Instant>, interval: Option<Duration>, now: Instant) -> 
 /// for a check that ended (a speaker that restarted, a link begun again) is never
 /// taken for this one's, and never one another host's check to the same switch
 /// has because their links were made alike.
+/// The system's random source is asked a few times; should it never answer, the
+/// clock and the process stand in, so that a link always begins.
 fn discriminator() -> NonZeroU32 {
-    loop {
-        if let Some(drawn) = getrandom::u32().ok().and_then(NonZeroU32::new) {
+    discriminator_from(getrandom::u32)
+}
+
+fn discriminator_from(mut draw: impl FnMut() -> Result<u32, getrandom::Error>) -> NonZeroU32 {
+    for _ in 0..DRAWS {
+        if let Some(drawn) = draw().ok().and_then(NonZeroU32::new) {
             return drawn;
         }
     }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    tracing::warn!("no random discriminator could be drawn: one is made from the clock");
+    NonZeroU32::new(nanos ^ std::process::id().rotate_left(16)).unwrap_or(NonZeroU32::MIN)
 }
+
+const DRAWS: usize = 8;
 
 async fn checking(at: &Where, switch: Ipv6Addr) -> io::Result<Checking> {
     let receive = UdpSocket::bind(SocketAddrV6::new(at.own, bfd::PORT, 0, at.index)).await?;

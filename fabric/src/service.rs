@@ -32,16 +32,28 @@ fn invalid(field: &str, why: impl std::fmt::Display) -> Status {
 fn refused(refused: Refused) -> Status {
     match refused {
         Refused::NotTold(network) => not_told(network),
-        Refused::NotRecorded(why) => Status::unavailable(format!(
-            "what the speaker announces could not be recorded, so nothing of it changed: ask again ({why})"
-        )),
+        // Unavailable, so that a caller that does not know the word asks again, as
+        // for a speaker away; its own word on the wire says what happened.
+        Refused::NotRecorded(why) => virtax_program::failure(
+            Code::Unavailable,
+            "what the speaker announces could not be recorded, so nothing of it changed: ask again",
+            "virtax.fabric.NotRecorded",
+            &proto::NotRecorded { why },
+        ),
         Refused::OutsideRange {
             network,
             address,
             range,
-        } => Status::invalid_argument(format!(
-            "the address {address} is outside the range {range} of the network {network}"
-        )),
+        } => virtax_program::failure(
+            Code::InvalidArgument,
+            format!("the address {address} is outside the range {range} of the network {network}"),
+            "virtax.fabric.OutsideRange",
+            &proto::OutsideRange {
+                network: network.to_string(),
+                address: address.to_string(),
+                range: range.to_string(),
+            },
+        ),
     }
 }
 
@@ -95,17 +107,28 @@ fn connected(
     if range.is_empty() {
         return Err(not_given("range"));
     }
+    let range: ipnet::Ipv4Net = range.parse().map_err(|error| invalid("range", error))?;
+    let nets: std::collections::BTreeSet<std::net::Ipv4Addr> = nets
+        .iter()
+        .map(|net| address("nets", net))
+        .collect::<Result<_, _>>()?;
+    // One rule for every request that names a network's nets (Know, Connect; Hold
+    // in the speaker, which alone knows the range then): a net is in its range.
+    if let Some(address) = nets.iter().find(|net| !range.contains(*net)) {
+        return Err(refused(Refused::OutsideRange {
+            network,
+            address: *address,
+            range,
+        }));
+    }
     Ok(Connected {
         network,
         vni,
         import: targets("evpn.import", evpn.import)?,
         export: Targets::new(targets("evpn.export", evpn.export)?)
             .map_err(|error| invalid("evpn.export", error))?,
-        range: range.parse().map_err(|error| invalid("range", error))?,
-        nets: nets
-            .iter()
-            .map(|net| address("nets", net))
-            .collect::<Result<_, _>>()?,
+        range,
+        nets,
     })
 }
 
@@ -271,5 +294,42 @@ impl Speaker for Service {
                 })
                 .collect(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evpn() -> Option<proto::Evpn> {
+        Some(proto::Evpn {
+            vni: 1001,
+            import: vec!["65100:1001".to_owned()],
+            export: vec!["65100:1001".to_owned()],
+        })
+    }
+
+    #[test]
+    fn a_net_outside_its_networks_range_is_refused_whatever_the_request() {
+        let inside = connected(
+            "net-a".to_owned(),
+            evpn(),
+            "10.50.8.0/24".to_owned(),
+            vec!["10.50.8.6".to_owned()],
+        );
+        assert!(inside.is_ok(), "{inside:?}");
+        let outside = connected(
+            "net-a".to_owned(),
+            evpn(),
+            "10.50.8.0/24".to_owned(),
+            vec!["10.50.8.6".to_owned(), "10.60.8.5".to_owned()],
+        )
+        .expect_err("refused");
+        assert_eq!(outside.code(), Code::InvalidArgument);
+        assert!(
+            outside.message().contains("10.60.8.5"),
+            "{}",
+            outside.message()
+        );
     }
 }

@@ -707,8 +707,8 @@ fn every_message_written_reads_back_as_written() {
         (250, 1),
         (7, 30),
         (100, 54),
-        (250, MOST_TARGETS),
-        (1, MOST_TARGETS),
+        (250, TARGETS_A_MESSAGE_FITS),
+        (1, TARGETS_A_MESSAGE_FITS),
     ] {
         let prefixes = many(count, 1001, targets);
         assert_eq!(
@@ -909,4 +909,25 @@ fn our_own_routes_coming_back_from_a_second_leaf_are_not_learned() {
     let wanted = learned_by(a, "up2", &back, 65202);
     assert!(wanted.endpoints.is_empty(), "{:?}", wanted.endpoints);
     assert!(wanted.learned.is_empty(), "{:?}", wanted.learned);
+}
+
+#[test]
+fn every_message_announce_makes_is_one_the_wire_takes() {
+    let own = own();
+    for count in [1, 2, 50, 250] {
+        let mut prefixes = many(count, 1001, TARGETS_A_MESSAGE_FITS);
+        prefixes.push(prefix("10.50.8.20/32", 1001, 1, &["65100:1001"]));
+        for message in announce(own, &prefixes) {
+            assert!(
+                written(&message).is_ok_and(|bytes| bytes.len() <= LONGEST),
+                "{count} routes under {TARGETS_A_MESSAGE_FITS} targets: a message the session would not send"
+            );
+        }
+    }
+    let most = many(1, 1001, TARGETS_A_MESSAGE_FITS);
+    assert!(
+        withdraw(own.endpoint, &most)
+            .iter()
+            .all(|message| written(message).is_ok())
+    );
 }

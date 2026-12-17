@@ -170,10 +170,10 @@ ask 1 connect net-a --vni 5001 --import 65100:5001 --export 65100:5001 --range 1
 ask 2 connect net-b --vni 5002 --import 65100:5002 --export 65100:5002 --range 10.60.8.0/24 >/dev/null
 ask 1 hold net-a 10.50.8.6 >/dev/null
 ask 2 hold net-b 10.60.8.5 >/dev/null
-case_ "n1 learns VPC 1's block (VNI 5001) by leaf 1's VTEP" 30 learned 1 5001 10.80.1.0/24 10.255.1.1
-case_ "n2 learns VPC 2's block (VNI 5002) by leaf 2's VTEP" 30 learned 2 5002 10.80.2.0/24 10.255.1.2
-case_ "n1 never learns VPC 2's block" 1 not_learned_block 1 10.80.2.0/24
-case_ "  nor n2 VPC 1's" 1 not_learned_block 2 10.80.1.0/24
+case_ "n1 learns VPC 1's block (VNI 5001) by leaf 1's VTEP" 30 learned 1 5001 172.16.1.0/24 10.255.1.1
+case_ "n2 learns VPC 2's block (VNI 5002) by leaf 2's VTEP" 30 learned 2 5002 172.16.2.0/24 10.255.1.2
+case_ "n1 never learns VPC 2's block" 1 not_learned_block 1 172.16.2.0/24
+case_ "  nor n2 VPC 1's" 1 not_learned_block 2 172.16.1.0/24
 case_ "leaf 1 has n1's machine in VPC 1's VRF" 30 in_vrf 1 1 10.50.8.6
 case_ "leaf 2 has n2's machine in VPC 2's VRF" 30 in_vrf 2 2 10.60.8.5
 
@@ -184,10 +184,10 @@ machine_up() { # machine_up I VNI RANGE MACHINE ASK
         </dev/null >>"$here/n$i.machine" 2>&1 &
     echo $! >"$here/n$i.machine.pid"
 }
-machine_up 1 5001 10.50.8.0/24 10.50.8.6 10.80.1.10
-machine_up 2 5002 10.60.8.0/24 10.60.8.5 10.80.2.10
-case_ "n1's machine is answered by VPC 1's host, through a leaf as VTEP and the tunnel" 30 answered_since 1 10.80.1.10 0
-case_ "n2's machine is answered by VPC 2's host" 30 answered_since 2 10.80.2.10 0
+machine_up 1 5001 10.50.8.0/24 10.50.8.6 172.16.1.10
+machine_up 2 5002 10.60.8.0/24 10.60.8.5 172.16.2.10
+case_ "n1's machine is answered by VPC 1's host, through a leaf as VTEP and the tunnel" 30 answered_since 1 172.16.1.10 0
+case_ "n2's machine is answered by VPC 2's host" 30 answered_since 2 172.16.2.10 0
 case_ "VPC 1's host opens a connection to n1's machine and is answered" 10 asked_by 1 10.50.8.6
 case_ "VPC 2's host to n2's machine" 10 asked_by 2 10.60.8.5
 before=$(fragments)
@@ -198,8 +198,8 @@ gre_fragmented() { [ "$(fragments)" -gt "$before" ]; }
 case_ "  their tunnel packets crossed the routed network in fragments" 1 gre_fragmented
 vrf_reaches() { # vrf_reaches K: VPC K's host answers ping and TCP 7777, asked from its leaf's VRF
     local j=$(( ($1 - 1) % 2 + 1 ))
-    ns "$lab-l$j" ip vrf exec "vpc$1" ping -c1 -W1 "10.80.$1.10" &&
-        ns "$lab-l$j" ip vrf exec "vpc$1" python3 -c "import socket; s = socket.create_connection(('10.80.$1.10', 7777), 2); s.sendall(b'question 1\n'); assert s.recv(64) == b'answer 1\n'"
+    ns "$lab-l$j" ip vrf exec "vpc$1" ping -c1 -W1 "172.16.$1.10" &&
+        ns "$lab-l$j" ip vrf exec "vpc$1" python3 -c "import socket; s = socket.create_connection(('172.16.$1.10', 7777), 2); s.sendall(b'question 1\n'); assert s.recv(64) == b'answer 1\n'"
 }
 case_ "VPC 1's host answers ping and TCP 7777" 5 vrf_reaches 1
 case_ "  and VPC 2's" 5 vrf_reaches 2

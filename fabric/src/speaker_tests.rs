@@ -1068,3 +1068,78 @@ async fn seen_says_how_long_each_session_has_held_without_a_break() {
         "and it counts anew"
     );
 }
+
+#[tokio::test]
+async fn a_record_renamed_whose_directory_cannot_be_synced_is_recorded_and_said_so() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::testing::as_root() {
+        eprintln!(
+            "a_record_renamed_whose_directory_cannot_be_synced_is_recorded_and_said_so skipped: root reads any directory"
+        );
+        return;
+    }
+    let mut bench = bench();
+    let directory = bench.record.parent().expect("a directory").to_owned();
+    // Written into and renamed in, but not opened to be synced.
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o300))
+        .expect("made unreadable");
+    let (answer, mut answered) = oneshot::channel();
+    let pending = bench.core.request(Request::Connect(
+        connected("net-a", 1001, "10.50.8.0/24", &[]),
+        answer,
+    ));
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+        .expect("made readable again");
+    if let Some(pending) = pending {
+        (pending.answer)();
+    }
+    assert!(
+        matches!(answered.try_recv(), Ok(Ok(_))),
+        "the answer is that it was recorded"
+    );
+    let kept = std::fs::read(&bench.record).expect("the record");
+    let restarted = bench_after(|record| std::fs::write(record, &kept).expect("carried over"));
+    let networks: Vec<String> = restarted
+        .core
+        .seen()
+        .connected
+        .into_iter()
+        .map(|(network, _, _)| network.to_string())
+        .collect();
+    assert_eq!(networks, ["net-a"], "and a restart reads it so");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flap_between_two_looks_starts_the_count_anew() {
+    let mut bench = bench();
+    let up = |bench: &mut Bench| {
+        bench.core.link(
+            &Link::new("up1"),
+            LinkEvent::Up {
+                agreed: agreed(false),
+                own: "fe80::1".parse().expect("an address"),
+                index: 4,
+            },
+        );
+    };
+    let held = |bench: &Bench| bench.core.seen().links[0].held.map(|held| held.as_secs());
+    up(&mut bench);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert_eq!(held(&bench), Some(30));
+    // Down and up again, faster than anyone looks.
+    bench.core.link(
+        &Link::new("up1"),
+        LinkEvent::Down(crate::session::Ended::Closed),
+    );
+    tokio::time::advance(Duration::from_millis(200)).await;
+    up(&mut bench);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(
+        held(&bench),
+        Some(2),
+        "held since the flap, not since the first up: a worker starting now does not take it as up at once"
+    );
+    // A session that comes up again without a Down between (a collision's winner) starts it anew too.
+    up(&mut bench);
+    assert_eq!(held(&bench), Some(0));
+}
