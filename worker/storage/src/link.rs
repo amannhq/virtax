@@ -730,11 +730,6 @@ impl crate::storage_link_server::StorageLink for LinkService {
                                     {
                                         link.warm_ordered(volume);
                                     }
-                                    if let wire::Order::KnownStore { volumes, .. } = &order
-                                        && let Some(identity) = link.identity.get()
-                                    {
-                                        identity.named(volumes);
-                                    }
                                     orders.order_with_trace(order, trace)
                                 }
                                 Err(error) => link.failed(ordered, error.to_string()),
