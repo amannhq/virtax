@@ -917,6 +917,9 @@ struct Shared<C, P> {
     /// until a look reads it again.
     outside_unread: AtomicBool,
     routed: Mutex<Option<virtax_network::Routes>>,
+    /// The addresses whose connections are to be forgotten, and where the
+    /// network's maps are pinned: both used without the network's lock.
+    to_forget: Option<(Arc<Mutex<virtax_network::Marks>>, PathBuf)>,
     /// The network's word that its next pass must apply whatever the
     /// routes, and the names of its taps: both read without its lock.
     network_again: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -1303,6 +1306,74 @@ impl<C, P> Deref for Hand<C, P> {
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// Forgets the connections of the addresses that left their machine:
+    /// the programs' maps are walked with no lock held, and the network's
+    /// lock is taken only for each connection forgotten, which is kept if
+    /// its address has an owner again by then.
+    fn forget_connections(&self) {
+        let (Some(network), Some((marked, pins))) = (&self.parts.network, &self.to_forget) else {
+            return;
+        };
+        // Being walked until this is done: an apply that gives one of them
+        // to a machine meanwhile forgets it at once under the lock.
+        let addresses = {
+            let mut marks = lock(marked);
+            let taken = std::mem::take(&mut marks.pending);
+            marks.walking.extend(taken.iter().copied());
+            taken
+        };
+        if addresses.is_empty() {
+            return;
+        }
+        let found = match virtax_network::connections_of(pins, &addresses) {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(
+                    ?addresses,
+                    "the connections of addresses that left their machine are not read: they are tried again: {error:#}"
+                );
+                let mut marks = lock(marked);
+                for address in &addresses {
+                    marks.walking.remove(address);
+                    marks.pending.insert(*address);
+                }
+                return;
+            }
+        };
+        let mut forgotten = 0_usize;
+        let mut kept: BTreeSet<std::net::Ipv4Addr> = BTreeSet::new();
+        for (map, key) in found {
+            let done = network
+                .lock()
+                .expect("the network is not poisoned")
+                .forget_connection(map, key);
+            match done {
+                Ok(true) => forgotten += 1,
+                Ok(false) => {
+                    kept.insert(std::net::Ipv4Addr::from(key.machine));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        map,
+                        "a connection of an address that left its machine is not forgotten: {error:#}"
+                    );
+                }
+            }
+        }
+        {
+            let mut marks = lock(marked);
+            for address in &addresses {
+                marks.walking.remove(address);
+            }
+        }
+        tracing::info!(
+            ?addresses,
+            forgotten,
+            ?kept,
+            "the connections of addresses that left their machine are forgotten; those of an address a machine has again were forgotten as it took it, and are kept here"
+        );
+    }
+
     /// Brings what the speaker is to be told to every connected network, the
     /// nets the routes place here and the early ones.
     fn tell_speaker(&self, routes: &virtax_network::Routes) {
@@ -1690,6 +1761,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 enum Background {
     GiveUpUnused,
     SweepLeftOver,
+    ForgetConnections,
     LookAtTheHost,
 }
 
@@ -2232,15 +2304,20 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let left = left_over::load(&left_over::path(&parts.paths.held));
         let arriving = kept_arriving(&arriving_path(&parts.paths.held));
         let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
-        let (network_again, taps_here) = match &parts.network {
+        let (to_forget, network_again, taps_here) = match &parts.network {
             Some(network) => {
                 let network = network.lock().expect("the network is not poisoned");
-                (Some(network.again()), Some(network.taps_here()))
+                (
+                    Some((network.to_forget(), network.settings().pins.clone())),
+                    Some(network.again()),
+                    Some(network.taps_here()),
+                )
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let worker = Self {
             shared: Arc::new(Shared {
+                to_forget,
                 network_again,
                 taps_here,
                 parts,
@@ -3659,6 +3736,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.freeze_what_the_state_froze(&state);
         self.make_disks(&state);
         self.route();
+        self.shared
+            .in_the_background(Background::ForgetConnections, Shared::forget_connections);
         if ticked {
             self.shared
                 .in_the_background(Background::LookAtTheHost, Shared::look_at_the_host);
@@ -3858,10 +3937,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         ) {
             return;
         }
-        let applied = network
-            .lock()
-            .expect("the network is not poisoned")
-            .apply(&routes);
+        let follows = self.shared.parts.cluster.follows_now();
+        let applied = {
+            let mut network = network.lock().expect("the network is not poisoned");
+            if follows {
+                network.may_sweep();
+            }
+            network.apply(&routes)
+        };
         // A failed apply is tried again at the next pass, though its routes
         // are the same: what was last applied is not these.
         if applied.is_err() {
