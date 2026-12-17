@@ -24,6 +24,7 @@ mod ahead;
 mod alter;
 mod arrived;
 mod back;
+mod fabric;
 
 /// A worker's peers as the tests serve them: what `Peers` answers, and a
 /// round of pages taken and counted, since the worker a machine moves to is
@@ -48,6 +49,10 @@ static LASTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
 /// Every chunk of a round a fake worker-1 took, by every test: the machine
 /// and how many runs the chunk carried.
 static CHUNKS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
+/// Taps the stand-in vmms refuse to hold.
+static HOLD_REFUSED: std::sync::LazyLock<Mutex<BTreeSet<String>>> =
+    std::sync::LazyLock::new(Mutex::default);
 
 /// Machines a fake worker-1 expected once, and refuses to expect again.
 static EXPECTED_ONCE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -1102,7 +1107,14 @@ impl Vmm for FakeVmm {
         &self,
         request: Request<vmm::HoldRequest>,
     ) -> Result<Response<vmm::Spare>, Status> {
-        self.0.lock().unwrap().held_taps = request.into_inner().taps;
+        let taps = request.into_inner().taps;
+        if taps
+            .iter()
+            .any(|tap| HOLD_REFUSED.lock().unwrap().contains(tap))
+        {
+            return Err(Status::unavailable("this vmm holds no taps"));
+        }
+        self.0.lock().unwrap().held_taps = taps;
         Ok(Response::new(vmm::Spare {}))
     }
 
@@ -1759,6 +1771,10 @@ impl Processes for FakeProcesses {
 
     fn remove_tap(&self, tap: &str) {
         self.taps.lock().unwrap().remove(tap);
+    }
+
+    fn has_tap(&self, tap: &str) -> bool {
+        self.taps.lock().unwrap().contains(tap)
     }
 
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
@@ -3297,6 +3313,7 @@ fn eth0(address: &str) -> Vec<Net> {
     vec![Net {
         name: "eth0".into(),
         address: address.into(),
+        scope: None,
     }]
 }
 
@@ -6967,4 +6984,97 @@ async fn a_give_up_pass_that_forgets_nothing_orders_the_storage_server_nothing()
     );
     drop(told);
     stop.cancel();
+}
+
+#[test]
+fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
+    let net = |name: &str, address: &str, scope: Option<u32>| crate::state::Net {
+        name: name.into(),
+        address: address.into(),
+        scope,
+    };
+    let machine = Machine {
+        most: None,
+        shape: Shape {
+            cpus: 1,
+            memory: 64 * MIB,
+            boot: "root".into(),
+            nets: vec![
+                net("own", "10.9.0.7", None),
+                net("connected", "10.9.0.7", Some(10042)),
+                net("unreadable", "10.9.0.8", Some(0)),
+            ],
+        },
+        boot: Boot::Kernel {
+            kernel: "/kernel".into(),
+            command_line: String::new(),
+            assets: None,
+        },
+        disks: Vec::new(),
+        on: None,
+        phase: Phase::Running,
+        wanted: Phase::Running,
+        from: None,
+        begin: None,
+        regions: Vec::new(),
+        moving: None,
+        gently: None,
+        held_still_at_most: None,
+        arriving: None,
+    };
+    let id = MachineId::from("m");
+    let nets = crate::work::nets_with_scopes("vx-", &id, &machine);
+    let scopes: Vec<(std::net::Ipv4Addr, virtax_network::Scope)> = nets
+        .iter()
+        .map(|(_, address, scope)| (*address, *scope))
+        .collect();
+    let shared = std::net::Ipv4Addr::new(10, 9, 0, 7);
+    assert_eq!(
+        scopes,
+        [
+            (shared, virtax_network::Scope::Cluster),
+            (
+                shared,
+                virtax_network::Scope::Evpn(virtax_network::Vni::new(10042).expect("a number"))
+            ),
+        ],
+        "two nets of two scopes at one address each keep their own, and one whose scope cannot be read is left out"
+    );
+    assert_ne!(nets[0].0, nets[1].0, "each its own tap");
+}
+
+#[test]
+fn connections_are_carried_only_for_the_machines_own_nets_of_the_clusters_scope() {
+    let id = MachineId::from("m");
+    let own = vec![
+        (
+            String::from("vx-own"),
+            std::net::Ipv4Addr::new(10, 9, 0, 7),
+            virtax_network::Scope::Cluster,
+        ),
+        (
+            String::from("vx-connected"),
+            std::net::Ipv4Addr::new(10, 9, 0, 8),
+            virtax_network::Scope::Evpn(virtax_network::Vni::new(10042).expect("a number")),
+        ),
+    ];
+    let sent = ["10.9.0.7", "10.9.0.8", "10.9.0.9", "no address"].map(String::from);
+    assert_eq!(
+        super::redirect::carried_for(&id, "w2", &sent, &own),
+        [std::net::Ipv4Addr::new(10, 9, 0, 7)]
+    );
+}
+
+#[test]
+fn a_machine_with_a_net_on_a_connected_network_is_named_for_a_host_without_an_endpoint() {
+    let net = |name: &str, scope: Option<u32>| crate::state::Net {
+        name: NetName::from(name),
+        address: String::from("10.0.0.2"),
+        scope,
+    };
+    assert_eq!(super::connected_net(&[net("own", None)]), None);
+    assert_eq!(
+        super::connected_net(&[net("own", None), net("routed", Some(4001))]),
+        Some("routed")
+    );
 }

@@ -91,10 +91,11 @@ fn entered(network: &mut Network, port: u16) -> Option<Ipv4Addr> {
         .map(|public| public.ingress)
 }
 
-/// Waits up to a second for the flow from the caller's port `port` to be
-/// entered, and says through which ingress node.
+/// Waits up to [`super::COMES_WITHIN`] for the flow from the caller's port
+/// `port` to be entered, and says through which ingress node.
 fn entered_within(network: &mut Network, port: u16) -> Option<Ipv4Addr> {
-    for _ in 0..20 {
+    let started = std::time::Instant::now();
+    while started.elapsed() < super::COMES_WITHIN {
         if let Some(ingress) = entered(network, port) {
             return Some(ingress);
         }
@@ -108,7 +109,9 @@ fn entered_within(network: &mut Network, port: u16) -> Option<Ipv4Addr> {
 fn with_the_machine_here(settings: Settings, senders: &[Ipv4Addr]) -> Network {
     let mut network = Network::open(settings).expect("the network opens");
     let name = tap("vx-geneve");
-    network.tap(&name, MACHINE).expect("the tap");
+    network
+        .tap(&name, crate::Scope::Cluster, MACHINE)
+        .expect("the tap");
     network.apply(&routes(&name)).expect("apply");
     let lo = system::index("lo").expect("lo");
     for sender in senders {
@@ -384,7 +387,9 @@ fn a_full_size_public_segment_for_a_machine_that_moved_is_sent_on_whole() {
     isolated("geneve-full", |settings| {
         let mut network = Network::open(settings).expect("the network opens");
         let name = tap("vx-geneve-full");
-        network.tap(&name, MACHINE).expect("the tap");
+        network
+            .tap(&name, crate::Scope::Cluster, MACHINE)
+            .expect("the tap");
         let mut moved = routes(&name);
         moved.nets[0].place = Place::On { worker: OTHER };
         network.apply(&moved).expect("apply");
@@ -447,7 +452,9 @@ fn an_ingress_node(
     settings.answered_from = answered_from;
     let mut network = Network::open(settings).expect("the network opens");
     let machine = tap("vx-geneve-e");
-    network.tap(&machine, MACHINE).expect("the tap");
+    network
+        .tap(&machine, crate::Scope::Cluster, MACHINE)
+        .expect("the tap");
     let mut given = routes(&machine);
     given.public = vec![crate::PublicRoute {
         address: public,
@@ -632,7 +639,9 @@ fn no_segment_sent_on_with_or_without_the_ingress_option_is_fragmented_at_any_si
     isolated("geneve-sweep", |settings| {
         let mut network = Network::open(settings).expect("the network opens");
         let name = tap("vx-geneve-sw");
-        network.tap(&name, MACHINE).expect("the tap");
+        network
+            .tap(&name, crate::Scope::Cluster, MACHINE)
+            .expect("the tap");
         let mut moved = routes(&name);
         moved.nets[0].place = Place::On { worker: OTHER };
         network.apply(&moved).expect("apply");

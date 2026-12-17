@@ -311,6 +311,12 @@ pub trait Cluster: Send + Sync + 'static {
         None
     }
 
+    /// Every network of the cluster connected to a routed network, as the
+    /// host's speaker is told of it, with no nets yet.
+    fn connected(&self) -> crate::speaker::Told {
+        crate::speaker::Told::new()
+    }
+
     fn directory(&self) -> crate::dns::Directory {
         crate::dns::Directory::default()
     }
