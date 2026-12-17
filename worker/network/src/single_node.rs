@@ -12,20 +12,20 @@ use aya::maps::{Array, HashMap, MapData, MapError};
 use aya::programs::tc::TcAttachType;
 use aya::{Ebpf, EbpfError, EbpfLoader};
 use tracing::{info, warn};
-use virtax_network_maps::{Hardware, HostConfig, host_port, names, protocol};
+use virtax_network_maps::{Hardware, SingleNodeConfig, names, protocol, single_node_port};
 
 use crate::network::{Hook, Order, Program, attach, classifier};
 use crate::{Error, Transport, system};
 
-pub fn host_programs() -> &'static [u8] {
-    aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/virtax-host-ebpf"))
+pub fn single_node_programs() -> &'static [u8] {
+    aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/virtax-single-node-ebpf"))
 }
 
 /// Where the host's side is: its pin directory, the public address, the
 /// card it arrives on, the host's end of the veth and the hardware address
 /// of the ingress node's end.
 #[derive(Debug, Clone)]
-pub struct HostSide {
+pub struct SingleNodeSide {
     pub pins: PathBuf,
     pub address: Ipv4Addr,
     pub card: String,
@@ -41,7 +41,7 @@ const FROM_THE_INGRESS: &str = "from_the_ingress";
 /// ingress and on the veth's: a program already pinned on that device is
 /// replaced in its link, so the set of ports and the hand-over stay through
 /// a run again. A map of another layout, from another build, is made anew.
-pub fn hand_across(side: &HostSide) -> Result<(), Error> {
+pub fn hand_across(side: &SingleNodeSide) -> Result<(), Error> {
     std::fs::create_dir_all(&side.pins).map_err(|source| Error::File {
         action: "making",
         path: side.pins.clone(),
@@ -61,7 +61,7 @@ pub fn hand_across(side: &HostSide) -> Result<(), Error> {
                 source,
             })?;
     }
-    let config = HostConfig {
+    let config = SingleNodeConfig {
         address: side.address.octets(),
         veth,
         card,
@@ -69,12 +69,12 @@ pub fn hand_across(side: &HostSide) -> Result<(), Error> {
         _pad: [0; 2],
     };
     let map = ebpf
-        .map_mut(names::HOST_CONFIG)
-        .ok_or(Error::NoMap(names::HOST_CONFIG))?;
-    Array::<_, HostConfig>::try_from(map)
+        .map_mut(names::SINGLE_NODE_CONFIG)
+        .ok_or(Error::NoMap(names::SINGLE_NODE_CONFIG))?;
+    Array::<_, SingleNodeConfig>::try_from(map)
         .and_then(|mut array| array.set(0, &config, 0))
         .map_err(|source| Error::Map {
-            name: names::HOST_CONFIG,
+            name: names::SINGLE_NODE_CONFIG,
             source,
         })?;
     attach(
@@ -103,7 +103,7 @@ fn load(pins: &Path) -> Result<Ebpf, Error> {
     loop {
         match EbpfLoader::new()
             .default_map_pin_directory(pins)
-            .load(host_programs())
+            .load(single_node_programs())
         {
             Ok(ebpf) => return Ok(ebpf),
             Err(EbpfError::MapError(MapError::IncompatiblePinnedMap { name, .. }))
@@ -148,20 +148,20 @@ pub fn take_back(pins: &Path) -> Result<(), Error> {
 }
 
 /// The ports the host hands across, as the ingress node keeps them.
-pub struct HostPorts(HashMap<MapData, u32, u8>);
+pub struct SingleNodePorts(HashMap<MapData, u32, u8>);
 
-impl HostPorts {
+impl SingleNodePorts {
     /// The set pinned under `pins` by the host's side.
     pub fn open(pins: &Path) -> Result<Self, Error> {
-        let path = pins.join(names::HOST_PORTS);
+        let path = pins.join(names::SINGLE_NODE_PORTS);
         let map = MapData::from_pin(&path).map_err(|source| Error::Map {
-            name: names::HOST_PORTS,
+            name: names::SINGLE_NODE_PORTS,
             source,
         })?;
         HashMap::try_from(aya::maps::Map::HashMap(map))
             .map(Self)
             .map_err(|source| Error::Map {
-                name: names::HOST_PORTS,
+                name: names::SINGLE_NODE_PORTS,
                 source,
             })
     }
@@ -170,13 +170,13 @@ impl HostPorts {
     /// longer wanted taken out. Says how many of each.
     pub fn keep(&mut self, wanted: &[(Transport, u16)]) -> Result<(usize, usize), Error> {
         let failed = |source| Error::Map {
-            name: names::HOST_PORTS,
+            name: names::SINGLE_NODE_PORTS,
             source,
         };
         let wanted: BTreeSet<u32> = wanted
             .iter()
             .map(|(transport, port)| {
-                host_port(
+                single_node_port(
                     match transport {
                         Transport::Tcp => protocol::TCP,
                         Transport::Udp => protocol::UDP,

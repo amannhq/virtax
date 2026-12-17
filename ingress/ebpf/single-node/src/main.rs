@@ -15,13 +15,13 @@ use aya_ebpf::helpers::{bpf_redirect_neigh, bpf_redirect_peer};
 use aya_ebpf::macros::{classifier, map};
 use aya_ebpf::maps::{Array, HashMap};
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Address, Hardware, HostConfig, host_port, most, protocol};
+use virtax_network_maps::{Address, Hardware, SingleNodeConfig, most, protocol, single_node_port};
 
-#[map(name = "VIRTAX_HOST_CONFIG")]
-static CONFIG: Array<HostConfig> = Array::pinned(1, 0);
+#[map(name = "VIRTAX_SINGLE_NODE_CONFIG")]
+static CONFIG: Array<SingleNodeConfig> = Array::pinned(1, 0);
 
-#[map(name = "VIRTAX_HOST_PORTS")]
-static PORTS: HashMap<u32, u8> = HashMap::pinned(most::HOST_PORTS, 0);
+#[map(name = "VIRTAX_SINGLE_NODE_PORTS")]
+static PORTS: HashMap<u32, u8> = HashMap::pinned(most::SINGLE_NODE_PORTS, 0);
 
 const IPV4: [u8; 2] = [0x08, 0x00];
 const ETHERNET: usize = 14;
@@ -43,7 +43,7 @@ struct Ipv4 {
     destination: Address,
 }
 
-fn config() -> Option<&'static HostConfig> {
+fn config() -> Option<&'static SingleNodeConfig> {
     CONFIG.get(0)
 }
 
@@ -81,7 +81,7 @@ pub fn to_the_ingress(ctx: TcContext) -> i32 {
     let Ok(port) = ctx.load::<[u8; 2]>(ETHERNET + header + 2) else {
         return TCX_NEXT;
     };
-    let key = host_port(ip.protocol, u16::from_be_bytes(port));
+    let key = single_node_port(ip.protocol, u16::from_be_bytes(port));
     // SAFETY: the value is read and not kept past the program's run.
     if unsafe { PORTS.get(&key) }.is_none() {
         return TCX_NEXT;
