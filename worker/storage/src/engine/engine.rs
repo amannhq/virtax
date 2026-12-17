@@ -1075,6 +1075,20 @@ impl Engine {
             .map(|(free, kept, band, at)| (free, kept, band, at.elapsed()))
     }
 
+    /// Runs `hook` between an order's first look at the store's marks and
+    /// its second, for a test that has a KnownStore come between them.
+    #[cfg(feature = "testing")]
+    pub fn between_store_reads(
+        &self,
+        hook: impl Fn(&crate::identity::Identity) + Send + Sync + 'static,
+    ) {
+        *self
+            .shared
+            .between_store_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
+    }
+
     /// Holds every live layer's cleaning, or lets it go on, for a test that
     /// builds a log over its bound while the pool has room.
     #[cfg(feature = "testing")]
@@ -1622,6 +1636,9 @@ impl Engine {
             .next_back()
             .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
         let recorded = LayerStore::exists(&self.shared.layers_root, name.as_str());
+        if let Some(identity) = identity {
+            self.shared.between_store_reads(identity);
+        }
         if let Some(identity) = identity
             && identity.fresh()
             && open_here
@@ -1638,6 +1655,14 @@ impl Engine {
                 volume: volume.clone(),
                 live: name.clone(),
             });
+            return Err(EngineError::Behind {
+                volume: volume.clone(),
+                layer: name.clone(),
+            });
+        }
+        // A KnownStore since the first look marks the layer before the store
+        // is no longer new: read again, past the pool's answer.
+        if identity.is_some_and(|identity| identity.is_behind(name)) {
             return Err(EngineError::Behind {
                 volume: volume.clone(),
                 layer: name.clone(),
@@ -1903,12 +1928,31 @@ impl Engine {
                 return Ok(());
             }
             if let Some(identity) = self.shared.identity.get() {
-                let refused = record
-                    .chain
-                    .live
-                    .clone()
-                    .filter(|live| identity.is_behind(live));
-                match (dropping, refused) {
+                let marked = || {
+                    record
+                        .chain
+                        .live
+                        .clone()
+                        .filter(|live| identity.is_behind(live))
+                };
+                let not_served = match marked() {
+                    Some(live) => Some(live),
+                    None => {
+                        self.shared.between_store_reads(identity);
+                        let refused = match dropping {
+                            DropFor::Stop => {
+                                self.refuse_unless_held(identity, volume, &record, &segments)?
+                            }
+                            DropFor::Removal => {
+                                self.not_served_here(identity, &record, &segments)?
+                            }
+                        };
+                        // A KnownStore between the two looks marks the layer
+                        // before the store is no longer new: read again.
+                        refused.or_else(marked)
+                    }
+                };
+                match (dropping, not_served) {
                     (DropFor::Removal, Some(live)) => {
                         tracing::info!(%volume, layer = %live, "a volume not served here, its live layer not in this store, is dropped without opening it: its machine is removed");
                         self.shared.tell(Told::Dropped(volume.clone()));
@@ -1925,23 +1969,7 @@ impl Engine {
                             layer: live,
                         });
                     }
-                    (DropFor::Removal, None) => {
-                        if let Some(live) = self.not_served_here(identity, &record, &segments)? {
-                            tracing::info!(%volume, layer = %live, "a volume this new store does not serve is dropped without opening it: its machine is removed");
-                            self.shared.tell(Told::Dropped(volume.clone()));
-                            return Ok(());
-                        }
-                    }
-                    (DropFor::Stop, None) => {
-                        if let Some(live) =
-                            self.refuse_unless_held(identity, volume, &record, &segments)?
-                        {
-                            return Err(EngineError::Behind {
-                                volume: volume.clone(),
-                                layer: live,
-                            });
-                        }
-                    }
+                    (_, None) => {}
                 }
             }
             let open_here = record.open.as_ref() == Some(&self.shared.pools.node);

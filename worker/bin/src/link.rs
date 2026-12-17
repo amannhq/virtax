@@ -416,6 +416,7 @@ impl Heard {
     /// what it holds and whether it keeps logs, Sizes last of all.
     fn forget_what_the_link_said(&mut self) {
         self.held.clear();
+        self.behind.clear();
         self.store = None;
         self.server_holds = None;
         self.keeps_logs = false;
