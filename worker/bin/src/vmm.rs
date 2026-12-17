@@ -115,6 +115,16 @@ pub trait Processes: Send + Sync + 'static {
 
     fn remove_tap(&self, tap: &str);
 
+    /// Whether a device named `tap` is there: a host that started again has
+    /// none of the taps its worker's record still lists.
+    fn has_tap(&self, tap: &str) -> bool {
+        let Ok(name) = std::ffi::CString::new(tap) else {
+            return false;
+        };
+        // SAFETY: `name` is a NUL-terminated string that outlives the call, which reads it only.
+        unsafe { libc::if_nametoindex(name.as_ptr()) != 0 }
+    }
+
     /// Where the vmms keep the assets they made, gained or were given.
     fn assets(&self) -> PathBuf {
         PathBuf::from(virtax_vmm::assets::CACHE)

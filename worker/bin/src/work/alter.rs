@@ -355,26 +355,40 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     pub(super) fn tap(&mut self, id: &MachineId, net: &Net) -> anyhow::Result<String> {
         let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
-        {
+        // A tap the record lists is not taken as there: the record outlives
+        // a host's restart, which takes every tap with it, and a vmm that
+        // opens a tap that is not there makes a bare one, down.
+        let listed = {
             let mut held = lock(&self.held);
             let entry = held.0.entry(id.clone()).or_default();
-            if entry.taps.contains(&tap) {
-                return Ok(tap);
+            let listed = entry.taps.contains(&tap);
+            if !listed {
+                entry.taps.push(tap.clone());
             }
-            entry.taps.push(tap.clone());
-        }
+            listed
+        };
         match &self.parts.network {
             Some(network) => {
                 let address = net
                     .address
                     .parse()
                     .map_err(|_| anyhow!("{} is not an address of a net", net.address))?;
-                network
-                    .lock()
-                    .expect("the network is not poisoned")
-                    .tap(&tap.parse()?, address)?;
+                let name = tap.parse()?;
+                let mut network = network.lock().expect("the network is not poisoned");
+                if !(listed && network.carries(&name, address)) {
+                    if listed {
+                        tracing::warn!(%id, %tap, "a tap the record lists is not set up here, as after the host started again: it is made and set up");
+                    }
+                    network.tap(&name, address)?;
+                }
             }
-            None => self.parts.processes.make_tap(&tap)?,
+            None if listed && self.parts.processes.has_tap(&tap) => {}
+            None => {
+                if listed {
+                    tracing::warn!(%id, %tap, "a tap the record lists is not here, as after the host started again: it is made");
+                }
+                self.parts.processes.make_tap(&tap)?;
+            }
         }
         Ok(tap)
     }

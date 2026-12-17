@@ -411,6 +411,7 @@ mod overtaken;
 mod pages;
 mod pool;
 mod reaching;
+mod rebooted;
 mod redirect;
 mod refused;
 mod regions;
@@ -1759,6 +1760,10 @@ impl Processes for FakeProcesses {
 
     fn remove_tap(&self, tap: &str) {
         self.taps.lock().unwrap().remove(tap);
+    }
+
+    fn has_tap(&self, tap: &str) -> bool {
+        self.taps.lock().unwrap().contains(tap)
     }
 
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {

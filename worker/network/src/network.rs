@@ -357,6 +357,15 @@ impl Network {
         Ok(outside.len())
     }
 
+    /// Whether tap `name` carries the net of `address` as this network set it
+    /// up, on the device that is there now: what [`Network::tap`] leaves as
+    /// it is.
+    pub fn carries(&self, name: &TapName, address: Ipv4Addr) -> bool {
+        self.tapped.get(name).is_some_and(|tapped| {
+            tapped.address == address && system::index(name.as_str()) == Some(tapped.index)
+        })
+    }
+
     /// Has tap `name` carry the net of `address`: the device made when it is
     /// not there, set up, its program attached and its entry in the taps'
     /// map. A tap set up here as asked, on the device that is there now, is
