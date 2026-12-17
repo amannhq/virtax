@@ -261,6 +261,8 @@ pub struct ControlNode {
     pub listen: Option<IpAddr>,
     /// Console HTTP listen socket (defaults to `<listen>:7480`)
     pub console_listen: Option<SocketAddr>,
+    /// The address and port the API also listens at for callers (vx, the SDKs), beside port 7400 of `listen`
+    pub api_listen: Option<SocketAddr>,
 }
 
 impl ControlNode {
@@ -273,6 +275,14 @@ impl ControlNode {
                     self.name, self.at
                 )
             }),
+        }
+    }
+
+    /// Where callers reach this control node's API: `api_listen`, else port 7400 of `listen`.
+    pub fn api_listen_addr(&self) -> Result<SocketAddr> {
+        match self.api_listen {
+            Some(addr) => Ok(addr),
+            None => Ok(SocketAddr::new(self.listen_ip()?, virtax_control_api::PORT)),
         }
     }
 
