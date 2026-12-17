@@ -31,6 +31,10 @@ struct NodeFlags {
     fake_init: Option<PathBuf>,
     #[arg(long)]
     edge: Vec<String>,
+    /// Where the packet programs pin their maps and links: a directory of
+    /// its own when a worker's network is on the same host.
+    #[arg(long, default_value = virtax_network::PIN_DIRECTORY)]
+    pins: PathBuf,
 }
 
 #[tokio::main]
@@ -46,6 +50,7 @@ async fn main() -> ExitCode {
         state,
         fake_init,
         edge,
+        pins,
     } = flags.node;
     let Some(config) = config else {
         eprintln!("error: --config names the ingress node's configuration");
@@ -74,6 +79,7 @@ async fn main() -> ExitCode {
         state,
         fake_init,
         edge,
+        pins,
     })
     .await;
     telemetry.ended(ran)
