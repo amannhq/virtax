@@ -28,6 +28,8 @@ pub struct Flags {
     pub state: Option<PathBuf>,
     pub fake_init: Option<PathBuf>,
     pub edge: Vec<String>,
+    /// A single node's host side, whose set of ports this node keeps.
+    pub host: Option<PathBuf>,
 }
 
 pub async fn run(flags: Flags) -> anyhow::Result<()> {
@@ -83,6 +85,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
             )?,
             own.name.clone(),
             ingress.dns.as_ref().map(|dns| dns.address),
+            flags.host.clone(),
             learned.clone(),
             stop.clone(),
         )?),

@@ -75,6 +75,10 @@ struct NodeFlags {
     fake_init: Option<PathBuf>,
     #[arg(long)]
     edge: Vec<String>,
+    /// A single node's host side, as `host up` pinned it: this node keeps
+    /// its set of ports from inside its namespace.
+    #[arg(long)]
+    host: Option<PathBuf>,
 }
 
 fn host(action: HostAction) -> ExitCode {
@@ -139,6 +143,7 @@ async fn main() -> ExitCode {
         state,
         fake_init,
         edge,
+        host,
     } = flags.node;
     let Some(config) = config else {
         eprintln!("error: --config names the ingress node's configuration");
@@ -167,6 +172,7 @@ async fn main() -> ExitCode {
         state,
         fake_init,
         edge,
+        host,
     })
     .await;
     telemetry.ended(ran)
