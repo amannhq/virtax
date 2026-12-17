@@ -25,6 +25,9 @@ mod license_tests;
 mod module_load_tests;
 #[cfg(test)]
 mod module_source_tests;
+mod one_host;
+#[cfg(test)]
+mod one_host_tests;
 #[cfg(test)]
 mod reconcile_tests;
 mod render;

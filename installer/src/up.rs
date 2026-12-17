@@ -273,7 +273,7 @@ pub async fn run(
     drain_timeout: Duration,
     license: Option<&str>,
 ) -> Result<()> {
-    let spec = ClusterSpec::load(cluster_path)?;
+    let mut spec = ClusterSpec::load(cluster_path)?;
     let state_path = match state_dir {
         Some(path) => path.to_path_buf(),
         None => default_state_dir(cluster_path),
@@ -281,7 +281,7 @@ pub async fn run(
 
     let need_default_ca = spec.cluster.issuers.is_empty();
     let mut state = ClusterState::load_or_init(&state_path, need_default_ca)?;
-    let rendered = render_all(&spec, &state)?;
+    let mut rendered = render_all(&spec, &state)?;
     if let Some(text) = license {
         virtax_license::read_for_any_cluster(text)
             .map_err(|why| crate::failure::Failure::NotTaken { why })?;
@@ -295,7 +295,8 @@ pub async fn run(
         return Ok(());
     }
 
-    let base_url = spec.release.url.trim_end_matches('/');
+    let base_url = spec.release.url.trim_end_matches('/').to_owned();
+    let base_url = base_url.as_str();
     let manifest = fetch_manifest(base_url, &spec.release.version).await?;
     println!(
         "virtax-install: target release {} (the host module built on each worker from {})",
@@ -307,6 +308,23 @@ pub async fn run(
     );
 
     let changes_a_running_cluster = preflight(&spec, &manifest, &state).await?;
+    if let Some(one) = crate::one_host::look(&spec).await? {
+        crate::one_host::place(&mut spec, one);
+        spec.validate()?;
+        rendered = render_all(&spec, &state)?;
+        println!(
+            "virtax-install: every node is on one host, a single node: each takes an address of its own from {} (worker {}, ingress {}, control {}); the API is reached at {}",
+            one.range,
+            one.worker(),
+            one.ingress(),
+            one.control(),
+            spec.control
+                .first()
+                .and_then(|node| node.api_listen)
+                .map(|at| at.to_string())
+                .unwrap_or_default()
+        );
+    }
     rules_followed(&spec, &manifest, &state, changes_a_running_cluster).await?;
 
     install_controls(&spec, &rendered, base_url, &manifest.version).await?;
