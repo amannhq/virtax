@@ -396,9 +396,46 @@ ensure_packages() {
     if [ "${#missing[@]}" -gt 0 ]; then
         say "installing packages: ${missing[*]}"
         export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq
-        apt-get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
+        apt_get update -qq
+        apt_get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
     fi
+}
+
+# How long apt waits for another apt or dpkg on the host to let go of its locks, in seconds: a host just made runs
+# unattended-upgrades in its first minutes.
+apt_lock_wait=300
+
+# How often update is tried again while the lock of apt's lists is held, in seconds.
+apt_lock_again=5
+
+# apt-get with ARGS, waiting up to apt_lock_wait seconds for the host's package locks; it says once that it waits, and
+# for which program, when another apt, dpkg or unattended-upgrades runs. Nothing of that other program is changed.
+apt_get() {
+    local others
+    if [ -z "${apt_wait_said:-}" ]; then
+        others=$(pgrep -a -x 'apt|apt-get|dpkg|unattended-upgr' 2>/dev/null | awk '{print $2 " (" $1 ")"}' | paste -sd, - || true)
+        if [ -n "$others" ]; then
+            say "another package manager runs on the host ($others): apt waits up to $((apt_lock_wait / 60)) minutes for it to finish"
+            apt_wait_said=1
+        fi
+    fi
+    if [ "${1:-}" != "update" ]; then
+        apt-get -o DPkg::Lock::Timeout="$apt_lock_wait" "$@"
+        return
+    fi
+    # apt waits for the dpkg lock as it is told, but not for the lock of its lists, which update takes: that one is
+    # waited for here, update tried again while apt names it, and any other failure ends it at once.
+    local started=$SECONDS said status
+    while :; do
+        status=0
+        said=$(apt-get -o DPkg::Lock::Timeout="$apt_lock_wait" "$@" 2>&1) || status=$?
+        if [ "$status" -eq 0 ] || ! grep -q 'Could not get lock /var/lib/apt/lists/lock' <<<"$said" ||
+            [ $((SECONDS - started)) -ge "$apt_lock_wait" ]; then
+            [ -z "$said" ] || printf '%s\n' "$said" >&2
+            return "$status"
+        fi
+        sleep "$apt_lock_again"
+    done
 }
 
 fetch_sums() {
@@ -868,8 +905,8 @@ install_package_module() {
     [ -z "$compiler" ] || needed+=("$compiler")
     if [ "${#needed[@]}" -gt 0 ]; then
         say "installing ${needed[*]} to build the host module for kernel $running"
-        apt-get update -qq
-        apt-get install -y -qq --no-install-recommends "${needed[@]}" >/dev/null
+        apt_get update -qq
+        apt_get install -y -qq --no-install-recommends "${needed[@]}" >/dev/null
     fi
     put_text /etc/modules-load.d/virtax.conf 0644 $'virtax_host\n'
     # The package is installed when it is not this version, or when this version's install did not finish (a build
@@ -883,7 +920,7 @@ install_package_module() {
         package_plan_others "$deb"
         # Only what the package depends on: dkms, and through it gcc and make; not the compilers of other languages
         # and the build tools dkms and dpkg-dev only recommend.
-        if ! apt-get install -y -qq --no-install-recommends --allow-downgrades "$deb" >"$scratch/package.log" 2>&1; then
+        if ! apt_get install -y -qq --no-install-recommends --allow-downgrades "$deb" >"$scratch/package.log" 2>&1; then
             cat "$scratch/package.log" >&2
             echo "the host module could not be built for kernel $running from $package; the package is left as apt left it, and the module loaded is not changed" >&2
             exit 1

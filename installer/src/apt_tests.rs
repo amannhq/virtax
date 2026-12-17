@@ -1,0 +1,101 @@
+use std::process::Command;
+
+use tempfile::TempDir;
+
+use crate::stubs::executable;
+
+const INSTALL_NODE: &str = include_str!("../node/install-node.sh");
+
+fn helper() -> String {
+    let start = INSTALL_NODE
+        .find("\napt_lock_wait=")
+        .expect("apt_lock_wait")
+        + 1;
+    let end = INSTALL_NODE[start..]
+        .find("\napt_get() {")
+        .expect("apt_get")
+        + start
+        + 1;
+    let body_end = INSTALL_NODE[end..].find("\n}\n").expect("apt_get ends") + end + 3;
+    INSTALL_NODE[start..body_end].to_owned()
+}
+
+/// Runs `script` after the helper, with stand-ins for apt-get (as `apt` says) and pgrep (as `others` says), and
+/// what apt-get was asked logged.
+fn run(apt: &str, others: &str, script: &str) -> (String, String, Vec<String>) {
+    let dir = TempDir::new().expect("a directory");
+    let log = dir.path().join("asked");
+    executable(
+        &dir.path().join("apt-get"),
+        &format!("#!/bin/bash\necho \"$*\" >> {}\n{apt}\n", log.display()),
+    );
+    executable(
+        &dir.path().join("pgrep"),
+        &format!("#!/bin/sh\nprintf '%s' '{others}'\n"),
+    );
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "export PATH={}:$PATH\nsay() {{ echo \"virtax-node: $*\"; }}\n{}\napt_lock_again=0\n{script}",
+            dir.path().display(),
+            helper()
+        ))
+        .output()
+        .expect("bash runs");
+    let asked = std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        asked,
+    )
+}
+
+#[test]
+fn apt_waits_for_the_dpkg_lock_and_says_once_for_which_program() {
+    let (said, _, asked) = run(
+        "exit 0",
+        "1234 unattended-upgr\n",
+        "apt_get install -y tree; apt_get install -y jq; echo \"exit $?\"",
+    );
+    assert_eq!(
+        said,
+        "virtax-node: another package manager runs on the host (unattended-upgr (1234)): apt waits up to 5 minutes for it to finish\nexit 0\n"
+    );
+    assert_eq!(
+        asked,
+        [
+            "-o DPkg::Lock::Timeout=300 install -y tree",
+            "-o DPkg::Lock::Timeout=300 install -y jq"
+        ]
+    );
+    let (said, _, _) = run("exit 0", "", "apt_get install -y tree");
+    assert_eq!(said, "", "nothing is said when nothing else runs");
+}
+
+#[test]
+fn update_is_tried_again_while_the_lists_are_locked_and_ends_at_once_on_anything_else() {
+    let locked = "n=$(wc -l < \"$(dirname \"$0\")/asked\"); if [ \"$n\" -lt 3 ]; then echo 'E: Could not get lock /var/lib/apt/lists/lock. It is held by process 99 (unattended-upgr)' >&2; exit 100; fi";
+    let (said, _, asked) = run(locked, "", "apt_get update -qq; echo \"exit $?\"");
+    assert_eq!(said, "exit 0\n");
+    assert_eq!(asked.len(), 3, "tried until the lock was let go");
+    let (said, told, asked) = run(
+        "echo 'E: The repository is not signed.' >&2; exit 100",
+        "",
+        "apt_get update -qq; echo \"exit $?\"",
+    );
+    assert_eq!(said, "exit 100\n");
+    assert_eq!(asked.len(), 1, "another failure ends it at once");
+    assert!(told.contains("The repository is not signed"), "{told}");
+    let (said, told, asked) = run(
+        "echo 'E: Could not get lock /var/lib/apt/lists/lock. It is held by process 99 (apt)' >&2; exit 100",
+        "",
+        "apt_lock_wait=0; apt_get update -qq; echo \"exit $?\"",
+    );
+    assert_eq!(said, "exit 100\n");
+    assert_eq!(asked.len(), 1);
+    assert!(told.contains("Could not get lock"), "{told}");
+}
