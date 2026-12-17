@@ -80,6 +80,10 @@ built=$(cargo test --package virtax-network --no-run --message-format=json)
 for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); do
     sudo -n "$tests" --ignored
 done
+# Every packet program of the worker and of the ingress loads in each stock kernel
+# virtax supports, 6.8 and 24.04's 6.17 and 7.0: a verifier that counts otherwise
+# refuses it here, not on a host.
+worker/kernel/try/in-stock-vm programs
 built=$(cargo test --package virtax-worker --bin virtax-worker --no-run --message-format=json)
 for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); do
     sudo -n "$tests" --ignored as_root

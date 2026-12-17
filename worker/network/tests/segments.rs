@@ -216,3 +216,22 @@ fn every_offer_of_an_opening_that_offers_twice_is_lowered() {
     }
     assert!(checksums_right(&run.packet), "checksums stay right");
 }
+
+/// An opening cut short of the options its header counts, its offer whole in
+/// what came, is left as it came: the options are read whole or not at all.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn an_opening_cut_short_of_its_options_is_left_as_it_came() {
+    let mut options = largest_segment(9000).to_vec();
+    options.extend([NOP; 36]);
+    let mut packet = opening((CALLER, CALLER_PORT), (PUBLIC, OPEN_PORT), SYN, &options);
+    packet.truncate(OPTIONS + 4);
+    let run = Bench::new().at_the_edge(&packet);
+    assert_eq!(run.action, REDIRECTED);
+    assert_eq!(
+        run.packet[OPTIONS..OPTIONS + 4],
+        largest_segment(9000),
+        "the offer is untouched"
+    );
+    assert_eq!(run, uncapped(&packet), "as with no cap");
+}
