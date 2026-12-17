@@ -624,7 +624,8 @@ single_node_has_its_program() {
 single_node_units="virtax-control.service virtax-console.service virtax-storage.service virtax-worker.service virtax-ingress.service"
 
 # The unit that makes a single node's network, as /etc/virtax/single-node.env says, after the host's network and
-# before the nodes start, at every start of the host; stopped, it takes all of it off the host.
+# before the nodes start, at every start of the host; stopped, it takes all of it off the host, given the same
+# arguments (down gives the spans' reserved ports back).
 single_node_unit() {
     cat <<'UNIT'
 [Unit]
@@ -638,7 +639,7 @@ Type=oneshot
 RemainAfterExit=yes
 EnvironmentFile=/etc/virtax/single-node.env
 ExecStart=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS
-ExecStop=/usr/local/bin/virtax-ingress single-node down
+ExecStop=/usr/local/bin/virtax-ingress single-node down $VIRTAX_SINGLE_NODE_ARGS
 
 [Install]
 WantedBy=multi-user.target
