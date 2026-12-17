@@ -1377,8 +1377,12 @@ impl Network {
         ];
         let pending = moved_pending::<Address>(&mut self.ebpf, names::NETS)?
             || moved_pending::<maps::Scoped>(&mut self.ebpf, names::SCOPED_NETS)?;
+        // Until the start's sweep has run, every pass applies: the view's
+        // following comes with no change of route, and an address freed
+        // before the stop and given out again later would keep its old
+        // owner's connections if the sweep waited for that change.
         self.again.store(
-            self.links_unwritten || pending,
+            self.links_unwritten || pending || !self.swept,
             std::sync::atomic::Ordering::SeqCst,
         );
         let took = started.elapsed();

@@ -3467,6 +3467,8 @@ fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_a
 fn a_moved_entry_has_every_pass_apply_until_the_state_caught_up_and_then_none() {
     isolated("moved-again", |settings| {
         let mut network = Network::open(settings).expect("the network opens");
+        // A worker whose view follows, as the worker lets it sweep then.
+        network.may_sweep();
         let first = tap("vx-again");
         network
             .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
@@ -3508,6 +3510,8 @@ fn a_moved_entry_has_every_pass_apply_until_the_state_caught_up_and_then_none() 
 fn a_clusters_nets_moved_mark_clears_once_the_state_caught_up_though_nothing_else_changed() {
     isolated("own-mark", |settings| {
         let mut network = Network::open(settings).expect("the network opens");
+        // A worker whose view follows, as the worker lets it sweep then.
+        network.may_sweep();
         let first = tap("vx-mark");
         let address = Ipv4Addr::new(10, 1, 2, 3);
         network
@@ -3788,6 +3792,75 @@ fn a_worker_stopped_with_marks_pending_forgets_their_connections_at_its_next_sta
         assert!(
             after.contains(&connection([10, 1, 2, 3], 1)),
             "and a machine the first apply names keeps its connections"
+        );
+    });
+}
+
+/// A worker started again whose first apply comes before its view follows:
+/// the passes after it apply though their routes are the same, so the sweep
+/// runs as the view follows; an address freed before the stop and given to
+/// another machine later has its old connections forgotten, never the new
+/// owner's. The pass is the worker's: it applies when the routes changed or
+/// the network wants it again, and lets the sweep run once the view follows.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_restarted_worker_sweeps_as_its_view_follows_though_no_route_changes() {
+    fn pass(network: &mut Network, routes: &Routes, changed: bool, follows: bool) -> bool {
+        if !changed && !network.wants_again() {
+            return false;
+        }
+        if follows {
+            network.may_sweep();
+        }
+        network.apply(routes).expect("apply");
+        true
+    }
+    isolated("forget-follows", |settings| {
+        let mut network = Network::open(settings.clone()).expect("the network opens");
+        let first = tap("vx-follows");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        let mut given = routes(&first);
+        given.nets[0].owner = String::from("mch_here");
+        given.nets[1].owner = String::from("mch_old");
+        network.apply(&given).expect("apply");
+        flow_of(&mut network, [10, 1, 2, 4], 2);
+        let freed = given.nets[1].clone();
+        given.nets.truncate(1);
+        network
+            .apply(&given)
+            .expect("an address is freed before the stop");
+        drop(network);
+
+        let mut network = Network::open(settings).expect("the network opens again");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap again");
+        assert!(
+            pass(&mut network, &given, true, false),
+            "the first pass applies"
+        );
+        pass(&mut network, &given, false, true);
+        let mut reused = freed;
+        reused.owner = String::from("mch_new");
+        given.nets.push(reused);
+        assert!(pass(&mut network, &given, true, true));
+        flow_of(&mut network, [10, 1, 2, 4], 3);
+        given.nets[1].at = Position(9);
+        pass(&mut network, &given, false, true);
+        let after = flows(&mut network);
+        assert!(
+            !after.contains(&connection([10, 1, 2, 4], 2)),
+            "the old owner's connection is forgotten"
+        );
+        assert!(
+            after.contains(&connection([10, 1, 2, 4], 3)),
+            "the new owner's is kept"
+        );
+        assert!(
+            !pass(&mut network, &given, false, true),
+            "once swept, a pass with the same routes applies nothing"
         );
     });
 }
