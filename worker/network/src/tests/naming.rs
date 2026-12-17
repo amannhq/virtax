@@ -489,3 +489,49 @@ fn a_device_for_names_taken_away_from_outside_is_made_again_by_the_next_tap_of_i
         );
     });
 }
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_apply_that_changes_nothing_of_a_connected_network_writes_nothing_for_it() {
+    isolated("connected-unchanged", |settings| {
+        let (mut network, _own, _connected) = two_scopes_at_one_address(settings);
+        let own = tap("vx-names-own");
+        let connected = tap("vx-names-con");
+        let mut given = at_one_address(&own, &connected);
+        let written = network.connected_writes;
+        for round in 0..5 {
+            for net in &mut given.nets {
+                net.at = Position(100 + round);
+            }
+            network
+                .apply(&given)
+                .expect("an apply with only the positions moved");
+        }
+        assert_eq!(
+            network.connected_writes, written,
+            "the scopes, scoped nets, rules, devices for names and ranges are not written again"
+        );
+        given.nets[0].address = Ipv4Addr::new(10, 9, 0, 8);
+        network
+            .apply(&given)
+            .expect("a net of the cluster's own changes");
+        assert_eq!(
+            network.connected_writes, written,
+            "nor for a change of the cluster's own"
+        );
+        let mut connected_net = given.nets[1].clone();
+        connected_net.address = Ipv4Addr::new(10, 9, 0, 9);
+        connected_net.place = Place::On {
+            worker: Ipv4Addr::new(192, 168, 0, 11),
+        };
+        given.nets.push(connected_net);
+        network
+            .apply(&given)
+            .expect("a net of a connected network comes");
+        assert_eq!(
+            network.connected_writes,
+            written + 1,
+            "written when it changes"
+        );
+    });
+}

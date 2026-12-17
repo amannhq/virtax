@@ -3461,3 +3461,44 @@ fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_a
         assert!(crate::outside_holds(&card, &nets).expect("nft runs"));
     });
 }
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_moved_entry_has_every_pass_apply_until_the_state_caught_up_and_then_none() {
+    isolated("moved-again", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-again");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        let given = routes(&first);
+        network.apply(&given).expect("apply");
+        assert!(!network.wants_again(), "nothing waits");
+        network
+            .moved(
+                crate::Scope::Cluster,
+                Ipv4Addr::new(10, 1, 2, 3),
+                &Place::On { worker: OTHER },
+                Position(6),
+            )
+            .expect("moved");
+        let again = network.again();
+        assert!(
+            again.load(std::sync::atomic::Ordering::SeqCst),
+            "a move's entry waits: the next pass applies, though the routes are the same"
+        );
+        let mut later = given.clone();
+        later.nets[0].at = Position(7);
+        network
+            .apply(&later)
+            .expect("a state that has not caught up");
+        assert!(network.wants_again(), "it still waits");
+        later.nets[0].place = Place::On { worker: OTHER };
+        later.nets[0].at = Position(8);
+        network.apply(&later).expect("the state that caught up");
+        assert!(
+            !again.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing waits any more: the passes after apply only what changes"
+        );
+    });
+}
