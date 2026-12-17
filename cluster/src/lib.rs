@@ -13,6 +13,7 @@ pub mod agreed;
 pub mod apply;
 pub mod configuration;
 pub mod fabric;
+pub mod figures;
 pub mod heard;
 pub mod image_says;
 pub mod kek;

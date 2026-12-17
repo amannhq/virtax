@@ -620,6 +620,11 @@ impl Keeper {
             .collect()
     }
 
+    /// What the store holds now, in figures.
+    pub(crate) fn store(&self) -> crate::figures::Store {
+        crate::figures::Store::of(&self.database)
+    }
+
     /// Keeps `state`, which stands at `at`, in one write of the store
     /// synced to disk: the rows `touched` names for each kind kept row by
     /// row (all that `state` holds of a kind taken in whole, and the taking

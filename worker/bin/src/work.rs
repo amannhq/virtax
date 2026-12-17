@@ -795,6 +795,9 @@ struct Expected {
     /// How the machine is built where it runs now, as its vmm there says.
     built: Option<vmm::AsBuilt>,
     nets: Vec<(String, std::net::Ipv4Addr, virtax_network::Scope)>,
+    /// The index each tap's device had as the network set it up for it, to
+    /// tell at the switch whether it is still that device.
+    tap_indexes: BTreeMap<String, u32>,
     vmm: Option<PathBuf>,
     /// The layers of its memory brought here ahead of it, kept for it.
     layers: BTreeSet<MemoryLayerName>,
@@ -889,6 +892,11 @@ struct Shared<C, P> {
     /// The work of the loop's pass that runs on a blocking thread now, each
     /// at most once at a time.
     in_background: Mutex<BTreeSet<Background>>,
+    /// When the host's outside table was last looked at.
+    outside_looked: Mutex<Option<Instant>>,
+    /// Whether the last look could not read the table back: said once,
+    /// until a look reads it again.
+    outside_unread: AtomicBool,
     routed: Mutex<Option<virtax_network::Routes>>,
     /// What the host's speaker is to be told, when this host has an endpoint.
     speaker: Option<tokio::sync::watch::Sender<Option<crate::speaker::Told>>>,
@@ -1392,6 +1400,55 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
+    /// Reads the host's outside table back, at most every
+    /// [`OUTSIDE_LOOKED_EVERY`]: what the worker wrote is taken under the
+    /// network's lock, the host is asked with no lock held, and the lock is
+    /// taken again only to write the table again when something else on
+    /// the host wiped it, which it says.
+    fn look_at_outside(&self) {
+        let Some(network) = &self.parts.network else {
+            return;
+        };
+        {
+            let mut looked = lock(&self.outside_looked);
+            if looked.is_some_and(|at| at.elapsed() < OUTSIDE_LOOKED_EVERY) {
+                return;
+            }
+            *looked = Some(Instant::now());
+        }
+        let written = network
+            .lock()
+            .expect("the network is not poisoned")
+            .outside_written();
+        let Some((card, nets)) = written else {
+            return;
+        };
+        let held = virtax_network::outside_holds(&card, &nets);
+        if held.is_ok() && self.outside_unread.swap(false, Ordering::SeqCst) {
+            tracing::info!(%card, "the outside card's table is read back again");
+        }
+        match held {
+            Ok(true) => {}
+            Ok(false) => {
+                let mut network = network.lock().expect("the network is not poisoned");
+                // An apply between the copy and the look wrote another set:
+                // the look compared the host with what is no longer meant.
+                if network.outside_written() != Some((card.clone(), nets.clone())) {
+                    return;
+                }
+                tracing::warn!(%card, nets = nets.len(), "the outside card's table is not on the host as the worker wrote it (something else on the host changed or wiped it): it is written again, and machines reach the outside again");
+                if let Err(error) = network.outside_again() {
+                    tracing::error!(%card, "the outside card's table cannot be written again: machines do not reach the outside: {error:#}");
+                }
+            }
+            Err(error) => {
+                if !self.outside_unread.swap(true, Ordering::SeqCst) {
+                    tracing::warn!(%card, "the outside card's table cannot be read back, so a table wiped behind the worker is not found: {error:#}");
+                }
+            }
+        }
+    }
+
     /// The rest of a switch, all but sending its last: what this worker's last
     /// switches took, the median of them, or [`straight::SWITCH_FIXED`] before
     /// it made any.
@@ -1575,7 +1632,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 enum Background {
     GiveUpUnused,
     SweepLeftOver,
+    LookAtOutside,
 }
+
+/// How often the host's outside table is read back: what something else on
+/// the host wiped is written again within this, at the cost of one nft run.
+const OUTSIDE_LOOKED_EVERY: Duration = Duration::from_secs(30);
 
 /// A machine found running in `socket`'s vmm, which is not starting now.
 fn found_running(
@@ -1866,6 +1928,14 @@ fn fresh(of: &str) -> String {
     format!("{of}.{nanos:x}")
 }
 
+/// The index of the network device named `name` now, if there is one.
+fn device_index(name: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: `name` is a NUL-terminated string that outlives the call, which reads it only.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (index != 0).then_some(index)
+}
+
 pub fn memory_name(id: &MachineId) -> String {
     format!("virtax-{id}")
 }
@@ -2117,6 +2187,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 redirected: Mutex::default(),
                 using: Mutex::default(),
                 in_background: Mutex::default(),
+                outside_looked: Mutex::default(),
+                outside_unread: AtomicBool::new(false),
                 routed: Mutex::default(),
                 speaker: None,
                 announced: None,
@@ -3519,6 +3591,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.freeze_what_the_state_froze(&state);
         self.make_disks(&state);
         self.route();
+        if ticked {
+            self.shared
+                .in_the_background(Background::LookAtOutside, Shared::look_at_outside);
+        }
         self.shared
             .in_the_background(Background::GiveUpUnused, |shared| {
                 if let Err(error) = shared.give_up_unused() {
@@ -6151,6 +6227,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             true => self.unfollow_disks(&volumes),
         }
         let mut nets = Vec::new();
+        let mut tap_indexes = BTreeMap::new();
         for net in &machine.shape.nets {
             let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
             let address: std::net::Ipv4Addr = net
@@ -6164,7 +6241,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     let scope = crate::net::scope_of_net(net).ok_or_else(|| {
                         anyhow!("net {} of {id} names no routed network", net.name)
                     })?;
-                    network.tap(&name, scope, address)?;
+                    tap_indexes.insert(tap.clone(), network.tap(&name, scope, address)?);
                     network.lengthen(&name, redirect::COMING_QUEUE)?;
                     nets.push((tap, address, scope));
                 }
@@ -6203,6 +6280,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 attempt,
                 built,
                 nets,
+                tap_indexes,
                 vmm: Some(socket),
                 layers: BTreeSet::new(),
                 carried: None,
@@ -7560,24 +7638,40 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         let began = Instant::now();
         // The taps made for it as it was expected here are its own already:
-        // no network call, and no network lock, while it is held still.
-        // A tap made for another address than the net says now is made as
-        // any other.
-        let made: BTreeMap<String, std::net::Ipv4Addr> = lock(&self.expecting)
+        // a tap is made persistent (TUNSETPERSIST), so it stays until it is
+        // taken away, whatever holds it. No network call and no network lock
+        // for them while it is held still. A tap made for another address or
+        // scope than the net says now is made as any other.
+        // A tap whose device is gone since, or is another device now (one
+        // removed from outside and made again bare), is made as any other:
+        // the network sets it up again. Its index is read without the
+        // network's lock.
+        let (made, indexes): (
+            BTreeMap<String, (std::net::Ipv4Addr, virtax_network::Scope)>,
+            BTreeMap<String, u32>,
+        ) = lock(&self.expecting)
             .get(id)
             .map(|expected| {
-                expected
-                    .nets
-                    .iter()
-                    .map(|(tap, address, _)| (tap.clone(), *address))
-                    .collect()
+                (
+                    expected
+                        .nets
+                        .iter()
+                        .map(|(tap, address, scope)| (tap.clone(), (*address, *scope)))
+                        .collect(),
+                    expected.tap_indexes.clone(),
+                )
             })
             .unwrap_or_default();
         for net in &wanted.shape.nets {
             let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
-            let as_made = made
+            let same_device = indexes
                 .get(&tap)
-                .is_some_and(|address| net.address.parse() == Ok(*address));
+                .is_none_or(|index| device_index(&tap) == Some(*index));
+            let as_made = same_device
+                && made.get(&tap).is_some_and(|(address, scope)| {
+                    net.address.parse() == Ok(*address)
+                        && crate::net::scope_of_net(net) == Some(*scope)
+                });
             match as_made {
                 true => {
                     let mut held = lock(&self.held);
