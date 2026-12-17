@@ -3462,6 +3462,131 @@ fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_a
     });
 }
 
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_moved_entry_has_every_pass_apply_until_the_state_caught_up_and_then_none() {
+    isolated("moved-again", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-again");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        let given = routes(&first);
+        network.apply(&given).expect("apply");
+        assert!(!network.wants_again(), "nothing waits");
+        network
+            .moved(
+                crate::Scope::Cluster,
+                Ipv4Addr::new(10, 1, 2, 3),
+                &Place::On { worker: OTHER },
+                Position(6),
+            )
+            .expect("moved");
+        let again = network.again();
+        assert!(
+            again.load(std::sync::atomic::Ordering::SeqCst),
+            "a move's entry waits: the next pass applies, though the routes are the same"
+        );
+        let mut later = given.clone();
+        later.nets[0].at = Position(7);
+        network
+            .apply(&later)
+            .expect("a state that has not caught up");
+        assert!(network.wants_again(), "it still waits");
+        later.nets[0].place = Place::On { worker: OTHER };
+        later.nets[0].at = Position(8);
+        network.apply(&later).expect("the state that caught up");
+        assert!(
+            !again.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing waits any more: the passes after apply only what changes"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_clusters_nets_moved_mark_clears_once_the_state_caught_up_though_nothing_else_changed() {
+    isolated("own-mark", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-mark");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        network
+            .tap(&first, crate::Scope::Cluster, address)
+            .expect("the tap");
+        let mut given = routes(&first);
+        let at = |given: &mut Routes, at: u64| {
+            for net in &mut given.nets {
+                net.at = Position(at);
+            }
+        };
+        at(&mut given, 5);
+        network.apply(&given).expect("apply at 5");
+        network
+            .moved(
+                crate::Scope::Cluster,
+                address,
+                &Place::Here { tap: first.clone() },
+                Position(50),
+            )
+            .expect("moved where the state already has it");
+        at(&mut given, 10);
+        network
+            .apply(&given)
+            .expect("a pass whose routes were read before the move");
+        for later in [60, 61, 62] {
+            at(&mut given, later);
+            network.apply(&given).expect("a later pass");
+        }
+        let nets: Vec<(Address, maps::Net)> = ordered(&mut network, names::NETS);
+        let entry = nets
+            .iter()
+            .find(|(key, _)| *key == address.octets())
+            .map(|(_, net)| (net.at, net.moved))
+            .expect("the net's entry");
+        assert_eq!(entry, (62, 0));
+        assert!(!network.wants_again());
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_map_emptied_behind_the_network_is_found_and_written_again_by_the_next_apply() {
+    isolated("drift-map", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-drift");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        let given = routes(&first);
+        network.apply(&given).expect("apply");
+        assert_eq!(network.drifted().expect("compared"), None);
+        let keys: Vec<Address> = table::<Address, maps::Net>(&mut network.ebpf, names::NETS)
+            .expect("the nets")
+            .keys()
+            .collect::<Result<_, _>>()
+            .expect("keys");
+        for key in &keys {
+            table::<Address, maps::Net>(&mut network.ebpf, names::NETS)
+                .expect("the nets")
+                .remove(key)
+                .expect("removed behind the worker");
+        }
+        let why = network.drifted().expect("compared").expect("found");
+        assert!(why.contains(names::NETS), "{why}");
+        network.redo();
+        assert!(
+            network.wants_again(),
+            "the next pass applies whatever the routes"
+        );
+        network.apply(&given).expect("the next apply");
+        assert_eq!(network.drifted().expect("compared"), None, "written again");
+        assert_eq!(
+            ordered::<Address, maps::Net>(&mut network, names::NETS).len(),
+            keys.len()
+        );
+    });
+}
+
 /// A connection the programs keep of `machine`, from a caller's `port`.
 fn connection(machine: [u8; 4], port: u8) -> maps::FlowKey {
     maps::FlowKey {

@@ -811,6 +811,14 @@ struct Expected {
 /// one attempt of its move.
 type PartsLaid = Arc<tokio::sync::watch::Sender<u32>>;
 
+/// The reader a move's rounds read through, and the regions it was made
+/// for: the last reads through it only while the machine's regions are
+/// still those.
+struct KeptReader {
+    reader: module_calls::Reader,
+    regions: Vec<module_calls::Placed>,
+}
+
 /// What a move's rounds leave for the switch.
 struct Rounds {
     /// What is left to send with the last.
@@ -824,6 +832,14 @@ struct Rounds {
     disks_ready: bool,
     /// Why the disks were not ready, when they were not.
     disks_wait: Option<String>,
+    /// The rounds' reader, kept to read the last when the last is read
+    /// through the same kind of reader: let go of after the hold.
+    reader: Option<KeptReader>,
+    /// How its connections were carried, when that was done before the
+    /// rounds ended.
+    carrying: Option<redirect::Carrying>,
+    /// When the rounds ended.
+    ended: Option<Instant>,
 }
 
 impl Rounds {
@@ -834,6 +850,9 @@ impl Rounds {
             disks: None,
             disks_ready: false,
             disks_wait: None,
+            reader: None,
+            carrying: None,
+            ended: None,
         }
     }
 }
@@ -901,6 +920,10 @@ struct Shared<C, P> {
     /// The addresses whose connections are to be forgotten, and where the
     /// network's maps are pinned: both used without the network's lock.
     to_forget: Option<(Arc<Mutex<virtax_network::Marks>>, PathBuf)>,
+    /// The network's word that its next pass must apply whatever the
+    /// routes, and the names of its taps: both read without its lock.
+    network_again: Option<Arc<std::sync::atomic::AtomicBool>>,
+    taps_here: Option<Arc<Mutex<BTreeSet<virtax_network::TapName>>>>,
     /// What the host's speaker is to be told, when this host has an endpoint.
     speaker: Option<tokio::sync::watch::Sender<Option<crate::speaker::Told>>>,
     /// What the host's speaker has answered for.
@@ -1124,6 +1147,19 @@ fn connected_net(nets: &[crate::state::Net]) -> Option<&str> {
     nets.iter()
         .find(|net| net.scope.is_some())
         .map(|net| net.name.0.as_str())
+}
+
+/// Whether a pass applies `routes`, and so takes the network's lock: only
+/// when they differ from what was last applied by more than the positions
+/// every agreed change of the state moves, or when the network says its
+/// next pass must (`again`: a move's entry waits, or the links' rules were
+/// not written).
+fn applies(
+    last: Option<&virtax_network::Routes>,
+    routes: &virtax_network::Routes,
+    again: bool,
+) -> bool {
+    again || !last.is_some_and(|last| last.same_but_positions(routes))
 }
 
 /// How long a machine's start, and a move's getting ready, wait for the
@@ -1372,11 +1408,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Whether the tap `tap` is made here: by the packet programs, or by the
     /// host alone on a worker without them.
     fn is_tapped(&self, tap: &virtax_network::TapName) -> bool {
-        match &self.parts.network {
-            Some(network) => network
-                .lock()
-                .expect("the network is not poisoned")
-                .is_tapped(tap),
+        match &self.taps_here {
+            Some(taps) => lock(taps).contains(tap),
             None => self.parts.processes.has_tap(tap.as_str()),
         }
     }
@@ -1471,12 +1504,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
-    /// Reads the host's outside table back, at most every
-    /// [`OUTSIDE_LOOKED_EVERY`]: what the worker wrote is taken under the
+    /// Compares the host with what the network last applied, and reads the
+    /// host's outside table back, at most every [`OUTSIDE_LOOKED_EVERY`]: what the worker wrote is taken under the
     /// network's lock, the host is asked with no lock held, and the lock is
     /// taken again only to write the table again when something else on
     /// the host wiped it, which it says.
-    fn look_at_outside(&self) {
+    fn look_at_the_host(&self) {
         let Some(network) = &self.parts.network else {
             return;
         };
@@ -1486,6 +1519,31 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 return;
             }
             *looked = Some(Instant::now());
+        }
+        // What a pass that applied everything mended by the way: a map
+        // emptied behind the worker, a link's card remade, a device for
+        // names gone. Passes apply only what changes, so this look does.
+        let drifted = {
+            let mut network = network.lock().expect("the network is not poisoned");
+            match network.drifted() {
+                Ok(Some(why)) => {
+                    network.redo();
+                    Some(why)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(
+                        "what the network last applied cannot be compared with the host: {error:#}"
+                    );
+                    None
+                }
+            }
+        };
+        if let Some(why) = drifted {
+            tracing::warn!(
+                why,
+                "what the worker last applied is not on the host as it left it: everything is applied again at the next pass"
+            );
         }
         let written = network
             .lock()
@@ -1704,7 +1762,7 @@ enum Background {
     GiveUpUnused,
     SweepLeftOver,
     ForgetConnections,
-    LookAtOutside,
+    LookAtTheHost,
 }
 
 /// How often the host's outside table is read back: what something else on
@@ -2246,13 +2304,22 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let left = left_over::load(&left_over::path(&parts.paths.held));
         let arriving = kept_arriving(&arriving_path(&parts.paths.held));
         let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
-        let to_forget = parts.network.as_ref().map(|network| {
-            let network = network.lock().expect("the network is not poisoned");
-            (network.to_forget(), network.settings().pins.clone())
-        });
+        let (to_forget, network_again, taps_here) = match &parts.network {
+            Some(network) => {
+                let network = network.lock().expect("the network is not poisoned");
+                (
+                    Some((network.to_forget(), network.settings().pins.clone())),
+                    Some(network.again()),
+                    Some(network.taps_here()),
+                )
+            }
+            None => (None, None, None),
+        };
         let worker = Self {
             shared: Arc::new(Shared {
                 to_forget,
+                network_again,
+                taps_here,
                 parts,
                 held: Mutex::new(held),
                 spares: Mutex::default(),
@@ -3139,6 +3206,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 tracing::info!(%id, %phase, socket = %socket.display(), "found a machine running");
                 runs::found(&self.shared.runs, &id, phase == Phase::Running);
                 run_freely(&mut orders, &id, &self.shared.maybe_slowed).await;
+                crate::waiting::found(&id);
                 self.shared.attach_vmm_telemetry(&socket, orders.clone());
                 self.shared.sockets_insert(&id, &socket);
                 let slot = self.slots.entry(id).or_default();
@@ -3672,7 +3740,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .in_the_background(Background::ForgetConnections, Shared::forget_connections);
         if ticked {
             self.shared
-                .in_the_background(Background::LookAtOutside, Shared::look_at_outside);
+                .in_the_background(Background::LookAtTheHost, Shared::look_at_the_host);
         }
         self.shared
             .in_the_background(Background::GiveUpUnused, |shared| {
@@ -3859,11 +3927,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let Some(network) = self.shared.parts.network.clone() else {
             return;
         };
-        let again = network
-            .lock()
-            .expect("the network is not poisoned")
-            .wants_again();
-        if !again && lock(&self.shared.routed).as_ref() == Some(&routes) {
+        if !applies(
+            lock(&self.shared.routed).as_ref(),
+            &routes,
+            self.shared
+                .network_again
+                .as_ref()
+                .is_some_and(|again| again.load(Ordering::SeqCst)),
+        ) {
             return;
         }
         let follows = self.shared.parts.cluster.follows_now();
@@ -3874,6 +3945,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             network.apply(&routes)
         };
+        // A failed apply is tried again at the next pass, though its routes
+        // are the same: what was last applied is not these.
+        if applied.is_err() {
+            *lock(&self.shared.routed) = None;
+        }
         match applied {
             Ok(()) => *lock(&self.shared.routed) = Some(routes),
             Err(virtax_network::Error::NoTap(tap)) => {
@@ -8770,10 +8846,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         };
         let through = self.through_a_point(to, &rounds, built.is_some());
-        let Rounds { left, disks, .. } = rounds;
         let Some(through) = through else {
-            return self.move_straight(id, wanted, to, left, built, disks).await;
+            return self.move_straight(id, wanted, to, rounds, built).await;
         };
+        let Rounds {
+            left,
+            disks,
+            reader,
+            ..
+        } = rounds;
+        if let Some(kept) = reader {
+            module_calls::let_go(kept.reader).await;
+        }
         drop(disks);
         let deepest = lock(&self.held)
             .0
@@ -9177,6 +9261,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // the other worker or the disks: the rounds sent meanwhile are not the
         // rule's to slow the machine or call the move off by.
         let mut switching: Option<&'static str> = None;
+        let mut carrying: Option<redirect::Carrying> = None;
+        let rounds_ended: Instant;
         let still = straight::aim(self.shared.still, wanted.held_still_at_most);
         if let Some(why) = straight::too_short(wanted.held_still_at_most, self.switch_rest()) {
             bail!(why);
@@ -9241,7 +9327,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .context("the host module does not say what the machine wrote")?;
             let writing = asked_at.elapsed();
             asked_at = Instant::now();
-            let left: u64 = runs.iter().map(|run| run.len).sum();
+            let mut left: u64 = runs.iter().map(|run| run.len).sum();
             let share = ending.share();
             let rest = self.switch_rest();
             // Whether the rule judged this very round: a round sent while the
@@ -9397,18 +9483,60 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     if unprepared {
                         tracing::warn!(%id, %to, rounds = round + 1, "the other worker did not build its vmm ahead within {} ms of the rounds' end: it switches through a point", PREPARED_WAIT.as_millis());
                     }
+                    let straight_on = disks_ready.is_ok()
+                        && !unprepared
+                        && prepared
+                        && !self.cannot_release.load(Ordering::Relaxed);
+                    if straight_on && carrying.is_none() {
+                        // What comes before the pause is done here, while
+                        // the machine runs and before the pages it wrote
+                        // since the round are read: what it writes
+                        // meanwhile is weighed by the rounds' own rule, and
+                        // one more round is taken when it passes it. Once
+                        // a move: the guard adds one round at most.
+                        carrying = Some(self.carrying_ahead(id, wanted, to).await);
+                        let fresh = module_calls::written(&memory, regions.clone())
+                            .await
+                            .context("the host module does not say what the machine wrote")?;
+                        // The next round's writing rate is counted from
+                        // this ask, not from the round's.
+                        asked_at = Instant::now();
+                        let more: u64 = fresh.iter().map(|run| run.len).sum();
+                        let passes = straight::one_more_round(left, more, sent.rate(), still, rest);
+                        runs.extend(fresh);
+                        left += more;
+                        if passes {
+                            tracing::info!(%id, %to, round, left_bytes = left, written_bytes = more, "what the machine wrote while its switch was made ready passes the rounds' rule: one more round");
+                            before = Some(left);
+                            round += 1;
+                            continue;
+                        }
+                    }
+                    rounds_ended = Instant::now();
                     tracing::info!(%id, %to, rounds = round + 1, left_bytes = left, why, disks_ready = disks_ready.is_ok(), "the move's rounds end");
                     break;
                 }
             }
         }
-        module_calls::let_go(reader).await;
+        // The rounds' reader reads the last when it can, and is let go of
+        // after the hold: undoing a mapping of a large machine takes long,
+        // and the machine would run and write meanwhile.
+        let reader = match memory.last_reads_as_rounds() {
+            true => Some(KeptReader { reader, regions }),
+            false => {
+                module_calls::let_go(reader).await;
+                None
+            }
+        };
         Ok(Rounds {
             left: runs,
             prepared,
             disks: Some(disks),
             disks_wait: disks_ready.as_ref().err().cloned(),
             disks_ready: disks_ready.is_ok(),
+            reader,
+            carrying,
+            ended: Some(rounds_ended),
         })
     }
 

@@ -437,6 +437,19 @@ const MIB: u64 = 1 << 20;
 
 #[derive(Default)]
 struct Module {
+    /// Reads a moving machine's memory region by region, as a worker that
+    /// puts memory away does: through a reader made for a list of regions,
+    /// which reads the pages as `paged`.
+    by_region: bool,
+    /// The regions each reader made region by region was made for.
+    region_lists: Vec<Vec<(RegionName, u64, u64)>>,
+    /// Called with the number of each ask of what was written, once it is
+    /// answered, with no lock held.
+    on_ask: Option<Box<dyn FnMut(usize) + Send>>,
+    /// How many readers of a machine's memory were made.
+    readers: usize,
+    /// For each reader let go of, how many things the module had seen then.
+    let_go: Vec<usize>,
     regions: BTreeMap<RegionName, (Vec<MemoryLayerName>, MemoryLayerName)>,
     layers: BTreeSet<MemoryLayerName>,
     counter: u64,
@@ -542,6 +555,44 @@ impl crate::memory::PagesOut for WritesWhileRead {
         let written = std::mem::take(&mut module.during_read);
         module.pending.extend(written);
         Ok(())
+    }
+}
+
+/// What a page of a machine's memory read region by region holds: bytes
+/// that name where they are, none of them zero.
+fn paged(at: u64, into: &mut [u8]) {
+    for (i, byte) in into.iter_mut().enumerate() {
+        *byte = (((at + i as u64) * 31 % 251) as u8) | 1;
+    }
+}
+
+/// A reader of a machine's memory region by region (see `Module::by_region`).
+struct ByRegion(Arc<Mutex<Module>>);
+
+impl crate::memory::PagesOut for ByRegion {
+    fn read(&self, at: u64, into: &mut [u8]) -> anyhow::Result<()> {
+        paged(at, into);
+        self.0.lock().unwrap().seen.push(Seen::Read {
+            at,
+            len: into.len() as u64,
+        });
+        Ok(())
+    }
+}
+
+impl Drop for ByRegion {
+    fn drop(&mut self) {
+        let mut module = self.0.lock().unwrap();
+        let seen = module.seen.len();
+        module.let_go.push(seen);
+    }
+}
+
+impl Drop for WritesWhileRead {
+    fn drop(&mut self) {
+        let mut module = self.0.lock().unwrap();
+        let seen = module.seen.len();
+        module.let_go.push(seen);
     }
 }
 
@@ -728,7 +779,32 @@ impl Memory for FakeMemory {
     }
 
     fn reader(&self, _: &str) -> anyhow::Result<Arc<dyn crate::memory::PagesOut>> {
+        self.0.lock().unwrap().readers += 1;
         Ok(Arc::new(WritesWhileRead(Arc::clone(&self.0))))
+    }
+
+    fn reading(
+        &self,
+        memory: &str,
+        regions: &[(RegionName, u64, u64)],
+    ) -> anyhow::Result<Arc<dyn crate::memory::PagesOut>> {
+        {
+            let mut module = self.0.lock().unwrap();
+            if module.by_region {
+                module.readers += 1;
+                module.region_lists.push(regions.to_vec());
+                return Ok(Arc::new(ByRegion(Arc::clone(&self.0))));
+            }
+        }
+        self.reader(memory)
+    }
+
+    fn reading_last(
+        &self,
+        memory: &str,
+        regions: &[(RegionName, u64, u64)],
+    ) -> anyhow::Result<Arc<dyn crate::memory::PagesOut>> {
+        self.reading(memory, regions)
     }
 
     fn written(&self, _: &RegionName, _: u64) -> anyhow::Result<Vec<(u64, u64)>> {
@@ -744,6 +820,12 @@ impl Memory for FakeMemory {
         }
         let told = std::mem::take(&mut module.pending);
         module.seen.push(Seen::Written(told.clone()));
+        let hook = module.on_ask.take();
+        drop(module);
+        if let Some(mut hook) = hook {
+            hook(ask);
+            self.0.lock().unwrap().on_ask = Some(hook);
+        }
         Ok(told)
     }
 
@@ -7076,5 +7158,45 @@ fn a_machine_with_a_net_on_a_connected_network_is_named_for_a_host_without_an_en
     assert_eq!(
         super::connected_net(&[net("own", None), net("routed", Some(4001))]),
         Some("routed")
+    );
+}
+
+#[test]
+fn a_worker_whose_state_moved_a_thousand_positions_with_no_net_changed_applies_none() {
+    use virtax_network::{Egress, NetRoute, NetworkId, Place, Position, Routes, Scope};
+    let routes = |at: u64, address: [u8; 4]| Routes {
+        nets: vec![NetRoute {
+            scope: Scope::Cluster,
+            address: std::net::Ipv4Addr::from(address),
+            network: NetworkId::new("net_a"),
+            place: Place::On {
+                worker: std::net::Ipv4Addr::new(192, 168, 0, 2),
+            },
+            egress: Egress::Everything,
+            at: Position(at),
+            owner: String::from("m"),
+            name: String::from("eth0"),
+        }],
+        ..Routes::default()
+    };
+    let applied = routes(1, [10, 64, 0, 3]);
+    assert!(
+        super::applies(None, &applied, false),
+        "the first routes are applied"
+    );
+    let took_the_lock = (2..1002)
+        .filter(|at| super::applies(Some(&applied), &routes(*at, [10, 64, 0, 3]), false))
+        .count();
+    assert_eq!(
+        took_the_lock, 0,
+        "no pass of a thousand takes the network's lock"
+    );
+    assert!(
+        super::applies(Some(&applied), &routes(1002, [10, 64, 0, 3]), true),
+        "a move's entry waiting, or the links unwritten, applies all the same"
+    );
+    assert!(
+        super::applies(Some(&applied), &routes(1003, [10, 64, 0, 4]), false),
+        "a net changed is applied"
     );
 }
