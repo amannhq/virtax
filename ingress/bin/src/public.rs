@@ -79,8 +79,17 @@ struct SingleNodeSet {
     ports: Option<virtax_network::SingleNodePorts>,
 }
 
+#[derive(Clone, Copy)]
+enum Change {
+    /// Before the packet programs stop carrying them: what is no longer
+    /// handed across is taken out first, so that no caller meets a reset.
+    TakeOut,
+    /// Once the packet programs carry them: what is new is put in.
+    PutIn,
+}
+
 impl SingleNodeSet {
-    fn keep(&mut self, handed: &[(Transport, u16)]) {
+    fn change(&mut self, change: Change, handed: &[(Transport, u16)]) {
         if self.ports.is_none() {
             match virtax_network::SingleNodePorts::open(&self.pins) {
                 Ok(ports) => self.ports = Some(ports),
@@ -93,13 +102,17 @@ impl SingleNodeSet {
         let Some(ports) = self.ports.as_mut() else {
             return;
         };
-        match ports.keep(handed) {
-            Ok((0, 0)) => {}
-            Ok((added, removed)) => tracing::info!(
-                added,
-                removed,
+        let changed = match change {
+            Change::TakeOut => ports.take_out(handed),
+            Change::PutIn => ports.put_in(handed),
+        };
+        match changed {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(
+                count,
+                taken_out = matches!(change, Change::TakeOut),
                 ports = handed.len(),
-                "the single node hands across the ports this node has"
+                "the single node's set of ports follows the ports this node has"
             ),
             Err(error) => {
                 tracing::warn!(%error, "the single node's set of ports is not kept: it is opened again at the next change");
@@ -301,17 +314,31 @@ pub fn serve(
         loop {
             let view = learned.borrow_and_update().clone();
             let routes = routes(&view, &node, dns);
-            if let Some(single_node) = single_node.as_mut() {
-                single_node.keep(&handed(&view, &node, dns, &routes));
+            // Until this node has heard the cluster at all its view is empty:
+            // the set the host keeps from an earlier run is left as it is,
+            // not emptied and filled again.
+            let mut set = single_node.as_mut().filter(|_| view.at > 0);
+            let given = set.is_some().then(|| handed(&view, &node, dns, &routes));
+            if let (Some(set), Some(given)) = (set.as_mut(), given.as_deref()) {
+                set.change(Change::TakeOut, given);
             }
-            match network.apply(&routes) {
-                Ok(()) => tracing::info!(
-                    public = routes.public.len(),
-                    nets = routes.nets.len(),
-                    hosts = routes.hosts.len(),
-                    "the packet programs carry the public ports"
-                ),
-                Err(error) => tracing::warn!(%error, "the packet programs keep what they had"),
+            let applied = match network.apply(&routes) {
+                Ok(()) => {
+                    tracing::info!(
+                        public = routes.public.len(),
+                        nets = routes.nets.len(),
+                        hosts = routes.hosts.len(),
+                        "the packet programs carry the public ports"
+                    );
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "the packet programs keep what they had");
+                    false
+                }
+            };
+            if let (true, Some(set), Some(given)) = (applied, set, given.as_deref()) {
+                set.change(Change::PutIn, given);
             }
             let next = loop {
                 let woken = runtime.block_on(async {
