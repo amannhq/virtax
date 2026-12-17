@@ -123,6 +123,17 @@ fn a_single_nodes_host_hands_the_ingress_nodes_ports_across_and_keeps_the_rest()
             public_ports: std::iter::once(PORT..=PORT + 10).collect(),
             pins: pins.clone(),
         };
+        let mut wide = host.clone();
+        wide.public_ports = std::iter::once(10_000..=65_535).collect();
+        let refused = wide.up().expect_err("a range over the host's whole local port range is refused");
+        assert!(
+            refused.to_string().contains("no port for its own connections"),
+            "refused in words: {refused:#}"
+        );
+        assert!(
+            !std::path::Path::new(&format!("/run/netns/{namespace}")).exists(),
+            "and nothing is made"
+        );
         host.up().expect("the host is made ready");
         assert!(
             reserved().contains(&format!("{PORT}-{}", PORT + 10)),
