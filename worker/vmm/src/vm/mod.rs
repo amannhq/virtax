@@ -166,23 +166,32 @@ fn mend(root: &std::sync::Weak<Mutex<pci::Root>>, label: &Label, rejoin: Option<
     let began = std::time::Instant::now();
     let mut wait = MEND_FIRST;
     for tries in 1u64.. {
+        if tries > 1 {
+            let Some(root) = root.upgrade() else {
+                return;
+            };
+            let root = lock(&root);
+            match root.slot_of(label.kind, &label.name) {
+                Some(slot) if root.lost_at(slot) => {}
+                _ => return,
+            }
+        }
         let joined = rejoin.map_or(Ok(()), |rejoin| rejoin());
         let Some(root) = root.upgrade() else {
             return;
         };
+        let mut root = lock(&root);
+        let Some(slot) = root.slot_of(label.kind, &label.name) else {
+            return;
+        };
         let lost = match joined {
-            Ok(()) => {
-                let mut root = lock(&root);
-                let Some(slot) = root.slot_of(label.kind, &label.name) else {
-                    return;
-                };
-                root.repair(slot)
-            }
+            Ok(()) => root.repair(slot),
             Err(error) => {
                 if tries == 1 {
-                    tracing::warn!(device = %label.name, error = format!("{error:#}"), "a device whose link broke cannot be joined again yet: it is tried again until it can, its requests waiting meanwhile");
+                    tracing::warn!(device = %label.name, error = format!("{error:#}"), "a device whose link broke cannot be joined again yet: it is lost, and tried again until it can be had, its requests waiting meanwhile");
                 }
-                true
+                root.lose(slot);
+                root.lost_at(slot)
             }
         };
         drop(root);

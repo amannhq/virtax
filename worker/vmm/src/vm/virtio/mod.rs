@@ -993,6 +993,12 @@ impl Function for Transport {
         Transport::repair(self);
     }
 
+    fn lose(&mut self) {
+        if self.running() {
+            self.lost = true;
+        }
+    }
+
     fn announce(&self) {
         Transport::announce(self);
     }

@@ -142,6 +142,12 @@ fn a_running_device_whose_backend_is_away_past_its_patience_is_joined_again_off_
         "a processor waited {longest:?} for the PCI root while the backend was away"
     );
 
+    assert_eq!(
+        lock(&maker.root).lost(),
+        ["root"],
+        "while its backend is away the device is lost, so that a resume meanwhile is refused"
+    );
+
     away.store(false, Ordering::SeqCst);
     let back = Instant::now();
     while activated.load(Ordering::SeqCst) < 2 || !lock(&maker.root).lost().is_empty() {
