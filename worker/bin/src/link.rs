@@ -65,7 +65,12 @@ pub enum Order {
         point: PointId,
         seen: bool,
     },
-    Drop(VolumeName),
+    /// Lets a volume go: `removed` when its machine is removed, which alone
+    /// lets go a disk the storage server does not serve.
+    Drop {
+        volume: VolumeName,
+        removed: bool,
+    },
     /// Lets a volume go as it is, for a moving machine's switch.
     Release(VolumeName),
     /// Takes a released volume back, as its switch did not happen.
@@ -158,7 +163,10 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 point: point.0,
                 seen,
             }),
-            Order::Drop(volume) => O::Drop(wire::OrderDrop { volume: volume.0 }),
+            Order::Drop { volume, removed } => O::Drop(wire::OrderDrop {
+                volume: volume.0,
+                removed,
+            }),
             Order::Release(volume) => O::Release(wire::OrderRelease { volume: volume.0 }),
             Order::Resume(volume) => O::Resume(wire::OrderResume { volume: volume.0 }),
             Order::GiveUp(volume) => O::GiveUp(wire::OrderGiveUp { volume: volume.0 }),
@@ -244,7 +252,10 @@ impl TryFrom<wire::Ordered> for Order {
                 point: fetch.point.into(),
                 seen: fetch.seen,
             },
-            O::Drop(drop) => Order::Drop(drop.volume.into()),
+            O::Drop(drop) => Order::Drop {
+                volume: drop.volume.into(),
+                removed: drop.removed,
+            },
             O::Release(release) => Order::Release(release.volume.into()),
             O::Resume(resume) => Order::Resume(resume.volume.into()),
             O::GiveUp(give_up) => Order::GiveUp(give_up.volume.into()),
@@ -458,6 +469,10 @@ impl Default for Hearing {
     }
 }
 
+/// Why a Drop is failed that the storage server told dropped although it
+/// does not serve the volume and the Drop was not for a removal.
+pub const DROPPED_NOT_SERVED: &str = "told dropped a disk the storage server does not serve, whose machine is not removed: the disk stays held here, and nothing of the drop is taken";
+
 /// Why an order is failed that the storage server was given on a
 /// conversation that ended before it answered.
 pub const STARTED_AGAIN: &str =
@@ -475,7 +490,7 @@ impl Order {
             | Order::Bring(_)
             | Order::Keep { .. }
             | Order::Fetch { .. }
-            | Order::Drop(_)
+            | Order::Drop { .. }
             | Order::Release(_)
             | Order::Resume(_)
             | Order::GiveUp(_)
@@ -500,7 +515,7 @@ impl Order {
             | Order::WarmHeld(_)
             | Order::Keep { .. }
             | Order::Fetch { .. }
-            | Order::Drop(_)
+            | Order::Drop { .. }
             | Order::Release(_)
             | Order::Resume(_)
             | Order::GiveUp(_)
@@ -641,6 +656,19 @@ impl Hearing {
 
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
+    }
+
+    /// Whether a Dropped told for `volume` leaves it held: the storage server
+    /// does not serve it, and no Drop for a removal of its machine waits for
+    /// an answer. The worker, not the server, knows the machine is not
+    /// removed.
+    fn keeps_held(&self, volume: &VolumeName) -> bool {
+        self.read(|heard| heard.behind.contains_key(volume))
+            && self
+                .unanswered(&|order| {
+                    matches!(order, Order::Drop { volume: of, removed: true } if of == volume)
+                })
+                .is_empty()
     }
 
     /// The orders the storage server has not answered yet that `of` picks.
@@ -799,7 +827,7 @@ impl Link {
         match &order {
             Order::Warm(volume)
             | Order::WarmHeld(volume)
-            | Order::Drop(volume)
+            | Order::Drop { volume, .. }
             | Order::Release(volume)
             | Order::GiveUp(volume)
             | Order::TakeOver { volume, .. } => {
@@ -1158,10 +1186,25 @@ async fn hear<C: Cluster>(
                         heard.behind.insert(volume, LayerName::from(behind.live));
                     });
                 }
+                T::Dropped(dropped)
+                    if heard.keeps_held(&VolumeName::from(dropped.volume.clone())) =>
+                {
+                    let volume = VolumeName::from(dropped.volume);
+                    tracing::error!(%volume, "{DROPPED_NOT_SERVED}");
+                    let cut = heard.unanswered(&|order| {
+                        matches!(order, Order::Drop { volume: of, .. } | Order::GiveUp(of) if *of == volume)
+                    });
+                    heard.answered(|order| cut.iter().any(|waiting| waiting.same(order)));
+                    heard.change(|heard| {
+                        for order in cut {
+                            heard.failed.push((order, DROPPED_NOT_SERVED.to_owned()));
+                        }
+                    });
+                }
                 T::Dropped(dropped) => {
                     tracing::info!(volume = dropped.volume, "told dropped");
                     heard.answered(|order| {
-                        matches!(order, Order::Drop(volume) | Order::GiveUp(volume) if volume.0 == dropped.volume)
+                        matches!(order, Order::Drop { volume, .. } | Order::GiveUp(volume) if volume.0 == dropped.volume)
                     });
                     heard.change(|heard| {
                         let volume = VolumeName::from(dropped.volume.clone());

@@ -743,7 +743,7 @@ async fn a_disk_of_a_machine_kept_as_arriving_is_given_up_whatever_the_storage_s
     );
     coming.shared.arriving(&MachineId::from("m"), false);
     assert!(
-        matches!(coming.shared.letting_go(&volume, false), LettingGo::By(Order::Drop(dropped)) if dropped == volume),
+        matches!(coming.shared.letting_go(&volume, false), LettingGo::By(Order::Drop { volume: dropped, removed: false }) if dropped == volume),
         "no longer arriving here: dropped"
     );
     coming.end().await;
@@ -849,7 +849,7 @@ async fn beside_a_storage_server_of_the_build_before_a_disk_is_let_go_by_a_drop(
     )
     .await;
     assert!(
-        matches!(coming.shared.letting_go(&volume, false), LettingGo::By(Order::Drop(dropped)) if dropped == volume),
+        matches!(coming.shared.letting_go(&volume, false), LettingGo::By(Order::Drop { volume: dropped, removed: false }) if dropped == volume),
         "let go by a Drop, as the build before did"
     );
     crate::link::heard_for_test(
@@ -924,7 +924,7 @@ async fn a_disk_of_a_machine_that_never_ran_here_waits_for_the_storage_servers_w
     )
     .await;
     assert!(
-        matches!(coming.shared.letting_go(&volume, false), LettingGo::By(Order::Drop(dropped)) if dropped == volume),
+        matches!(coming.shared.letting_go(&volume, false), LettingGo::By(Order::Drop { volume: dropped, removed: false }) if dropped == volume),
         "dropped, as before, beside a server of the build before"
     );
     coming.end().await;

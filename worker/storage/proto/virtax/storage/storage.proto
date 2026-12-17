@@ -407,6 +407,11 @@ message OrderFetch {
 
 message OrderDrop {
   string volume = 1;
+  // The volume's machine is removed. A Drop not for a removal (and one from
+  // a worker of a build before, which says nothing) of a volume this server
+  // does not serve, its live layer not in its store, is refused: the worker
+  // keeps such a disk held until its machine is removed.
+  bool removed = 2;
 }
 
 // Let a volume go as it is, for a moving machine's switch: put what its live

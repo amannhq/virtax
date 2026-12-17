@@ -1924,7 +1924,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             return LettingGo::Kept;
         }
         if refused {
-            return LettingGo::By(Order::Drop(volume.clone()));
+            return LettingGo::By(Order::Drop {
+                volume: volume.clone(),
+                removed,
+            });
         }
         let arriving = !held && {
             let arriving = lock(&self.arriving).clone();
@@ -1939,9 +1942,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 LettingGo::By(Order::GiveUp(volume.clone()))
             }
             (false, true, None) => LettingGo::AwaitsWord,
-            (false, true, Some(false)) | (false, false, _) => {
-                LettingGo::By(Order::Drop(volume.clone()))
-            }
+            (false, true, Some(false)) | (false, false, _) => LettingGo::By(Order::Drop {
+                volume: volume.clone(),
+                removed,
+            }),
         }
     }
 
@@ -5063,7 +5067,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             DROPPING,
             "its disks to be let go",
             |order| {
-                matches!(order, Order::Drop(volume) | Order::GiveUp(volume) if volumes.contains(volume))
+                matches!(order, Order::Drop { volume, .. } | Order::GiveUp(volume) if volumes.contains(volume))
             },
             |heard| {
                 volumes
