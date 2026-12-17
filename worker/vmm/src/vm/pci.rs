@@ -160,10 +160,23 @@ impl Config {
     }
 }
 
+/// The bit of `slot` in a word of one bit per slot.
+pub fn slot_bit(slot: usize) -> u32 {
+    u32::try_from(slot)
+        .ok()
+        .and_then(|slot| 1u32.checked_shl(slot))
+        .unwrap_or(0)
+}
+
 pub struct Root {
     functions: Vec<Option<Box<dyn Function>>>,
     host: Option<Config>,
     address: u32,
+    /// The slots whose device was taken away before the machine let go of
+    /// it, one bit each: its driver may still reach the slot's window, and
+    /// its eject comes late. No device goes there until it does, and that
+    /// eject takes nothing away.
+    owed: u32,
 }
 
 impl Default for Root {
@@ -178,6 +191,7 @@ impl Root {
             functions: (0..SLOTS).map(|_| None).collect(),
             host: None,
             address: 0,
+            owed: 0,
         }
     }
 
@@ -191,11 +205,38 @@ impl Root {
     }
 
     pub fn free(&self) -> Option<usize> {
-        (1..SLOTS).find(|slot| self.functions[*slot].is_none())
+        (1..SLOTS).find(|slot| self.open(*slot))
     }
 
     pub fn free_but(&self, not: usize) -> Option<usize> {
-        (1..SLOTS).find(|slot| *slot != not && self.functions[*slot].is_none())
+        (1..SLOTS).find(|slot| *slot != not && self.open(*slot))
+    }
+
+    fn open(&self, slot: usize) -> bool {
+        self.functions[slot].is_none() && self.owed & slot_bit(slot) == 0
+    }
+
+    /// Takes away the device in `slot` though the machine has not let go of
+    /// it: the slot stays empty until the machine ejects it.
+    pub fn take_away(&mut self, slot: usize) -> Option<Box<dyn Function>> {
+        self.owed |= slot_bit(slot);
+        self.remove(slot)
+    }
+
+    /// The machine ejected the device in `slot`: it is taken away, unless it
+    /// was taken away already, when only the slot is free again.
+    pub fn ejected(&mut self, slot: usize) -> Option<Box<dyn Function>> {
+        match self.owed & slot_bit(slot) {
+            0 => self.remove(slot),
+            _ => {
+                self.owed &= !slot_bit(slot);
+                tracing::info!(
+                    slot,
+                    "the machine let go late of a device taken away: its slot is free again"
+                );
+                None
+            }
+        }
     }
 
     pub fn place(&mut self, slot: usize, function: Box<dyn Function>) -> bool {
