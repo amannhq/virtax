@@ -98,9 +98,10 @@ fn refusals(object: &[u8]) -> Vec<String> {
 
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
-fn every_program_of_the_worker_and_of_the_ingress_loads() {
+fn every_program_of_the_worker_of_the_ingress_and_of_the_host_loads() {
     let mut refused = refusals(virtax_network::programs());
     refused.extend(refusals(virtax_network::edge_programs()));
+    refused.extend(refusals(virtax_network::host_programs()));
     assert!(
         refused.is_empty(),
         "the verifier of {} refuses:\n{}",

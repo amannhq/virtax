@@ -19,6 +19,50 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Make a single node's host ready for its three programs, or take back what that made
+    Host {
+        #[command(subcommand)]
+        action: HostAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostAction {
+    /// Make the ingress node's namespace, its veth, the nodes' addresses and the host's programs; what is there is kept
+    Up(HostFlags),
+    /// Take back all that `up` made
+    Down(HostFlags),
+}
+
+#[derive(clap::Args)]
+struct HostFlags {
+    /// The network namespace the ingress node runs in
+    #[arg(long, default_value = "vx-ingress")]
+    namespace: String,
+    /// The card the public address is on
+    #[arg(long)]
+    card: String,
+    /// The host's public address: the cluster's range
+    #[arg(long)]
+    address: std::net::Ipv4Addr,
+    /// The worker's address on the host's end of the veth
+    #[arg(long)]
+    worker_at: std::net::Ipv4Addr,
+    /// The ingress node's address, on its end of the veth
+    #[arg(long)]
+    ingress_at: std::net::Ipv4Addr,
+    /// Control's address on the host's end of the veth
+    #[arg(long)]
+    control_at: std::net::Ipv4Addr,
+    /// The length of the nodes' block's prefix
+    #[arg(long, default_value_t = 29)]
+    prefix: u8,
+    /// A span of ports the range gives out, as 30000-32767 or one port; once for each
+    #[arg(long = "public-ports")]
+    public_ports: Vec<String>,
+    /// Where the host's programs pin their links and maps
+    #[arg(long, default_value = virtax_network::HOST_PIN_DIRECTORY)]
+    pins: PathBuf,
 }
 
 #[derive(clap::Args)]
@@ -33,13 +77,62 @@ struct NodeFlags {
     edge: Vec<String>,
 }
 
+fn host(action: HostAction) -> ExitCode {
+    let (up, flags) = match action {
+        HostAction::Up(flags) => (true, flags),
+        HostAction::Down(flags) => (false, flags),
+    };
+    let done = flags
+        .public_ports
+        .iter()
+        .map(|span| virtax_ingress::host::span(span))
+        .collect::<anyhow::Result<Vec<_>>>()
+        .and_then(|public_ports| {
+            let host = virtax_ingress::host::Host {
+                namespace: flags.namespace,
+                card: flags.card,
+                address: flags.address,
+                worker: flags.worker_at,
+                ingress: flags.ingress_at,
+                control: flags.control_at,
+                prefix: flags.prefix,
+                public_ports,
+                pins: flags.pins,
+            };
+            match up {
+                true => host.up(),
+                false => host.down(),
+            }
+        });
+    match done {
+        Ok(()) => {
+            println!(
+                "{}",
+                match up {
+                    true => "the host is ready for its three programs",
+                    false => "the host's side is taken back",
+                }
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let flags = Flags::parse();
-    if let Some(Command::CheckConfig { config }) = flags.command {
-        return virtax_program::checked::config_checked(
-            virtax_ingress::configuration::Configuration::load(&config).map(drop),
-        );
+    match flags.command {
+        Some(Command::CheckConfig { config }) => {
+            return virtax_program::checked::config_checked(
+                virtax_ingress::configuration::Configuration::load(&config).map(drop),
+            );
+        }
+        Some(Command::Host { action }) => return host(action),
+        None => {}
     }
     let NodeFlags {
         config,

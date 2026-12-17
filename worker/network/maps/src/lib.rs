@@ -19,6 +19,29 @@ pub const LARGEST_SEGMENT: u16 = MTU - 40;
 
 pub const PIN_DIRECTORY: &str = "/sys/fs/bpf/virtax-net";
 
+/// Where a single node's host pins its two programs and their maps: the
+/// card's, which hands the ports the ingress node has across into its
+/// namespace, and the veth's, which sends what it answers out of the card.
+pub const HOST_PIN_DIRECTORY: &str = "/sys/fs/bpf/virtax-host";
+
+/// What the host's programs are told: the public address, the host's end of
+/// the veth (whose peer is the ingress node's), the card, and the hardware
+/// address of the ingress node's end, which a packet handed across is given.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostConfig {
+    pub address: Address,
+    pub veth: u32,
+    pub card: u32,
+    pub peer: Hardware,
+    pub _pad: [u8; 2],
+}
+
+/// The key of a port the host hands across: its protocol and its number.
+pub const fn host_port(protocol: u8, port: u16) -> u32 {
+    (protocol as u32) << 16 | port as u32
+}
+
 pub type Address = [u8; 4];
 pub type Hardware = [u8; 6];
 
@@ -308,6 +331,8 @@ pub mod flags {
 }
 
 pub mod names {
+    pub const HOST_CONFIG: &str = "VIRTAX_HOST_CONFIG";
+    pub const HOST_PORTS: &str = "VIRTAX_HOST_PORTS";
     pub const NETS: &str = "VIRTAX_NETS";
     pub const TAPS: &str = "VIRTAX_TAPS";
     pub const HOSTS: &str = "VIRTAX_HOSTS";
@@ -397,6 +422,8 @@ pub mod most {
     pub const SCOPES: u32 = 4_096;
     pub const RANGES: u32 = 4_096;
     pub const NAMES_DEVICES: u32 = 4_096;
+    /// Every port of both protocols a single node's address may give out.
+    pub const HOST_PORTS: u32 = 131_072;
 }
 
 pub mod reason {
@@ -525,8 +552,8 @@ pub struct Trace {
 #[cfg(feature = "user")]
 mod user {
     use super::{
-        Back, Blocks, Config, Egress, Fabric, FlowKey, Host, Left, Net, PortKey, Public, Range,
-        Scoped, Tap, Through, Trace,
+        Back, Blocks, Config, Egress, Fabric, FlowKey, Host, HostConfig, Left, Net, PortKey,
+        Public, Range, Scoped, Tap, Through, Trace,
     };
 
     macro_rules! pod {
@@ -538,6 +565,6 @@ mod user {
 
     pod!(
         Net, Tap, Host, PortKey, FlowKey, Through, Left, Public, Back, Egress, Config, Trace,
-        Blocks, Scoped, Fabric, Range
+        Blocks, Scoped, Fabric, Range, HostConfig
     );
 }

@@ -1,0 +1,324 @@
+//! A single node's host, made ready for its three programs and taken back:
+//! the ingress node's network namespace and its veth, the nodes' own
+//! addresses, the public address in the namespace, what the namespace sends
+//! out masqueraded, the host kept off the range's ports, and the host's two
+//! programs that hand the ingress node's ports across. Run by a unit before
+//! the three programs on every start of the host; every step leaves what is
+//! there already as it is, so a run again changes nothing.
+
+use std::net::Ipv4Addr;
+use std::ops::RangeInclusive;
+use std::path::PathBuf;
+use std::process::Command;
+
+use anyhow::{Context, bail};
+
+/// The host's end of the veth, and the ingress node's.
+pub const VETH: &str = "vx-ing";
+pub const PEER: &str = "vx-ing0";
+/// The hardware address of the ingress node's end, fixed so that the host's
+/// program writes it into what it hands across without asking.
+pub const PEER_HARDWARE: [u8; 6] = [0x02, 0x76, 0x78, 0x69, 0x6e, 0x67];
+const TABLE: &str = "virtax-host";
+
+#[derive(Debug, Clone)]
+pub struct Host {
+    pub namespace: String,
+    pub card: String,
+    pub address: Ipv4Addr,
+    pub worker: Ipv4Addr,
+    pub ingress: Ipv4Addr,
+    pub control: Ipv4Addr,
+    pub prefix: u8,
+    pub public_ports: Vec<RangeInclusive<u16>>,
+    pub pins: PathBuf,
+}
+
+/// A span of ports as the flag gives it: `30000-32767`, or one port.
+pub fn span(text: &str) -> anyhow::Result<RangeInclusive<u16>> {
+    let (low, high) = text.split_once('-').unwrap_or((text, text));
+    let low: u16 = low
+        .trim()
+        .parse()
+        .with_context(|| format!("{text} is no span of ports"))?;
+    let high: u16 = high
+        .trim()
+        .parse()
+        .with_context(|| format!("{text} is no span of ports"))?;
+    if low == 0 || low > high {
+        bail!("{text} is no span of ports");
+    }
+    Ok(low..=high)
+}
+
+fn hardware(address: [u8; 6]) -> String {
+    address
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn run(program: &str, arguments: &[&str]) -> anyhow::Result<()> {
+    let output = Command::new(program)
+        .args(arguments)
+        .output()
+        .with_context(|| format!("{program} does not run"))?;
+    if !output.status.success() {
+        bail!(
+            "{program} {} failed: {}",
+            arguments.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn ip(arguments: &[&str]) -> anyhow::Result<()> {
+    run("ip", arguments)
+}
+
+fn nft(ruleset: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut child = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("nft does not run")?;
+    child
+        .stdin
+        .take()
+        .context("nft's input")?
+        .write_all(ruleset.as_bytes())?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!(
+            "nft failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn there(path: &str) -> bool {
+    std::path::Path::new(path).exists()
+}
+
+fn device_here(name: &str) -> bool {
+    Command::new("ip")
+        .args(["link", "show", "dev", name])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+const RESERVED: &str = "/proc/sys/net/ipv4/ip_local_reserved_ports";
+
+/// The ports the kernel's list reserves, as spans.
+fn reserved() -> anyhow::Result<Vec<RangeInclusive<u16>>> {
+    let text = std::fs::read_to_string(RESERVED).context("the host's reserved ports")?;
+    text.trim()
+        .split(',')
+        .filter(|part| !part.trim().is_empty())
+        .map(span)
+        .collect()
+}
+
+fn write_reserved(spans: &[RangeInclusive<u16>]) -> anyhow::Result<()> {
+    let text = spans
+        .iter()
+        .map(|span| match span.start() == span.end() {
+            true => span.start().to_string(),
+            false => format!("{}-{}", span.start(), span.end()),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    // An empty list is written as an empty line: the kernel takes nothing
+    // written as no change.
+    std::fs::write(RESERVED, format!("{text}\n")).context("the host's reserved ports")
+}
+
+/// The ports of `spans`, one by one, kept to the spans no wider than the
+/// kernel takes them.
+fn ports(spans: &[RangeInclusive<u16>]) -> std::collections::BTreeSet<u16> {
+    spans.iter().flat_map(|span| span.clone()).collect()
+}
+
+fn spans_of(ports: &std::collections::BTreeSet<u16>) -> Vec<RangeInclusive<u16>> {
+    let mut spans: Vec<RangeInclusive<u16>> = Vec::new();
+    for port in ports.iter().copied() {
+        match spans.last_mut() {
+            Some(span) if u32::from(*span.end()) + 1 == u32::from(port) => {
+                *span = *span.start()..=port;
+            }
+            _ => spans.push(port..=port),
+        }
+    }
+    spans
+}
+
+impl Host {
+    fn block(&self) -> String {
+        let mask = u32::MAX
+            .checked_shl(32 - u32::from(self.prefix))
+            .unwrap_or(0);
+        let network = Ipv4Addr::from(u32::from(self.worker) & mask);
+        format!("{network}/{}", self.prefix)
+    }
+
+    /// Makes the host ready for its three programs. Whatever is there
+    /// already is kept, so that a run on a host that has it changes nothing.
+    pub fn up(&self) -> anyhow::Result<()> {
+        if !(8..=30).contains(&self.prefix) {
+            bail!(
+                "a block of /{} holds no three nodes' addresses",
+                self.prefix
+            );
+        }
+        let namespace = self.namespace.as_str();
+        if !there(&format!("/run/netns/{namespace}")) {
+            ip(&["netns", "add", namespace])?;
+        }
+        if !device_here(VETH) {
+            ip(&[
+                "link", "add", VETH, "type", "veth", "peer", "name", PEER, "netns", namespace,
+            ])?;
+        }
+        let prefix = self.prefix.to_string();
+        for at in [self.worker, self.control] {
+            ip(&["address", "replace", &format!("{at}/{prefix}"), "dev", VETH])?;
+        }
+        ip(&["link", "set", VETH, "up"])?;
+        let inside = |arguments: &[&str]| {
+            let mut all = vec!["-n", namespace];
+            all.extend_from_slice(arguments);
+            ip(&all)
+        };
+        inside(&["link", "set", PEER, "address", &hardware(PEER_HARDWARE)])?;
+        inside(&[
+            "address",
+            "replace",
+            &format!("{}/{prefix}", self.ingress),
+            "dev",
+            PEER,
+        ])?;
+        inside(&["link", "set", PEER, "up"])?;
+        inside(&["link", "set", "lo", "up"])?;
+        inside(&[
+            "address",
+            "replace",
+            &format!("{}/32", self.address),
+            "dev",
+            "lo",
+        ])?;
+        inside(&[
+            "route",
+            "replace",
+            "default",
+            "via",
+            &self.worker.to_string(),
+        ])?;
+        // The namespace asks who has the host's end from its own address on
+        // the veth: asked from the public address, which the host has too,
+        // the host would never answer.
+        run(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                namespace,
+                "sysctl",
+                "-qw",
+                "net.ipv4.conf.all.arp_announce=2",
+                &format!("net.ipv4.conf.{PEER}.arp_announce=2"),
+            ],
+        )?;
+        std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").context("forwarding on the host")?;
+        let mut reserve = ports(&reserved()?);
+        reserve.extend(ports(&self.public_ports));
+        write_reserved(&spans_of(&reserve))?;
+        let source = virtax_network::widest_outside(&self.public_ports)
+            .context("the range's ports leave the host none to send out from")?;
+        nft(&format!(
+            "table ip {TABLE} {{\n\
+             \tchain out {{ type nat hook postrouting priority srcnat; policy accept; }}\n\
+             }}\n\
+             flush chain ip {TABLE} out\n\
+             add rule ip {TABLE} out oifname \"{card}\" ip saddr {block} meta l4proto {{ tcp, udp }} masquerade to :{low}-{high}\n\
+             add rule ip {TABLE} out oifname \"{card}\" ip saddr {block} masquerade\n",
+            card = self.card,
+            block = self.block(),
+            low = source.start(),
+            high = source.end(),
+        ))?;
+        virtax_network::hand_across(&virtax_network::HostSide {
+            pins: self.pins.clone(),
+            address: self.address,
+            card: self.card.clone(),
+            veth: VETH.to_owned(),
+            peer: PEER_HARDWARE,
+        })?;
+        tracing::info!(
+            namespace,
+            card = self.card,
+            address = %self.address,
+            worker = %self.worker,
+            ingress = %self.ingress,
+            control = %self.control,
+            "the host is ready for its three programs"
+        );
+        Ok(())
+    }
+
+    /// Takes back all that `up` made. What is gone already is let be.
+    pub fn down(&self) -> anyhow::Result<()> {
+        virtax_network::take_back(&self.pins)?;
+        if device_here(VETH) {
+            ip(&["link", "del", VETH])?;
+        }
+        if there(&format!("/run/netns/{}", self.namespace)) {
+            ip(&["netns", "del", &self.namespace])?;
+        }
+        if nft(&format!("delete table ip {TABLE}\n")).is_err() {
+            tracing::debug!("the host's table was gone already");
+        }
+        let mut reserve = ports(&reserved()?);
+        for port in ports(&self.public_ports) {
+            reserve.remove(&port);
+        }
+        write_reserved(&spans_of(&reserve))?;
+        tracing::info!(namespace = self.namespace, "the host's side is taken back");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spans_of_ports_read_and_write_as_the_kernel_lists_them() {
+        assert_eq!(span("30000-32767").unwrap(), 30_000..=32_767);
+        assert_eq!(span("443").unwrap(), 443..=443);
+        assert!(span("0-10").is_err());
+        assert!(span("20-10").is_err());
+        let joined = ports(&[30_000..=30_002, 30_003..=30_004, 443..=443]);
+        assert_eq!(spans_of(&joined), vec![443..=443, 30_000..=30_004]);
+    }
+
+    #[test]
+    fn the_nodes_block_is_the_one_their_addresses_share() {
+        let host = Host {
+            namespace: "vx-ingress".into(),
+            card: "eth0".into(),
+            address: Ipv4Addr::new(203, 0, 113, 10),
+            worker: Ipv4Addr::new(10, 255, 255, 249),
+            ingress: Ipv4Addr::new(10, 255, 255, 250),
+            control: Ipv4Addr::new(10, 255, 255, 251),
+            prefix: 29,
+            public_ports: Vec::new(),
+            pins: PathBuf::from("/sys/fs/bpf/virtax-host"),
+        };
+        assert_eq!(host.block(), "10.255.255.248/29");
+    }
+}

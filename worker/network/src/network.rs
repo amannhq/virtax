@@ -75,7 +75,7 @@ pub(crate) const NAMES: &str = "names";
 pub(crate) const EDGES: &str = "edges";
 
 #[derive(Clone, Copy, Debug)]
-enum Program {
+pub(crate) enum Program {
     AtTheMachine,
     AtTheConnectedMachine,
     FromTheFabric,
@@ -84,6 +84,8 @@ enum Program {
     FromThisHost,
     AtTheEdge,
     BackOut,
+    ToTheIngress,
+    FromTheIngress,
 }
 
 impl Program {
@@ -110,7 +112,7 @@ impl Program {
         }
     }
 
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::AtTheMachine => "at_the_machine",
             Self::AtTheConnectedMachine => "at_the_connected_machine",
@@ -120,6 +122,8 @@ impl Program {
             Self::FromThisHost => "from_this_host",
             Self::AtTheEdge => "at_the_edge",
             Self::BackOut => "back_out",
+            Self::ToTheIngress => "to_the_ingress",
+            Self::FromTheIngress => "from_the_ingress",
         }
     }
 }
@@ -2056,7 +2060,7 @@ fn take_the_edge_away(pins: &Path) -> Result<(), Error> {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Order {
+pub(crate) enum Order {
     First,
     Last,
 }
@@ -2071,14 +2075,14 @@ impl Order {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Hook {
+pub(crate) struct Hook {
     index: u32,
     kind: TcAttachType,
     order: Order,
 }
 
 impl Hook {
-    const fn new(index: u32, kind: TcAttachType, order: Order) -> Self {
+    pub(crate) const fn new(index: u32, kind: TcAttachType, order: Order) -> Self {
         Self { index, kind, order }
     }
 
@@ -2125,7 +2129,12 @@ fn pinned(program: Program, hook: Hook, pin: &Path) -> Result<Option<FdLink>, Er
     Ok(None)
 }
 
-fn attach(ebpf: &mut Ebpf, program: Program, hook: Hook, pin: &Path) -> Result<(), Error> {
+pub(crate) fn attach(
+    ebpf: &mut Ebpf,
+    program: Program,
+    hook: Hook,
+    pin: &Path,
+) -> Result<(), Error> {
     let link = pinned(program, hook, pin)?;
     let classifier = classifier(ebpf, program)?;
     let failed = |source| Error::Program {
@@ -2197,7 +2206,7 @@ fn device(netlink: &mut Netlink, name: &str, kind: Kind) -> Result<u32, Error> {
     Ok(index)
 }
 
-fn classifier(ebpf: &mut Ebpf, program: Program) -> Result<&mut SchedClassifier, Error> {
+pub(crate) fn classifier(ebpf: &mut Ebpf, program: Program) -> Result<&mut SchedClassifier, Error> {
     ebpf.program_mut(program.name())
         .ok_or(Error::NoProgram(program.name()))?
         .try_into()

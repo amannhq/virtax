@@ -3,6 +3,7 @@ pub mod cluster;
 pub mod configuration;
 pub mod dns;
 pub mod gateway;
+pub mod host;
 mod metered;
 pub mod proxy;
 pub mod public;
