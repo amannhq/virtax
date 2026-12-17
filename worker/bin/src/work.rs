@@ -1414,12 +1414,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
-    /// Reads the host's outside table back, at most every
-    /// [`OUTSIDE_LOOKED_EVERY`]: what the worker wrote is taken under the
+    /// Compares the host with what the network last applied, and reads the
+    /// host's outside table back, at most every [`OUTSIDE_LOOKED_EVERY`]: what the worker wrote is taken under the
     /// network's lock, the host is asked with no lock held, and the lock is
     /// taken again only to write the table again when something else on
     /// the host wiped it, which it says.
-    fn look_at_outside(&self) {
+    fn look_at_the_host(&self) {
         let Some(network) = &self.parts.network else {
             return;
         };
@@ -1429,6 +1429,31 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 return;
             }
             *looked = Some(Instant::now());
+        }
+        // What a pass that applied everything mended by the way: a map
+        // emptied behind the worker, a link's card remade, a device for
+        // names gone. Passes apply only what changes, so this look does.
+        let drifted = {
+            let mut network = network.lock().expect("the network is not poisoned");
+            match network.drifted() {
+                Ok(Some(why)) => {
+                    network.redo();
+                    Some(why)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(
+                        "what the network last applied cannot be compared with the host: {error:#}"
+                    );
+                    None
+                }
+            }
+        };
+        if let Some(why) = drifted {
+            tracing::warn!(
+                why,
+                "what the worker last applied is not on the host as it left it: everything is applied again at the next pass"
+            );
         }
         let written = network
             .lock()
@@ -1646,7 +1671,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 enum Background {
     GiveUpUnused,
     SweepLeftOver,
-    LookAtOutside,
+    LookAtTheHost,
 }
 
 /// How often the host's outside table is read back: what something else on
@@ -3616,7 +3641,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.route();
         if ticked {
             self.shared
-                .in_the_background(Background::LookAtOutside, Shared::look_at_outside);
+                .in_the_background(Background::LookAtTheHost, Shared::look_at_the_host);
         }
         self.shared
             .in_the_background(Background::GiveUpUnused, |shared| {

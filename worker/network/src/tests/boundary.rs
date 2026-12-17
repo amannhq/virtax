@@ -137,6 +137,29 @@ fn settings_with_an_endpoint(mut settings: Settings) -> Settings {
 /// connected network at [`CONNECTED`] and one of the cluster's own at
 /// [`OWN`], each with its tap's queue open, and the fabric having said that
 /// 172.16.0.0/16 is reached at [`FAR`].
+/// The routes opened() applies: a net of the cluster's own and one of the
+/// connected network, each at its tap here.
+fn opened_routes() -> Routes {
+    let own = tap("vx-own0");
+    let connected = tap("vx-conn0");
+    let vni = crate::Vni::new(VNI).expect("a number");
+    let mut given = routes(&own);
+    given.nets.truncate(1);
+    given.nets[0].egress = Egress::Everything;
+    let mut net = given.nets[0].clone();
+    net.scope = crate::Scope::Evpn(vni);
+    net.address = CONNECTED;
+    net.network = NetworkId::new("network-c");
+    net.place = Place::Here { tap: connected };
+    given.nets.push(net);
+    given.connected = vec![crate::ConnectedRoute {
+        vni,
+        network: NetworkId::new("network-c"),
+        range: Block::new(Ipv4Addr::new(10, 0, 0, 0), 24).expect("a block"),
+    }];
+    given
+}
+
 fn opened(settings: Settings, endpoints: &[Ipv4Addr]) -> (Network, std::fs::File, std::fs::File) {
     let pins = settings.pins.clone();
     let mut network =
@@ -153,23 +176,7 @@ fn opened(settings: Settings, endpoints: &[Ipv4Addr]) -> (Network, std::fs::File
     network
         .tap(&connected, crate::Scope::Evpn(vni), CONNECTED)
         .expect("the tap of a connected network");
-    let mut given = routes(&own);
-    given.nets.truncate(1);
-    given.nets[0].egress = Egress::Everything;
-    let mut net = given.nets[0].clone();
-    net.scope = crate::Scope::Evpn(vni);
-    net.address = CONNECTED;
-    net.network = NetworkId::new("network-c");
-    net.place = Place::Here {
-        tap: connected.clone(),
-    };
-    given.nets.push(net);
-    given.connected = vec![crate::ConnectedRoute {
-        vni,
-        network: NetworkId::new("network-c"),
-        range: Block::new(Ipv4Addr::new(10, 0, 0, 0), 24).expect("a block"),
-    }];
-    network.apply(&given).expect("apply");
+    network.apply(&opened_routes()).expect("apply");
     let mut ways = [virtax_fabric_maps::Way::default(); virtax_fabric_maps::MOST_WAYS];
     ways[0] = virtax_fabric_maps::Way {
         endpoint: FAR.octets(),
@@ -1088,5 +1095,31 @@ fn a_host_that_loses_its_endpoint_loses_the_fabrics_rules_first_and_a_stop_after
         assert!(!the_rules_are_there(), "the rules go with the endpoint");
         assert_eq!(system::index(crate::FABRIC_TUNNEL), None);
         assert!(!fabric_pin.exists());
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_links_card_remade_behind_the_network_is_found_and_its_rules_written_again_by_the_next_apply() {
+    isolated("drift-link", |settings| {
+        let world = World::new("drift");
+        let (mut network, _own, _machine) = opened(settings, &[FAR]);
+        assert_eq!(network.drifted().expect("compared"), None);
+        let far = &world.far;
+        sh(&format!(
+            "ip link delete l1
+            ip link add l1 type veth peer name s1 netns {far}
+            ip address add 10.200.1.1/30 dev l1
+            ip link set l1 up"
+        ));
+        let why = network.drifted().expect("compared").expect("found");
+        assert!(why.contains("l1"), "{why}");
+        network.redo();
+        network.apply(&opened_routes()).expect("the next apply");
+        assert_eq!(
+            network.drifted().expect("compared"),
+            None,
+            "the links' rules written again"
+        );
     });
 }

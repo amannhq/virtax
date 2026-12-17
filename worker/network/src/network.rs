@@ -198,6 +198,9 @@ pub struct Network {
     connected_applied: Option<ConnectedApplied>,
     /// How many applies wrote the connected networks' part, for the tests.
     pub(crate) connected_writes: u64,
+    /// How many entries the last apply left in each of the maps of the
+    /// routes: what a look compares the maps with.
+    written: Vec<(&'static str, usize)>,
     /// The programs' drops by reason, as last asked.
     dropped: Vec<u64>,
     /// The nodes' and this host's own addresses, as the programs see them.
@@ -353,6 +356,7 @@ impl Network {
             again: Arc::default(),
             connected_applied: None,
             connected_writes: 0,
+            written: Vec::new(),
             dropped: Vec::new(),
             nodes,
             translated: None,
@@ -516,6 +520,57 @@ impl Network {
     /// the network's lock.
     pub fn again(&self) -> Arc<std::sync::atomic::AtomicBool> {
         Arc::clone(&self.again)
+    }
+
+    /// What of the last apply is no longer on the host, if anything: a map
+    /// of the routes holding another number of entries than it left (one
+    /// emptied behind the worker), a card named as a link to the fabric that
+    /// the links' rules were not written for (one remade), or a device for
+    /// names that is gone. Each pass applied everything before passes
+    /// applied only what changed, which mended these by the way; a look
+    /// asks this instead.
+    pub fn drifted(&mut self) -> Result<Option<String>, Error> {
+        for (name, written) in self.written.clone() {
+            let there = match name {
+                names::NETS => count::<Address, maps::Net>(&mut self.ebpf, name)?,
+                names::EGRESS => count::<Address, maps::Egress>(&mut self.ebpf, name)?,
+                names::HOSTS => count::<Address, maps::Host>(&mut self.ebpf, name)?,
+                names::SERVICES => count::<Address, u8>(&mut self.ebpf, name)?,
+                names::SCOPED_NETS => count::<maps::Scoped, maps::Net>(&mut self.ebpf, name)?,
+                names::SCOPED_EGRESS => count::<maps::Scoped, maps::Egress>(&mut self.ebpf, name)?,
+                _ => written,
+            };
+            if there != written {
+                return Ok(Some(format!(
+                    "the map {name} holds {there} entries where the last apply left {written}"
+                )));
+            }
+        }
+        if let (Some(_), Some(endpoint)) = (self.fabric, &self.settings.endpoint)
+            && let Some(card) = endpoint.links.iter().find(|link| {
+                system::index(link.as_str())
+                    .is_some_and(|index| !self.fabric_links.contains(&index))
+            })
+        {
+            return Ok(Some(format!(
+                "the link {card} is a card the links' rules were not written for"
+            )));
+        }
+        for (vni, index) in &self.names_made {
+            if system::index(&naming::device(*vni)) != Some(*index) {
+                return Ok(Some(format!(
+                    "the device for names of routed network {vni} is gone"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Has the next pass apply everything, the connected networks' part
+    /// too, whatever the routes: after drifted() found something.
+    pub fn redo(&mut self) {
+        self.connected_applied = None;
+        self.again.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn share_taps(&self) {
@@ -1214,7 +1269,11 @@ impl Network {
         // What the connected networks need is written only when it is not
         // what the last apply wrote: an apply that changes none of it, as
         // most do, spends nothing on it.
-        if self.connected_applied.as_ref() != Some(&applied) {
+        // A moved scoped entry waits for an apply of the state that has it
+        // there, which only bringing the scoped nets gives: while one waits,
+        // the connected part is written whatever else is the same.
+        let scoped_pending = moved_pending::<maps::Scoped>(&mut self.ebpf, names::SCOPED_NETS)?;
+        if scoped_pending || self.connected_applied.as_ref() != Some(&applied) {
             self.connected_applied = None;
             self.connected_writes += 1;
             // The scopes before their nets: a net of a scope not yet known
@@ -1237,6 +1296,14 @@ impl Network {
             self.bring_ranges(&routes.connected)?;
             self.connected_applied = Some(applied);
         }
+        self.written = vec![
+            (names::NETS, nets.len()),
+            (names::EGRESS, egresses.len()),
+            (names::HOSTS, hosts.len()),
+            (names::SERVICES, services.len()),
+            (names::SCOPED_NETS, scoped.len()),
+            (names::SCOPED_EGRESS, scoped_egresses.len()),
+        ];
         let pending = moved_pending::<Address>(&mut self.ebpf, names::NETS)?
             || moved_pending::<maps::Scoped>(&mut self.ebpf, names::SCOPED_NETS)?;
         self.again.store(
@@ -2090,6 +2157,17 @@ fn last_seen<K: Pod>(
 enum MovedError {
     NoNet,
     Map(Error),
+}
+
+/// How many entries the map `name` holds.
+fn count<K: Pod, V: Pod>(ebpf: &mut Ebpf, name: &'static str) -> Result<usize, Error> {
+    let map = table::<K, V>(ebpf, name)?;
+    let mut count = 0;
+    for key in map.keys() {
+        key.map_err(|source| Error::Map { name, source })?;
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// Whether an entry of the nets map `name` was moved (a move's redirect)

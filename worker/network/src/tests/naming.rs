@@ -535,3 +535,72 @@ fn an_apply_that_changes_nothing_of_a_connected_network_writes_nothing_for_it() 
         );
     });
 }
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_connected_nets_moved_mark_clears_once_the_state_caught_up_though_nothing_else_changed() {
+    isolated("scoped-mark", |settings| {
+        let (mut network, _own, _connected) = two_scopes_at_one_address(settings);
+        let own = tap("vx-names-own");
+        let connected = tap("vx-names-con");
+        let mut given = at_one_address(&own, &connected);
+        let at = |given: &mut Routes, at: u64| {
+            for net in &mut given.nets {
+                net.at = Position(at);
+            }
+        };
+        at(&mut given, 5);
+        network.apply(&given).expect("apply at 5");
+        network
+            .moved(
+                crate::Scope::Evpn(vni(VNI)),
+                SHARED,
+                &Place::Here {
+                    tap: connected.clone(),
+                },
+                Position(50),
+            )
+            .expect("moved where the state already has it, as a call-off does");
+        at(&mut given, 10);
+        network
+            .apply(&given)
+            .expect("a pass whose routes were read before the move");
+        for later in [60, 61, 62] {
+            at(&mut given, later);
+            network.apply(&given).expect("a later pass");
+        }
+        let entry = read::<maps::Scoped, maps::Net>(&mut network, names::SCOPED_NETS)
+            .into_iter()
+            .find(|(key, _)| key.vni == VNI && key.address == SHARED.octets())
+            .map(|(_, net)| (net.at, net.moved))
+            .expect("the connected net's entry");
+        assert_eq!(
+            entry,
+            (60, 0),
+            "the mark is cleared by the first pass of the state that caught up; the passes after change nothing of it"
+        );
+        assert!(
+            !network.wants_again(),
+            "and the passes after apply only what changes"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_device_for_names_removed_behind_the_network_is_found_and_made_again_by_the_next_apply() {
+    isolated("drift-names", |settings| {
+        let (mut network, _own, _connected) = two_scopes_at_one_address(settings);
+        let own = tap("vx-names-own");
+        let connected = tap("vx-names-con");
+        let given = at_one_address(&own, &connected);
+        assert_eq!(network.drifted().expect("compared"), None);
+        sh(&format!("ip link delete {}", crate::names_device(vni(VNI))));
+        let why = network.drifted().expect("compared").expect("found");
+        assert!(why.contains("names"), "{why}");
+        network.redo();
+        network.apply(&given).expect("the next apply");
+        assert!(crate::names_device_ready(vni(VNI)), "made again");
+        assert_eq!(network.drifted().expect("compared"), None);
+    });
+}
