@@ -269,3 +269,49 @@ async fn a_storage_server_says_what_it_serves_and_follows_now() {
     drop(worker);
     server.stop().await;
 }
+
+/// The next tell of `volume` warm `worker` hears, past any other tell.
+async fn told_warm(worker: &mut FakeWorker, volume: &str) -> virtax_storage::TellWarm {
+    loop {
+        if let told::Told::Warm(warm) = worker.told().await
+            && warm.volume == volume
+        {
+            return warm;
+        }
+    }
+}
+
+/// A storage server started again under a running machine: its vmm attaches
+/// the volume again before any worker orders it warm, as nothing here said it
+/// was. The worker is told it is warm, with the layer its writes go to, on
+/// this link and on the next (a worker started again too): a point or a
+/// hibernation of the machine waits for that word.
+#[tokio::test]
+async fn a_volume_a_vmm_attaches_to_a_storage_server_started_again_is_told_warm_on_every_link() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    let attaching = tokio::spawn({
+        let mut storage = server.storage();
+        async move {
+            storage
+                .attach(AttachRequest {
+                    volume: "disk-reattached".to_owned(),
+                    r#as: "data".to_owned(),
+                })
+                .await
+        }
+    });
+    worker.answer_volume("disk-reattached", 1 << 20).await;
+    attaching.await.unwrap().expect("served");
+    let warm = tokio::time::timeout(PATIENCE, told_warm(&mut worker, "disk-reattached"))
+        .await
+        .expect("the worker is told the volume attached again is warm");
+    assert!(!warm.live.is_empty(), "it names the layer its writes go to");
+    drop(worker);
+    let mut again = server.talk().await;
+    tokio::time::timeout(PATIENCE, told_warm(&mut again, "disk-reattached"))
+        .await
+        .expect("a worker started again is told it too");
+    drop(again);
+    server.stop().await;
+}

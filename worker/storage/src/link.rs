@@ -46,6 +46,9 @@ struct Said {
     /// what no machine coming to it has.
     followed: BTreeMap<VolumeName, crate::engine::Followed>,
     held: BTreeSet<VolumeName>,
+    /// The volumes this storage server has told anything of since it
+    /// started: warm, dropped, released, resumed, followed or frozen.
+    spoken: BTreeSet<VolumeName>,
     failed: Vec<crate::TellFailed>,
     sizes: Option<crate::TellSizes>,
 }
@@ -70,6 +73,17 @@ impl Said {
     /// unheard are kept. The worker reports only what the cluster does not
     /// show already.
     fn remember(&mut self, told: &Told, heard: bool) {
+        if let Told::Warm { volume, .. }
+        | Told::Dropped(volume)
+        | Told::Resumed(volume)
+        | Told::Followed { volume, .. }
+        | Told::Frozen { volume, .. } = told
+        {
+            self.spoken.insert(volume.clone());
+        }
+        if let Told::Released(released) = told {
+            self.spoken.insert(released.volume.clone());
+        }
         match told {
             Told::Warm { volume, live, held } => {
                 self.followed.remove(volume);
@@ -439,7 +453,33 @@ impl Link {
     }
 
     pub fn tell(&self, told: Told) {
+        Self::tell_in(&mut self.state(), told);
+    }
+
+    /// Tells that `volume` is warm, its writes going to `live`, unless this
+    /// storage server has told anything of it since it started: a vmm that
+    /// attaches it then, as one does after this server started again under
+    /// its running machine, is the only word of it, and the worker waits for
+    /// that word before it holds the machine for a point or a hibernation.
+    /// Once something was said, what the worker ordered since is answered by
+    /// its own tells.
+    pub fn attached_unsaid(&self, volume: &VolumeName, live: Option<LayerName>, held: bool) {
         let mut state = self.state();
+        if state.said.spoken.contains(volume) {
+            return;
+        }
+        tracing::info!(%volume, ?live, "a vmm attached a volume nothing was told of since this storage server started: it is told warm");
+        Self::tell_in(
+            &mut state,
+            Told::Warm {
+                volume: volume.clone(),
+                live,
+                held,
+            },
+        );
+    }
+
+    fn tell_in(state: &mut State, told: Told) {
         let heard = state
             .talk
             .as_ref()
