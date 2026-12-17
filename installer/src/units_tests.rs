@@ -62,7 +62,7 @@ fn the_worker_waits_for_its_storage_server_and_tries_again_without_end_and_stora
     );
     let waits = WORKER_UNIT
         .lines()
-        .position(|line| line.starts_with("ExecStartPre=/bin/sh -c 'for _ in $(seq 1 300); do [ -S /run/virtax/storage/link.sock ] && [ -S /run/virtax/storage/blocks.sock ] && exit 0;"));
+        .position(|line| line.starts_with("ExecStartPre=/bin/sh -c 'for _ in $(seq 1 300); do systemctl is-active --quiet virtax-storage.service && [ -S /run/virtax/storage/link.sock ] && [ -S /run/virtax/storage/blocks.sock ] && exit 0;"));
     let starts = WORKER_UNIT
         .lines()
         .position(|line| line.starts_with("ExecStart="));
@@ -135,7 +135,7 @@ fn as_root_a_storage_server_whose_target_comes_late_brings_the_worker_up_when_it
         storage.contains(&format!(
             "ExecStartPost=/bin/sh -c 'for _ in $(seq 1 300); do [ -S {at}/link.sock ]"
         )) && worker.contains(&format!(
-            "ExecStartPre=/bin/sh -c 'for _ in $(seq 1 300); do [ -S {at}/link.sock ]"
+            "ExecStartPre=/bin/sh -c 'for _ in $(seq 1 300); do systemctl is-active --quiet {own}-storage.service && [ -S {at}/link.sock ]"
         )),
         "{storage}{worker}"
     );
@@ -222,6 +222,25 @@ fn as_root_a_storage_server_whose_target_comes_late_brings_the_worker_up_when_it
             state("worker"),
             "inactive",
             "a worker stopped on purpose stays stopped through systemd's own restart of its storage server"
+        );
+
+        std::fs::remove_file(&reachable).expect("the target goes away");
+        manager(&format!("kill --signal=KILL {own}-storage.service"));
+        assert!(
+            std::path::Path::new(&format!("{at}/link.sock")).exists(),
+            "a storage server killed hard leaves its sockets"
+        );
+        manager(&format!("start --no-block {own}-worker.service"));
+        std::thread::sleep(Duration::from_secs(5));
+        assert_ne!(
+            state("worker"),
+            "active",
+            "the worker waits for a live storage server, not for the sockets a dead one left"
+        );
+        std::fs::write(&reachable, "").expect("the target answers again");
+        assert!(
+            until(&|| state("worker") == "active", Duration::from_secs(90)),
+            "the worker is up once the storage server is live again"
         );
     });
     drop(
