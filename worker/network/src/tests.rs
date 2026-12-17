@@ -1227,6 +1227,10 @@ fn the_outside_card_translates_every_net_and_no_other_table_is_touched() {
             "{table}"
         );
         assert!(
+            !table.contains("masquerade to"),
+            "a worker given no public ports masquerades as before, with no span: {table}"
+        );
+        assert!(
             table.contains("10.1.2.3") && table.contains("10.1.2.4"),
             "{table}"
         );
@@ -3415,9 +3419,16 @@ fn a_single_nodes_masquerade_keeps_its_source_ports_off_the_range() {
             text.contains("masquerade to :32768-65535"),
             "TCP and UDP take their source ports above the range: {text}"
         );
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let within = lines
+            .iter()
+            .position(|line| line.ends_with("masquerade to :32768-65535"));
+        let plain = lines
+            .iter()
+            .position(|line| line.ends_with("@nets masquerade"));
         assert!(
-            text.contains("@nets masquerade"),
-            "the rest is translated plainly: {text}"
+            matches!((within, plain), (Some(within), Some(plain)) if within < plain),
+            "the rest is translated plainly, after TCP and UDP took the span: {text}"
         );
         let (_, nets) = network.outside_written().expect("written");
         assert!(
