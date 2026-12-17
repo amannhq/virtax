@@ -29,18 +29,45 @@ fn without(text: &str, keys: &[&str]) -> String {
 }
 
 #[test]
-fn the_storage_server_has_no_start_limit_and_brings_the_worker_up_with_it() {
+fn the_worker_waits_for_its_storage_server_and_tries_again_without_end_and_storage_pulls_nothing() {
+    for unit in [STORAGE_UNIT, WORKER_UNIT] {
+        for line in [
+            "StartLimitIntervalSec=0",
+            "Restart=on-failure",
+            "RestartSteps=10",
+            "RestartMaxDelaySec=60s",
+        ] {
+            assert!(unit.lines().any(|seen| seen == line), "{line}: {unit}");
+        }
+    }
     assert!(
-        STORAGE_UNIT.contains("\nStartLimitIntervalSec=0\n"),
+        STORAGE_UNIT
+            .lines()
+            .any(|line| line == "Wants=network-online.target"),
         "{STORAGE_UNIT}"
     );
     assert!(
-        STORAGE_UNIT.contains("\nWants=network-online.target virtax-worker.service\n"),
+        !STORAGE_UNIT.contains("virtax-worker.service"),
         "{STORAGE_UNIT}"
     );
     assert!(
-        WORKER_UNIT.contains("\nRequires=virtax-storage.service\n")
-            && WORKER_UNIT.contains("After=network-online.target virtax-storage.service\n"),
+        WORKER_UNIT
+            .lines()
+            .any(|line| line == "Wants=network-online.target virtax-storage.service")
+            && WORKER_UNIT
+                .lines()
+                .any(|line| line == "After=network-online.target virtax-storage.service")
+            && !WORKER_UNIT.contains("Requires="),
+        "{WORKER_UNIT}"
+    );
+    let waits = WORKER_UNIT
+        .lines()
+        .position(|line| line.starts_with("ExecStartPre=/bin/sh -c 'for _ in $(seq 1 300); do [ -S /run/virtax/storage/link.sock ] && [ -S /run/virtax/storage/blocks.sock ] && exit 0;"));
+    let starts = WORKER_UNIT
+        .lines()
+        .position(|line| line.starts_with("ExecStart="));
+    assert!(
+        matches!((waits, starts), (Some(waits), Some(starts)) if waits < starts),
         "{WORKER_UNIT}"
     );
 }
@@ -48,8 +75,11 @@ fn the_storage_server_has_no_start_limit_and_brings_the_worker_up_with_it() {
 /// The two units as the installer writes them, under this machine's own
 /// systemd, each named for this test alone and with stand-in programs: a
 /// storage server whose pool target is not reachable yet fails, is started
-/// again by systemd until the target answers, and the worker, whose start
-/// failed with it, is up once the storage server is. Skipped, and said, on a
+/// again by systemd until the target answers, and the worker, which waits for
+/// its sockets, is up once the storage server is. A worker stopped on purpose
+/// stays stopped through a restart of the storage server and through
+/// systemd's own restart of it after it died, and a worker that runs goes on
+/// running when the storage server stops under it. Skipped, and said, on a
 /// machine that no systemd manages.
 #[test]
 #[ignore = "needs root and a machine systemd manages: ./check runs it with sudo"]
@@ -70,6 +100,7 @@ fn as_root_a_storage_server_whose_target_comes_late_brings_the_worker_up_when_it
         &storage_program,
         format!(
             "#!/bin/sh\n[ -e {reachable} ] || {{ echo 'the target is not reachable yet' >&2; exit 1; }}\n\
+             rm -f {at}/link.sock {at}/blocks.sock\n\
              exec python3 -c 'import socket, sys, time\nkept = []\nfor path in sys.argv[1:]:\n    s = socket.socket(socket.AF_UNIX)\n    s.bind(path)\n    s.listen()\n    kept.append(s)\ntime.sleep(1e9)' {at}/link.sock {at}/blocks.sock\n",
             reachable = reachable.display()
         ),
@@ -95,7 +126,7 @@ fn as_root_a_storage_server_whose_target_comes_late_brings_the_worker_up_when_it
             "RuntimeDirectory",
             "StateDirectory",
             "EnvironmentFile",
-            "ExecStartPre",
+            "ExecStartPre=/sbin/modprobe",
             "ExecStart=",
         ],
     )
@@ -103,8 +134,10 @@ fn as_root_a_storage_server_whose_target_comes_late_brings_the_worker_up_when_it
     assert!(
         storage.contains(&format!(
             "ExecStartPost=/bin/sh -c 'for _ in $(seq 1 300); do [ -S {at}/link.sock ]"
+        )) && worker.contains(&format!(
+            "ExecStartPre=/bin/sh -c 'for _ in $(seq 1 300); do [ -S {at}/link.sock ]"
         )),
-        "{storage}"
+        "{storage}{worker}"
     );
     let written = [
         (format!("{own}-storage.service"), storage),
@@ -152,8 +185,43 @@ fn as_root_a_storage_server_whose_target_comes_late_brings_the_worker_up_when_it
             "the storage server is up once the target answers"
         );
         assert!(
-            until(&|| state("worker") == "active", Duration::from_secs(10)),
+            until(&|| state("worker") == "active", Duration::from_secs(60)),
             "the worker is up once the storage server is"
+        );
+
+        manager(&format!("stop {own}-storage.service"));
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(
+            state("worker"),
+            "active",
+            "a worker goes on running when its storage server stops under it"
+        );
+        manager(&format!("start {own}-storage.service"));
+
+        manager(&format!("stop {own}-worker.service"));
+        manager(&format!("restart {own}-storage.service"));
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(state("storage"), "active");
+        assert_eq!(
+            state("worker"),
+            "inactive",
+            "a worker stopped on purpose stays stopped through a restart of its storage server"
+        );
+
+        let before = restarts();
+        manager(&format!("kill --signal=KILL {own}-storage.service"));
+        assert!(
+            until(
+                &|| restarts() > before && state("storage") == "active",
+                Duration::from_secs(30)
+            ),
+            "systemd starts the storage server again after it died"
+        );
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(
+            state("worker"),
+            "inactive",
+            "a worker stopped on purpose stays stopped through systemd's own restart of its storage server"
         );
     });
     drop(
