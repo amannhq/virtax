@@ -157,6 +157,38 @@ fn spans_of(ports: &std::collections::BTreeSet<u16>) -> Vec<RangeInclusive<u16>>
     spans
 }
 
+const LOCAL: &str = "/proc/sys/net/ipv4/ip_local_port_range";
+
+/// The ports the host takes for its own connections.
+fn local_range() -> anyhow::Result<RangeInclusive<u16>> {
+    let text = std::fs::read_to_string(LOCAL).context("the host's local port range")?;
+    let mut bounds = text.split_whitespace().map(str::parse::<u16>);
+    match (bounds.next(), bounds.next()) {
+        (Some(Ok(low)), Some(Ok(high))) if low <= high => Ok(low..=high),
+        _ => bail!("the host's local port range reads as {text:?}"),
+    }
+}
+
+/// How many ports of `local` the host keeps for its own connections once
+/// `reserved` is kept from it.
+fn local_ports_left(
+    local: &RangeInclusive<u16>,
+    reserved: &std::collections::BTreeSet<u16>,
+) -> usize {
+    local
+        .clone()
+        .filter(|port| !reserved.contains(port))
+        .count()
+}
+
+fn shown(spans: &[RangeInclusive<u16>]) -> String {
+    spans
+        .iter()
+        .map(|span| format!("{}-{}", span.start(), span.end()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl SingleNode {
     fn block(&self) -> String {
         let mask = u32::MAX
@@ -173,6 +205,20 @@ impl SingleNode {
             bail!(
                 "a block of /{} holds no three nodes' addresses",
                 self.prefix
+            );
+        }
+        // The range's ports are kept from the host's own connections: a
+        // range that covers the host's whole local port range would leave it
+        // none, and nothing is made.
+        let local = local_range()?;
+        let mut kept = ports(&reserved()?);
+        kept.extend(ports(&self.public_ports));
+        if local_ports_left(&local, &kept) == 0 {
+            bail!(
+                "the range's ports ({}) cover the host's whole local port range ({}-{}): the host would have no port for its own connections; give the range ports outside it, as 30000-32767",
+                shown(&self.public_ports),
+                local.start(),
+                local.end()
             );
         }
         let namespace = self.namespace.as_str();
@@ -307,6 +353,22 @@ mod tests {
         assert!(span("20-10").is_err());
         let joined = ports(&[30_000..=30_002, 30_003..=30_004, 443..=443]);
         assert_eq!(spans_of(&joined), vec![443..=443, 30_000..=30_004]);
+    }
+
+    #[test]
+    #[expect(
+        clippy::single_range_in_vec_init,
+        reason = "each list holds the range's spans, one span or more"
+    )]
+    fn a_range_that_covers_the_hosts_local_ports_leaves_it_none() {
+        let local = 32_768..=60_999;
+        assert_eq!(local_ports_left(&local, &ports(&[30_000..=32_767])), 28_232);
+        assert_eq!(local_ports_left(&local, &ports(&[10_000..=65_535])), 0);
+        assert_eq!(
+            local_ports_left(&local, &ports(&[32_768..=50_000, 50_001..=60_999])),
+            0
+        );
+        assert_eq!(local_ports_left(&local, &ports(&[32_768..=60_998])), 1);
     }
 
     #[test]
