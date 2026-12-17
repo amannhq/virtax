@@ -870,10 +870,21 @@ impl Staged {
     /// its local store as it was, or emptied when `emptied`, as a new disk or
     /// an emptied directory leaves it. The worker runs on.
     async fn restart_storage(&mut self, emptied: bool) {
+        self.stop_storage().await;
+        self.start_storage(emptied);
+    }
+
+    /// Stops the storage server; the worker runs on, its link down.
+    async fn stop_storage(&mut self) {
         if let Some(serving) = self.storage.take() {
             serving.stop.cancel();
             let _ = serving.served.await;
         }
+    }
+
+    /// Starts the storage server again, its local store emptied when
+    /// `emptied`.
+    fn start_storage(&mut self, emptied: bool) {
         if emptied {
             std::fs::remove_dir_all(self.directory.path().join("local")).unwrap();
         }

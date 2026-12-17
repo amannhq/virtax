@@ -468,25 +468,42 @@ impl Engine {
             Err(Asking::No(_)) => return Ok(()),
             Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
         };
-        let Some(live) = record.chain.live else {
-            return Ok(());
+        self.refuse_unless_held(identity, volume, &record, &segments)
+            .map(drop)
+    }
+
+    /// Refuses `volume`, not warm here, from then on, when the store is new
+    /// to this server and the record has its live layer open here, not left
+    /// by another worker, with no local record of it and no map of it in the
+    /// pool; tells the worker so. Answers the live layer refused.
+    fn refuse_unless_held(
+        &self,
+        identity: &crate::identity::Identity,
+        volume: &VolumeName,
+        record: &super::cluster::Volume,
+        segments: &[Segment],
+    ) -> Result<Option<LayerName>, EngineError> {
+        let Some(live) = record.chain.live.clone() else {
+            return Ok(None);
         };
         let open_here = record.open.as_ref() == Some(&self.shared.pools.node);
-        if !open_here
+        if !identity.fresh()
+            || !open_here
+            || record.left.is_some()
             || identity.is_behind(&live)
             || LayerStore::exists(&self.shared.layers_root, live.as_str())
         {
-            return Ok(());
+            return Ok(None);
         }
         let any = AnyLayer::Disk(live.clone());
         if !self
             .shared
             .pools
-            .find(&any, &segments)?
+            .find(&any, segments)?
             .map_writers
             .is_empty()
         {
-            return Ok(());
+            return Ok(None);
         }
         tracing::error!(%volume, layer = %live, store = identity.id(), "a live layer the volume's record has open on this worker is not in this store, which is new to this server: what the pool has of it may lack its newest writes, so it is not served here");
         identity
@@ -497,9 +514,9 @@ impl Engine {
             })?;
         self.shared.tell(Told::Behind {
             volume: volume.clone(),
-            live,
+            live: live.clone(),
         });
-        Ok(())
+        Ok(Some(live))
     }
 
     /// The layer the writes of `volume`, warm here, go to.
@@ -1857,6 +1874,14 @@ impl Engine {
                 tracing::info!(%volume, layer = %live, "a volume not served here, its live layer not in this store, is dropped without opening it");
                 self.shared.tell(Told::Dropped(volume.clone()));
                 return Ok(());
+            }
+            if let Some(identity) = self.shared.identity.get()
+                && let Some(live) = self.refuse_unless_held(identity, volume, &record, &segments)?
+            {
+                return Err(EngineError::Behind {
+                    volume: volume.clone(),
+                    layer: live,
+                });
             }
             let open_here = record.open.as_ref() == Some(&self.shared.pools.node);
             let left_here = record

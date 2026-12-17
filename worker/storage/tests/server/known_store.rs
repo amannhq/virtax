@@ -498,3 +498,48 @@ async fn a_volume_arriving_by_a_move_on_a_new_store_is_served() {
     drop(worker);
     server.stop().await;
 }
+
+/// A Drop of a volume open here, on a store new to the server and before any
+/// worker knows it, as a Drop cut by the restart is given again as the link
+/// opens: its live layer is not in the store, and letting it go would let a
+/// worker open it from what the pool has of it. It is refused, never told
+/// dropped, and the volume is told not served.
+#[tokio::test]
+async fn a_drop_before_known_store_on_a_new_store_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = directory.path().join("local");
+    let server = start(&local).await;
+    assert!(store_of(&local).1);
+    let mut worker = server.talk().await;
+    worker.order(ordered::Order::Drop(virtax_storage::OrderDrop {
+        volume: "disk-dropped".to_owned(),
+    }));
+    worker.answer_volume("disk-dropped", 1 << 20).await;
+    let mut said = Vec::new();
+    let behind = tokio::time::timeout(PATIENCE, async {
+        loop {
+            match worker.told().await {
+                told::Told::Behind(behind) if behind.volume == "disk-dropped" => return behind,
+                told::Told::Dropped(dropped) => said.push(dropped.volume),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the volume is told not served");
+    assert_eq!(behind.live, "disk-dropped-live");
+    while let Ok(told) = tokio::time::timeout(Duration::from_millis(300), worker.told()).await {
+        if let told::Told::Dropped(dropped) = told {
+            said.push(dropped.volume);
+        }
+    }
+    assert!(said.is_empty(), "never told dropped: {said:?}");
+    assert!(
+        std::fs::read_to_string(local.join("store"))
+            .unwrap()
+            .contains("disk-dropped"),
+        "the store keeps it refused"
+    );
+    drop(worker);
+    server.stop().await;
+}

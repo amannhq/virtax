@@ -167,3 +167,50 @@ async fn a_worker_started_again_never_lets_a_disk_not_served_go() {
     }
     staged.down().await;
 }
+
+/// A machine stopped while its storage server is down: the Drop of its disk
+/// is cut, and given again as the link opens, before the worker names what
+/// is open here, to a server started on an emptied store. The Drop is
+/// refused, the disk stays held here and not served, and the machine is
+/// stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drop_cut_by_a_restart_on_an_emptied_store_leaves_the_disk_held() {
+    let mut staged = Staged::up(44).await;
+    until("the new store is known", || !store_of(&staged).0).await;
+    staged.machine("mch-cut-drop", SMALL).await;
+    staged.stop_storage().await;
+    staged
+        .propose(cluster::change::Change::StopMachine(cluster::StopMachine {
+            machine: "mch-cut-drop".into(),
+            force: true,
+            grace: 0,
+        }))
+        .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    staged.start_storage(true);
+    staged
+        .until_phase("mch-cut-drop", model::Phase::Stopped)
+        .await;
+    until("the disk is refused", || {
+        store_of(&staged)
+            .1
+            .values()
+            .any(|volume| volume.as_str() == Some("dsk-mch-cut-drop"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        staged
+            .control
+            .repository()
+            .agreed()
+            .1
+            .table::<virtax_cluster::state::Volumes>()
+            .get(&String::from("dsk-mch-cut-drop"))
+            .and_then(|found| found.held.clone())
+            .as_deref(),
+        Some("worker-0"),
+        "the disk stays held here"
+    );
+    staged.down().await;
+}
