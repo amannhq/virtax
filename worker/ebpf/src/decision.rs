@@ -1,5 +1,5 @@
 use aya_ebpf::bindings::{BPF_F_INGRESS, TC_ACT_SHOT};
-use aya_ebpf::helpers::bpf_redirect;
+use aya_ebpf::helpers::{bpf_redirect, bpf_redirect_peer};
 use aya_ebpf::programs::TcContext;
 use virtax_network_maps::{Address, Config, Trace, reason};
 
@@ -33,8 +33,17 @@ pub enum Reason {
 pub enum Decision {
     Host,
     Drop(Reason),
-    Redirect { ifindex: u32 },
-    Wrap { remote: Address, wrapped: u32 },
+    Redirect {
+        ifindex: u32,
+    },
+    Wrap {
+        remote: Address,
+        wrapped: u32,
+    },
+    /// Into the namespace behind the veth whose host's end this is.
+    Peer {
+        ifindex: u32,
+    },
 }
 
 impl Decision {
@@ -58,6 +67,13 @@ impl Decision {
             ),
             Self::Redirect { ifindex } => (
                 redirect(ifindex),
+                Trace {
+                    ifindex,
+                    ..Trace::default()
+                },
+            ),
+            Self::Peer { ifindex } => (
+                peer(ifindex),
                 Trace {
                     ifindex,
                     ..Trace::default()
@@ -139,6 +155,11 @@ pub fn wrapped_naming(
 fn arrive(ifindex: u32) -> i32 {
     // SAFETY: bpf_redirect only records where the packet goes once the program returns.
     unsafe { bpf_redirect(ifindex, u64::from(BPF_F_INGRESS)) as i32 }
+}
+
+fn peer(ifindex: u32) -> i32 {
+    // SAFETY: bpf_redirect_peer only records where the packet goes once the program returns.
+    unsafe { bpf_redirect_peer(ifindex, 0) as i32 }
 }
 
 fn redirect(ifindex: u32) -> i32 {

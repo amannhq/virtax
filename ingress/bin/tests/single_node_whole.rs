@@ -31,6 +31,10 @@ const CONTROL: Ipv4Addr = Ipv4Addr::new(10, 255, 255, 251);
 const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 1);
 const MACHINE: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 2);
 const TAP: &str = "vx-m1";
+/// Another machine on the same single node, and its public port.
+const OTHER: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 3);
+const OTHER_TAP: &str = "vx-m2";
+const OTHERS: u16 = 30_002;
 const PORT: u16 = 30_000;
 const LATER: u16 = 30_001;
 const HTTPS: u16 = 443;
@@ -124,6 +128,7 @@ struct Names {
     world: String,
     ingress: String,
     machine: String,
+    other: String,
     worker_pins: PathBuf,
     ingress_pins: PathBuf,
     host_pins: PathBuf,
@@ -136,6 +141,7 @@ impl Names {
             world: format!("vx-world-{id}"),
             ingress: format!("vx-ing-{id}"),
             machine: format!("vx-mach-{id}"),
+            other: format!("vx-other-{id}"),
             worker_pins: PathBuf::from(format!("/sys/fs/bpf/virtax-worker-test-{id}")),
             ingress_pins: PathBuf::from(format!("/sys/fs/bpf/virtax-ingress-test-{id}")),
             host_pins: PathBuf::from(format!("/sys/fs/bpf/virtax-single-node-test-{id}")),
@@ -180,6 +186,7 @@ fn worker_settings(names: &Names) -> Settings {
         answered_from: Vec::new(),
         largest_segments: Vec::new(),
         endpoint: None,
+        single_node: Some(names.host_pins.clone()),
     }
 }
 
@@ -199,27 +206,39 @@ fn ingress_settings(names: &Names) -> Settings {
         answered_from: Vec::new(),
         largest_segments: Vec::new(),
         endpoint: None,
+        single_node: None,
     }
 }
 
-fn net(place: Place) -> NetRoute {
+fn net(address: Ipv4Addr, place: Place) -> NetRoute {
     NetRoute {
         scope: Scope::Cluster,
-        address: MACHINE,
+        address,
         network: NetworkId::new("net_1"),
         place,
         egress: Egress::Everything,
         at: Position(1),
-        owner: String::from("mch_1"),
+        owner: format!("mch_{address}"),
         name: String::from("eth0"),
     }
 }
 
 fn worker_routes() -> Routes {
     Routes {
-        nets: vec![net(Place::Here {
-            tap: TAP.parse().expect("the tap's name"),
-        })],
+        nets: vec![
+            net(
+                MACHINE,
+                Place::Here {
+                    tap: TAP.parse().expect("the tap's name"),
+                },
+            ),
+            net(
+                OTHER,
+                Place::Here {
+                    tap: OTHER_TAP.parse().expect("the tap's name"),
+                },
+            ),
+        ],
         hosts: vec![HostRoute {
             address: INGRESS,
             underlay: INGRESS,
@@ -239,7 +258,7 @@ fn public(port: u16) -> PublicRoute {
         port,
         protocol: Transport::Tcp,
         to: Target {
-            address: MACHINE,
+            address: if port == OTHERS { OTHER } else { MACHINE },
             port: SERVED,
         },
         from: None,
@@ -248,7 +267,10 @@ fn public(port: u16) -> PublicRoute {
 
 fn ingress_routes(ports: &[u16]) -> Routes {
     Routes {
-        nets: vec![net(Place::On { worker: WORKER })],
+        nets: vec![
+            net(MACHINE, Place::On { worker: WORKER }),
+            net(OTHER, Place::On { worker: WORKER }),
+        ],
         hosts: vec![HostRoute {
             address: WORKER,
             underlay: WORKER,
@@ -257,7 +279,12 @@ fn ingress_routes(ports: &[u16]) -> Routes {
         services: Vec::new(),
         nodes: Vec::new(),
         replies: Vec::new(),
-        public: ports.iter().copied().map(public).collect(),
+        public: ports
+            .iter()
+            .copied()
+            .chain(std::iter::once(OTHERS))
+            .map(public)
+            .collect(),
         connected: Vec::new(),
     }
 }
@@ -273,6 +300,13 @@ fn worker(names: &Names) -> Network {
             MACHINE,
         )
         .expect("the machine's tap");
+    network
+        .tap(
+            &OTHER_TAP.parse().expect("the tap's name"),
+            Scope::Cluster,
+            OTHER,
+        )
+        .expect("the other machine's tap");
     network
         .apply(&worker_routes())
         .expect("the worker's routes");
@@ -301,6 +335,7 @@ fn ingress(names: &Names, ports: Vec<u16>) -> std::sync::mpsc::Sender<Vec<u16>> 
             let mut handed: Vec<(Transport, u16)> =
                 ports.iter().map(|port| (Transport::Tcp, *port)).collect();
             handed.push((Transport::Tcp, HTTPS));
+            handed.push((Transport::Tcp, OTHERS));
             set.keep(&handed).expect("the set kept");
         };
         carry(&mut network, &ports);
@@ -332,25 +367,16 @@ fn ingress(names: &Names, ports: Vec<u16>) -> std::sync::mpsc::Sender<Vec<u16>> 
     outer
 }
 
-fn machine(names: &Names) {
-    run("ip", &["netns", "add", &names.machine]);
+fn machine_at(namespace: &str, tap: &str, address: Ipv4Addr, word: &'static str) {
+    run("ip", &["netns", "add", namespace]);
     run(
         "ip",
         &[
-            "link",
-            "add",
-            TAP,
-            "type",
-            "veth",
-            "peer",
-            "name",
-            "eth0",
-            "netns",
-            &names.machine,
+            "link", "add", tap, "type", "veth", "peer", "name", "eth0", "netns", namespace,
         ],
     );
     let inside = |arguments: &[&str]| {
-        let mut all = vec!["-n", names.machine.as_str()];
+        let mut all = vec!["-n", namespace];
         all.extend_from_slice(arguments);
         run("ip", &all);
     };
@@ -364,7 +390,7 @@ fn machine(names: &Names) {
     ]);
     // A machine's hardware address is made of its own address, as its vmm
     // gives it: the programs send to it and take from it by that alone.
-    let [a, b, c, d] = MACHINE.octets();
+    let [a, b, c, d] = address.octets();
     inside(&[
         "link",
         "set",
@@ -372,14 +398,19 @@ fn machine(names: &Names) {
         "address",
         &format!("02:00:{a:02x}:{b:02x}:{c:02x}:{d:02x}"),
     ]);
-    inside(&["address", "add", &format!("{MACHINE}/10"), "dev", "eth0"]);
+    inside(&["address", "add", &format!("{address}/10"), "dev", "eth0"]);
     inside(&["link", "set", "eth0", "up"]);
     inside(&["route", "add", "default", "via", &GATEWAY.to_string()]);
     answering(
-        Some(&names.machine),
-        SocketAddrV4::new(MACHINE, SERVED),
-        || String::from("machine"),
+        Some(namespace),
+        SocketAddrV4::new(address, SERVED),
+        move || String::from(word),
     );
+}
+
+fn machine(names: &Names) {
+    machine_at(&names.machine, TAP, MACHINE, "machine");
+    machine_at(&names.other, OTHER_TAP, OTHER, "other machine");
 }
 
 /// A stand-in for the ingress node's proxy: on the public address's 443,
@@ -469,6 +500,20 @@ fn carries(names: &Names, what: &str) {
         ),
         "{what}: the machine reaches the outside"
     );
+    let machine = Some(names.machine.as_str());
+    assert!(
+        answers(machine, at(OTHERS), "other machine"),
+        "{what}: a machine reaches another machine's public port on the host's own address"
+    );
+    assert!(
+        answers(machine, at(HTTPS), "machine"),
+        "{what}: a machine reaches a host through the ingress node on the host's own address"
+    );
+    assert_eq!(
+        asked(machine, at(HOSTS_OWN)),
+        None,
+        "{what}: a machine is still kept from the host's own port"
+    );
 }
 
 #[test]
@@ -530,6 +575,8 @@ fn a_single_node_carries_its_public_ports_and_keeps_the_hosts_through_every_rest
         host.down().expect("all taken back");
         run("ip", &["link", "del", TAP]);
         run("ip", &["netns", "del", &names.machine]);
+        run("ip", &["link", "del", OTHER_TAP]);
+        run("ip", &["netns", "del", &names.other]);
         remove(&names.worker_pins);
         remove(&names.ingress_pins);
         host.up().expect("the host is made ready again");
@@ -545,6 +592,7 @@ fn a_single_node_carries_its_public_ports_and_keeps_the_hosts_through_every_rest
         drop(worker_network);
         host.down().expect("all taken back");
         run("ip", &["netns", "del", &names.machine]);
+        run("ip", &["netns", "del", &names.other]);
         run("ip", &["netns", "del", &names.world]);
         remove(&names.worker_pins);
         remove(&names.ingress_pins);

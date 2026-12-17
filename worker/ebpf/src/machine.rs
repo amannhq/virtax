@@ -60,6 +60,30 @@ pub fn at_the_machine(mut ctx: TcContext, config: &Config) -> i32 {
     decision.conclude(&ctx, config)
 }
 
+const FRAGMENT_OFFSET: u16 = 0x1fff;
+
+/// On a single node: what a machine sends to the host's public address on a
+/// port the ingress node has goes into that node's namespace, as a caller's
+/// from outside does, its egress rules held to as for anything leaving. Any
+/// other port of the host's address is the host's, which the machine keeps
+/// away from as ever.
+fn handed_across(frame: Frame, packet: &Packet, source: Address) -> Option<Decision> {
+    if u16::from_be_bytes(packet.ip.fragment) & FRAGMENT_OFFSET != 0 {
+        return None;
+    }
+    if packet.ip.protocol != protocol::TCP && packet.ip.protocol != protocol::UDP {
+        return None;
+    }
+    let port = u16::from_be_bytes(packet.ports()?.destination);
+    let (veth, peer) = maps::single_node(packet.ip.destination, packet.ip.protocol, port)?;
+    if !egress::allows(maps::egress(source), &Leaving::of(packet)) {
+        return Some(Decision::Drop(Reason::Egress));
+    }
+    let ethernet = frame.ethernet()?;
+    ethernet.destination = peer;
+    Some(Decision::Peer { ifindex: veth })
+}
+
 pub fn asks_settings(packet: &Packet) -> bool {
     packet.ip.protocol == protocol::UDP
         && packet.ports().is_some_and(|ports| {
@@ -92,6 +116,9 @@ fn route(
     }
     if nodes::reaches_many(packet.ip.destination, config) {
         return Decision::Drop(Reason::Node);
+    }
+    if let Some(decision) = handed_across(frame, packet, source) {
+        return decision;
     }
     maps::seen(source);
     let flow = packet.flow(End::Source);

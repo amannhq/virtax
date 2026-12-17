@@ -28,6 +28,10 @@ pub struct Settings {
     /// Each block of this node's ranges for ports, with the largest TCP
     /// segment a caller may offer a machine through its public ports.
     pub largest_segments: Vec<(Block, u16)>,
+    /// A single node's pins, as `single-node up` pinned them: the worker's
+    /// machines send what is for a port the ingress node has on the host's
+    /// public address into that node's namespace, as a caller from outside.
+    pub single_node: Option<std::path::PathBuf>,
 }
 
 /// This host as one of a fabric's tunnel endpoints: the address the fabric

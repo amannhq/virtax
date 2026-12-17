@@ -17,6 +17,15 @@ pub enum Error {
         expected: u64,
         actual: u64,
     },
+    #[error(
+        "the single node's pinned map {map} is of another shape than this build's (its {property} is {actual}, not {expected}): `single-node up` made it and the host's programs share it, so the worker does not make it anew; run `single-node up` of this build"
+    )]
+    SingleNodeMap {
+        map: String,
+        property: &'static str,
+        expected: u64,
+        actual: u64,
+    },
     #[error("{0} is not the number of a routed network: a whole number from 1 to 16777215")]
     NotAVni(u32),
     #[error("{0:?} is not a device name: 1 to 15 visible characters, none of them / : \" or \\")]

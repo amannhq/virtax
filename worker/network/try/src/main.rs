@@ -176,6 +176,7 @@ fn settings(host: &Host) -> anyhow::Result<Settings> {
         answered_from: Vec::new(),
         largest_segments: Vec::new(),
         endpoint: None,
+        single_node: None,
     })
 }
 

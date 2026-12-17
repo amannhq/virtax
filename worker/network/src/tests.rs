@@ -102,6 +102,7 @@ fn checked_for_all<T: Send>(all: &str, name: &str, test: impl FnOnce(Settings) -
         answered_from: Vec::new(),
         largest_segments: Vec::new(),
         endpoint: None,
+        single_node: None,
     };
     std::thread::scope(|scope| {
         scope
@@ -291,6 +292,7 @@ fn the_network_opens_only_with_a_gateway_among_the_hosts_of_the_range() {
             answered_from: Vec::new(),
             largest_segments: Vec::new(),
             endpoint: None,
+            single_node: None,
         });
         assert!(
             matches!(opened, Err(Error::Gateway { .. })),

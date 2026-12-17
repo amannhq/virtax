@@ -67,6 +67,9 @@ const MAPS: [&str; 34] = [
     names::FROM_WORKER,
     names::SEGMENTS,
 ];
+/// A single node's maps, which the worker's programs read: pinned where
+/// `single-node up` pinned them, or the worker's own elsewhere.
+const SINGLE_NODE_MAPS: [&str; 2] = [names::SINGLE_NODE_CONFIG, names::SINGLE_NODE_PORTS];
 const GONE: [&str; 2] = ["VIRTAX_REPLIES", "VIRTAX_BACK"];
 pub(crate) const TAPS: &str = "taps";
 /// Where the links of the devices for names are pinned, each by its device's
@@ -334,7 +337,12 @@ impl Network {
         if !system::is_bpf(&settings.pins)? {
             return Err(Error::NotBpf(settings.pins));
         }
-        let mut ebpf = load(&settings.pins, object, &Program::WORKER)?;
+        let mut ebpf = load(
+            &settings.pins,
+            object,
+            &Program::WORKER,
+            settings.single_node.as_deref(),
+        )?;
         let connected = match Program::CONNECTED.iter().try_for_each(|program| {
             classifier(&mut ebpf, *program)?
                 .load()
@@ -1863,6 +1871,13 @@ impl Network {
         for name in MAPS.iter().chain(&GONE) {
             unpin(&self.settings.pins.join(name))?;
         }
+        // A single node's maps are the worker's own only when it has no
+        // single node: otherwise they are `single-node down`'s to take.
+        if self.settings.single_node.is_none() {
+            for name in SINGLE_NODE_MAPS {
+                unpin(&self.settings.pins.join(name))?;
+            }
+        }
         for directory in [&taps, &names_pins, &self.settings.pins] {
             std::fs::remove_dir(directory).map_err(|source| Error::File {
                 action: "removing",
@@ -1895,11 +1910,20 @@ fn pinned_meanwhile(error: &MapError) -> bool {
     )
 }
 
-fn load(pins: &Path, object: &[u8], programs: &[Program]) -> Result<Ebpf, Error> {
+fn load(
+    pins: &Path,
+    object: &[u8],
+    programs: &[Program],
+    single_node: Option<&Path>,
+) -> Result<Ebpf, Error> {
     for name in GONE {
         unpin(&pins.join(name))?;
     }
-    let paths: Vec<(&str, PathBuf)> = MAPS.iter().map(|name| (*name, pins.join(name))).collect();
+    let mut paths: Vec<(&str, PathBuf)> =
+        MAPS.iter().map(|name| (*name, pins.join(name))).collect();
+    for name in SINGLE_NODE_MAPS {
+        paths.push((name, single_node.unwrap_or(pins).join(name)));
+    }
     let mut replaced = Vec::new();
     let mut raced = 0;
     let mut ebpf = loop {
@@ -1916,6 +1940,19 @@ fn load(pins: &Path, object: &[u8], programs: &[Program]) -> Result<Ebpf, Error>
                 actual,
             })) if SPEAKERS.contains(&name.as_str()) => {
                 return Err(Error::SpeakersMap {
+                    map: name,
+                    property,
+                    expected,
+                    actual,
+                });
+            }
+            Err(EbpfError::MapError(MapError::IncompatiblePinnedMap {
+                name,
+                property,
+                expected,
+                actual,
+            })) if single_node.is_some() && SINGLE_NODE_MAPS.contains(&name.as_str()) => {
+                return Err(Error::SingleNodeMap {
                     map: name,
                     property,
                     expected,
@@ -1963,7 +2000,7 @@ fn open_edge(pins: &Path, edges: &[Edge], tunnel: u32) -> Result<Ebpf, Error> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     system::look_at_the_tunnel(TUNNEL);
-    let mut edge = load(pins, crate::edge_programs(), &Program::EDGE)?;
+    let mut edge = load(pins, crate::edge_programs(), &Program::EDGE, None)?;
     attach(
         &mut edge,
         Program::BackOut,
