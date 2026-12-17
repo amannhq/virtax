@@ -27,6 +27,9 @@ pub struct Has {
 pub struct Altered {
     sizes: BTreeMap<VolumeName, u64>,
     asked: Option<(u32, u64)>,
+    /// The conversation with the storage server the sizes were given on: a
+    /// storage server started again since may not have taken them.
+    conversation: u64,
 }
 
 impl From<&machine::Machine> for Has {
@@ -318,6 +321,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let Some(running) = self.running.as_mut() else {
             return;
         };
+        let conversation = self.shared.parts.link.heard.conversations();
+        if running.altered.conversation != conversation {
+            if running.altered.conversation != 0 {
+                tracing::info!(%id, "the storage server started again: the sizes of the machine's volumes are given again");
+                running.altered.sizes.clear();
+            }
+            running.altered.conversation = conversation;
+        }
         for disk in &running.has.blocks {
             let Some(volume) = state.volumes.get(&disk.volume) else {
                 continue;
@@ -360,14 +371,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     pub(super) fn tap(&mut self, id: &MachineId, net: &Net) -> anyhow::Result<String> {
         let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
-        {
+        // A tap the record lists is not taken as there: the record outlives
+        // a host's restart, which takes every tap with it, and a vmm that
+        // opens a tap that is not there makes a bare one, down.
+        let listed = {
             let mut held = lock(&self.held);
             let entry = held.0.entry(id.clone()).or_default();
-            if entry.taps.contains(&tap) {
-                return Ok(tap);
+            let listed = entry.taps.contains(&tap);
+            if !listed {
+                entry.taps.push(tap.clone());
             }
-            entry.taps.push(tap.clone());
-        }
+            listed
+        };
         match &self.parts.network {
             Some(network) => {
                 let address = net
@@ -376,13 +391,22 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .map_err(|_| anyhow!("{} is not an address of a net", net.address))?;
                 let scope = crate::net::scope_of_net(net)
                     .ok_or_else(|| anyhow!("net {} of {id} names no routed network", net.name))?;
+                if listed && !self.parts.processes.has_tap(&tap) {
+                    tracing::warn!(%id, %tap, "a tap the record lists is not here, as after the host started again: it is made and set up");
+                }
                 network.lock().expect("the network is not poisoned").tap(
                     &tap.parse()?,
                     scope,
                     address,
                 )?;
             }
-            None => self.parts.processes.make_tap(&tap)?,
+            None if listed && self.parts.processes.has_tap(&tap) => {}
+            None => {
+                if listed {
+                    tracing::warn!(%id, %tap, "a tap the record lists is not here, as after the host started again: it is made");
+                }
+                self.parts.processes.make_tap(&tap)?;
+            }
         }
         Ok(tap)
     }
