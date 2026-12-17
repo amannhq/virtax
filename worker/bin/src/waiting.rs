@@ -17,6 +17,9 @@ pub enum Source {
     /// A device the machine set up so that it cannot run waits for the
     /// machine to reset it; the machine runs on without it.
     Reset,
+    /// Slots of the machine take no device until it lets go of what was
+    /// taken away from them.
+    Owed,
     /// A guest service of the machine cannot be started.
     GuestServices,
     /// A net or a disk cannot be given to the running machine or taken from it.

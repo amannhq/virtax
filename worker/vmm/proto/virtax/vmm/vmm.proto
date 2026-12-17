@@ -62,6 +62,9 @@ message Busy {
   // its kind and name such as net eth0, which wait for the machine to reset
   // them; none in a sound machine. The machine runs on with them.
   repeated string reset = 7;
+  // How many PCI slots take no device until the machine ejects what was
+  // taken away from them before it let go: none in a sound machine.
+  uint32 owed = 8;
 }
 
 // What a vmm builds a machine as; a saved state only fits a machine built

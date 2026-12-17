@@ -1918,6 +1918,7 @@ enum Holding {
         u64,
         Vec<String>,
         Vec<String>,
+        u32,
         bool,
     ),
 }
@@ -1962,6 +1963,26 @@ fn say_reset(id: &MachineId, reset: &[String]) {
     waiting::says(id, waiting::Source::Reset, why);
 }
 
+/// Shows the slots of machine `id` that take no device until the machine
+/// lets go of what was taken away from them, as its waiting reason for as
+/// long as there are any: a device put in it waits for a slot of its own.
+fn say_owed(id: &MachineId, owed: u32) {
+    if owed == 0 {
+        waiting::over(id, waiting::Source::Owed);
+        return;
+    }
+    let why = match owed {
+        1 => String::from("1 slot waits for the machine to let go of a device taken away from it"),
+        owed => {
+            format!("{owed} slots wait for the machine to let go of devices taken away from it")
+        }
+    };
+    if waiting::reason(id, waiting::Source::Owed).as_deref() != Some(why.as_str()) {
+        tracing::warn!(%id, owed, "{why}");
+    }
+    waiting::says(id, waiting::Source::Owed, why);
+}
+
 async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
     let answer = tokio::time::timeout(ASKING, orders.holding(vmm::HoldingRequest {}))
         .await
@@ -1978,6 +1999,7 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
                 busy.boots,
                 busy.lost,
                 busy.reset,
+                busy.owed,
                 busy.prepared,
             )
         }
@@ -2821,7 +2843,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 self.shared.attach_vmm_telemetry(&socket, orders);
                 lock(&self.shared.spares).push(socket);
             }
-            Ok(Holding::Machine(id, Phase::Stopped, has, _, _, _, true)) => {
+            Ok(Holding::Machine(id, Phase::Stopped, has, _, _, _, _, true)) => {
                 tracing::warn!(%id, socket = %socket.display(), "found a vmm holding a machine built ahead for its move here and never run: what came of it went with this worker's restart, so the vmm is ended with its taps; the machine is neither reported stopped nor are its disks let go here");
                 if let Err(error) = self
                     .shared
@@ -5906,7 +5928,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return Ok(());
         };
         match holding(&mut running.orders).await {
-            Ok(Holding::Machine(held, phase, has, boots, lost, reset, _)) if held == *id => {
+            Ok(Holding::Machine(held, phase, has, boots, lost, reset, owed, _)) if held == *id => {
                 running.phase = phase;
                 running.has = has;
                 if phase == Phase::Paused {
@@ -5914,6 +5936,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 say_lost(id, &lost);
                 say_reset(id, &reset);
+                say_owed(id, owed);
                 if boots != running.boots {
                     tracing::info!(%id, boots, "the machine restarted itself; init is told everything again");
                     running.boots = boots;

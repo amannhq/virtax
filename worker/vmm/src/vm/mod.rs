@@ -172,9 +172,10 @@ impl Maker {
     }
 
     fn add(&self, label: Label, device: Box<dyn Backend>) -> anyhow::Result<usize> {
-        let slot = lock(&self.root)
-            .free()
-            .context("the machine has no free PCI slot")?;
+        let slot = {
+            let root = lock(&self.root);
+            root.free().with_context(|| root.no_free_slot())?
+        };
         self.place(slot, label, device)?;
         Ok(slot)
     }
@@ -268,9 +269,10 @@ fn replace_stale(
     let ejected = hotplug.eject(slot, EJECT_PATIENCE)?;
     tracing::info!(net = %net.name, ?ejected, "the net the machine was saved with is gone");
     let (label, device) = maker.net(net, tap)?;
-    let new = lock(&maker.root)
-        .free_but(slot)
-        .context("the machine has no free PCI slot")?;
+    let new = {
+        let root = lock(&maker.root);
+        root.free_but(slot).with_context(|| root.no_free_slot())?
+    };
     maker.place(new, label, device)?;
     hotplug.plugged(new)?;
     tracing::info!(net = %net.name, address = %net.address, slot = new, "the net is plugged in again under its new address");
@@ -749,7 +751,7 @@ impl Built {
             .context("the state has no legacy devices")?;
         {
             let mut root = lock(&self.root);
-            root.restore(&state.devices)?;
+            root.restore_owing(&state.devices, &state.owed)?;
             root.set_address(legacy.pci_address);
         }
         lock(&self.clock).set_index(u8::try_from(legacy.clock_index)?);
@@ -1192,6 +1194,12 @@ impl Vm {
         lock(&self.root).lost()
     }
 
+    /// How many slots take no device until the machine ejects what was taken
+    /// away from them before it let go.
+    pub fn owed(&self) -> u32 {
+        lock(&self.root).owed_count()
+    }
+
     /// The devices the machine left needing a reset, each by its kind and
     /// name: it runs on without them until it resets them.
     pub fn reset(&self) -> Vec<String> {
@@ -1217,9 +1225,9 @@ impl Vm {
             String::from("pause"),
             u128::from(self.paused_us.load(std::sync::atomic::Ordering::Relaxed)),
         )];
-        let (devices, pci_address) = {
+        let (devices, pci_address, owed) = {
             let mut root = lock(&self.root);
-            (root.save_timed(&mut steps)?, root.address())
+            (root.save_timed(&mut steps)?, root.address(), root.owed())
         };
         let present = self.processors.present();
         let started = std::time::Instant::now();
@@ -1264,6 +1272,7 @@ impl Vm {
             }),
             devices,
             assets: String::new(),
+            owed,
         };
         Ok((state, steps))
     }

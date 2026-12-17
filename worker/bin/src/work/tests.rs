@@ -1050,6 +1050,7 @@ impl FakeVmm {
             boots: held.boots,
             lost: held.lost.clone(),
             reset: held.reset.clone(),
+            owed: 0,
             built: held
                 .built
                 .clone()
