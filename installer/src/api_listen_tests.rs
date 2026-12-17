@@ -83,3 +83,39 @@ fn a_release_that_does_not_say_it_knows_api_listen_is_refused_while_a_control_no
         "a control node sets api_listen, and release 0.1.12 does not say it knows the key: a node reads its configuration strictly and does not start with a key it does not know; install a release that knows it, or leave api_listen out"
     );
 }
+
+#[test]
+fn an_api_listen_control_could_not_bind_is_refused_before_any_host_is_changed() {
+    let with = |at: &str| {
+        EXAMPLE.replacen(
+            "# api_listen = \"198.51.100.10:7400\"",
+            &format!("api_listen = \"{at}\""),
+            1,
+        )
+    };
+    let spec = ClusterSpec::parse(&with("0.0.0.0:7400")).expect("the file alone");
+    let temp = TempDir::new().expect("a directory");
+    let state = ClusterState::load_or_init(temp.path(), true).expect("a state");
+    let refused = format!(
+        "{:#}",
+        render_all(&spec, &state)
+            .err()
+            .expect("refused as it is rendered")
+    );
+    assert!(
+        refused.contains(
+            "api_listen 0.0.0.0:7400 cannot be bound beside this control node's API at 192.0.2.10:7400"
+        ),
+        "{refused}"
+    );
+    let refused = format!(
+        "{:#}",
+        ClusterSpec::parse(&with("192.0.2.10:7480")).expect_err("refused as the file is read")
+    );
+    assert!(
+        refused.contains(
+            "control 'ctl-0' api_listen 192.0.2.10:7480 cannot be bound beside the console beside it at 192.0.2.10:7480"
+        ),
+        "{refused}"
+    );
+}

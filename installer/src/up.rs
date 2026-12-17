@@ -1828,7 +1828,7 @@ fn print_summary(
     println!("  operator API key: {}", state.api_key_path().display());
     if let Some(first) = spec.control.first() {
         match first.api_listen_addr() {
-            Ok(api) => println!("  control API: {api}"),
+            Ok(api) => println!("  control API for callers: {api}"),
             Err(_) => println!("  control API: {}:{}", first.at, virtax_control_api::PORT),
         }
         if let Ok(console_addr) = first.console_listen_addr() {

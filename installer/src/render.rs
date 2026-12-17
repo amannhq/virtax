@@ -499,6 +499,9 @@ fn validate_virtax_config(node: &str, text: &str) -> Result<()> {
     parsed.check().with_context(|| {
         format!("rendered configuration for node '{node}' failed Virtax checks")
     })?;
+    parsed
+        .api_listen_clash()
+        .with_context(|| format!("control node '{node}' cannot listen as the cluster file says"))?;
     Ok(())
 }
 
