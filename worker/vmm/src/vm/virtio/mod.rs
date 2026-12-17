@@ -135,6 +135,11 @@ impl Changes {
     }
 }
 
+/// Joins a backend whose link broke again, as far as can be done without
+/// the device: what it opens waits in the backend for the device to start
+/// on it. Errs while the backend cannot be had.
+pub type Rejoin = Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>;
+
 pub trait Backend: Send {
     fn id(&self) -> u16;
     fn class(&self) -> u32;
@@ -146,6 +151,12 @@ pub trait Backend: Send {
     fn quiesce(&mut self) -> anyhow::Result<Positions>;
     fn reset(&mut self);
     fn watch(&mut self, _changes: Changes) {}
+    /// What joins the backend again after its link broke, done off the PCI
+    /// root's lock however long it waits: `None` when joining it again
+    /// waits for nothing.
+    fn rejoiner(&self) -> Option<Rejoin> {
+        None
+    }
     /// Joins a device made before its backend could be had to that backend.
     fn join(&mut self) -> anyhow::Result<()> {
         Ok(())

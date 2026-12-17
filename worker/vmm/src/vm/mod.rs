@@ -133,6 +133,70 @@ pub enum Unplugging {
     Failed(#[from] std::io::Error),
 }
 
+/// The first wait between two tries to join again a device whose link broke,
+/// doubled after each try that fails up to [`MEND_MOST`].
+const MEND_FIRST: std::time::Duration = std::time::Duration::from_millis(50);
+const MEND_MOST: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a device whose link broke does: one mend at a time, however many of
+/// its link's threads say it broke.
+fn mending(
+    root: std::sync::Weak<Mutex<pci::Root>>,
+    label: Label,
+    rejoin: Option<virtio::Rejoin>,
+) -> impl Fn() + Send + Sync + 'static {
+    let mending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    move || {
+        if mending.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        mend(&root, &label, rejoin.as_ref());
+        mending.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Joins the device `label` again after its link broke, until it goes on or
+/// is no longer in the machine: its backend is joined off the PCI root's
+/// lock, which the machine's processors take on every PCI access, and only
+/// the start of its queues on the new link is done under it. Meanwhile the
+/// machine's requests to the device wait in its queues, unanswered; once it
+/// goes on, each queue starts from the last request the machine was
+/// answered.
+fn mend(root: &std::sync::Weak<Mutex<pci::Root>>, label: &Label, rejoin: Option<&virtio::Rejoin>) {
+    let began = std::time::Instant::now();
+    let mut wait = MEND_FIRST;
+    for tries in 1u64.. {
+        let joined = rejoin.map_or(Ok(()), |rejoin| rejoin());
+        let Some(root) = root.upgrade() else {
+            return;
+        };
+        let lost = match joined {
+            Ok(()) => {
+                let mut root = lock(&root);
+                let Some(slot) = root.slot_of(label.kind, &label.name) else {
+                    return;
+                };
+                root.repair(slot)
+            }
+            Err(error) => {
+                if tries == 1 {
+                    tracing::warn!(device = %label.name, error = format!("{error:#}"), "a device whose link broke cannot be joined again yet: it is tried again until it can, its requests waiting meanwhile");
+                }
+                true
+            }
+        };
+        drop(root);
+        if !lost {
+            if tries > 1 {
+                tracing::info!(device = %label.name, tries, took_ms = began.elapsed().as_millis(), "a device whose link broke is joined again");
+            }
+            return;
+        }
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(MEND_MOST);
+    }
+}
+
 impl Maker {
     fn queues(&self) -> u16 {
         u16::from(self.cpus)
@@ -151,9 +215,10 @@ impl Maker {
                 }
             }
         };
+        let rejoin = device.rejoiner();
         device.watch(Changes::with_broken(
             on(pci::Root::config_changed),
-            on(pci::Root::repair),
+            mending(Arc::downgrade(&self.root), label.clone(), rejoin),
         ));
         let bar = arch::bars() + (u64::try_from(slot)? - 1) * BAR;
         let transport = Transport::new(
@@ -1317,3 +1382,6 @@ mod reached {
 
 #[cfg(test)]
 mod untouched_tests;
+
+#[cfg(test)]
+mod mend_tests;

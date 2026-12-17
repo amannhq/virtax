@@ -301,10 +301,15 @@ impl Root {
         }
     }
 
-    /// Sets the function in `slot` going again after its link broke.
-    pub fn repair(&mut self, slot: usize) {
-        if let Some(Some(function)) = self.functions.get_mut(slot) {
-            function.repair();
+    /// Sets the function in `slot` going again after its link broke, and
+    /// answers whether it is lost still.
+    pub fn repair(&mut self, slot: usize) -> bool {
+        match self.functions.get_mut(slot) {
+            Some(Some(function)) => {
+                function.repair();
+                function.lost()
+            }
+            _ => false,
         }
     }
 

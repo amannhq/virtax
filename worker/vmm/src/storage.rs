@@ -59,6 +59,12 @@ impl Lease {
     pub fn volume(&self) -> &VolumeName {
         &self.volume
     }
+
+    /// The number the storage server answered this attachment with: 0 from
+    /// one of the build before, whose detach then names no attachment.
+    pub fn attachment(&self) -> u64 {
+        self.attachment
+    }
 }
 
 fn wait<F>(runtime: &Handle, future: F) -> F::Output
