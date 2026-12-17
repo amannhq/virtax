@@ -166,6 +166,7 @@ pub enum Scope {
     Evpn(Vni),
 }
 
+/// Every route the packet programs keep, as the cluster's state has them.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Routes {
     pub nets: Vec<NetRoute>,
@@ -179,6 +180,28 @@ pub struct Routes {
     /// Every connected network of the cluster, whether or not a net of it
     /// is here.
     pub connected: Vec<ConnectedRoute>,
+}
+
+impl Routes {
+    /// Whether `other` is these routes but for the positions of the state
+    /// each net was read at: every agreed change of the state moves them all,
+    /// and nothing of the routes changed with it.
+    #[must_use]
+    pub fn same_but_positions(&self, other: &Self) -> bool {
+        self.nets.len() == other.nets.len()
+            && self.nets.iter().zip(&other.nets).all(|(one, two)| {
+                NetRoute {
+                    at: two.at,
+                    ..one.clone()
+                } == *two
+            })
+            && self.hosts == other.hosts
+            && self.services == other.services
+            && self.nodes == other.nodes
+            && self.replies == other.replies
+            && self.public == other.public
+            && self.connected == other.connected
+    }
 }
 
 /// A network connected to a routed network of a fabric: what of the fabric

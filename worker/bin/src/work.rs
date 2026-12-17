@@ -898,6 +898,10 @@ struct Shared<C, P> {
     /// until a look reads it again.
     outside_unread: AtomicBool,
     routed: Mutex<Option<virtax_network::Routes>>,
+    /// The network's word that its next pass must apply whatever the
+    /// routes, and the names of its taps: both read without its lock.
+    network_again: Option<Arc<std::sync::atomic::AtomicBool>>,
+    taps_here: Option<Arc<Mutex<BTreeSet<virtax_network::TapName>>>>,
     /// What the host's speaker is to be told, when this host has an endpoint.
     speaker: Option<tokio::sync::watch::Sender<Option<crate::speaker::Told>>>,
     /// What the host's speaker has answered for.
@@ -1123,6 +1127,19 @@ fn connected_net(nets: &[crate::state::Net]) -> Option<&str> {
         .map(|net| net.name.0.as_str())
 }
 
+/// Whether a pass applies `routes`, and so takes the network's lock: only
+/// when they differ from what was last applied by more than the positions
+/// every agreed change of the state moves, or when the network says its
+/// next pass must (`again`: a move's entry waits, or the links' rules were
+/// not written).
+fn applies(
+    last: Option<&virtax_network::Routes>,
+    routes: &virtax_network::Routes,
+    again: bool,
+) -> bool {
+    again || !last.is_some_and(|last| last.same_but_positions(routes))
+}
+
 /// How long a machine's start, and a move's getting ready, wait for the
 /// host's speaker to announce the machine's nets on connected networks.
 const ANNOUNCING_AT_MOST: Duration = Duration::from_secs(30);
@@ -1301,11 +1318,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Whether the tap `tap` is made here: by the packet programs, or by the
     /// host alone on a worker without them.
     fn is_tapped(&self, tap: &virtax_network::TapName) -> bool {
-        match &self.parts.network {
-            Some(network) => network
-                .lock()
-                .expect("the network is not poisoned")
-                .is_tapped(tap),
+        match &self.taps_here {
+            Some(taps) => lock(taps).contains(tap),
             None => self.parts.processes.has_tap(tap.as_str()),
         }
     }
@@ -1400,12 +1414,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
-    /// Reads the host's outside table back, at most every
-    /// [`OUTSIDE_LOOKED_EVERY`]: what the worker wrote is taken under the
+    /// Compares the host with what the network last applied, and reads the
+    /// host's outside table back, at most every [`OUTSIDE_LOOKED_EVERY`]: what the worker wrote is taken under the
     /// network's lock, the host is asked with no lock held, and the lock is
     /// taken again only to write the table again when something else on
     /// the host wiped it, which it says.
-    fn look_at_outside(&self) {
+    fn look_at_the_host(&self) {
         let Some(network) = &self.parts.network else {
             return;
         };
@@ -1415,6 +1429,31 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 return;
             }
             *looked = Some(Instant::now());
+        }
+        // What a pass that applied everything mended by the way: a map
+        // emptied behind the worker, a link's card remade, a device for
+        // names gone. Passes apply only what changes, so this look does.
+        let drifted = {
+            let mut network = network.lock().expect("the network is not poisoned");
+            match network.drifted() {
+                Ok(Some(why)) => {
+                    network.redo();
+                    Some(why)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(
+                        "what the network last applied cannot be compared with the host: {error:#}"
+                    );
+                    None
+                }
+            }
+        };
+        if let Some(why) = drifted {
+            tracing::warn!(
+                why,
+                "what the worker last applied is not on the host as it left it: everything is applied again at the next pass"
+            );
         }
         let written = network
             .lock()
@@ -1632,7 +1671,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 enum Background {
     GiveUpUnused,
     SweepLeftOver,
-    LookAtOutside,
+    LookAtTheHost,
 }
 
 /// How often the host's outside table is read back: what something else on
@@ -2174,8 +2213,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let left = left_over::load(&left_over::path(&parts.paths.held));
         let arriving = kept_arriving(&arriving_path(&parts.paths.held));
         let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
+        let (network_again, taps_here) = match &parts.network {
+            Some(network) => {
+                let network = network.lock().expect("the network is not poisoned");
+                (Some(network.again()), Some(network.taps_here()))
+            }
+            None => (None, None),
+        };
         let worker = Self {
             shared: Arc::new(Shared {
+                network_again,
+                taps_here,
                 parts,
                 held: Mutex::new(held),
                 spares: Mutex::default(),
@@ -3593,7 +3641,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.route();
         if ticked {
             self.shared
-                .in_the_background(Background::LookAtOutside, Shared::look_at_outside);
+                .in_the_background(Background::LookAtTheHost, Shared::look_at_the_host);
         }
         self.shared
             .in_the_background(Background::GiveUpUnused, |shared| {
@@ -3780,17 +3828,25 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let Some(network) = self.shared.parts.network.clone() else {
             return;
         };
-        let again = network
-            .lock()
-            .expect("the network is not poisoned")
-            .wants_again();
-        if !again && lock(&self.shared.routed).as_ref() == Some(&routes) {
+        if !applies(
+            lock(&self.shared.routed).as_ref(),
+            &routes,
+            self.shared
+                .network_again
+                .as_ref()
+                .is_some_and(|again| again.load(Ordering::SeqCst)),
+        ) {
             return;
         }
         let applied = network
             .lock()
             .expect("the network is not poisoned")
             .apply(&routes);
+        // A failed apply is tried again at the next pass, though its routes
+        // are the same: what was last applied is not these.
+        if applied.is_err() {
+            *lock(&self.shared.routed) = None;
+        }
         match applied {
             Ok(()) => *lock(&self.shared.routed) = Some(routes),
             Err(virtax_network::Error::NoTap(tap)) => {

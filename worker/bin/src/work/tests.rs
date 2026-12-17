@@ -7078,3 +7078,43 @@ fn a_machine_with_a_net_on_a_connected_network_is_named_for_a_host_without_an_en
         Some("routed")
     );
 }
+
+#[test]
+fn a_worker_whose_state_moved_a_thousand_positions_with_no_net_changed_applies_none() {
+    use virtax_network::{Egress, NetRoute, NetworkId, Place, Position, Routes, Scope};
+    let routes = |at: u64, address: [u8; 4]| Routes {
+        nets: vec![NetRoute {
+            scope: Scope::Cluster,
+            address: std::net::Ipv4Addr::from(address),
+            network: NetworkId::new("net_a"),
+            place: Place::On {
+                worker: std::net::Ipv4Addr::new(192, 168, 0, 2),
+            },
+            egress: Egress::Everything,
+            at: Position(at),
+            owner: String::from("m"),
+            name: String::from("eth0"),
+        }],
+        ..Routes::default()
+    };
+    let applied = routes(1, [10, 64, 0, 3]);
+    assert!(
+        super::applies(None, &applied, false),
+        "the first routes are applied"
+    );
+    let took_the_lock = (2..1002)
+        .filter(|at| super::applies(Some(&applied), &routes(*at, [10, 64, 0, 3]), false))
+        .count();
+    assert_eq!(
+        took_the_lock, 0,
+        "no pass of a thousand takes the network's lock"
+    );
+    assert!(
+        super::applies(Some(&applied), &routes(1002, [10, 64, 0, 3]), true),
+        "a move's entry waiting, or the links unwritten, applies all the same"
+    );
+    assert!(
+        super::applies(Some(&applied), &routes(1003, [10, 64, 0, 4]), false),
+        "a net changed is applied"
+    );
+}
