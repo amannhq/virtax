@@ -140,6 +140,12 @@ fn a_single_nodes_host_hands_the_ingress_nodes_ports_across_and_keeps_the_rest()
             "the range's ports are kept from the host's own: {}",
             reserved()
         );
+        assert_eq!(
+            in_namespace(&namespace, || std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+                .expect("the namespace's forwarding")),
+            "1\n",
+            "the namespace forwards, as the edge's way back needs"
+        );
         let public = |port| SocketAddrV4::new(PUBLIC, port);
         answering(Some(&namespace), public(PORT), "ingress");
         answering(None, public(HOSTS_OWN), "host");
