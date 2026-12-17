@@ -141,19 +141,46 @@ const MEND_MOST: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether the machine's processors are held: a block whose link broke is
 /// not joined again meanwhile, by the mend or by anything else, but at the
-/// resume. A pause takes it after any join in flight: the storage server
-/// gives a volume to the newest attach, and an attach from a machine held
-/// for a move would take the volume from the vmm taking the machine over.
+/// resume. A pause takes it at once, never waiting on a join in flight,
+/// which an attach to a wedged storage server can make as long as it likes:
+/// what that join opens is let go again as it comes back, and never
+/// started. Each hold is numbered, so that a join begun before a hold and
+/// back after its resume is let go too.
 #[derive(Default)]
-pub struct Joins(Mutex<bool>);
+pub struct Joins(Mutex<JoinGate>);
+
+#[derive(Default, Clone, Copy)]
+struct JoinGate {
+    held: bool,
+    holds: u64,
+}
 
 impl Joins {
     fn hold(&self) {
-        *lock(&self.0) = true;
+        let mut gate = lock(&self.0);
+        gate.held = true;
+        gate.holds += 1;
     }
 
     fn let_go(&self) {
-        *lock(&self.0) = false;
+        lock(&self.0).held = false;
+    }
+
+    /// The holds so far, unless the machine is held now.
+    fn open(&self) -> Option<u64> {
+        let gate = *lock(&self.0);
+        (!gate.held).then_some(gate.holds)
+    }
+
+    /// Runs `keep` and answers true, unless the machine was held since
+    /// `open` answered `holds`: then nothing runs.
+    fn keep_if_open(&self, holds: u64, keep: &mut dyn FnMut()) -> bool {
+        let gate = lock(&self.0);
+        if gate.held || gate.holds != holds {
+            return false;
+        }
+        keep();
+        true
     }
 }
 
@@ -204,11 +231,18 @@ fn mend(
                 _ => return,
             }
         }
-        let held = lock(&joins.0);
-        let joined = match *held {
-            true => Err(virtio::Unjoined::Held),
-            false => rejoin.map_or(Ok(()), |rejoin| rejoin()),
+        let Some(holds) = joins.open() else {
+            if let Some(root) = root.upgrade() {
+                let mut root = lock(&root);
+                if let Some(slot) = root.slot_of(label.kind, &label.name) {
+                    root.lose(slot);
+                }
+            }
+            tracing::info!(device = %label.name, "a device whose link broke while the machine is held is joined again at its resume");
+            return;
         };
+        let keep = |keep: &mut dyn FnMut()| joins.keep_if_open(holds, keep);
+        let joined = rejoin.map_or(Ok(()), |rejoin| rejoin(&keep));
         let Some(root) = root.upgrade() else {
             return;
         };
@@ -217,11 +251,20 @@ fn mend(
             return;
         };
         let lost = match joined {
-            Ok(()) => root.repair(slot),
+            Ok(()) => {
+                let mut lost = true;
+                let open = joins.keep_if_open(holds, &mut || lost = root.repair(slot));
+                if !open {
+                    root.lose(slot);
+                    tracing::info!(device = %label.name, "a device whose link broke while the machine is held is joined again at its resume");
+                    return;
+                }
+                lost
+            }
             Err(virtio::Unjoined::Gone) => return,
             Err(virtio::Unjoined::Held) => {
                 root.lose(slot);
-                tracing::info!(device = %label.name, "a device whose link broke while the machine is held is joined again at its resume");
+                tracing::info!(device = %label.name, "what was joined for a device as its machine came to be held is let go: it is joined again at the resume");
                 return;
             }
             Err(virtio::Unjoined::Failed(error)) => {
@@ -233,7 +276,6 @@ fn mend(
             }
         };
         drop(root);
-        drop(held);
         if !lost {
             if tries > 1 {
                 tracing::info!(device = %label.name, tries, took_ms = began.elapsed().as_millis(), "a device whose link broke is joined again");

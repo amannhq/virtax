@@ -632,7 +632,7 @@ impl Backend for VhostUserBlock {
     /// takes to come back, unless one is ready already.
     fn rejoiner(&self) -> Option<super::Rejoin> {
         let (join, ready) = (self.join.clone(), Arc::downgrade(&self.ready));
-        Some(Arc::new(move || {
+        Some(Arc::new(move |keep: &super::Keep<'_>| {
             let ready = ready.upgrade().ok_or(super::Unjoined::Gone)?;
             if ready
                 .lock()
@@ -641,9 +641,15 @@ impl Backend for VhostUserBlock {
             {
                 return Ok(());
             }
-            let opened = join.open().map_err(super::Unjoined::Failed)?;
-            *ready.lock().unwrap_or_else(PoisonError::into_inner) = Some(opened);
-            Ok(())
+            let mut opened = Some(join.open().map_err(super::Unjoined::Failed)?);
+            if keep(&mut || {
+                *ready.lock().unwrap_or_else(PoisonError::into_inner) = opened.take();
+            }) {
+                return Ok(());
+            }
+            tracing::info!(volume = %join.volume, "the block was joined again as its machine came to be held: what was opened is let go, and the block is joined at the resume");
+            drop(opened);
+            Err(super::Unjoined::Held)
         }))
     }
 }

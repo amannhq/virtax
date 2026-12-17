@@ -19,6 +19,12 @@ const PATIENCE: Duration = Duration::from_millis(600);
 /// and fails, as a block's does while its storage server is down.
 struct Away {
     away: Arc<AtomicBool>,
+    /// Holds the join, as an attach to a wedged storage server does, until
+    /// it is let go.
+    hung: Arc<AtomicBool>,
+    /// The joins kept, and those let go as they came back to a held machine.
+    kept: Arc<AtomicUsize>,
+    undone: Arc<AtomicUsize>,
     rejoined: Arc<AtomicUsize>,
     /// Held while the backend is in the machine.
     here: Arc<()>,
@@ -66,16 +72,31 @@ impl Backend for Away {
         *lock(&self.changes) = Some(changes);
     }
     fn rejoiner(&self) -> Option<virtio::Rejoin> {
-        let (away, rejoined, here) = (
+        let (away, hung, rejoined, kept, undone, here) = (
             self.away.clone(),
+            self.hung.clone(),
             self.rejoined.clone(),
+            self.kept.clone(),
+            self.undone.clone(),
             Arc::downgrade(&self.here),
         );
-        Some(Arc::new(move || {
+        Some(Arc::new(move |keep: &virtio::Keep<'_>| {
             rejoined.fetch_add(1, Ordering::SeqCst);
-            match here.upgrade() {
-                None => Err(virtio::Unjoined::Gone),
-                Some(_) => wait_out(&away).map_err(virtio::Unjoined::Failed),
+            if here.upgrade().is_none() {
+                return Err(virtio::Unjoined::Gone);
+            }
+            wait_out(&away).map_err(virtio::Unjoined::Failed)?;
+            while hung.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            match keep(&mut || {
+                kept.fetch_add(1, Ordering::SeqCst);
+            }) {
+                true => Ok(()),
+                false => {
+                    undone.fetch_add(1, Ordering::SeqCst);
+                    Err(virtio::Unjoined::Held)
+                }
             }
         }))
     }
@@ -106,6 +127,9 @@ struct Rig {
     maker: Maker,
     slot: usize,
     away: Arc<AtomicBool>,
+    hung: Arc<AtomicBool>,
+    kept: Arc<AtomicUsize>,
+    undone: Arc<AtomicUsize>,
     activated: Arc<AtomicUsize>,
     rejoined: Arc<AtomicUsize>,
     changes: Changes,
@@ -125,6 +149,11 @@ fn rig() -> Rig {
         root: Arc::new(Mutex::new(pci::Root::new())),
         cpus: 1,
     };
+    let (hung, kept, undone) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    );
     let (away, activated, rejoined, changes) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicUsize::new(0)),
@@ -141,6 +170,9 @@ fn rig() -> Rig {
             },
             Box::new(Away {
                 away: away.clone(),
+                hung: hung.clone(),
+                kept: kept.clone(),
+                undone: undone.clone(),
                 rejoined: rejoined.clone(),
                 here: Arc::new(()),
                 activated: activated.clone(),
@@ -155,6 +187,9 @@ fn rig() -> Rig {
         maker,
         slot,
         away,
+        hung,
+        kept,
+        undone,
         activated,
         rejoined,
         changes,
@@ -258,4 +293,77 @@ fn a_device_whose_link_breaks_while_its_machine_is_held_is_joined_only_at_its_re
         "the resume joins it"
     );
     assert!(lock(&rig.maker.root).lost().is_empty());
+}
+
+/// Holds the machine while a join hangs, as an attach to a wedged storage
+/// server does, and answers how long the hold took.
+fn held_while_a_join_hangs(rig: &Rig) -> (Duration, std::sync::mpsc::Receiver<()>) {
+    rig.hung.store(true, Ordering::SeqCst);
+    let mended = broken(rig);
+    let began = Instant::now();
+    while rig.rejoined.load(Ordering::SeqCst) == 0 {
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "the join never begins"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let asked = Instant::now();
+    rig.maker.joins.hold();
+    (asked.elapsed(), mended)
+}
+
+/// A hold never waits on a join in flight, however long it hangs: what the
+/// join opened, back once the machine is held, is let go and never started;
+/// the resume joins the device.
+#[test]
+#[cfg(target_arch = "x86_64")]
+#[ignore = "needs /dev/kvm"]
+fn a_hold_never_waits_on_a_join_in_flight_and_what_it_opens_late_is_let_go() {
+    let rig = rig();
+    let (took, mended) = held_while_a_join_hangs(&rig);
+    assert!(took < Duration::from_millis(50), "the hold waited {took:?}");
+    std::thread::sleep(PATIENCE * 2);
+    rig.hung.store(false, Ordering::SeqCst);
+    mended
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the mend ends once its join came back to a held machine");
+    assert_eq!(rig.kept.load(Ordering::SeqCst), 0, "a join kept while held");
+    assert_eq!(
+        rig.undone.load(Ordering::SeqCst),
+        1,
+        "the late join is let go"
+    );
+    assert_eq!(
+        rig.activated.load(Ordering::SeqCst),
+        1,
+        "a start while held"
+    );
+    assert_eq!(lock(&rig.maker.root).lost(), ["root"]);
+
+    rig.maker.joins.let_go();
+    lock(&rig.maker.root).repair_lost();
+    assert_eq!(
+        rig.activated.load(Ordering::SeqCst),
+        2,
+        "the resume joins it"
+    );
+    assert!(lock(&rig.maker.root).lost().is_empty());
+}
+
+/// A join begun before a hold and back only after the resume that ended it
+/// is let go too: it was made for a machine that has been held since.
+#[test]
+#[cfg(target_arch = "x86_64")]
+#[ignore = "needs /dev/kvm"]
+fn a_join_begun_before_a_hold_and_back_after_its_resume_is_let_go() {
+    let rig = rig();
+    let (_, mended) = held_while_a_join_hangs(&rig);
+    rig.maker.joins.let_go();
+    rig.hung.store(false, Ordering::SeqCst);
+    mended
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the mend ends");
+    assert_eq!(rig.kept.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.undone.load(Ordering::SeqCst), 1);
 }
