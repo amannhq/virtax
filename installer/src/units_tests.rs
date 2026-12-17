@@ -87,7 +87,16 @@ fn as_root_a_storage_server_whose_target_comes_late_brings_the_worker_up_when_it
     let test =
         "as_root_a_storage_server_whose_target_comes_late_brings_the_worker_up_when_it_starts";
     if !Path::new("/run/systemd/system").is_dir() {
-        eprintln!("SKIPPED {test}: no systemd manages this machine");
+        let line = format!("SKIPPED {test}: no systemd manages this machine");
+        eprintln!("{line}");
+        if let Ok(file) = std::env::var("VIRTAX_CHECK_SKIPPED") {
+            use std::io::Write as _;
+            // Opened, never made: root may not make a file of another user's in /tmp (protected_regular), and
+            // ./check makes it.
+            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(file) {
+                drop(writeln!(file, "{line}"));
+            }
+        }
         return;
     }
     let units = Path::new("/run/systemd/system");

@@ -706,6 +706,7 @@ mod tests {
         .unwrap();
         let blocks = Arc::new(Blocks::new(
             engine.clone(),
+            link.clone(),
             vhost::Watcher::start(Arc::new(Plenty), vhost::BUDGET).unwrap(),
             directory.path().join("vhost"),
             1,
@@ -777,6 +778,7 @@ mod tests {
         .unwrap();
         let blocks = Arc::new(Blocks::new(
             engine.clone(),
+            link.clone(),
             vhost::Watcher::start(Arc::new(Plenty), vhost::BUDGET).unwrap(),
             directory.path().join("vhost"),
             1,
