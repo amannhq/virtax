@@ -259,7 +259,7 @@ fn a_single_node_s_network_is_given_its_card_addresses_and_spans_and_its_nodes_t
     let rendered = render_all(&spec, &state).expect("rendered");
     assert_eq!(
         rendered.workers[0].worker_env,
-        "VIRTAX_WORKER_ARGS=\"--outside eth0 --public-ports 30000-32767 --public-ports 25565-25565\"\n"
+        "VIRTAX_WORKER_ARGS=\"--outside eth0 --public-ports 30000-32767 --public-ports 25565-25565 --single-node-pins /sys/fs/bpf/virtax-single-node\"\n"
     );
     assert_eq!(
         rendered.ingress[0].ingress_env,

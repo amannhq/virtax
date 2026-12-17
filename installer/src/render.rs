@@ -615,6 +615,9 @@ fn render_worker_env(node: &WorkerNode) -> Result<String> {
         args.push("--public-ports".to_owned());
         args.push(span.clone());
     }
+    if node.single_node {
+        args.extend(crate::one_host::WORKER_FLAGS.map(str::to_owned));
+    }
     Ok(format!("VIRTAX_WORKER_ARGS=\"{}\"\n", args.join(" ")))
 }
 

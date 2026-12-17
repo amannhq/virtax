@@ -341,6 +341,9 @@ pub struct WorkerNode {
     /// On a single node, the spans of ports the host's address gives out (`--public-ports LO-HI`): never in the file
     #[serde(skip)]
     pub public_ports: Vec<String>,
+    /// On a single node, reading the single node's pinned maps (`--single-node-pins`): never in the file
+    #[serde(skip)]
+    pub single_node: bool,
     /// Storage configuration (NVMe-oF namespaces or file-backed pools)
     pub storage: WorkerStorageSpec,
 }

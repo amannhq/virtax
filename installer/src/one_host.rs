@@ -39,6 +39,10 @@ pub(crate) const INGRESS_FLAGS: [&str; 4] = [
     "/sys/fs/bpf/virtax-single-node",
 ];
 
+/// The flags the worker of a single node is given beside its spans: the pins of the two programs on the host, whose
+/// maps it reads so that a machine reaches a port virtax has on the host's own address.
+pub(crate) const WORKER_FLAGS: [&str; 2] = ["--single-node-pins", "/sys/fs/bpf/virtax-single-node"];
+
 /// A single node's network, as the installer sets it apart on the host: the host's address and the nodes' range,
 /// the card the host's traffic leaves by, and the spans of ports the host's address gives out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,6 +364,7 @@ pub(crate) fn place(spec: &mut ClusterSpec, one: OneHost) -> Result<()> {
         node.at = one.worker();
         node.listen = Some(one.worker().into());
         node.public_ports = spans_said(&spans);
+        node.single_node = true;
     }
     for node in &mut spec.ingress {
         node.at = one.ingress().to_string();
