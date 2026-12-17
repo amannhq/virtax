@@ -47,7 +47,10 @@ struct Said {
     followed: BTreeMap<VolumeName, crate::engine::Followed>,
     held: BTreeSet<VolumeName>,
     /// The volumes this storage server has told anything of since it
-    /// started: warm, dropped, released, resumed, followed or frozen.
+    /// started: warm, dropped, released, resumed or followed. Not frozen: in
+    /// a server's own life a freeze follows a warm, and the one an opening
+    /// tells again, of a freeze here the cluster never heard, is not a word
+    /// that the volume is warm.
     spoken: BTreeSet<VolumeName>,
     failed: Vec<crate::TellFailed>,
     sizes: Option<crate::TellSizes>,
@@ -76,8 +79,7 @@ impl Said {
         if let Told::Warm { volume, .. }
         | Told::Dropped(volume)
         | Told::Resumed(volume)
-        | Told::Followed { volume, .. }
-        | Told::Frozen { volume, .. } = told
+        | Told::Followed { volume, .. } = told
         {
             self.spoken.insert(volume.clone());
         }
@@ -479,6 +481,13 @@ impl Link {
         );
     }
 
+    /// The worker ordered `volume` warm, or taken over: the order's own tell
+    /// says it is warm, and held as the order asked, so a vmm that attaches
+    /// it meanwhile says nothing of it.
+    pub fn warm_ordered(&self, volume: &VolumeName) {
+        self.state().said.spoken.insert(volume.clone());
+    }
+
     fn tell_in(state: &mut State, told: Told) {
         let heard = state
             .talk
@@ -677,7 +686,14 @@ impl crate::storage_link_server::StorageLink for LinkService {
                                         tracestate: t.tracestate.clone(),
                                     });
                             match wire::order(ordered.clone()) {
-                                Ok(order) => orders.order_with_trace(order, trace),
+                                Ok(order) => {
+                                    if let wire::Order::Warm { volume, .. }
+                                    | wire::Order::TakeOver { volume, .. } = &order
+                                    {
+                                        link.warm_ordered(volume);
+                                    }
+                                    orders.order_with_trace(order, trace)
+                                }
                                 Err(error) => link.failed(ordered, error.to_string()),
                             }
                         }
