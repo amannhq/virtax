@@ -402,6 +402,7 @@ pub struct WorkerStorageSpec {
     pub chunk: Option<u64>,
     pub queues: Option<NonZeroU16>,
     /// Seconds the storage server keeps pushing unpushed writes to the pool on shutdown (defaults to 100)
+    #[serde(alias = "push_before_stop")]
     pub push_before_stop_seconds: Option<u64>,
     /// Shared NVMe-oF TCP target (required when any pool uses `nguid`)
     pub target: Option<NvmeTargetSpec>,
@@ -477,7 +478,16 @@ impl ClusterSpec {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let spec: Self = toml::from_str(text).context("failed to parse TOML")?;
+        let mut file: toml::Table = toml::from_str(text).context("failed to parse TOML")?;
+        let spec: Self = match crate::cluster_part::says_any(&file) {
+            false => toml::from_str(text).context("failed to parse TOML")?,
+            true => {
+                crate::cluster_part::fill(&mut file)?;
+                toml::Value::Table(file)
+                    .try_into()
+                    .context("failed to parse TOML")?
+            }
+        };
         spec.validate()?;
         Ok(spec)
     }
@@ -679,6 +689,36 @@ impl ClusterSpec {
             }
         }
 
+        self.check_one_address_one_host()
+    }
+
+    /// Refuses two nodes at one address that are not on one host, as the installer knows a host: by how ssh
+    /// reaches it. Nodes on one host may share its address.
+    fn check_one_address_one_host(&self) -> Result<()> {
+        let nodes = self
+            .control
+            .iter()
+            .map(|node| (node.at.clone(), &node.name, &node.ssh))
+            .chain(
+                self.worker
+                    .iter()
+                    .map(|node| (node.at.to_string(), &node.name, &node.ssh)),
+            )
+            .chain(
+                self.ingress
+                    .iter()
+                    .map(|node| (node.at.clone(), &node.name, &node.ssh)),
+            )
+            .collect::<Vec<_>>();
+        for (index, (at, name, ssh)) in nodes.iter().enumerate() {
+            for (other_at, other, other_ssh) in &nodes[index + 1..] {
+                if at == other_at && ssh != other_ssh {
+                    bail!(
+                        "nodes '{name}' and '{other}' are both at {at} but are not on one host: ssh reaches '{name}' as {ssh} and '{other}' as {other_ssh}; two hosts cannot be at one address"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
