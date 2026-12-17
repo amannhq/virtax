@@ -117,3 +117,16 @@ message Held {
 message NotTold {
   string network = 1;
 }
+
+// What the speaker announces could not be recorded, so nothing of the request
+// changed (status Unavailable): asked again, it may be.
+message NotRecorded {
+  string why = 1;
+}
+
+// A net's address outside its network's range (status InvalidArgument).
+message OutsideRange {
+  string network = 1;
+  string address = 2;
+  string range = 3;
+}

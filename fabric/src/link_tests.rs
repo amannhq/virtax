@@ -230,3 +230,21 @@ fn a_check_coming_up_sends_within_the_interval_it_now_promises() {
         "a peer that wants none is sent none"
     );
 }
+
+#[test]
+fn a_discriminator_is_had_even_when_no_random_one_can_be_drawn() {
+    let mut asked = 0;
+    let made = discriminator_from(|| {
+        asked += 1;
+        Err(getrandom::Error::UNSUPPORTED)
+    });
+    assert_eq!(asked, DRAWS, "asked a few times, then no more");
+    assert_ne!(made.get(), 0);
+    let mut first = true;
+    let drawn = discriminator_from(|| {
+        let zero = first;
+        first = false;
+        Ok(if zero { 0 } else { 7 })
+    });
+    assert_eq!(drawn.get(), 7, "a zero drawn is drawn again");
+}
