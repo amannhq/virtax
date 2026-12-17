@@ -26,7 +26,9 @@ pub use model::{
 pub use naming::{
     all_ready as names_devices_ready, device as names_device, ready as names_device_ready,
 };
-pub use network::{Carried, Counted, DEVICE, FABRIC_TUNNEL, Network, TUNNEL};
+pub use network::{
+    Carried, Counted, DEVICE, FABRIC_TUNNEL, Marks, Network, TUNNEL, connections_of,
+};
 pub use programs::programs;
 pub use virtax_network_maps::{MOST_RULES, MTU, PIN_DIRECTORY};
 

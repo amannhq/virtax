@@ -21,6 +21,8 @@ mod module_load_tests;
 #[cfg(test)]
 mod module_source_tests;
 #[cfg(test)]
+mod nowhere_tests;
+#[cfg(test)]
 mod reconcile_tests;
 mod render;
 mod spec;
@@ -30,6 +32,8 @@ mod state;
 mod stubs;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod units_tests;
 mod up;
 #[cfg(test)]
 mod whole_tests;

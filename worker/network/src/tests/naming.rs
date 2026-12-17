@@ -541,6 +541,8 @@ fn an_apply_that_changes_nothing_of_a_connected_network_writes_nothing_for_it() 
 fn a_connected_nets_moved_mark_clears_once_the_state_caught_up_though_nothing_else_changed() {
     isolated("scoped-mark", |settings| {
         let (mut network, _own, _connected) = two_scopes_at_one_address(settings);
+        // A worker whose view follows, as the worker lets it sweep then.
+        network.may_sweep();
         let own = tap("vx-names-own");
         let connected = tap("vx-names-con");
         let mut given = at_one_address(&own, &connected);
