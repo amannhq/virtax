@@ -457,10 +457,11 @@ impl PoolIo for Gated {
 }
 
 /// A pool whose queued writes, those the push makes, are held until they
-/// are let go: nothing written reaches it, though it has room.
+/// are let go, or failed: nothing written reaches it, though it has room.
 struct WritesHeld {
     pool: Arc<FilePool>,
-    held: Mutex<Option<Vec<Held>>>,
+    held: Mutex<Option<Vec<(u64, Arc<[u8]>, WriteDone)>>>,
+    failing: AtomicBool,
 }
 
 impl WritesHeld {
@@ -468,6 +469,7 @@ impl WritesHeld {
         Self {
             pool,
             held: Mutex::new(Some(Vec::new())),
+            failing: AtomicBool::new(false),
         }
     }
 
@@ -480,8 +482,24 @@ impl WritesHeld {
 
     fn let_go(&self) {
         let held = self.held.lock().expect("held").take();
-        for write in held.into_iter().flatten() {
-            write();
+        for (at, data, done) in held.into_iter().flatten() {
+            self.pool.write_then(at, data, done);
+        }
+    }
+
+    /// Fails every write held and every write from now on, as a pool gone
+    /// silent and then refusing does: a push waiting on one gives up, and
+    /// waits, as it does on any failed write, until the engine stops.
+    fn fail(&self) {
+        self.failing.store(true, Ordering::SeqCst);
+        let held = self
+            .held
+            .lock()
+            .expect("held")
+            .replace(Vec::new())
+            .unwrap_or_default();
+        for (_, _, done) in held {
+            done(Err(PoolFailure(String::from("the pool fails every write"))));
         }
     }
 }
@@ -500,9 +518,15 @@ impl PoolIo for WritesHeld {
         self.pool.read(at, into)
     }
     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(PoolFailure(String::from("the pool fails every write")));
+        }
         self.pool.write(at, data)
     }
     fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(PoolFailure(String::from("the pool fails every write")));
+        }
         self.pool.write_zeroes(at, len)
     }
     fn flush(&self) -> Result<(), PoolFailure> {
@@ -512,11 +536,14 @@ impl PoolIo for WritesHeld {
         self.pool.read_then(at, len, done);
     }
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        if self.failing.load(Ordering::SeqCst) {
+            done(Err(PoolFailure(String::from("the pool fails every write"))));
+            return;
+        }
         let mut held = self.held.lock().expect("held");
         match held.as_mut() {
             Some(held) => {
-                let pool = Arc::clone(&self.pool);
-                held.push(Box::new(move || pool.write_then(at, data, done)));
+                held.push((at, data, done));
             }
             None => {
                 drop(held);
@@ -5813,6 +5840,9 @@ fn a_live_layer_open_here_partly_pushed_with_an_emptied_store_is_refused_never_r
         disk.write(0, &newest).expect("a write");
         disk.flush().expect("a flush");
         drop(disk);
+        // A push of the newest writes may be waiting on the held pool: it
+        // fails and gives up, so the stop does not wait on it.
+        gated.fail();
         engine.stop();
     }
     let local = place.dir.path().join("worker-0");
@@ -5875,6 +5905,10 @@ fn a_store_that_comes_back_after_an_empty_one_serves_its_newest_writes() {
         disk.write(0, &newest).expect("a write");
         disk.flush().expect("a flush");
         drop(disk);
+        // A push of the newest writes may be waiting on the held pool: it
+        // fails and gives up, so the stop does not wait on it, and the
+        // newest writes stay only in store A.
+        gated.fail();
         engine.stop();
     }
     std::fs::rename(&local, &aside).unwrap();
