@@ -118,6 +118,7 @@ const BAR: u64 = 0x8000;
 pub const EJECT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub struct Maker {
+    joins: Arc<Joins>,
     routes: Arc<Routes>,
     windows: Arc<Windows>,
     guest: vm_memory::GuestMemoryMmap,
@@ -131,6 +132,143 @@ pub enum Unplugging {
     Missing(String),
     #[error(transparent)]
     Failed(#[from] std::io::Error),
+}
+
+/// The first wait between two tries to join again a device whose link broke,
+/// doubled after each try that fails up to [`MEND_MOST`].
+const MEND_FIRST: std::time::Duration = std::time::Duration::from_millis(50);
+const MEND_MOST: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether the machine's processors are held: a block whose link broke is
+/// not joined again meanwhile, by the mend or by anything else, but at the
+/// resume. A pause takes it at once, never waiting on a join in flight,
+/// which an attach to a wedged storage server can make as long as it likes:
+/// what that join opens, back while the machine is held, is let go again
+/// and never started. A join back once the gate is open again is kept,
+/// whatever holds came and went while it was out: its attach landed on this
+/// worker's own storage server, which a move's receiving vmm never uses.
+#[derive(Default)]
+pub struct Joins(Mutex<bool>);
+
+impl Joins {
+    fn hold(&self) {
+        *lock(&self.0) = true;
+    }
+
+    fn let_go(&self) {
+        *lock(&self.0) = false;
+    }
+
+    fn held(&self) -> bool {
+        *lock(&self.0)
+    }
+
+    /// Runs `keep` and answers true, unless the machine is held: then nothing
+    /// runs.
+    fn keep_if_open(&self, keep: &mut dyn FnMut()) -> bool {
+        let held = lock(&self.0);
+        if *held {
+            return false;
+        }
+        keep();
+        true
+    }
+}
+
+/// What a device whose link broke does: one mend at a time, however many of
+/// its link's threads say it broke. The mend runs on the thread of the old
+/// link that saw it break, its hang-up watch or its listener for the storage
+/// server's requests, which has nothing else to do: the other finds a mend
+/// under way and ends.
+fn mending(
+    root: std::sync::Weak<Mutex<pci::Root>>,
+    joins: Arc<Joins>,
+    label: Label,
+    rejoin: Option<virtio::Rejoin>,
+) -> impl Fn() + Send + Sync + 'static {
+    let mending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    move || {
+        if mending.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        mend(&root, &joins, &label, rejoin.as_ref());
+        mending.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Joins the device `label` again after its link broke, until it goes on, is
+/// no longer in the machine, or the machine is held: then it is lost, and
+/// the resume joins it. Its backend is joined off the PCI root's lock, which
+/// the machine's processors take on every PCI access, and only the start of
+/// its queues on the new link is done under it. Meanwhile the machine's
+/// requests to the device wait in its queues, unanswered; once it goes on,
+/// each queue starts from the last request the machine was answered.
+fn mend(
+    root: &std::sync::Weak<Mutex<pci::Root>>,
+    joins: &Joins,
+    label: &Label,
+    rejoin: Option<&virtio::Rejoin>,
+) {
+    let began = std::time::Instant::now();
+    let mut wait = MEND_FIRST;
+    for tries in 1u64.. {
+        if tries > 1 {
+            let Some(root) = root.upgrade() else {
+                return;
+            };
+            let root = lock(&root);
+            match root.slot_of(label.kind, &label.name) {
+                Some(slot) if root.lost_at(slot) => {}
+                _ => return,
+            }
+        }
+        let joined = match joins.held() {
+            true => Err(virtio::Unjoined::Held),
+            false => {
+                let keep = |keep: &mut dyn FnMut()| joins.keep_if_open(keep);
+                rejoin.map_or(Ok(()), |rejoin| rejoin(&keep))
+            }
+        };
+        let Some(root) = root.upgrade() else {
+            return;
+        };
+        let mut root = lock(&root);
+        let Some(slot) = root.slot_of(label.kind, &label.name) else {
+            return;
+        };
+        let lost = match joined {
+            Ok(()) => root.repair(slot),
+            Err(virtio::Unjoined::Gone) => return,
+            Err(virtio::Unjoined::Held) => {
+                // Lost before the gate is looked at again, under the root's
+                // lock: a resume that let the gate go before this found the
+                // device not lost and left it, so it is tried again here; one
+                // after this finds it lost and joins it itself.
+                root.lose(slot);
+                if joins.held() {
+                    tracing::info!(device = %label.name, "a device whose link broke while the machine is held is joined again at its resume");
+                    return;
+                }
+                true
+            }
+            Err(virtio::Unjoined::Failed(error)) => {
+                if tries == 1 {
+                    tracing::warn!(device = %label.name, error = format!("{error:#}"), "a device whose link broke cannot be joined again yet: it is lost, and tried again until it can be had, its requests waiting meanwhile");
+                }
+                root.lose(slot);
+                root.lost_at(slot)
+            }
+        };
+        drop(root);
+        if !lost {
+            if tries > 1 {
+                tracing::info!(device = %label.name, tries, took_ms = began.elapsed().as_millis(), "a device whose link broke is joined again");
+            }
+            return;
+        }
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(MEND_MOST);
+    }
 }
 
 impl Maker {
@@ -151,9 +289,15 @@ impl Maker {
                 }
             }
         };
+        let rejoin = device.rejoiner();
         device.watch(Changes::with_broken(
             on(pci::Root::config_changed),
-            on(pci::Root::repair),
+            mending(
+                Arc::downgrade(&self.root),
+                self.joins.clone(),
+                label.clone(),
+                rejoin,
+            ),
         ));
         let bar = arch::bars() + (u64::try_from(slot)? - 1) * BAR;
         let transport = Transport::new(
@@ -573,6 +717,7 @@ impl Built {
             None => pci::Root::new(),
         }));
         let maker = Arc::new(Maker {
+            joins: Arc::default(),
             routes: routes.clone(),
             windows,
             guest: guest.clone(),
@@ -840,6 +985,9 @@ impl Built {
         let kernel = matches!(fittings.boot, crate::fitting::Boot::Kernel { .. });
         if how == How::Restored && kernel && comeback::resumed(&guest)? {
             arch::tell_module(&vm).context("cannot tell the machine it was moved")?;
+        }
+        if matches!(wanted, Wanted::Pause) {
+            maker.joins.hold();
         }
         gate.set(wanted);
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
@@ -1152,6 +1300,7 @@ impl Vm {
 
     pub fn pause(&self) {
         let started = std::time::Instant::now();
+        self.maker.joins.hold();
         self.processors.pause();
         self.paused_us.store(
             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
@@ -1169,6 +1318,7 @@ impl Vm {
     /// link went down meanwhile is joined again; the names of those that
     /// cannot be had back, and the machine stays paused.
     pub fn resume(&self) -> Result<(), Vec<String>> {
+        self.maker.joins.let_go();
         let lost = {
             let mut root = lock(&self.root);
             root.thaw();
@@ -1176,6 +1326,7 @@ impl Vm {
             root.lost()
         };
         if !lost.is_empty() {
+            self.maker.joins.hold();
             return Err(lost);
         }
         if self.kernel
@@ -1317,3 +1468,6 @@ mod reached {
 
 #[cfg(test)]
 mod untouched_tests;
+
+#[cfg(test)]
+mod mend_tests;

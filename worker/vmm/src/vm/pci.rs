@@ -43,6 +43,8 @@ pub trait Function: Send {
     fn lost(&self) -> bool {
         false
     }
+    /// What serves the function is lost until it can be had back.
+    fn lose(&mut self) {}
     /// What the function is, by its kind and name, when the machine left it
     /// needing a reset: it cannot run until the machine resets it.
     fn reset(&self) -> Option<String> {
@@ -301,10 +303,28 @@ impl Root {
         }
     }
 
-    /// Sets the function in `slot` going again after its link broke.
-    pub fn repair(&mut self, slot: usize) {
+    /// What serves the function in `slot` is lost until it can be had back:
+    /// a resume meanwhile tries it and, failing, refuses.
+    pub fn lose(&mut self, slot: usize) {
         if let Some(Some(function)) = self.functions.get_mut(slot) {
-            function.repair();
+            function.lose();
+        }
+    }
+
+    /// Whether what serves the function in `slot` is lost.
+    pub fn lost_at(&self, slot: usize) -> bool {
+        matches!(self.functions.get(slot), Some(Some(function)) if function.lost())
+    }
+
+    /// Sets the function in `slot` going again after its link broke, and
+    /// answers whether it is lost still.
+    pub fn repair(&mut self, slot: usize) -> bool {
+        match self.functions.get_mut(slot) {
+            Some(Some(function)) => {
+                function.repair();
+                function.lost()
+            }
+            _ => false,
         }
     }
 
