@@ -488,6 +488,15 @@ impl Order {
         }
     }
 
+    /// Whether the order is given again on a new conversation with the
+    /// storage server, when it went unanswered on the one before: a
+    /// repeatable order, and a save or a bring, which the server that
+    /// started again is not carrying out, and which skips a layer whole or
+    /// held already.
+    fn is_given_again(&self) -> bool {
+        self.is_repeatable() || matches!(self, Order::Save(_) | Order::Bring(_))
+    }
+
     /// Whether `other` is the same order, for the same thing.
     fn same(&self, other: &Order) -> bool {
         match (self, other) {
@@ -687,7 +696,7 @@ impl Hearing {
             .still_unanswered(sent)
             .into_iter()
             .map(|(order, _)| order)
-            .filter(|order| !order.is_repeatable())
+            .filter(|order| !order.is_given_again())
             .collect();
         if cut.is_empty() {
             return;
@@ -695,9 +704,7 @@ impl Hearing {
         tracing::warn!(orders = ?cut, "{STARTED_AGAIN}");
         self.change(|heard| {
             for order in &cut {
-                if !matches!(order, Order::Forget(_) | Order::Local) {
-                    heard.failed.push((order.clone(), STARTED_AGAIN.to_owned()));
-                }
+                heard.failed.push((order.clone(), STARTED_AGAIN.to_owned()));
             }
         });
         self.answered(|waiting| cut.iter().any(|order| waiting.same(order)));
@@ -836,7 +843,7 @@ async fn talk<C: Cluster>(
         let lost: Vec<_> = heard
             .still_unanswered(&in_flight)
             .into_iter()
-            .filter(|(order, _)| order.is_repeatable())
+            .filter(|(order, _)| order.is_given_again())
             .collect();
         in_flight.clear();
         if !lost.is_empty() {
