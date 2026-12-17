@@ -19,10 +19,10 @@ pub const PEER: &str = "vx-ing0";
 /// The hardware address of the ingress node's end, fixed so that the host's
 /// program writes it into what it hands across without asking.
 pub const PEER_HARDWARE: [u8; 6] = [0x02, 0x76, 0x78, 0x69, 0x6e, 0x67];
-const TABLE: &str = "virtax-host";
+const TABLE: &str = "virtax-single-node";
 
 #[derive(Debug, Clone)]
-pub struct Host {
+pub struct SingleNode {
     pub namespace: String,
     pub card: String,
     pub address: Ipv4Addr,
@@ -157,7 +157,7 @@ fn spans_of(ports: &std::collections::BTreeSet<u16>) -> Vec<RangeInclusive<u16>>
     spans
 }
 
-impl Host {
+impl SingleNode {
     fn block(&self) -> String {
         let mask = u32::MAX
             .checked_shl(32 - u32::from(self.prefix))
@@ -251,7 +251,7 @@ impl Host {
             low = source.start(),
             high = source.end(),
         ))?;
-        virtax_network::hand_across(&virtax_network::HostSide {
+        virtax_network::hand_across(&virtax_network::SingleNodeSide {
             pins: self.pins.clone(),
             address: self.address,
             card: self.card.clone(),
@@ -265,7 +265,7 @@ impl Host {
             worker = %self.worker,
             ingress = %self.ingress,
             control = %self.control,
-            "the host is ready for its three programs"
+            "the single node is ready for its three programs"
         );
         Ok(())
     }
@@ -287,7 +287,10 @@ impl Host {
             reserve.remove(&port);
         }
         write_reserved(&spans_of(&reserve))?;
-        tracing::info!(namespace = self.namespace, "the host's side is taken back");
+        tracing::info!(
+            namespace = self.namespace,
+            "the single node's side is taken back"
+        );
         Ok(())
     }
 }
@@ -308,7 +311,7 @@ mod tests {
 
     #[test]
     fn the_nodes_block_is_the_one_their_addresses_share() {
-        let host = Host {
+        let host = SingleNode {
             namespace: "vx-ingress".into(),
             card: "eth0".into(),
             address: Ipv4Addr::new(203, 0, 113, 10),
@@ -317,7 +320,7 @@ mod tests {
             control: Ipv4Addr::new(10, 255, 255, 251),
             prefix: 29,
             public_ports: Vec::new(),
-            pins: PathBuf::from("/sys/fs/bpf/virtax-host"),
+            pins: PathBuf::from("/sys/fs/bpf/virtax-single-node"),
         };
         assert_eq!(host.block(), "10.255.255.248/29");
     }

@@ -20,22 +20,22 @@ enum Command {
         config: PathBuf,
     },
     /// Make a single node's host ready for its three programs, or take back what that made
-    Host {
+    SingleNode {
         #[command(subcommand)]
-        action: HostAction,
+        action: SingleNodeAction,
     },
 }
 
 #[derive(Subcommand)]
-enum HostAction {
+enum SingleNodeAction {
     /// Make the ingress node's namespace, its veth, the nodes' addresses and the host's programs; what is there is kept
-    Up(HostFlags),
+    Up(SingleNodeFlags),
     /// Take back all that `up` made
-    Down(HostFlags),
+    Down(SingleNodeFlags),
 }
 
 #[derive(clap::Args)]
-struct HostFlags {
+struct SingleNodeFlags {
     /// The network namespace the ingress node runs in
     #[arg(long, default_value = "vx-ingress")]
     namespace: String,
@@ -60,8 +60,8 @@ struct HostFlags {
     /// A span of ports the range gives out, as 30000-32767 or one port; once for each
     #[arg(long = "public-ports")]
     public_ports: Vec<String>,
-    /// Where the host's programs pin their links and maps
-    #[arg(long, default_value = virtax_network::HOST_PIN_DIRECTORY)]
+    /// Where the single node's programs pin their links and maps
+    #[arg(long, default_value = virtax_network::SINGLE_NODE_PIN_DIRECTORY)]
     pins: PathBuf,
 }
 
@@ -77,18 +77,18 @@ struct NodeFlags {
     edge: Vec<String>,
 }
 
-fn host(action: HostAction) -> ExitCode {
+fn single_node(action: SingleNodeAction) -> ExitCode {
     let (up, flags) = match action {
-        HostAction::Up(flags) => (true, flags),
-        HostAction::Down(flags) => (false, flags),
+        SingleNodeAction::Up(flags) => (true, flags),
+        SingleNodeAction::Down(flags) => (false, flags),
     };
     let done = flags
         .public_ports
         .iter()
-        .map(|span| virtax_ingress::host::span(span))
+        .map(|span| virtax_ingress::single_node::span(span))
         .collect::<anyhow::Result<Vec<_>>>()
         .and_then(|public_ports| {
-            let host = virtax_ingress::host::Host {
+            let single_node = virtax_ingress::single_node::SingleNode {
                 namespace: flags.namespace,
                 card: flags.card,
                 address: flags.address,
@@ -100,8 +100,8 @@ fn host(action: HostAction) -> ExitCode {
                 pins: flags.pins,
             };
             match up {
-                true => host.up(),
-                false => host.down(),
+                true => single_node.up(),
+                false => single_node.down(),
             }
         });
     match done {
@@ -109,8 +109,8 @@ fn host(action: HostAction) -> ExitCode {
             println!(
                 "{}",
                 match up {
-                    true => "the host is ready for its three programs",
-                    false => "the host's side is taken back",
+                    true => "the single node is ready for its three programs",
+                    false => "the single node's side is taken back",
                 }
             );
             ExitCode::SUCCESS
@@ -131,7 +131,7 @@ async fn main() -> ExitCode {
                 virtax_ingress::configuration::Configuration::load(&config).map(drop),
             );
         }
-        Some(Command::Host { action }) => return host(action),
+        Some(Command::SingleNode { action }) => return single_node(action),
         None => {}
     }
     let NodeFlags {

@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use virtax_ingress::host::{Host, VETH};
-use virtax_network::{HostPorts, Transport};
+use virtax_ingress::single_node::{SingleNode, VETH};
+use virtax_network::{SingleNodePorts, Transport};
 
 const PUBLIC: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
 const ROUTER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
@@ -95,7 +95,7 @@ fn a_single_nodes_host_hands_the_ingress_nodes_ports_across_and_keeps_the_rest()
     let id = std::process::id();
     let world = format!("vx-world-{id}");
     let namespace = format!("vx-ing-{id}");
-    let pins = PathBuf::from(format!("/sys/fs/bpf/virtax-host-test-{id}"));
+    let pins = PathBuf::from(format!("/sys/fs/bpf/virtax-single-node-test-{id}"));
     let (world_for_host, namespace_for_host, pins_for_host) =
         (world.clone(), namespace.clone(), pins.clone());
     std::thread::spawn(move || {
@@ -112,7 +112,7 @@ fn a_single_nodes_host_hands_the_ingress_nodes_ports_across_and_keeps_the_rest()
         run("ip", &["-n", &world, "link", "set", "wan", "up"]);
         run("ip", &["-n", &world, "link", "set", "lo", "up"]);
         run("ip", &["route", "add", "default", "via", &ROUTER.to_string()]);
-        let host = Host {
+        let host = SingleNode {
             namespace: namespace.clone(),
             card: CARD.into(),
             address: PUBLIC,
@@ -139,7 +139,7 @@ fn a_single_nodes_host_hands_the_ingress_nodes_ports_across_and_keeps_the_rest()
             None,
             "a port not in the set is not handed across"
         );
-        let mut ports = HostPorts::open(&pins).expect("the set");
+        let mut ports = SingleNodePorts::open(&pins).expect("the set");
         ports
             .keep(&[(Transport::Tcp, PORT)])
             .expect("the port given out");

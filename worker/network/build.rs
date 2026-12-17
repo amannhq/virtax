@@ -16,8 +16,8 @@ const OBJECTS: [Programs; 3] = [
         name: "virtax-ingress-ebpf",
     },
     Programs {
-        directory: "../../ingress/ebpf/host",
-        name: "virtax-host-ebpf",
+        directory: "../../ingress/ebpf/single-node",
+        name: "virtax-single-node-ebpf",
     },
 ];
 
