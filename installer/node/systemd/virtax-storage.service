@@ -1,7 +1,8 @@
 [Unit]
 Description=Virtax worker storage server
 After=network-online.target
-Wants=network-online.target
+Wants=network-online.target virtax-worker.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
