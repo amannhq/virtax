@@ -185,6 +185,9 @@ pub struct Network {
     /// Whether the connections the maps kept from before this program
     /// started were swept: those of no machine the first apply names.
     swept: bool,
+    /// Whether the sweep may run: once the worker's view has this program's
+    /// own report, so that its routes name every machine that ran here.
+    may_sweep: bool,
     /// The nets here that let nothing out because their rules cannot be
     /// carried out, as the last apply left them.
     pub(crate) shut: crate::shut::Shut,
@@ -338,6 +341,7 @@ impl Network {
             owners: HashMap::new(),
             to_forget: Arc::default(),
             swept: false,
+            may_sweep: false,
             shut: crate::shut::Shut::default(),
             tapped: HashMap::new(),
             dropped: Vec::new(),
@@ -1079,6 +1083,7 @@ impl Network {
                 .collect();
             for address in &again {
                 marks.pending.remove(address);
+                marks.walking.remove(address);
             }
             at_once.extend(again);
             marks.pending.extend(left.iter().copied());
@@ -1094,7 +1099,7 @@ impl Network {
         }
         // The maps outlive the program, and marks do not: what they keep of
         // a machine the first apply does not name is forgotten once, here.
-        if !self.swept {
+        if self.may_sweep && !self.swept {
             let swept = self.forget_connections_but(&owned)?;
             self.swept = true;
             if swept > 0 {
@@ -1318,6 +1323,13 @@ impl Network {
             _ => false,
         };
         Ok(removed)
+    }
+
+    /// Lets the next apply sweep the connections kept from before this
+    /// program of machines it does not name: once the worker's view follows
+    /// the cluster (it has this program's own report).
+    pub fn may_sweep(&mut self) {
+        self.may_sweep = true;
     }
 
     /// Forgets every connection of a machine whose address is not one of

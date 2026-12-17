@@ -3866,10 +3866,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         if !again && lock(&self.shared.routed).as_ref() == Some(&routes) {
             return;
         }
-        let applied = network
-            .lock()
-            .expect("the network is not poisoned")
-            .apply(&routes);
+        let follows = self.shared.parts.cluster.follows_now();
+        let applied = {
+            let mut network = network.lock().expect("the network is not poisoned");
+            if follows {
+                network.may_sweep();
+            }
+            network.apply(&routes)
+        };
         match applied {
             Ok(()) => *lock(&self.shared.routed) = Some(routes),
             Err(virtax_network::Error::NoTap(tap)) => {

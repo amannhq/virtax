@@ -3642,7 +3642,19 @@ fn a_worker_stopped_with_marks_pending_forgets_their_connections_at_its_next_sta
         network
             .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("the tap again");
-        network.apply(&given).expect("its first apply");
+        network
+            .apply(&given)
+            .expect("an apply before the view has this program's own report");
+        assert!(
+            flows(&mut network)
+                .iter()
+                .any(|flow| flow.machine == [10, 1, 2, 4]),
+            "nothing is swept before the view can name every machine that ran here"
+        );
+        network.may_sweep();
+        network
+            .apply(&given)
+            .expect("its first apply once the view follows");
         let after = flows(&mut network);
         assert!(
             !after.iter().any(|flow| flow.machine == [10, 1, 2, 4]),
@@ -3651,6 +3663,59 @@ fn a_worker_stopped_with_marks_pending_forgets_their_connections_at_its_next_sta
         assert!(
             after.contains(&connection([10, 1, 2, 3], 1)),
             "and a machine the first apply names keeps its connections"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_new_owners_connection_survives_every_apply_while_the_old_owners_are_walked() {
+    isolated("forget-reowned-walking", |settings| {
+        let pins = settings.pins.clone();
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-reowned");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        let mut given = routes(&first);
+        given.nets.truncate(1);
+        given.nets[0].owner = String::from("mch_old");
+        network.apply(&given).expect("apply");
+        flow_of(&mut network, [10, 1, 2, 3], 1);
+        let net = given.nets[0].clone();
+        given.nets.clear();
+        network.apply(&given).expect("the address leaves");
+        let taken = {
+            let marks = network.to_forget();
+            let mut marks = marks.lock().expect("the marks");
+            let taken = std::mem::take(&mut marks.pending);
+            marks.walking.extend(taken.iter().copied());
+            taken
+        };
+        let mut again = net;
+        again.owner = String::from("mch_new");
+        given.nets.push(again);
+        network
+            .apply(&given)
+            .expect("a new machine takes it while it is walked");
+        assert!(!flows(&mut network).contains(&connection([10, 1, 2, 3], 1)));
+        flow_of(&mut network, [10, 1, 2, 3], 2);
+        given.nets[0].at = Position(9);
+        network
+            .apply(&given)
+            .expect("one more agreed change before the walk ends");
+        assert!(
+            flows(&mut network).contains(&connection([10, 1, 2, 3], 2)),
+            "the new owner's connection is not forgotten by a later apply"
+        );
+        for (map, key) in crate::connections_of(&pins, &taken).expect("walked") {
+            network
+                .forget_connection(map, key)
+                .expect("forgotten or kept");
+        }
+        assert!(
+            flows(&mut network).contains(&connection([10, 1, 2, 3], 2)),
+            "nor by the walk that ends late"
         );
     });
 }
