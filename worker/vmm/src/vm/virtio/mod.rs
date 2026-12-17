@@ -137,8 +137,19 @@ impl Changes {
 
 /// Joins a backend whose link broke again, as far as can be done without
 /// the device: what it opens waits in the backend for the device to start
-/// on it. Errs while the backend cannot be had.
-pub type Rejoin = Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>;
+/// on it.
+pub type Rejoin = Arc<dyn Fn() -> Result<(), Unjoined> + Send + Sync>;
+
+/// Why a backend whose link broke is not joined again.
+#[derive(Debug)]
+pub enum Unjoined {
+    /// The device is no longer in the machine: nothing is to be joined.
+    Gone,
+    /// The machine is held: it is joined at the resume.
+    Held,
+    /// The backend cannot be had yet.
+    Failed(anyhow::Error),
+}
 
 pub trait Backend: Send {
     fn id(&self) -> u16;

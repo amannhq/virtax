@@ -633,9 +633,7 @@ impl Backend for VhostUserBlock {
     fn rejoiner(&self) -> Option<super::Rejoin> {
         let (join, ready) = (self.join.clone(), Arc::downgrade(&self.ready));
         Some(Arc::new(move || {
-            let ready = ready
-                .upgrade()
-                .context("the block is no longer in the machine")?;
+            let ready = ready.upgrade().ok_or(super::Unjoined::Gone)?;
             if ready
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -643,7 +641,7 @@ impl Backend for VhostUserBlock {
             {
                 return Ok(());
             }
-            let opened = join.open()?;
+            let opened = join.open().map_err(super::Unjoined::Failed)?;
             *ready.lock().unwrap_or_else(PoisonError::into_inner) = Some(opened);
             Ok(())
         }))

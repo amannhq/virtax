@@ -738,6 +738,41 @@ async fn a_block_let_go_while_its_machine_is_paused_is_joined_again_on_resume() 
     machine.stop.cancel();
 }
 
+/// A block let go while its machine is held, as for a move or a point, is
+/// not asked of the storage server again, however long the hold: an attach
+/// from the machine left behind would take the volume from the vmm taking
+/// it over. The resume asks for it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
+async fn a_block_let_go_while_its_machine_is_held_is_asked_for_only_at_the_resume() {
+    virtax_program::logs();
+    let machine = Try::new().await;
+    let (vm, mut console) = machine.booted_and_writing().await;
+    let before = written(&vm, &mut console, "before").await;
+    let attached = || {
+        *machine
+            .stand_in
+            .attached
+            .lock()
+            .expect("the lock is not poisoned")
+    };
+    vm.pause();
+    let held = attached();
+    machine.stand_in.let_go();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        attached(),
+        held,
+        "the volume is asked for while the machine is held"
+    );
+    vm.resume()
+        .expect("the block is joined again and the machine resumes");
+    assert_eq!(attached(), held + 1, "the resume asks for the volume once");
+    goes_on(&vm, &mut console, before).await;
+    drop_vm(vm).await;
+    machine.stop.cancel();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn a_block_let_go_before_its_machine_is_saved_goes_on_where_it_is_carried_on() {
