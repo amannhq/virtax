@@ -362,6 +362,16 @@ fn machine(names: &Names) {
         "mtu",
         &virtax_network::MTU.to_string(),
     ]);
+    // A machine's hardware address is made of its own address, as its vmm
+    // gives it: the programs send to it and take from it by that alone.
+    let [a, b, c, d] = MACHINE.octets();
+    inside(&[
+        "link",
+        "set",
+        "eth0",
+        "address",
+        &format!("02:00:{a:02x}:{b:02x}:{c:02x}:{d:02x}"),
+    ]);
     inside(&["address", "add", &format!("{MACHINE}/10"), "dev", "eth0"]);
     inside(&["link", "set", "eth0", "up"]);
     inside(&["route", "add", "default", "via", &GATEWAY.to_string()]);
