@@ -277,6 +277,10 @@ impl SingleNode {
                 "-qw",
                 "net.ipv4.conf.all.arp_announce=2",
                 &format!("net.ipv4.conf.{PEER}.arp_announce=2"),
+                // The edge sends a machine's answers on by the namespace's
+                // routes, as the kernel forwards: on an ingress node's host
+                // forwarding is on, and in its namespace it must be too.
+                "net.ipv4.ip_forward=1",
             ],
         )?;
         std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").context("forwarding on the host")?;
