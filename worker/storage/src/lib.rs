@@ -182,6 +182,7 @@ pub async fn serve(
     }
     let blocks = Arc::new(blocks::Blocks::new(
         engine.clone(),
+        link.clone(),
         watcher.clone(),
         vhost_directory(&sockets.blocks),
         config.queues.get(),
