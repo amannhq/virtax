@@ -708,36 +708,6 @@ impl ClusterSpec {
             }
         }
 
-        self.check_one_address_one_host()
-    }
-
-    /// Refuses two nodes at one address that are not on one host, as the installer knows a host: by how ssh
-    /// reaches it. Nodes on one host may share its address.
-    fn check_one_address_one_host(&self) -> Result<()> {
-        let nodes = self
-            .control
-            .iter()
-            .map(|node| (node.at.clone(), &node.name, &node.ssh))
-            .chain(
-                self.worker
-                    .iter()
-                    .map(|node| (node.at.to_string(), &node.name, &node.ssh)),
-            )
-            .chain(
-                self.ingress
-                    .iter()
-                    .map(|node| (node.at.clone(), &node.name, &node.ssh)),
-            )
-            .collect::<Vec<_>>();
-        for (index, (at, name, ssh)) in nodes.iter().enumerate() {
-            for (other_at, other, other_ssh) in &nodes[index + 1..] {
-                if at == other_at && ssh != other_ssh {
-                    bail!(
-                        "nodes '{name}' and '{other}' are both at {at} but are not on one host: ssh reaches '{name}' as {ssh} and '{other}' as {other_ssh}; two hosts cannot be at one address"
-                    );
-                }
-            }
-        }
         Ok(())
     }
 }

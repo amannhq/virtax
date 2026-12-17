@@ -167,7 +167,10 @@ fn fill_worker(node: &mut Table, every: &Table) {
     };
     for (key, value) in every_storage {
         match key.as_str() {
-            "target" | "pools" => {
+            "pools" => {
+                storage.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+            "target" => {
                 let (Value::Table(every_inner), Value::Table(inner)) = (
                     value,
                     storage
