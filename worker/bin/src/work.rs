@@ -811,6 +811,14 @@ struct Expected {
 /// one attempt of its move.
 type PartsLaid = Arc<tokio::sync::watch::Sender<u32>>;
 
+/// The reader a move's rounds read through, and the regions it was made
+/// for: the last reads through it only while the machine's regions are
+/// still those.
+struct KeptReader {
+    reader: module_calls::Reader,
+    regions: Vec<module_calls::Placed>,
+}
+
 /// What a move's rounds leave for the switch.
 struct Rounds {
     /// What is left to send with the last.
@@ -824,6 +832,14 @@ struct Rounds {
     disks_ready: bool,
     /// Why the disks were not ready, when they were not.
     disks_wait: Option<String>,
+    /// The rounds' reader, kept to read the last when the last is read
+    /// through the same kind of reader: let go of after the hold.
+    reader: Option<KeptReader>,
+    /// How its connections were carried, when that was done before the
+    /// rounds ended.
+    carrying: Option<redirect::Carrying>,
+    /// When the rounds ended.
+    ended: Option<Instant>,
 }
 
 impl Rounds {
@@ -834,6 +850,9 @@ impl Rounds {
             disks: None,
             disks_ready: false,
             disks_wait: None,
+            reader: None,
+            carrying: None,
+            ended: None,
         }
     }
 }
@@ -8743,10 +8762,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         };
         let through = self.through_a_point(to, &rounds, built.is_some());
-        let Rounds { left, disks, .. } = rounds;
         let Some(through) = through else {
-            return self.move_straight(id, wanted, to, left, built, disks).await;
+            return self.move_straight(id, wanted, to, rounds, built).await;
         };
+        let Rounds {
+            left,
+            disks,
+            reader,
+            ..
+        } = rounds;
+        if let Some(kept) = reader {
+            module_calls::let_go(kept.reader).await;
+        }
         drop(disks);
         let deepest = lock(&self.held)
             .0
@@ -9150,6 +9177,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // the other worker or the disks: the rounds sent meanwhile are not the
         // rule's to slow the machine or call the move off by.
         let mut switching: Option<&'static str> = None;
+        let mut carrying: Option<redirect::Carrying> = None;
+        let rounds_ended: Instant;
         let still = straight::aim(self.shared.still, wanted.held_still_at_most);
         if let Some(why) = straight::too_short(wanted.held_still_at_most, self.switch_rest()) {
             bail!(why);
@@ -9214,7 +9243,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .context("the host module does not say what the machine wrote")?;
             let writing = asked_at.elapsed();
             asked_at = Instant::now();
-            let left: u64 = runs.iter().map(|run| run.len).sum();
+            let mut left: u64 = runs.iter().map(|run| run.len).sum();
             let share = ending.share();
             let rest = self.switch_rest();
             // Whether the rule judged this very round: a round sent while the
@@ -9370,18 +9399,60 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     if unprepared {
                         tracing::warn!(%id, %to, rounds = round + 1, "the other worker did not build its vmm ahead within {} ms of the rounds' end: it switches through a point", PREPARED_WAIT.as_millis());
                     }
+                    let straight_on = disks_ready.is_ok()
+                        && !unprepared
+                        && prepared
+                        && !self.cannot_release.load(Ordering::Relaxed);
+                    if straight_on && carrying.is_none() {
+                        // What comes before the pause is done here, while
+                        // the machine runs and before the pages it wrote
+                        // since the round are read: what it writes
+                        // meanwhile is weighed by the rounds' own rule, and
+                        // one more round is taken when it passes it. Once
+                        // a move: the guard adds one round at most.
+                        carrying = Some(self.carrying_ahead(id, wanted, to).await);
+                        let fresh = module_calls::written(&memory, regions.clone())
+                            .await
+                            .context("the host module does not say what the machine wrote")?;
+                        // The next round's writing rate is counted from
+                        // this ask, not from the round's.
+                        asked_at = Instant::now();
+                        let more: u64 = fresh.iter().map(|run| run.len).sum();
+                        let passes = straight::one_more_round(left, more, sent.rate(), still, rest);
+                        runs.extend(fresh);
+                        left += more;
+                        if passes {
+                            tracing::info!(%id, %to, round, left_bytes = left, written_bytes = more, "what the machine wrote while its switch was made ready passes the rounds' rule: one more round");
+                            before = Some(left);
+                            round += 1;
+                            continue;
+                        }
+                    }
+                    rounds_ended = Instant::now();
                     tracing::info!(%id, %to, rounds = round + 1, left_bytes = left, why, disks_ready = disks_ready.is_ok(), "the move's rounds end");
                     break;
                 }
             }
         }
-        module_calls::let_go(reader).await;
+        // The rounds' reader reads the last when it can, and is let go of
+        // after the hold: undoing a mapping of a large machine takes long,
+        // and the machine would run and write meanwhile.
+        let reader = match memory.last_reads_as_rounds() {
+            true => Some(KeptReader { reader, regions }),
+            false => {
+                module_calls::let_go(reader).await;
+                None
+            }
+        };
         Ok(Rounds {
             left: runs,
             prepared,
             disks: Some(disks),
             disks_wait: disks_ready.as_ref().err().cloned(),
             disks_ready: disks_ready.is_ok(),
+            reader,
+            carrying,
+            ended: Some(rounds_ended),
         })
     }
 
