@@ -784,3 +784,55 @@ fn an_ingress_and_a_worker_on_one_host_each_keep_their_network() {
         drop(ingress);
     });
 }
+
+/// A second network over a pin directory another holds, as a worker beside
+/// an ingress node with no --pins of its own: it is refused, naming the
+/// directory, and the edge stays attached on the card. Opened over it, it
+/// would have taken the edge away with no error.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_second_network_over_one_pin_directory_is_refused_and_the_edge_stays() {
+    isolated("held-pins", |settings| {
+        let card = card("vx-held");
+        let index = system::index(card.as_str()).expect("the card");
+        let ingress =
+            Network::open(with_edge(settings.clone(), card)).expect("the ingress's network opens");
+        let pins = settings.pins.clone();
+        let refused = beside(&settings, &pins, |settings| {
+            Network::open(settings).err().map(|error| error.to_string())
+        });
+        let refused = refused.expect("the second network is refused");
+        assert!(
+            refused.contains("is held by another network")
+                && refused.contains(&*pins.to_string_lossy()),
+            "refused, naming the directory: {refused}"
+        );
+        assert!(
+            attached(index, TcAttachType::Ingress).contains(&kernel_name("at_the_edge")),
+            "the edge is still attached on the card"
+        );
+        drop(ingress);
+    });
+}
+
+/// A network that replaces another, as an upgrade starts the new program
+/// while the old one ends: it waits for the old one to let go of the pin
+/// directory, and opens.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_network_waits_a_moment_for_the_one_it_replaces_to_let_go() {
+    isolated("replaced", |settings| {
+        let (opened, open) = std::sync::mpsc::channel();
+        let old = settings.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let network = Network::open(old).expect("the old network opens");
+                let _ = opened.send(());
+                std::thread::sleep(Duration::from_millis(200));
+                drop(network);
+            });
+            open.recv().expect("the old network is open");
+            Network::open(settings.clone()).expect("the new network opens once the old lets go");
+        });
+    });
+}
