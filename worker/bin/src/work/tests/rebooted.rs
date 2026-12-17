@@ -187,6 +187,53 @@ async fn a_machine_started_again_after_its_host_restarted_has_its_tap_made_again
     host.end();
 }
 
+/// The regions held for the machine, as held.json records them.
+fn regions_recorded(host: &Host) -> Vec<String> {
+    let record: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(host.directory.path().join("held.json")).expect("held.json"),
+    )
+    .expect("held.json reads");
+    record["m"]["regions"]
+        .as_array()
+        .expect("the machine's regions")
+        .iter()
+        .map(|region| region["name"].as_str().expect("a name").to_owned())
+        .collect()
+}
+
+/// After the host started again, the machine started again from its disks
+/// holds its new region alone: the one gone with the host is dropped from
+/// the record, so that no later move reads its layers.
+#[tokio::test]
+async fn a_machine_started_again_after_its_host_restarted_holds_its_new_region_alone() {
+    let host = Host::new().await;
+    let working = host.work(None);
+    host.create().await;
+    host.runs().await;
+    let before = regions_recorded(&host);
+    assert_eq!(before.len(), 1, "one region on the first start");
+    working.end().await;
+
+    host.restart();
+    let working = host.work(None);
+    host.runs().await;
+    working.end().await;
+    let after = regions_recorded(&host);
+    assert_eq!(after.len(), 1, "one region after the restart: {after:?}");
+    assert_ne!(after, before, "the region is the new one");
+    let listed: Vec<String> = host
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .regions
+        .keys()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(after, listed, "the region the host module has");
+    host.end();
+}
+
 /// A worker that started again on a host that stayed up starts nothing for a
 /// machine whose vmm runs on, and asks for no tap.
 #[tokio::test]
