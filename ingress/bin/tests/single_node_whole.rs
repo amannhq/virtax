@@ -1,0 +1,544 @@
+//! A single node whole, as root, in a network namespace that stands for the
+//! host, with another behind its card for the world outside: `host up`, the
+//! worker's network in the host's namespace and the ingress node's in its own,
+//! and a machine, a namespace of its own behind a veth that stands for its
+//! tap. A public port from outside reaches the machine and is answered from
+//! the public address; the host's own port and connections stay the host's; a
+//! port comes and goes; a host through the ingress node reaches the machine;
+//! the machine reaches the outside; and a restart of the ingress node, of the
+//! worker and of the host each leave it all working.
+//! worker/kernel/try/in-stock-vm runs it on each kernel.
+
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use virtax_ingress::single_node::{PEER, SingleNode};
+use virtax_network::{
+    CardName, Edge, Egress, HostKind, HostRoute, NetRoute, Network, NetworkId, Outside, Place,
+    Position, PublicRoute, Routes, Scope, Settings, SingleNodePorts, Target, Transport,
+};
+
+const PUBLIC: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
+const ROUTER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
+const CARD: &str = "vx-card";
+const WORKER: Ipv4Addr = Ipv4Addr::new(10, 255, 255, 249);
+const INGRESS: Ipv4Addr = Ipv4Addr::new(10, 255, 255, 250);
+const CONTROL: Ipv4Addr = Ipv4Addr::new(10, 255, 255, 251);
+const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 1);
+const MACHINE: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 2);
+const TAP: &str = "vx-m1";
+const PORT: u16 = 30_000;
+const LATER: u16 = 30_001;
+const HTTPS: u16 = 443;
+const HOSTS_OWN: u16 = 22;
+const FAR: u16 = 9_999;
+const SERVED: u16 = 80;
+const PATIENCE: Duration = Duration::from_secs(3);
+
+fn run(program: &str, arguments: &[&str]) {
+    let output = Command::new(program)
+        .args(arguments)
+        .output()
+        .expect("the command runs");
+    assert!(
+        output.status.success(),
+        "{program} {arguments:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn enter(name: &str) {
+    let file = std::fs::File::open(format!("/run/netns/{name}")).expect("the namespace");
+    // SAFETY: setns takes a descriptor that stays open across the call and moves only this thread.
+    let moved = unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) };
+    assert_eq!(moved, 0, "setns: {}", std::io::Error::last_os_error());
+}
+
+/// Runs `work` on a thread of its own in the named namespace.
+fn in_namespace<T: Send + 'static>(name: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
+    let name = name.to_owned();
+    std::thread::spawn(move || {
+        enter(&name);
+        work()
+    })
+    .join()
+    .expect("the namespace's thread")
+}
+
+/// Answers every connection to `at` with what `answer` makes, on a thread
+/// of its own in the namespace given, or in this thread's.
+fn answering(
+    namespace: Option<&str>,
+    at: SocketAddrV4,
+    answer: impl Fn() -> String + Send + 'static,
+) {
+    let listen = move || {
+        let listener = TcpListener::bind(at).expect("a listener");
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                drop(stream.write_all(answer().as_bytes()));
+            }
+        });
+    };
+    match namespace {
+        Some(name) => in_namespace(name, listen),
+        None => listen(),
+    }
+}
+
+/// What a connection to `to` from the namespace given, or this thread's,
+/// answers: None when it is refused or never answered.
+fn asked(namespace: Option<&str>, to: SocketAddrV4) -> Option<String> {
+    let ask = move || {
+        let mut stream = TcpStream::connect_timeout(&SocketAddr::V4(to), PATIENCE).ok()?;
+        stream.set_read_timeout(Some(PATIENCE)).ok()?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).ok()?;
+        Some(answer)
+    };
+    match namespace {
+        Some(name) => in_namespace(name, ask),
+        None => ask(),
+    }
+}
+
+/// Asks `to` from `namespace` until it answers `wanted`, a few times: a
+/// network made again takes a moment to carry.
+fn answers(namespace: Option<&str>, to: SocketAddrV4, wanted: &str) -> bool {
+    (0..10).any(|_| {
+        let got = asked(namespace, to);
+        if got.as_deref() == Some(wanted) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        false
+    })
+}
+
+struct Names {
+    world: String,
+    ingress: String,
+    machine: String,
+    worker_pins: PathBuf,
+    ingress_pins: PathBuf,
+    host_pins: PathBuf,
+}
+
+impl Names {
+    fn new() -> Self {
+        let id = std::process::id();
+        Self {
+            world: format!("vx-world-{id}"),
+            ingress: format!("vx-ing-{id}"),
+            machine: format!("vx-mach-{id}"),
+            worker_pins: PathBuf::from(format!("/sys/fs/bpf/virtax-worker-test-{id}")),
+            ingress_pins: PathBuf::from(format!("/sys/fs/bpf/virtax-ingress-test-{id}")),
+            host_pins: PathBuf::from(format!("/sys/fs/bpf/virtax-single-node-test-{id}")),
+        }
+    }
+
+    fn host(&self) -> SingleNode {
+        SingleNode {
+            namespace: self.ingress.clone(),
+            card: CARD.into(),
+            address: PUBLIC,
+            worker: WORKER,
+            ingress: INGRESS,
+            control: CONTROL,
+            prefix: 29,
+            public_ports: std::iter::once(PORT..=PORT + 10).collect(),
+            pins: self.host_pins.clone(),
+        }
+    }
+}
+
+fn card() -> CardName {
+    CARD.parse().expect("a card")
+}
+
+fn worker_settings(names: &Names) -> Settings {
+    Settings {
+        addresses: "10.64.0.0/10".parse().expect("a block"),
+        gateway: GATEWAY,
+        this: WORKER,
+        mtu: virtax_network::MTU,
+        name_servers: vec![GATEWAY],
+        underlay: WORKER,
+        pins: names.worker_pins.clone(),
+        outside: Some(Outside {
+            card: card(),
+            source_ports: virtax_network::widest_outside(
+                &std::iter::once(PORT..=PORT + 10).collect::<Vec<_>>(),
+            ),
+        }),
+        edges: Vec::new(),
+        answered_from: Vec::new(),
+        largest_segments: Vec::new(),
+        endpoint: None,
+    }
+}
+
+fn ingress_settings(names: &Names) -> Settings {
+    Settings {
+        addresses: "10.64.0.0/10".parse().expect("a block"),
+        gateway: GATEWAY,
+        this: INGRESS,
+        mtu: virtax_network::MTU,
+        name_servers: Vec::new(),
+        underlay: INGRESS,
+        pins: names.ingress_pins.clone(),
+        outside: None,
+        edges: vec![Edge {
+            card: PEER.parse().expect("the veth's name"),
+        }],
+        answered_from: Vec::new(),
+        largest_segments: Vec::new(),
+        endpoint: None,
+    }
+}
+
+fn net(place: Place) -> NetRoute {
+    NetRoute {
+        scope: Scope::Cluster,
+        address: MACHINE,
+        network: NetworkId::new("net_1"),
+        place,
+        egress: Egress::Everything,
+        at: Position(1),
+        owner: String::from("mch_1"),
+        name: String::from("eth0"),
+    }
+}
+
+fn worker_routes() -> Routes {
+    Routes {
+        nets: vec![net(Place::Here {
+            tap: TAP.parse().expect("the tap's name"),
+        })],
+        hosts: vec![HostRoute {
+            address: INGRESS,
+            underlay: INGRESS,
+            kind: HostKind::Ingress,
+        }],
+        services: Vec::new(),
+        nodes: Vec::new(),
+        replies: Vec::new(),
+        public: Vec::new(),
+        connected: Vec::new(),
+    }
+}
+
+fn public(port: u16) -> PublicRoute {
+    PublicRoute {
+        address: PUBLIC,
+        port,
+        protocol: Transport::Tcp,
+        to: Target {
+            address: MACHINE,
+            port: SERVED,
+        },
+        from: None,
+    }
+}
+
+fn ingress_routes(ports: &[u16]) -> Routes {
+    Routes {
+        nets: vec![net(Place::On { worker: WORKER })],
+        hosts: vec![HostRoute {
+            address: WORKER,
+            underlay: WORKER,
+            kind: HostKind::Worker,
+        }],
+        services: Vec::new(),
+        nodes: Vec::new(),
+        replies: Vec::new(),
+        public: ports.iter().copied().map(public).collect(),
+        connected: Vec::new(),
+    }
+}
+
+/// The worker's network, opened in the host's namespace with the machine's
+/// tap, and its routes applied.
+fn worker(names: &Names) -> Network {
+    let mut network = Network::open(worker_settings(names)).expect("the worker's network opens");
+    network
+        .tap(
+            &TAP.parse().expect("the tap's name"),
+            Scope::Cluster,
+            MACHINE,
+        )
+        .expect("the machine's tap");
+    network
+        .apply(&worker_routes())
+        .expect("the worker's routes");
+    network
+}
+
+/// The ingress node's network, opened in its namespace, with `ports`
+/// carried, and the host's set kept for them as the ingress node keeps it.
+/// The network lives on a thread of its own there until `stop` is sent.
+fn ingress(names: &Names, ports: Vec<u16>) -> std::sync::mpsc::Sender<Vec<u16>> {
+    let (send, take) = std::sync::mpsc::channel::<Vec<u16>>();
+    let (ready, readied) = std::sync::mpsc::channel();
+    let (namespace, settings, host_pins) = (
+        names.ingress.clone(),
+        ingress_settings(names),
+        names.host_pins.clone(),
+    );
+    std::thread::spawn(move || {
+        enter(&namespace);
+        let mut network = Network::open(settings).expect("the ingress node's network opens");
+        let mut set = SingleNodePorts::open(&host_pins).expect("the host's set");
+        let mut carry = |network: &mut Network, ports: &[u16]| {
+            network
+                .apply(&ingress_routes(ports))
+                .expect("the ingress node's routes");
+            let mut handed: Vec<(Transport, u16)> =
+                ports.iter().map(|port| (Transport::Tcp, *port)).collect();
+            handed.push((Transport::Tcp, HTTPS));
+            set.keep(&handed).expect("the set kept");
+        };
+        carry(&mut network, &ports);
+        let _ = ready.send(());
+        for ports in take {
+            if ports.is_empty() {
+                break;
+            }
+            carry(&mut network, &ports);
+            let _ = ready.send(());
+        }
+        drop(network);
+        let _ = ready.send(());
+    });
+    readied.recv().expect("the ingress node carries");
+    // The caller sends ports to carry next, or none to stop; every send is
+    // answered once it is done.
+    let (outer, inner) = std::sync::mpsc::channel::<Vec<u16>>();
+    std::thread::spawn(move || {
+        for ports in inner {
+            let stop = ports.is_empty();
+            drop(send.send(ports));
+            let _ = readied.recv();
+            if stop {
+                break;
+            }
+        }
+    });
+    outer
+}
+
+fn machine(names: &Names) {
+    run("ip", &["netns", "add", &names.machine]);
+    run(
+        "ip",
+        &[
+            "link",
+            "add",
+            TAP,
+            "type",
+            "veth",
+            "peer",
+            "name",
+            "eth0",
+            "netns",
+            &names.machine,
+        ],
+    );
+    let inside = |arguments: &[&str]| {
+        let mut all = vec!["-n", names.machine.as_str()];
+        all.extend_from_slice(arguments);
+        run("ip", &all);
+    };
+    inside(&["link", "set", "lo", "up"]);
+    inside(&[
+        "link",
+        "set",
+        "eth0",
+        "mtu",
+        &virtax_network::MTU.to_string(),
+    ]);
+    inside(&["address", "add", &format!("{MACHINE}/10"), "dev", "eth0"]);
+    inside(&["link", "set", "eth0", "up"]);
+    inside(&["route", "add", "default", "via", &GATEWAY.to_string()]);
+    answering(
+        Some(&names.machine),
+        SocketAddrV4::new(MACHINE, SERVED),
+        || String::from("machine"),
+    );
+}
+
+/// A stand-in for the ingress node's proxy: on the public address's 443,
+/// it asks the machine and hands its answer back.
+fn proxy(names: &Names) {
+    answering(
+        Some(&names.ingress),
+        SocketAddrV4::new(PUBLIC, HTTPS),
+        || asked(None, SocketAddrV4::new(MACHINE, SERVED)).unwrap_or_default(),
+    );
+}
+
+fn world(names: &Names) {
+    run("ip", &["netns", "add", &names.world]);
+    run(
+        "ip",
+        &[
+            "link",
+            "add",
+            CARD,
+            "type",
+            "veth",
+            "peer",
+            "name",
+            "wan",
+            "netns",
+            &names.world,
+        ],
+    );
+    run(
+        "ip",
+        &["address", "add", &format!("{PUBLIC}/24"), "dev", CARD],
+    );
+    run("ip", &["link", "set", CARD, "up"]);
+    run(
+        "ip",
+        &[
+            "-n",
+            &names.world,
+            "address",
+            "add",
+            &format!("{ROUTER}/24"),
+            "dev",
+            "wan",
+        ],
+    );
+    run("ip", &["-n", &names.world, "link", "set", "wan", "up"]);
+    run("ip", &["-n", &names.world, "link", "set", "lo", "up"]);
+    run(
+        "ip",
+        &["route", "add", "default", "via", &ROUTER.to_string()],
+    );
+    answering(Some(&names.world), SocketAddrV4::new(ROUTER, FAR), || {
+        String::from("world")
+    });
+}
+
+fn remove(path: &Path) {
+    drop(std::fs::remove_dir_all(path));
+}
+
+/// Everything the single node carries, asked once.
+fn carries(names: &Names, what: &str) {
+    let world = Some(names.world.as_str());
+    let at = |port| SocketAddrV4::new(PUBLIC, port);
+    assert!(
+        answers(world, at(PORT), "machine"),
+        "{what}: a public port from outside reaches the machine, answered from the public address"
+    );
+    assert!(
+        answers(world, at(HTTPS), "machine"),
+        "{what}: a host through the ingress node reaches the machine"
+    );
+    assert!(
+        answers(world, at(HOSTS_OWN), "host"),
+        "{what}: the host's own port is the host's"
+    );
+    assert!(
+        answers(None, SocketAddrV4::new(ROUTER, FAR), "world"),
+        "{what}: the host's own connection out is answered"
+    );
+    assert!(
+        answers(
+            Some(&names.machine),
+            SocketAddrV4::new(ROUTER, FAR),
+            "world"
+        ),
+        "{what}: the machine reaches the outside"
+    );
+}
+
+#[test]
+#[ignore = "needs root: worker/kernel/try/in-stock-vm runs it"]
+fn a_single_node_carries_its_public_ports_and_keeps_the_hosts_through_every_restart() {
+    std::thread::spawn(|| {
+        // SAFETY: unshare touches no memory; CLONE_NEWNET moves only this thread, and what it starts, to a namespace of its own: the host's here.
+        let unshared = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+        assert_eq!(unshared, 0, "unshare: {}", std::io::Error::last_os_error());
+        let names = Names::new();
+        run("ip", &["link", "set", "lo", "up"]);
+        world(&names);
+        answering(None, SocketAddrV4::new(PUBLIC, HOSTS_OWN), || {
+            String::from("host")
+        });
+        let host = names.host();
+        host.up().expect("the host is made ready");
+        machine(&names);
+        let mut worker_network = worker(&names);
+        let mut ingress_network = ingress(&names, vec![PORT]);
+        proxy(&names);
+        carries(&names, "at first");
+
+        let world_ns = Some(names.world.as_str());
+        let later = SocketAddrV4::new(PUBLIC, LATER);
+        answering(None, later, || String::from("host's own"));
+        assert!(
+            answers(world_ns, later, "host's own"),
+            "a port not given out is the host's"
+        );
+        ingress_network.send(vec![PORT, LATER]).expect("carried");
+        assert!(
+            answers(world_ns, later, "machine"),
+            "a port given out at run time is handed across at once"
+        );
+        ingress_network.send(vec![PORT]).expect("carried");
+        assert!(
+            answers(world_ns, later, "host's own"),
+            "a port taken back is the host's again"
+        );
+
+        ingress_network
+            .send(Vec::new())
+            .expect("the ingress node stops");
+        ingress_network = ingress(&names, vec![PORT]);
+        carries(&names, "after the ingress node started again");
+
+        drop(worker_network);
+        worker_network = worker(&names);
+        carries(&names, "after the worker started again");
+
+        // A host that starts again has none of it: the namespaces, the
+        // devices and the pins are gone, and the unit makes the host ready
+        // before the three programs start again.
+        ingress_network
+            .send(Vec::new())
+            .expect("the ingress node stops");
+        drop(worker_network);
+        host.down().expect("all taken back");
+        run("ip", &["link", "del", TAP]);
+        run("ip", &["netns", "del", &names.machine]);
+        remove(&names.worker_pins);
+        remove(&names.ingress_pins);
+        host.up().expect("the host is made ready again");
+        machine(&names);
+        worker_network = worker(&names);
+        ingress_network = ingress(&names, vec![PORT]);
+        proxy(&names);
+        carries(&names, "after the host started again");
+
+        ingress_network
+            .send(Vec::new())
+            .expect("the ingress node stops");
+        drop(worker_network);
+        host.down().expect("all taken back");
+        run("ip", &["netns", "del", &names.machine]);
+        run("ip", &["netns", "del", &names.world]);
+        remove(&names.worker_pins);
+        remove(&names.ingress_pins);
+    })
+    .join()
+    .expect("the host's thread");
+}
