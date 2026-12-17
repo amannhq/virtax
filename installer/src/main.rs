@@ -32,6 +32,8 @@ mod state;
 mod stubs;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod units_tests;
 mod up;
 #[cfg(test)]
 mod whole_tests;
