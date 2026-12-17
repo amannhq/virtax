@@ -561,6 +561,7 @@ struct Serving {
 /// Serves the storage server of `directory`'s storage.toml, until `stop` or
 /// its own stop.
 fn serve_storage(directory: &Path, memories: &Memories, stop: &CancellationToken) -> Serving {
+    std::fs::create_dir_all(directory.join("local")).unwrap();
     let stop = stop.child_token();
     let (config, module, sockets) = (
         virtax_storage::Config::load(&directory.join("storage.toml")).unwrap(),

@@ -128,3 +128,42 @@ async fn a_machine_whose_store_is_emptied_under_it_is_stopped_and_its_disk_is_ne
     );
     staged.down().await;
 }
+
+/// The worker started again, the storage server left up, after it stopped a
+/// machine whose disk is not served: it knows nothing of that disk until the
+/// new link says so, and lets nothing go before it has, so the disk stays
+/// held here and refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_started_again_never_lets_a_disk_not_served_go() {
+    let mut staged = Staged::up(43).await;
+    until("the new store is known", || !store_of(&staged).0).await;
+    staged.machine("mch-again", SMALL).await;
+    staged.restart_storage(true).await;
+    staged.until_phase("mch-again", model::Phase::Stopped).await;
+    until("the disk is refused", || !store_of(&staged).1.is_empty()).await;
+    let held = |staged: &Staged| {
+        staged
+            .control
+            .repository()
+            .agreed()
+            .1
+            .table::<virtax_cluster::state::Volumes>()
+            .get(&String::from("dsk-mch-again"))
+            .and_then(|found| found.held.clone())
+    };
+    for _ in 0..3 {
+        staged.restart_worker().await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            store_of(&staged).1.len(),
+            1,
+            "the disk is still refused after the worker started again"
+        );
+        assert_eq!(
+            held(&staged).as_deref(),
+            Some("worker-0"),
+            "the disk is still held here after the worker started again"
+        );
+    }
+    staged.down().await;
+}

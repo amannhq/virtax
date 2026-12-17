@@ -47,7 +47,19 @@ impl Identity {
     /// The identity of the store at `local`, made when it has none: a store
     /// that holds what a build before kept (its layers or its memory) is
     /// adopted; one that holds neither is new.
+    ///
+    /// A `local` that is not there is refused, never made: a disk that is
+    /// to be mounted there and is not would make it look new.
     pub fn open(local: &Path) -> io::Result<(Self, Came)> {
+        if !local.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "the local store {} is not there: the storage server makes no store of its own, so that a disk not mounted there does not look like a new one; mount the disk, or make the directory if this worker is new",
+                    local.display()
+                ),
+            ));
+        }
         let path = local.join(FILE);
         match fs::read(&path) {
             Ok(bytes) => {
@@ -67,7 +79,6 @@ impl Identity {
                     true => Came::Adopted,
                     false => Came::New,
                 };
-                fs::create_dir_all(local)?;
                 let identity = Self::kept(
                     path,
                     Kept {
@@ -204,6 +215,13 @@ mod tests {
     fn a_store_is_new_adopted_or_had_and_keeps_what_it_refused_until_dropped() {
         let directory = tempfile::tempdir().unwrap();
         let local = directory.path().join("local");
+        assert_eq!(
+            Identity::open(&local).unwrap_err().kind(),
+            io::ErrorKind::NotFound,
+            "a local store that is not there is never made"
+        );
+        assert!(!local.exists());
+        fs::create_dir_all(&local).unwrap();
         let (identity, came) = Identity::open(&local).unwrap();
         assert_eq!(came, Came::New);
         assert!(identity.fresh());

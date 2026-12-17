@@ -585,9 +585,14 @@ impl Engine {
             });
         }
         let mut chain = record.chain.clone();
+        // A live layer made here and now is new by construction: nothing of
+        // it was ever in a store this server had, and a store new to it does
+        // not refuse it.
+        let mut made_here = false;
         if let Some(live) = &record.chain.live
             && self.froze_here(live, &segments)?
         {
+            made_here = true;
             let fresh = fresh_live(volume);
             tracing::warn!(%volume, layer = %live, %fresh, "this worker froze the volume's live layer and the cluster did not hear of it; it is told again");
             self.shared.tell(Told::Frozen {
@@ -611,7 +616,9 @@ impl Engine {
                 record.left.as_ref(),
                 &segments,
                 until_resumed,
-                record.open.as_ref() == Some(&self.shared.pools.node) && record.left.is_none(),
+                record.open.as_ref() == Some(&self.shared.pools.node)
+                    && record.left.is_none()
+                    && !made_here,
             )?),
             None => None,
         };

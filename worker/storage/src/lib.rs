@@ -178,7 +178,7 @@ pub async fn serve(
         identity::Came::New => tracing::warn!(
             store = identity.id(),
             local = %config.local.display(),
-            "the local store is new to this server: a volume the record has open here whose live layer is not in this store is not served"
+            "the local store is new to this server: a disk the record has open on this worker whose live layer is not in this store is not served, and its machine is stopped. If a disk is to be mounted at this place and is not, stop this server, mount the disk and start the server again: that store serves its disks again. If this worker is new, or its store was emptied on purpose, there is nothing to do"
         ),
     }
     link.keep_identity(identity.clone());

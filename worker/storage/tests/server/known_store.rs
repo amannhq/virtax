@@ -30,6 +30,7 @@ fn open_nowhere(to: answered::To) -> answered::To {
 }
 
 async fn start(local: &Path) -> Server {
+    std::fs::create_dir_all(local).expect("the local store is made");
     let module = FakeModule::default();
     Server::start_in(
         module.clone(),
@@ -353,6 +354,147 @@ async fn a_store_the_build_before_wrote_is_adopted_and_its_volume_served() {
     attach(&server, &mut worker, "disk-before", |to| to)
         .await
         .expect("the volume open here is served from the adopted store");
+    drop(worker);
+    server.stop().await;
+}
+
+/// A local store that is not there, as a disk to be mounted there that is
+/// not: the server does not start, and says so, naming it; it makes nothing.
+#[tokio::test]
+async fn a_server_whose_local_store_is_not_there_does_not_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = directory.path().join("not-mounted");
+    let config = directory.path().join("storage.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "node = \"worker-test\"\nlocal = \"{}\"\nqueues = 2\n\n[pools.scratch]\nfile = \"{}\"\nsize = {POOL}\n",
+            local.display(),
+            directory.path().join("pool").display(),
+        ),
+    )
+    .unwrap();
+    let served = tokio::time::timeout(
+        PATIENCE,
+        virtax_storage::serve(
+            Config::load(&config).unwrap(),
+            Arc::new(FakeModule::default()),
+            &Sockets {
+                blocks: directory.path().join("blocks.sock"),
+                link: directory.path().join("link.sock"),
+            },
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("the server answers at once");
+    let refused = served.expect_err("the server does not start");
+    let said = refused.to_string();
+    assert!(
+        said.contains("not-mounted") && said.contains("is not there"),
+        "{said}"
+    );
+    assert!(!local.exists(), "nothing is made in its place");
+}
+
+/// A point cut by a restart: the volume's live layer frozen here and whole in
+/// the pool, the cluster never told. The store is then new (emptied), and the
+/// vmm attaches the volume before any worker knows the store: the frozen
+/// layer is told again and a new live layer made here, new by construction,
+/// with nothing of it ever in the old store: it is served, never refused.
+#[tokio::test]
+async fn a_point_cut_by_a_restart_and_attached_again_on_a_new_store_is_served() {
+    let first = Server::start().await;
+    let mut worker = first.talk().await;
+    worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+        volume: "disk-cut".to_owned(),
+        ..Default::default()
+    }));
+    worker.answer_volume("disk-cut", 1 << 20).await;
+    worker.order(ordered::Order::Freeze(virtax_storage::OrderFreeze {
+        volume: "disk-cut".to_owned(),
+        live: "disk-cut-live-2".to_owned(),
+    }));
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let told::Told::Whole(whole) = worker.told().await
+                && whole.layer
+                    == Some(AnyLayer {
+                        kind: Some(any_layer::Kind::Disk("disk-cut-live".to_owned())),
+                    })
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the frozen layer is whole in the pool");
+    let cluster = worker.cluster.clone();
+    drop(worker);
+    let pool = first.directory.path().join("pool");
+    first.stop.cancel();
+    first
+        .served
+        .await
+        .expect("the fixture works")
+        .expect("the fixture works");
+
+    let directory = tempfile::tempdir().unwrap();
+    let local = directory.path().join("local");
+    std::fs::create_dir_all(&local).unwrap();
+    let module = FakeModule::default();
+    let second = Server::start_in(
+        module.clone(),
+        Arc::new(module),
+        Some(format!(
+            "[pools.scratch]\nfile = \"{}\"\nsize = {POOL}\n",
+            pool.display()
+        )),
+        Some(local.clone()),
+    )
+    .await;
+    assert!(store_of(&local).1, "the store is new");
+    let mut again = second.talk().await;
+    again.cluster = cluster;
+    attach(&second, &mut again, "disk-cut", |to| to)
+        .await
+        .expect("the volume of a cut point is served on a new store");
+    assert!(
+        !std::fs::read_to_string(local.join("store"))
+            .unwrap()
+            .contains("disk-cut"),
+        "nothing of it is refused"
+    );
+    drop(again);
+    second.stop().await;
+    drop(first.directory);
+}
+
+/// A move's arrival on a worker whose store is new: the volume's record has
+/// it open here and left by the worker it came from, its live layer carried
+/// on from there, nothing of it ever in a store this server had: served.
+#[tokio::test]
+async fn a_volume_arriving_by_a_move_on_a_new_store_is_served() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = directory.path().join("local");
+    let server = start(&local).await;
+    assert!(store_of(&local).1);
+    let mut worker = server.talk().await;
+    attach(&server, &mut worker, "disk-arriving", |to| match to {
+        answered::To::Volume(mut answer) => {
+            if let Some(volume) = answer.volume.as_mut() {
+                volume.left = Some(virtax_storage::LiveLeft {
+                    layer: "disk-arriving-live".to_owned(),
+                    end: 0,
+                    sequence: 0,
+                });
+            }
+            answered::To::Volume(answer)
+        }
+        other => other,
+    })
+    .await
+    .expect("a volume left by the worker it came from is served on a new store");
     drop(worker);
     server.stop().await;
 }
