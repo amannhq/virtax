@@ -178,7 +178,7 @@ pub async fn serve(
         identity::Came::New => tracing::warn!(
             store = identity.id(),
             local = %config.local.display(),
-            "the local store is new to this server: a volume the record has open here whose live layer is in neither this store nor the pool is not served"
+            "the local store is new to this server: a volume the record has open here whose live layer is not in this store is not served"
         ),
     }
     link.keep_identity(identity.clone());

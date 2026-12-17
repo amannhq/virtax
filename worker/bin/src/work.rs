@@ -3247,7 +3247,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// reason too, and left until the worker starts again.
     /// Tells a storage server whose store is new to it that the store is
     /// known, naming every volume the record has open here: one whose live
-    /// layer is in neither that store nor the pool is not served from then
+    /// layer is not in that store is not served from then
     /// on, and its machine is stopped here.
     fn know_store(&self, state: &State, node: &NodeName) {
         let heard = &self.shared.parts.link.heard;
@@ -4847,7 +4847,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .find_map(|volume| behind.get_key_value(volume))
         {
             bail!(
-                "its disk {volume} is not served by this worker's storage server: its live layer {live} is in neither the server's store nor the pool"
+                "its disk {volume} is not served by this worker's storage server: its live layer {live} is not in the server's store, which is new to it"
             );
         }
         {
@@ -9959,7 +9959,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     /// Ends `id` at once; a machine its vmm already holds stopped is ended.
     /// Stops a machine with a disk the storage server does not serve, its
-    /// live layer in neither the server's store nor the pool: it is ended
+    /// live layer not in the server's store, which is new to it: it is ended
     /// here, and its disks stay held here, so that no worker opens one from
     /// what the pool has of it. A start of it fails with the same reason.
     async fn stop_behind(
@@ -9971,10 +9971,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .map(|(volume, live)| format!("{volume} (live layer {live})"))
             .collect();
-        tracing::error!(%id, disks = ?disks, "the machine is stopped: the storage server does not serve its disks, whose live layers are in neither its store nor the pool; they stay held here");
+        tracing::error!(%id, disks = ?disks, "the machine is stopped: the storage server does not serve its disks, whose live layers are not in its store, which is new to it; they stay held here");
         self.end_now(id).await?;
         self.give_up_machine(id, Leaving::Stays).await?;
         self.report(id, Phase::Stopped);
+        waiting::says(
+            id,
+            waiting::Source::Lost,
+            format!(
+                "it was stopped: this worker's storage server does not serve its disk{} {}, whose live layer{} not in the server's store, which is new to it; the disk{} held here",
+                if disks.len() == 1 { "" } else { "s" },
+                disks.join(", "),
+                if disks.len() == 1 { " is" } else { "s are" },
+                if disks.len() == 1 { " stays" } else { "s stay" },
+            ),
+        );
         Ok(())
     }
 

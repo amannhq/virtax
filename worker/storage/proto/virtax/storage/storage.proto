@@ -273,8 +273,8 @@ message Told {
 }
 
 // A volume this storage server does not serve: the record has its live
-// layer open on this worker, and the layer is in neither this server's local
-// store nor the pool. Told on every link until the volume is dropped.
+// layer open on this worker, and the layer is not in this server's local
+// store, which is new to it. Told on every link until the volume is dropped.
 message TellBehind {
   string volume = 1;
   string live = 2;
@@ -436,7 +436,7 @@ message TraceContext {
 
 // The store named by its identity is no longer new, once each volume the
 // record has open on this worker is looked at against it: one whose live
-// layer is in neither the store nor the pool is not served from then on.
+// layer is not in the store is not served from then on.
 message OrderKnownStore {
   string store = 1;
   repeated string volumes = 2;

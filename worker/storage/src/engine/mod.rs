@@ -86,7 +86,7 @@ pub enum EngineError {
     )]
     FrozenInPool { layer: LayerName, by: String },
     #[error(
-        "the live layer {layer} of volume {volume} is in neither this worker's local store nor the pool: it is not served here"
+        "the live layer {layer} of volume {volume} is not in this worker's local store, which is new to its storage server: it is not served here"
     )]
     Behind {
         volume: VolumeName,

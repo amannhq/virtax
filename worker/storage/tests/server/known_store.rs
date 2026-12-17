@@ -1,6 +1,6 @@
 //! A storage server keeps an identity of its local store, and does not serve
-//! a volume whose live layer, open on this worker, is in neither a store new
-//! to it nor the pool.
+//! a volume whose live layer, open on this worker, is not in a store new to
+//! it, whatever the pool has of it.
 
 use super::*;
 
@@ -83,7 +83,7 @@ async fn told_behind(worker: &mut FakeWorker, volume: &str) -> virtax_storage::T
 
 /// A store emptied under a running machine, as a new disk or an emptied
 /// directory leaves it, and the server started again: the volume the record
-/// has open here is in neither the store nor the pool, and is refused,
+/// has open here is not in the store, and is refused,
 /// never opened empty, on this start and on the next, before and after a
 /// worker knows the store, until the volume is dropped.
 #[tokio::test]

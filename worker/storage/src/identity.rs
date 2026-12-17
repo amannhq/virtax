@@ -20,7 +20,7 @@ struct Kept {
     /// The store is new to this server, as one it made rather than had, until
     /// a worker orders it known.
     fresh: bool,
-    /// The live layers refused for being in neither this store nor the pool,
+    /// The live layers refused for being not in this store,
     /// by layer, each with its volume: refused until the volume is dropped.
     behind: BTreeMap<String, String>,
 }

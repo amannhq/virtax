@@ -199,7 +199,7 @@ pub enum Told {
     },
     Dropped(VolumeName),
     /// The volume is not served here: its live layer, open on this worker,
-    /// is in neither the local store nor the pool.
+    /// is not in the local store, which is new to the server.
     Behind {
         volume: VolumeName,
         live: LayerName,

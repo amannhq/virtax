@@ -426,15 +426,15 @@ impl Engine {
     }
 
     /// Takes `identity` as the local store's: from then on a live layer
-    /// it refused, or one open here that is in neither a new store nor the
-    /// pool, is not served.
+    /// it refused, or one open here that is not in a new store, whatever the
+    /// pool has of it, is not served.
     pub fn keep_identity(&self, identity: Arc<crate::identity::Identity>) {
         let _ = self.shared.identity.set(identity);
     }
 
     /// A worker ordered the store named `id` known, with the volumes the
     /// record has open on it: while the store is new, each that is not open
-    /// here and whose live layer is in neither the store nor the pool is not
+    /// here and whose live layer is not in the store is not
     /// served from then on. Answers whether `id` is this store's, which is
     /// then no longer new.
     pub fn known_store(&self, id: &str, volumes: &[VolumeName]) -> Result<bool, EngineError> {
@@ -446,7 +446,7 @@ impl Engine {
         }
         if identity.fresh() {
             for volume in volumes {
-                self.refuse_if_in_neither(identity, volume)?;
+                self.refuse_if_not_held(identity, volume)?;
             }
         }
         identity.known(id).map_err(|source| EngineError::Io {
@@ -455,7 +455,7 @@ impl Engine {
         })
     }
 
-    fn refuse_if_in_neither(
+    fn refuse_if_not_held(
         &self,
         identity: &crate::identity::Identity,
         volume: &VolumeName,
@@ -479,14 +479,16 @@ impl Engine {
             return Ok(());
         }
         let any = AnyLayer::Disk(live.clone());
-        let found = self.shared.pools.find(&any, &segments)?;
-        if !found.log.is_empty()
-            || !found.map_writers.is_empty()
-            || segments.iter().any(|segment| segment.layer() == Some(&any))
+        if !self
+            .shared
+            .pools
+            .find(&any, &segments)?
+            .map_writers
+            .is_empty()
         {
             return Ok(());
         }
-        tracing::error!(%volume, layer = %live, store = identity.id(), "a live layer the volume's record has open on this worker is in neither this store, which is new to this server, nor the pool: it is not served here");
+        tracing::error!(%volume, layer = %live, store = identity.id(), "a live layer the volume's record has open on this worker is not in this store, which is new to this server: what the pool has of it may lack its newest writes, so it is not served here");
         identity
             .refuse(volume, &live)
             .map_err(|source| EngineError::Io {
@@ -1576,10 +1578,8 @@ impl Engine {
             && identity.fresh()
             && open_here
             && !recorded
-            && found.log.is_empty()
-            && !segments.iter().any(|segment| segment.layer() == Some(&any))
         {
-            tracing::error!(%volume, layer = %name, store = identity.id(), "a live layer the volume's record has open on this worker is in neither this store, which is new to this server, nor the pool: it is not served here");
+            tracing::error!(%volume, layer = %name, store = identity.id(), "a live layer the volume's record has open on this worker is not in this store, which is new to this server: what the pool has of it may lack its newest writes, so it is not served here");
             identity
                 .refuse(volume, name)
                 .map_err(|source| EngineError::Io {
@@ -1847,7 +1847,7 @@ impl Engine {
                     .get()
                     .is_some_and(|identity| identity.is_behind(live))
             {
-                tracing::info!(%volume, layer = %live, "a volume not served here, its live layer in neither this store nor the pool, is dropped without opening it");
+                tracing::info!(%volume, layer = %live, "a volume not served here, its live layer not in this store, is dropped without opening it");
                 self.shared.tell(Told::Dropped(volume.clone()));
                 return Ok(());
             }

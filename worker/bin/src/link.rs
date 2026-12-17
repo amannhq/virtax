@@ -371,7 +371,7 @@ pub struct Heard {
     pub kept: BTreeSet<PointId>,
     pub saved: BTreeSet<MemoryLayerName>,
     /// The volumes the storage server does not serve, each with its live
-    /// layer: in neither its store nor the pool. Until they are dropped.
+    /// layer: not in its store, which is new to it. Until they are dropped.
     pub behind: BTreeMap<VolumeName, LayerName>,
     /// The storage server's store as it said on this link.
     pub store: Option<Store>,
@@ -1098,7 +1098,7 @@ async fn hear<C: Cluster>(
                     tracing::error!(
                         volume = behind.volume,
                         live = behind.live,
-                        "told a volume is not served: its live layer is in neither the storage server's store nor the pool"
+                        "told a volume is not served: its live layer is not in the storage server's store, which is new to it"
                     );
                     heard.change(|heard| {
                         let volume = VolumeName::from(behind.volume);

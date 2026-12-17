@@ -1,6 +1,6 @@
 //! A storage server that starts with a store new to it, under a machine
-//! running here: the machine's disk, open here and in neither that store nor
-//! the pool, is not served; the worker stops the machine and holds the disk,
+//! running here: the machine's disk, open here and not in that store, is not
+//! served, whatever the pool has of it; the worker stops the machine and holds the disk,
 //! a start of it fails, its points still make machines, and removing it
 //! frees the disk.
 
@@ -49,6 +49,12 @@ async fn a_machine_whose_store_is_emptied_under_it_is_stopped_and_its_disk_is_ne
 
     staged.restart_storage(true).await;
     staged.until_phase("mch-kept", model::Phase::Stopped).await;
+    assert!(
+        crate::waiting::reason(&MachineId::from("mch-kept"), crate::waiting::Source::Lost)
+            .is_some_and(|why| why.contains("it was stopped") && why.contains("dsk-mch-kept")),
+        "why it stopped is said at the stop, without a start: {:?}",
+        crate::waiting::reason(&MachineId::from("mch-kept"), crate::waiting::Source::Lost)
+    );
     until("the emptied store is known", || !store_of(&staged).0).await;
     let behind = store_of(&staged).1;
     assert_eq!(
@@ -94,7 +100,7 @@ async fn a_machine_whose_store_is_emptied_under_it_is_stopped_and_its_disk_is_ne
         ))
         .await;
     until("the start says why it fails", || {
-        worker_says("mch-kept").is_some_and(|why| why.contains("in neither"))
+        worker_says("mch-kept").is_some_and(|why| why.contains("not in the server's store"))
     })
     .await;
     assert_eq!(
