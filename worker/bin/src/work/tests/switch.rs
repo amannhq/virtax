@@ -1052,3 +1052,68 @@ async fn a_switch_s_window_is_synced_after_its_connections_are_caught_up() {
         steps.watched()
     );
 }
+
+/// A straight move reads its last through the reader its rounds read
+/// through, and lets go of it only once the switch is over: no reader is
+/// let go between the rounds' end and the pause, and none in the hold. The
+/// host module is asked what the machine wrote once more before the pause
+/// (the guard of the rounds' rule) and once for the last.
+#[tokio::test]
+async fn a_move_reads_its_last_through_its_rounds_reader_and_lets_go_of_it_after_the_hold() {
+    let name = "prepared-one-reader";
+    let handed = hand_over_named(name, Some(built())).await;
+    assert_eq!(
+        handed.state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+    assert_eq!(handed.readers, 1, "one reader for the rounds and the last");
+    let written: Vec<usize> = handed
+        .asked
+        .iter()
+        .enumerate()
+        .filter(|(_, seen)| matches!(seen, Seen::Written(_)))
+        .map(|(at, _)| at)
+        .collect();
+    let last_written = *written.last().expect("the last is asked what was written");
+    assert!(
+        handed.let_go.iter().all(|at| *at > last_written),
+        "the reader is let go of only after the last was read: let go at {:?}, written asked at {written:?}",
+        handed.let_go
+    );
+    assert_eq!(handed.let_go.len(), 1, "it is let go of once");
+}
+
+/// What the machine writes while its switch is made ready is weighed by the
+/// rounds' rule before the pause: here the round before sent nothing (no
+/// rate to judge by), so a page written meanwhile takes one more round.
+/// Once only: the page written again during that round goes with the last,
+/// and no further round is taken for it.
+#[tokio::test]
+async fn what_is_written_while_the_switch_is_readied_takes_one_more_round_once() {
+    let name = "prepared-written-meanwhile";
+    let handed = hand_over_shaped(name, Some(built()), "worker-1", |module| {
+        module.asks = [
+            Vec::new(),
+            Vec::new(),
+            vec![(0, 4096)],
+            vec![(0, 4096)],
+            vec![(0, 4096)],
+        ]
+        .into();
+    })
+    .await;
+    assert_eq!(
+        handed.state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+    let written: Vec<&Seen> = handed
+        .asked
+        .iter()
+        .filter(|seen| matches!(seen, Seen::Written(_)))
+        .collect();
+    assert_eq!(
+        written.len(),
+        5,
+        "asked before the rounds, after round 0, before the pause (the guard), after the one more round, and for the last: {written:?}"
+    );
+}

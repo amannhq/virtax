@@ -239,6 +239,10 @@ pub(super) struct Handed {
     pub(super) phases: Vec<i32>,
     /// What worker-0's host module was asked and read, in order.
     pub(super) asked: Vec<Seen>,
+    /// How many readers of the machine's memory worker-0 made, and for each
+    /// one let go of, how much of `asked` had been asked by then.
+    pub(super) readers: usize,
+    pub(super) let_go: Vec<usize>,
     /// Each time worker-1 was asked to take the machine's packets: the
     /// request, and the phase of worker-0's vmm and how many times it had
     /// saved the machine's state at that moment.
@@ -769,6 +773,10 @@ pub(super) async fn hand_over_shaped(
         .filter(|(of, _)| *of == MachineId::from(name))
         .map(|(_, why)| why)
         .collect();
+    let (asked, readers, let_go) = {
+        let module = memory.0.lock().unwrap();
+        (module.seen.clone(), module.readers, module.let_go.clone())
+    };
     Handed {
         comings,
         expected,
@@ -777,7 +785,9 @@ pub(super) async fn hand_over_shaped(
         state: local.state(),
         phases,
         kept,
-        asked: memory.0.lock().unwrap().seen.clone(),
+        asked,
+        readers,
+        let_go,
         redirects,
         stayed,
         took,

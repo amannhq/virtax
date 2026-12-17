@@ -432,6 +432,10 @@ const MIB: u64 = 1 << 20;
 
 #[derive(Default)]
 struct Module {
+    /// How many readers of a machine's memory were made.
+    readers: usize,
+    /// For each reader let go of, how many things the module had seen then.
+    let_go: Vec<usize>,
     regions: BTreeMap<RegionName, (Vec<MemoryLayerName>, MemoryLayerName)>,
     layers: BTreeSet<MemoryLayerName>,
     counter: u64,
@@ -537,6 +541,14 @@ impl crate::memory::PagesOut for WritesWhileRead {
         let written = std::mem::take(&mut module.during_read);
         module.pending.extend(written);
         Ok(())
+    }
+}
+
+impl Drop for WritesWhileRead {
+    fn drop(&mut self) {
+        let mut module = self.0.lock().unwrap();
+        let seen = module.seen.len();
+        module.let_go.push(seen);
     }
 }
 
@@ -723,6 +735,7 @@ impl Memory for FakeMemory {
     }
 
     fn reader(&self, _: &str) -> anyhow::Result<Arc<dyn crate::memory::PagesOut>> {
+        self.0.lock().unwrap().readers += 1;
         Ok(Arc::new(WritesWhileRead(Arc::clone(&self.0))))
     }
 
