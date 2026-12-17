@@ -236,6 +236,7 @@ fn open_network(pins: &std::path::Path) -> Arc<Mutex<virtax_network::Network>> {
         edges: Vec::new(),
         answered_from: Vec::new(),
         largest_segments: Vec::new(),
+        endpoint: None,
     })
     .expect("the network opens");
     Arc::new(Mutex::new(network))
@@ -311,8 +312,6 @@ fn as_root_a_machine_started_again_after_its_host_restarted_has_its_tap_up_on_a_
                         std::process::id(),
                     ))
                 };
-                let address: std::net::Ipv4Addr = ADDRESS.parse().unwrap();
-                let name: virtax_network::TapName = tap().parse().unwrap();
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()
@@ -336,8 +335,8 @@ fn as_root_a_machine_started_again_after_its_host_restarted_has_its_tap_up_on_a_
                     host.runs().await;
                     assert!(up(&tap()), "the tap is there and up after the restart");
                     assert!(
-                        network.lock().unwrap().carries(&name, address),
-                        "the network set the tap up: its program attached and its entry in the taps' map"
+                        pins(2).join("taps").join(tap()).exists(),
+                        "the network set the tap up again: its program's link is pinned under the new pins"
                     );
                     working.end().await;
                     host.end();

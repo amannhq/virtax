@@ -24,6 +24,7 @@ mod ahead;
 mod alter;
 mod arrived;
 mod back;
+mod fabric;
 
 /// A worker's peers as the tests serve them: what `Peers` answers, and a
 /// round of pages taken and counted, since the worker a machine moves to is
@@ -48,6 +49,10 @@ static LASTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
 /// Every chunk of a round a fake worker-1 took, by every test: the machine
 /// and how many runs the chunk carried.
 static CHUNKS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
+/// Taps the stand-in vmms refuse to hold.
+static HOLD_REFUSED: std::sync::LazyLock<Mutex<BTreeSet<String>>> =
+    std::sync::LazyLock::new(Mutex::default);
 
 /// Machines a fake worker-1 expected once, and refuses to expect again.
 static EXPECTED_ONCE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -433,6 +438,19 @@ const MIB: u64 = 1 << 20;
 
 #[derive(Default)]
 struct Module {
+    /// Reads a moving machine's memory region by region, as a worker that
+    /// puts memory away does: through a reader made for a list of regions,
+    /// which reads the pages as `paged`.
+    by_region: bool,
+    /// The regions each reader made region by region was made for.
+    region_lists: Vec<Vec<(RegionName, u64, u64)>>,
+    /// Called with the number of each ask of what was written, once it is
+    /// answered, with no lock held.
+    on_ask: Option<Box<dyn FnMut(usize) + Send>>,
+    /// How many readers of a machine's memory were made.
+    readers: usize,
+    /// For each reader let go of, how many things the module had seen then.
+    let_go: Vec<usize>,
     regions: BTreeMap<RegionName, (Vec<MemoryLayerName>, MemoryLayerName)>,
     layers: BTreeSet<MemoryLayerName>,
     counter: u64,
@@ -538,6 +556,44 @@ impl crate::memory::PagesOut for WritesWhileRead {
         let written = std::mem::take(&mut module.during_read);
         module.pending.extend(written);
         Ok(())
+    }
+}
+
+/// What a page of a machine's memory read region by region holds: bytes
+/// that name where they are, none of them zero.
+fn paged(at: u64, into: &mut [u8]) {
+    for (i, byte) in into.iter_mut().enumerate() {
+        *byte = (((at + i as u64) * 31 % 251) as u8) | 1;
+    }
+}
+
+/// A reader of a machine's memory region by region (see `Module::by_region`).
+struct ByRegion(Arc<Mutex<Module>>);
+
+impl crate::memory::PagesOut for ByRegion {
+    fn read(&self, at: u64, into: &mut [u8]) -> anyhow::Result<()> {
+        paged(at, into);
+        self.0.lock().unwrap().seen.push(Seen::Read {
+            at,
+            len: into.len() as u64,
+        });
+        Ok(())
+    }
+}
+
+impl Drop for ByRegion {
+    fn drop(&mut self) {
+        let mut module = self.0.lock().unwrap();
+        let seen = module.seen.len();
+        module.let_go.push(seen);
+    }
+}
+
+impl Drop for WritesWhileRead {
+    fn drop(&mut self) {
+        let mut module = self.0.lock().unwrap();
+        let seen = module.seen.len();
+        module.let_go.push(seen);
     }
 }
 
@@ -724,7 +780,32 @@ impl Memory for FakeMemory {
     }
 
     fn reader(&self, _: &str) -> anyhow::Result<Arc<dyn crate::memory::PagesOut>> {
+        self.0.lock().unwrap().readers += 1;
         Ok(Arc::new(WritesWhileRead(Arc::clone(&self.0))))
+    }
+
+    fn reading(
+        &self,
+        memory: &str,
+        regions: &[(RegionName, u64, u64)],
+    ) -> anyhow::Result<Arc<dyn crate::memory::PagesOut>> {
+        {
+            let mut module = self.0.lock().unwrap();
+            if module.by_region {
+                module.readers += 1;
+                module.region_lists.push(regions.to_vec());
+                return Ok(Arc::new(ByRegion(Arc::clone(&self.0))));
+            }
+        }
+        self.reader(memory)
+    }
+
+    fn reading_last(
+        &self,
+        memory: &str,
+        regions: &[(RegionName, u64, u64)],
+    ) -> anyhow::Result<Arc<dyn crate::memory::PagesOut>> {
+        self.reading(memory, regions)
     }
 
     fn written(&self, _: &RegionName, _: u64) -> anyhow::Result<Vec<(u64, u64)>> {
@@ -740,6 +821,12 @@ impl Memory for FakeMemory {
         }
         let told = std::mem::take(&mut module.pending);
         module.seen.push(Seen::Written(told.clone()));
+        let hook = module.on_ask.take();
+        drop(module);
+        if let Some(mut hook) = hook {
+            hook(ask);
+            self.0.lock().unwrap().on_ask = Some(hook);
+        }
         Ok(told)
     }
 
@@ -1103,7 +1190,14 @@ impl Vmm for FakeVmm {
         &self,
         request: Request<vmm::HoldRequest>,
     ) -> Result<Response<vmm::Spare>, Status> {
-        self.0.lock().unwrap().held_taps = request.into_inner().taps;
+        let taps = request.into_inner().taps;
+        if taps
+            .iter()
+            .any(|tap| HOLD_REFUSED.lock().unwrap().contains(tap))
+        {
+            return Err(Status::unavailable("this vmm holds no taps"));
+        }
+        self.0.lock().unwrap().held_taps = taps;
         Ok(Response::new(vmm::Spare {}))
     }
 
@@ -3302,6 +3396,7 @@ fn eth0(address: &str) -> Vec<Net> {
     vec![Net {
         name: "eth0".into(),
         address: address.into(),
+        scope: None,
     }]
 }
 
@@ -6972,4 +7067,137 @@ async fn a_give_up_pass_that_forgets_nothing_orders_the_storage_server_nothing()
     );
     drop(told);
     stop.cancel();
+}
+
+#[test]
+fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
+    let net = |name: &str, address: &str, scope: Option<u32>| crate::state::Net {
+        name: name.into(),
+        address: address.into(),
+        scope,
+    };
+    let machine = Machine {
+        most: None,
+        shape: Shape {
+            cpus: 1,
+            memory: 64 * MIB,
+            boot: "root".into(),
+            nets: vec![
+                net("own", "10.9.0.7", None),
+                net("connected", "10.9.0.7", Some(10042)),
+                net("unreadable", "10.9.0.8", Some(0)),
+            ],
+        },
+        boot: Boot::Kernel {
+            kernel: "/kernel".into(),
+            command_line: String::new(),
+            assets: None,
+        },
+        disks: Vec::new(),
+        on: None,
+        phase: Phase::Running,
+        wanted: Phase::Running,
+        from: None,
+        begin: None,
+        regions: Vec::new(),
+        moving: None,
+        gently: None,
+        held_still_at_most: None,
+        arriving: None,
+    };
+    let id = MachineId::from("m");
+    let nets = crate::work::nets_with_scopes("vx-", &id, &machine);
+    let scopes: Vec<(std::net::Ipv4Addr, virtax_network::Scope)> = nets
+        .iter()
+        .map(|(_, address, scope)| (*address, *scope))
+        .collect();
+    let shared = std::net::Ipv4Addr::new(10, 9, 0, 7);
+    assert_eq!(
+        scopes,
+        [
+            (shared, virtax_network::Scope::Cluster),
+            (
+                shared,
+                virtax_network::Scope::Evpn(virtax_network::Vni::new(10042).expect("a number"))
+            ),
+        ],
+        "two nets of two scopes at one address each keep their own, and one whose scope cannot be read is left out"
+    );
+    assert_ne!(nets[0].0, nets[1].0, "each its own tap");
+}
+
+#[test]
+fn connections_are_carried_only_for_the_machines_own_nets_of_the_clusters_scope() {
+    let id = MachineId::from("m");
+    let own = vec![
+        (
+            String::from("vx-own"),
+            std::net::Ipv4Addr::new(10, 9, 0, 7),
+            virtax_network::Scope::Cluster,
+        ),
+        (
+            String::from("vx-connected"),
+            std::net::Ipv4Addr::new(10, 9, 0, 8),
+            virtax_network::Scope::Evpn(virtax_network::Vni::new(10042).expect("a number")),
+        ),
+    ];
+    let sent = ["10.9.0.7", "10.9.0.8", "10.9.0.9", "no address"].map(String::from);
+    assert_eq!(
+        super::redirect::carried_for(&id, "w2", &sent, &own),
+        [std::net::Ipv4Addr::new(10, 9, 0, 7)]
+    );
+}
+
+#[test]
+fn a_machine_with_a_net_on_a_connected_network_is_named_for_a_host_without_an_endpoint() {
+    let net = |name: &str, scope: Option<u32>| crate::state::Net {
+        name: NetName::from(name),
+        address: String::from("10.0.0.2"),
+        scope,
+    };
+    assert_eq!(super::connected_net(&[net("own", None)]), None);
+    assert_eq!(
+        super::connected_net(&[net("own", None), net("routed", Some(4001))]),
+        Some("routed")
+    );
+}
+
+#[test]
+fn a_worker_whose_state_moved_a_thousand_positions_with_no_net_changed_applies_none() {
+    use virtax_network::{Egress, NetRoute, NetworkId, Place, Position, Routes, Scope};
+    let routes = |at: u64, address: [u8; 4]| Routes {
+        nets: vec![NetRoute {
+            scope: Scope::Cluster,
+            address: std::net::Ipv4Addr::from(address),
+            network: NetworkId::new("net_a"),
+            place: Place::On {
+                worker: std::net::Ipv4Addr::new(192, 168, 0, 2),
+            },
+            egress: Egress::Everything,
+            at: Position(at),
+            owner: String::from("m"),
+            name: String::from("eth0"),
+        }],
+        ..Routes::default()
+    };
+    let applied = routes(1, [10, 64, 0, 3]);
+    assert!(
+        super::applies(None, &applied, false),
+        "the first routes are applied"
+    );
+    let took_the_lock = (2..1002)
+        .filter(|at| super::applies(Some(&applied), &routes(*at, [10, 64, 0, 3]), false))
+        .count();
+    assert_eq!(
+        took_the_lock, 0,
+        "no pass of a thousand takes the network's lock"
+    );
+    assert!(
+        super::applies(Some(&applied), &routes(1002, [10, 64, 0, 3]), true),
+        "a move's entry waiting, or the links unwritten, applies all the same"
+    );
+    assert!(
+        super::applies(Some(&applied), &routes(1003, [10, 64, 0, 4]), false),
+        "a net changed is applied"
+    );
 }

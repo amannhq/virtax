@@ -1283,7 +1283,7 @@ async fn a_machine_switched_here_whose_tap_was_made_for_another_address_has_it_m
             !expected.nets.is_empty(),
             "its tap was made as it was expected"
         );
-        for (_, address) in &mut expected.nets {
+        for (_, address, _) in &mut expected.nets {
             *address = std::net::Ipv4Addr::new(192, 0, 2, 9);
         }
     }
@@ -1367,6 +1367,7 @@ fn on_a_real_network(between: impl FnOnce(&str) + Send) -> String {
                     edges: Vec::new(),
                     answered_from: Vec::new(),
                     largest_segments: Vec::new(),
+                    endpoint: None,
                 })
                 .expect("the network opens");
                 let network = Arc::new(Mutex::new(network));
