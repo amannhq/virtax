@@ -425,6 +425,81 @@ impl Engine {
         Ok(warm)
     }
 
+    /// Takes `identity` as the local store's: from then on a live layer
+    /// it refused, or one open here that is in neither a new store nor the
+    /// pool, is not served.
+    pub fn keep_identity(&self, identity: Arc<crate::identity::Identity>) {
+        let _ = self.shared.identity.set(identity);
+    }
+
+    /// A worker ordered the store named `id` known, with the volumes the
+    /// record has open on it: while the store is new, each that is not open
+    /// here and whose live layer is in neither the store nor the pool is not
+    /// served from then on. Answers whether `id` is this store's, which is
+    /// then no longer new.
+    pub fn known_store(&self, id: &str, volumes: &[VolumeName]) -> Result<bool, EngineError> {
+        let Some(identity) = self.shared.identity.get() else {
+            return Ok(false);
+        };
+        if identity.id() != id {
+            return Ok(false);
+        }
+        if identity.fresh() {
+            for volume in volumes {
+                self.refuse_if_in_neither(identity, volume)?;
+            }
+        }
+        identity.known(id).map_err(|source| EngineError::Io {
+            what: String::from("keeping the store's identity"),
+            source,
+        })
+    }
+
+    fn refuse_if_in_neither(
+        &self,
+        identity: &crate::identity::Identity,
+        volume: &VolumeName,
+    ) -> Result<(), EngineError> {
+        if self.disk(volume).is_some() {
+            return Ok(());
+        }
+        let (record, segments) = match self.shared.cluster.volume(volume) {
+            Ok(found) => found,
+            Err(Asking::No(_)) => return Ok(()),
+            Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
+        };
+        let Some(live) = record.chain.live else {
+            return Ok(());
+        };
+        let open_here = record.open.as_ref() == Some(&self.shared.pools.node);
+        if !open_here
+            || identity.is_behind(&live)
+            || LayerStore::exists(&self.shared.layers_root, live.as_str())
+        {
+            return Ok(());
+        }
+        let any = AnyLayer::Disk(live.clone());
+        let found = self.shared.pools.find(&any, &segments)?;
+        if !found.log.is_empty()
+            || !found.map_writers.is_empty()
+            || segments.iter().any(|segment| segment.layer() == Some(&any))
+        {
+            return Ok(());
+        }
+        tracing::error!(%volume, layer = %live, store = identity.id(), "a live layer the volume's record has open on this worker is in neither this store, which is new to this server, nor the pool: it is not served here");
+        identity
+            .refuse(volume, &live)
+            .map_err(|source| EngineError::Io {
+                what: String::from("keeping the store's identity"),
+                source,
+            })?;
+        self.shared.tell(Told::Behind {
+            volume: volume.clone(),
+            live,
+        });
+        Ok(())
+    }
+
     /// The layer the writes of `volume`, warm here, go to.
     pub fn live_of(&self, volume: &VolumeName) -> Option<LayerName> {
         self.disk(volume)?
@@ -1475,6 +1550,13 @@ impl Engine {
             return Ok(layer);
         }
         self.refuse_while_held(volume, name)?;
+        let identity = self.shared.identity.get();
+        if identity.is_some_and(|identity| identity.is_behind(name)) {
+            return Err(EngineError::Behind {
+                volume: volume.clone(),
+                layer: name.clone(),
+            });
+        }
         let any = AnyLayer::Disk(name.clone());
         let found = self.shared.pools.find(&any, segments)?;
         if let Some(by) = found.map_writers.values().next() {
@@ -1489,7 +1571,31 @@ impl Engine {
             .keys()
             .next_back()
             .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
-        let fits = match LayerStore::exists(&self.shared.layers_root, name.as_str()) {
+        let recorded = LayerStore::exists(&self.shared.layers_root, name.as_str());
+        if let Some(identity) = identity
+            && identity.fresh()
+            && open_here
+            && !recorded
+            && found.log.is_empty()
+            && !segments.iter().any(|segment| segment.layer() == Some(&any))
+        {
+            tracing::error!(%volume, layer = %name, store = identity.id(), "a live layer the volume's record has open on this worker is in neither this store, which is new to this server, nor the pool: it is not served here");
+            identity
+                .refuse(volume, name)
+                .map_err(|source| EngineError::Io {
+                    what: String::from("keeping the store's identity"),
+                    source,
+                })?;
+            self.shared.tell(Told::Behind {
+                volume: volume.clone(),
+                live: name.clone(),
+            });
+            return Err(EngineError::Behind {
+                volume: volume.clone(),
+                layer: name.clone(),
+            });
+        }
+        let fits = match recorded {
             true => self.local_store_fits(name, &found, true),
             false => Err("it has no record".to_owned()),
         };
@@ -1731,6 +1837,17 @@ impl Engine {
                     volume: volume.clone(),
                     live: fresh,
                 });
+                self.shared.tell(Told::Dropped(volume.clone()));
+                return Ok(());
+            }
+            if let Some(live) = &record.chain.live
+                && self
+                    .shared
+                    .identity
+                    .get()
+                    .is_some_and(|identity| identity.is_behind(live))
+            {
+                tracing::info!(%volume, layer = %live, "a volume not served here, its live layer in neither this store nor the pool, is dropped without opening it");
                 self.shared.tell(Told::Dropped(volume.clone()));
                 return Ok(());
             }

@@ -1965,6 +1965,13 @@ struct Here {
     refused_keeps: usize,
     unanswered_keeps: usize,
     saves: usize,
+    /// The store this fake says it has, and whether it is new to it.
+    store: Option<(String, bool)>,
+    /// The KnownStore orders that came: the store, and the volumes named.
+    known: Vec<(String, Vec<String>)>,
+    /// The volumes it does not serve, with their live layers: told on every
+    /// link and at each KnownStore, and a warm of one fails.
+    behind: BTreeMap<String, String>,
     seen: BTreeMap<String, wire::Seen>,
     fetched_seen: usize,
 }
@@ -2006,6 +2013,21 @@ impl FakeStorage {
 
     fn answer(&self, order: wire::ordered::Order) -> Vec<Told> {
         use wire::ordered::Order as O;
+        if let O::Warm(warm) = &order
+            && let Some(live) = self.here.lock().unwrap().behind.get(&warm.volume).cloned()
+        {
+            return vec![told(wire::told::Told::Failed(wire::TellFailed {
+                order: Some(wire::Ordered {
+                    order: Some(order.clone()),
+                    trace: None,
+                }),
+                why: format!(
+                    "the live layer {live} of volume {} is in neither this worker's local store nor the pool: it is not served here",
+                    warm.volume
+                ),
+                ..Default::default()
+            }))];
+        }
         match order {
             O::Warm(warm) => {
                 {
@@ -2379,6 +2401,22 @@ impl FakeStorage {
                     .push((grow.volume, grow.size));
                 vec![]
             }
+            O::KnownStore(known) => {
+                let mut here = self.here.lock().unwrap();
+                here.known.push((known.store, known.volumes));
+                if let Some(store) = here.store.as_mut() {
+                    store.1 = false;
+                }
+                here.behind
+                    .iter()
+                    .map(|(volume, live)| {
+                        told(wire::told::Told::Behind(wire::TellBehind {
+                            volume: volume.clone(),
+                            live: live.clone(),
+                        }))
+                    })
+                    .collect()
+            }
         }
     }
 
@@ -2404,10 +2442,25 @@ impl StorageLink for FakeStorage {
             .await
             .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         let old_build = storage.here.lock().unwrap().old_build;
+        let (store, behind) = {
+            let here = storage.here.lock().unwrap();
+            (here.store.clone(), here.behind.clone())
+        };
+        for (volume, live) in behind {
+            saying
+                .send(told(wire::told::Told::Behind(wire::TellBehind {
+                    volume,
+                    live,
+                })))
+                .await
+                .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        }
         saying
             .send(told(wire::told::Told::Sizes(wire::TellSizes {
                 pools: Vec::new(),
                 keeps_logs: !old_build,
+                store: store.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
+                fresh: store.is_some_and(|(_, fresh)| fresh),
             })))
             .await
             .map_err(|_| Status::internal("the fake storage server cannot talk"))?;

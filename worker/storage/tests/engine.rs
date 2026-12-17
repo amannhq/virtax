@@ -5709,3 +5709,71 @@ fn a_wait_that_ends_and_begins_again_between_two_looks_is_two_waits() {
     drop(watched);
     engine.stop();
 }
+
+/// Writes that reached only the worker's local store, and the store emptied:
+/// an engine that knows nothing of its store (as a build before this one)
+/// opens the live layer empty and reads what the disk held before them; one
+/// with a store new to it refuses the live layer open on this worker, and
+/// keeps refusing it.
+#[test]
+fn a_live_layer_open_here_with_writes_only_in_an_emptied_store_is_refused_never_read_older() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    place.record.state.lock().expect("record").kept = usize::MAX;
+    let written = pattern(7, 64 * 1024);
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        disk.write(0, &written).expect("a write");
+        disk.flush().expect("a flush");
+        drop(disk);
+        engine.stop();
+    }
+    let local = place.dir.path().join("worker-0");
+    std::fs::remove_dir_all(&local).unwrap();
+
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine
+            .warm(&volume)
+            .expect("a build that knows no store opens it");
+        let mut read = vec![0; written.len()];
+        disk.read(0, &mut read).expect("a read");
+        assert_ne!(
+            read, written,
+            "it reads what the disk held before the writes"
+        );
+        drop(disk);
+        engine.stop();
+    }
+    std::fs::remove_dir_all(&local).unwrap();
+
+    let (identity, came) = virtax_storage::identity::Identity::open(&local).unwrap();
+    assert_eq!(came, virtax_storage::identity::Came::New);
+    let engine = place.worker("worker-0");
+    engine.keep_identity(Arc::new(identity));
+    for _ in 0..2 {
+        match engine.warm(&volume) {
+            Err(EngineError::Behind {
+                volume: refused,
+                layer,
+            }) => {
+                assert_eq!((refused, layer), (volume.clone(), LayerName::from("v-0")));
+            }
+            Err(other) => panic!("refused for another reason: {other}"),
+            Ok(_) => panic!("a live layer open here in neither a new store nor the pool is served"),
+        }
+    }
+    assert!(
+        place
+            .record
+            .told()
+            .iter()
+            .any(|told| matches!(told, Told::Behind { volume: behind, .. } if *behind == volume)),
+        "the worker is told the volume is not served"
+    );
+}

@@ -1,0 +1,124 @@
+//! A storage server that starts with a store new to it, under a machine
+//! running here: the machine's disk, open here and in neither that store nor
+//! the pool, is not served; the worker stops the machine and holds the disk,
+//! a start of it fails, its points still make machines, and removing it
+//! frees the disk.
+
+use super::*;
+
+/// What the storage server's store keeps: whether it is new, and the live
+/// layers it does not serve, with their volumes.
+fn store_of(staged: &Staged) -> (bool, toml::Table) {
+    let kept: toml::Table =
+        std::fs::read_to_string(staged.directory.path().join("local").join("store"))
+            .expect("the store has an identity")
+            .parse()
+            .expect("the identity reads");
+    let behind = kept
+        .get("behind")
+        .and_then(|behind| behind.as_table())
+        .cloned()
+        .unwrap_or_default();
+    (kept["fresh"].as_bool().expect("fresh or not"), behind)
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(PATIENCE, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_store_is_emptied_under_it_is_stopped_and_its_disk_is_never_served_empty() {
+    let mut staged = Staged::up(42).await;
+    until("the store, new at the start, is known", || {
+        !store_of(&staged).0
+    })
+    .await;
+    assert!(
+        store_of(&staged).1.is_empty(),
+        "a new store on a worker where nothing is open refuses nothing"
+    );
+    staged.machine("mch-kept", SMALL).await;
+    staged.capture("mch-kept", "pnt-kept").await;
+    let saved = staged.states.last("mch-kept").expect("a state");
+
+    staged.restart_storage(true).await;
+    staged.until_phase("mch-kept", model::Phase::Stopped).await;
+    until("the emptied store is known", || !store_of(&staged).0).await;
+    let behind = store_of(&staged).1;
+    assert_eq!(
+        behind
+            .values()
+            .filter_map(|volume| volume.as_str())
+            .collect::<Vec<_>>(),
+        ["dsk-mch-kept"],
+        "the machine's disk is not served: {behind:?}"
+    );
+    assert!(
+        !behind.keys().any(|live| staged
+            .directory
+            .path()
+            .join("local")
+            .join("layers")
+            .join(live)
+            .exists()),
+        "its live layer is never opened in the new store"
+    );
+    let held = |staged: &Staged| {
+        staged
+            .control
+            .repository()
+            .agreed()
+            .1
+            .table::<virtax_cluster::state::Volumes>()
+            .get(&String::from("dsk-mch-kept"))
+            .and_then(|found| found.held.clone())
+    };
+    assert_eq!(
+        held(&staged).as_deref(),
+        Some("worker-0"),
+        "the stopped machine's disk stays held here"
+    );
+
+    staged
+        .propose(cluster::change::Change::StartMachine(
+            cluster::StartMachine {
+                machine: "mch-kept".into(),
+                on: String::new(),
+            },
+        ))
+        .await;
+    until("the start says why it fails", || {
+        worker_says("mch-kept").is_some_and(|why| why.contains("in neither"))
+    })
+    .await;
+    assert_eq!(
+        staged.placed("mch-kept").map(|placed| placed.phase()),
+        Some(model::Phase::Stopped),
+        "a start of the machine fails"
+    );
+
+    staged
+        .start_from("mch-from-point", "pnt-kept", &saved)
+        .await;
+
+    staged.stop_and_remove("mch-kept").await;
+    let freed = tokio::time::timeout(PATIENCE, async {
+        while !(store_of(&staged).1.is_empty() && held(&staged).is_none()) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        freed.is_ok(),
+        "the removal frees the disk: the store refuses {:?}, the disk is held by {:?}",
+        store_of(&staged).1,
+        held(&staged)
+    );
+    staged.down().await;
+}
