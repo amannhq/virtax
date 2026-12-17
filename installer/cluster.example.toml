@@ -249,7 +249,7 @@ subsystem = "nqn.2024-08.example:virtax-block"
 # host_nqn = "nqn.2014-08.example:virtax-workers"
 
 # Named storage pools, which every worker of a cluster names alike, so they are
-# said once here (a worker's own pool of the same name wins). Each pool is either a
+# said once here (a worker that names pools of its own has those alone). Each pool is either a
 # shared NVMe namespace (`nguid`, 32 hex digits) on the target above or a local
 # file-backed pool (`file` + `size`). A file pool is for a cluster of ONE worker:
 # the cluster hands every worker room in every pool by name and reads a machine's

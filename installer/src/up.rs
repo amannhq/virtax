@@ -542,6 +542,7 @@ async fn preflight(
         }
     }
     failed.extend(endpoints_by_host(&hosts, &endpoints));
+    failed.extend(addresses_by_host(&hosts, &addresses(spec)));
     preflight_refusal(failed)?;
     not_this_cluster(others)?;
     Ok(changes_release(&running, &manifest.version))
@@ -929,6 +930,46 @@ pub(crate) fn a_card_s_name(name: &str) -> bool {
         && !name
             .chars()
             .any(|ch| ch == '/' || ch == ':' || ch.is_whitespace())
+}
+
+/// Every node of the file and the address it is at, as the file says it.
+pub(crate) fn addresses(spec: &ClusterSpec) -> Vec<(String, String)> {
+    spec.control
+        .iter()
+        .map(|node| (node.name.clone(), node.at.clone()))
+        .chain(
+            spec.worker
+                .iter()
+                .map(|node| (node.name.clone(), node.at.to_string())),
+        )
+        .chain(
+            spec.ingress
+                .iter()
+                .map(|node| (node.name.clone(), node.at.clone())),
+        )
+        .collect()
+}
+
+/// Two nodes at one address that are not on one host, as the hosts themselves tell it, both named: nodes on one
+/// host may share its address.
+pub(crate) fn addresses_by_host(
+    hosts: &BTreeMap<String, String>,
+    addresses: &[(String, String)],
+) -> Vec<String> {
+    let mut refusals = Vec::new();
+    for (index, (name, at)) in addresses.iter().enumerate() {
+        for (other, other_at) in &addresses[index + 1..] {
+            if at == other_at
+                && let (Some(host), Some(other_host)) = (hosts.get(name), hosts.get(other))
+                && host != other_host
+            {
+                refusals.push(format!(
+                    "nodes '{name}' and '{other}' are both at {at} but are not on one host: two hosts cannot be at one address"
+                ));
+            }
+        }
+    }
+    refusals
 }
 
 /// What the hosts the preflight found say against the workers' endpoints, given each node's host

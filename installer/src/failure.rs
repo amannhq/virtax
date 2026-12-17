@@ -53,6 +53,9 @@ pub enum Failure {
         worker: String,
         machines: usize,
     },
+    NotChosen {
+        offered: Vec<&'static str>,
+    },
 }
 
 /// What a cluster on `agreed` goes through before a release that applies
@@ -90,6 +93,7 @@ impl Failure {
             Self::NowhereToMove { .. } => {
                 "the cluster's only worker has to change and runs machines, which have nowhere to move"
             }
+            Self::NotChosen { .. } => "no starter was chosen",
         }
     }
 
@@ -133,6 +137,7 @@ impl Failure {
                     "stop or hibernate its machines (vx machine stop, vx machine hibernate) and run virtax-install up again; nothing was changed".to_owned(),
                 ),
             ],
+            Self::NotChosen { offered } => vec![("offered", offered.join(", "))],
         }
     }
 
@@ -146,6 +151,7 @@ impl Failure {
             Self::RulesNotAgreed { .. } => 7,
             Self::CannotFollow { .. } => 4,
             Self::NowhereToMove { .. } => 4,
+            Self::NotChosen { .. } => 2,
         }
     }
 

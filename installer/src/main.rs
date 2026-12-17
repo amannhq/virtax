@@ -216,9 +216,10 @@ fn chosen_starter(
         asked.flush()?;
         let mut line = String::new();
         if answers.read_line(&mut line)? == 0 {
-            bail!(
-                "no starter was chosen: the input ended before an answer (offered: single-node, cluster); nothing was written"
-            );
+            return Err(failure::Failure::NotChosen {
+                offered: vec!["single-node", "cluster"],
+            }
+            .into());
         }
         match line.trim() {
             "1" => return Ok(Starter::SingleNode),

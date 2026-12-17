@@ -285,7 +285,11 @@ nguid = "00000000-0000-4000-8000-0000000000cc"
         Some(crate::spec::StoragePoolSpec::Namespace { nguid }) => nguid.clone(),
         other => panic!("{pool}: {other:?}"),
     };
-    assert_eq!(nguid("a"), "00000000-0000-4000-8000-0000000000aa");
+    assert_eq!(
+        worker.storage.pools.keys().collect::<Vec<_>>(),
+        ["b"],
+        "a worker that names its pools has those alone"
+    );
     assert_eq!(nguid("b"), "00000000-0000-4000-8000-0000000000cc");
 }
 
@@ -390,29 +394,67 @@ fn what_is_a_node_s_own_is_never_said_in_the_cluster_part() {
 }
 
 #[test]
-fn two_nodes_at_one_address_are_refused_unless_they_are_on_one_host() {
-    let file = r#"
-[[control]]
-name = "c"
-ssh = "root@a"
-at = "192.0.2.1"
-
-[[worker]]
-name = "w"
-ssh = "root@b"
-at = "192.0.2.1"
-
-[worker.storage.pools.p]
-file = "/var/lib/virtax/pool.img"
-size = "1GiB"
-"#;
+fn a_file_is_never_refused_for_nodes_at_one_address_reached_by_different_ssh() {
+    let example = include_str!("../cluster.example.toml")
+        .replace("at = \"192.0.2.20\"", "at = \"192.0.2.10\"")
+        .replace("at = \"192.0.2.11\"", "at = \"192.0.2.10\"")
+        .replacen(
+            "\nssh = \"ubuntu@192.0.2.10\"",
+            "\nssh = \"root@192.0.2.10\"",
+            1,
+        );
+    let spec = ClusterSpec::parse(&example).expect("the file alone says nothing of hosts");
+    assert_eq!(spec.control[0].ssh, "root@192.0.2.10");
     assert!(
-        refusal(file).contains("nodes 'c' and 'w' are both at 192.0.2.1 but are not on one host"),
-        "{}",
-        refusal(file)
+        spec.worker
+            .iter()
+            .map(|node| node.at.to_string())
+            .chain(spec.ingress.iter().map(|node| node.at.clone()))
+            .all(|at| at == "192.0.2.10")
     );
-    ClusterSpec::parse(&file.replace("root@b", "root@a"))
-        .expect("nodes on one host share its address");
+}
+
+#[test]
+fn two_nodes_at_one_address_are_refused_when_their_hosts_say_two_hosts() {
+    use crate::up::addresses_by_host;
+    let hosts = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(name, host)| ((*name).to_owned(), (*host).to_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let at = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(name, at)| ((*name).to_owned(), (*at).to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let addresses = at(&[("c", "192.0.2.1"), ("w", "192.0.2.1"), ("i", "192.0.2.2")]);
+    assert!(
+        addresses_by_host(
+            &hosts(&[
+                ("c", "machine a 1"),
+                ("w", "machine a 1"),
+                ("i", "machine b 2")
+            ]),
+            &addresses
+        )
+        .is_empty(),
+        "nodes on one host share its address"
+    );
+    assert_eq!(
+        addresses_by_host(
+            &hosts(&[
+                ("c", "machine a 1"),
+                ("w", "machine b 2"),
+                ("i", "machine b 2")
+            ]),
+            &addresses
+        ),
+        [
+            "nodes 'c' and 'w' are both at 192.0.2.1 but are not on one host: two hosts cannot be at one address"
+        ]
+    );
 }
 
 #[test]
@@ -443,13 +485,17 @@ fn init_asks_which_starter_on_a_terminal_and_writes_the_full_cluster_without_one
         3,
         "asked again on anything else"
     );
-    let (chosen, _) = ask(None, true, "x\n");
-    assert!(
-        chosen
-            .as_ref()
-            .is_err_and(|error| error.starts_with("no starter was chosen")),
-        "{chosen:?}"
+    let mut asked = Vec::new();
+    let ended = chosen_starter(None, true, &mut "x\n".as_bytes(), &mut asked)
+        .expect_err("input that ends first chooses nothing");
+    let failure = ended
+        .downcast_ref::<crate::failure::Failure>()
+        .expect("NotChosen, a failure the spec names");
+    assert_eq!(
+        failure.problem(false),
+        "error: no starter was chosen\n  offered: single-node, cluster\n"
     );
+    assert_eq!(failure.exit(), 2, "invalid");
 
     let temp = TempDir::new().expect("a directory");
     let path = temp.path().join("deeper/cluster.toml");

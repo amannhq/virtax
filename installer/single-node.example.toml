@@ -16,7 +16,7 @@
 # later, and an ssh user with passwordless sudo (`ssh <host> 'sudo -n true'`).
 #
 # Then, from your own computer:
-#   virtax-install up cluster.toml --dry-run   (reads this file, changes nothing)
+#   virtax-install up cluster.toml --dry-run   (checks this file and reaches no host)
 #   virtax-install up cluster.toml
 #
 # The cluster's secrets and the operator's API key are kept in `.virtax-state/`
@@ -47,14 +47,18 @@ name_servers = ["1.1.1.1", "8.8.8.8"]
 # addresses = "10.64.0.0/10"
 
 # The host's address, given to the cluster to hand out: machines are reached
-# from the outside at it. Public ports (`vx port`) take ports of it from the
-# span below; every other port of the address stays the host's own, the ssh
-# server you reach the host by among them.
+# from the outside at it. Public ports (`vx port`) are given out of the span
+# below, 30000 to 32767, the usual span for such ports: it lies below the ports
+# the host takes for its own connections out (its local port range, 32768 to
+# 60999 unless changed), so the two never meet. Every other port of the address
+# stays the host's own, the ssh server you reach the host by among them.
+# To give out a port of your own too, add a span for it beside the first, such
+# as a game server's: { from = 25565, to = 25565 }.
 [[cluster.ranges]]
 name = "ports"
 use = "ports"
 blocks = ["192.0.2.10/32"]
-only = [{ from = 10000, to = 65535 }]
+only = [{ from = 30000, to = 32767 }]
 
 # The same address for machines reached by a name in DNS (`vx host`): it takes
 # ports 80 and 443 of the address, and no other.
