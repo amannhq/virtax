@@ -74,18 +74,18 @@ pub fn handed(
 
 /// The set of a single node's host, kept from this node's own namespace:
 /// opened when the host has made it, and opened again after a failure.
-struct HostSet {
+struct SingleNodeSet {
     pins: PathBuf,
-    ports: Option<virtax_network::HostPorts>,
+    ports: Option<virtax_network::SingleNodePorts>,
 }
 
-impl HostSet {
+impl SingleNodeSet {
     fn keep(&mut self, handed: &[(Transport, u16)]) {
         if self.ports.is_none() {
-            match virtax_network::HostPorts::open(&self.pins) {
+            match virtax_network::SingleNodePorts::open(&self.pins) {
                 Ok(ports) => self.ports = Some(ports),
                 Err(error) => {
-                    tracing::warn!(%error, pins = %self.pins.display(), "the host's set of ports is not there yet: what arrives for a port is the host's until it is");
+                    tracing::warn!(%error, pins = %self.pins.display(), "the single node's set of ports is not there yet: what arrives for a port is the host's until it is");
                     return;
                 }
             }
@@ -99,10 +99,10 @@ impl HostSet {
                 added,
                 removed,
                 ports = handed.len(),
-                "the host hands across the ports this node has"
+                "the single node hands across the ports this node has"
             ),
             Err(error) => {
-                tracing::warn!(%error, "the host's set of ports is not kept: it is opened again at the next change");
+                tracing::warn!(%error, "the single node's set of ports is not kept: it is opened again at the next change");
                 self.ports = None;
             }
         }
@@ -290,19 +290,19 @@ pub fn serve(
     settings: Settings,
     node: NodeName,
     dns: Option<IpAddr>,
-    host: Option<PathBuf>,
+    single_node: Option<PathBuf>,
     mut learned: Learned,
     stop: CancellationToken,
 ) -> Result<std::thread::JoinHandle<()>, Unopened> {
     let mut network = virtax_network::Network::open(settings)?;
-    let mut host = host.map(|pins| HostSet { pins, ports: None });
+    let mut single_node = single_node.map(|pins| SingleNodeSet { pins, ports: None });
     let runtime = tokio::runtime::Handle::current();
     Ok(std::thread::spawn(move || {
         loop {
             let view = learned.borrow_and_update().clone();
             let routes = routes(&view, &node, dns);
-            if let Some(host) = host.as_mut() {
-                host.keep(&handed(&view, &node, dns, &routes));
+            if let Some(single_node) = single_node.as_mut() {
+                single_node.keep(&handed(&view, &node, dns, &routes));
             }
             match network.apply(&routes) {
                 Ok(()) => tracing::info!(
