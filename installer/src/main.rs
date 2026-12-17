@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod answers_tests;
+#[cfg(test)]
+mod api_listen_tests;
 mod control_api;
 #[cfg(any(test, feature = "try"))]
 mod endpoint;

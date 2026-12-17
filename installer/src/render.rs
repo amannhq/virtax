@@ -281,6 +281,12 @@ fn own_for_control(node: &ControlNode) -> Result<toml::map::Map<String, toml::Va
         "listen".to_owned(),
         toml::Value::String(node.listen_ip()?.to_string()),
     );
+    if let Some(api_listen) = node.api_listen {
+        own.insert(
+            "api_listen".to_owned(),
+            toml::Value::String(api_listen.to_string()),
+        );
+    }
     own.insert(
         "keep".to_owned(),
         toml::Value::String("/var/lib/virtax".to_owned()),

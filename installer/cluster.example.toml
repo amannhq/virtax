@@ -207,6 +207,10 @@ at = "192.0.2.10"
 # listen = "192.0.2.10"
 # Optional: address:port for virtax-console (defaults to `<listen>:7480`).
 # console_listen = "192.0.2.10:7480"
+# Optional: address:port the API also listens at for callers (vx, the SDKs), beside
+# port 7400 of `listen`, where the other nodes reach it: for an API reached at an
+# address the nodes do not use. Needs a release that knows it on the control node.
+# api_listen = "198.51.100.10:7400"
 
 # -----------------------------------------------------------------------------
 # Worker nodes (optional — omit to test a control-only cluster first)

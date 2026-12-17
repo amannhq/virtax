@@ -62,6 +62,9 @@ pub(crate) const OWN_EVPN: &str = "own.evpn";
 /// The key of a control node's configuration that names what of a fabric no network may name.
 pub(crate) const RESERVED: &str = "common.reserved";
 
+/// The key a release's control node must know before a control node's own part is given `api_listen`.
+pub(crate) const OWN_API_LISTEN: &str = "own.api_listen";
+
 /// A key of the cluster file that a node of an older release refuses: how the
 /// manifest's `knows` names it, what the cluster file sets, and the key as a
 /// person leaves it out.
@@ -125,6 +128,13 @@ pub(crate) fn strict_keys(spec: &ClusterSpec) -> Vec<Strict> {
             knows: RESERVED,
             sets: "cluster.evpn sets reserved",
             key: "reserved",
+        });
+    }
+    if spec.control.iter().any(|node| node.api_listen.is_some()) {
+        keys.push(Strict {
+            knows: OWN_API_LISTEN,
+            sets: "a control node sets api_listen",
+            key: "api_listen",
         });
     }
     keys
@@ -1817,7 +1827,10 @@ fn print_summary(
     println!("  state directory: {}", state.dir().display());
     println!("  operator API key: {}", state.api_key_path().display());
     if let Some(first) = spec.control.first() {
-        println!("  control API: {}:{}", first.at, virtax_control_api::PORT);
+        match first.api_listen_addr() {
+            Ok(api) => println!("  control API: {api}"),
+            Err(_) => println!("  control API: {}:{}", first.at, virtax_control_api::PORT),
+        }
         if let Ok(console_addr) = first.console_listen_addr() {
             println!("  web console: http://{console_addr}");
         }

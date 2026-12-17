@@ -652,6 +652,10 @@ pub struct Own {
     pub at: NodeAddress,
     #[serde(default = "everywhere")]
     pub listen: IpAddr,
+    /// A control node's: the address and port its API also listens at for
+    /// callers, beside port 7400 of `listen`, where the other nodes and the
+    /// console reach it; only there unless given.
+    pub api_listen: Option<std::net::SocketAddr>,
     #[serde(default)]
     pub addresses: Vec<AddressBlock>,
     pub dns: Option<Dns>,
