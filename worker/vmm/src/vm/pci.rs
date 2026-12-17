@@ -250,12 +250,6 @@ impl Root {
         }
     }
 
-    /// How many slots take no device until the machine ejects what was in
-    /// them.
-    pub fn owed_count(&self) -> u32 {
-        self.owed.count_ones()
-    }
-
     /// The machine ejected the device in `slot`: it is taken away, unless it
     /// was taken away already, when only the slot is free again.
     pub fn ejected(&mut self, slot: usize) -> Option<Box<dyn Function>> {

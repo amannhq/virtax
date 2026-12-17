@@ -1194,12 +1194,6 @@ impl Vm {
         lock(&self.root).lost()
     }
 
-    /// How many slots take no device until the machine ejects what was taken
-    /// away from them before it let go.
-    pub fn owed(&self) -> u32 {
-        lock(&self.root).owed_count()
-    }
-
     /// The devices the machine left needing a reset, each by its kind and
     /// name: it runs on without them until it resets them.
     pub fn reset(&self) -> Vec<String> {

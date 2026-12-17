@@ -97,7 +97,6 @@ fn busy(held: &Held) -> proto::Busy {
         prepared: held.prepared.is_some(),
         lost: held.vm.as_ref().map_or_else(Vec::new, Vm::lost),
         reset: held.vm.as_ref().map_or_else(Vec::new, Vm::reset),
-        owed: held.vm.as_ref().map_or(0, Vm::owed),
     }
 }
 
