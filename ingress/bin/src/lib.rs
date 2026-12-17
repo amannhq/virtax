@@ -3,11 +3,11 @@ pub mod cluster;
 pub mod configuration;
 pub mod dns;
 pub mod gateway;
-pub mod host;
 mod metered;
 pub mod proxy;
 pub mod public;
 pub mod report;
+pub mod single_node;
 pub mod state;
 
 use std::net::SocketAddr;

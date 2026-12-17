@@ -3,7 +3,6 @@ mod edge;
 mod entries;
 mod error;
 mod here;
-mod host;
 mod model;
 mod naming;
 mod netlink;
@@ -11,6 +10,7 @@ mod network;
 mod outside;
 mod programs;
 mod shut;
+mod single_node;
 mod system;
 #[cfg(test)]
 mod tests;
@@ -18,7 +18,6 @@ mod tests;
 pub use edge::edge_programs;
 pub use entries::egress_entries;
 pub use error::Error;
-pub use host::{HostPorts, HostSide, hand_across, host_programs, take_back, widest_outside};
 pub use model::{
     Action, Block, CardName, ConnectedRoute, Connections, Edge, Egress, Endpoint, Flow, HostKind,
     HostRoute, NetRoute, NetworkId, Outside, OutsideFlow, Place, Ports, Position, Protocol,
@@ -32,7 +31,10 @@ pub use network::{
     Carried, Counted, DEVICE, FABRIC_TUNNEL, Marks, Network, TUNNEL, connections_of,
 };
 pub use programs::programs;
-pub use virtax_network_maps::{HOST_PIN_DIRECTORY, MOST_RULES, MTU, PIN_DIRECTORY};
+pub use single_node::{
+    SingleNodePorts, SingleNodeSide, hand_across, single_node_programs, take_back, widest_outside,
+};
+pub use virtax_network_maps::{MOST_RULES, MTU, PIN_DIRECTORY, SINGLE_NODE_PIN_DIRECTORY};
 
 /// Whether the host has the worker's outside table as it was last written
 /// (the rule for `card`, and the set of exactly `nets`): read from nft, by a
