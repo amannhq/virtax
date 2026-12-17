@@ -898,6 +898,9 @@ struct Shared<C, P> {
     /// until a look reads it again.
     outside_unread: AtomicBool,
     routed: Mutex<Option<virtax_network::Routes>>,
+    /// The addresses whose connections are to be forgotten, and where the
+    /// network's maps are pinned: both used without the network's lock.
+    to_forget: Option<(Arc<Mutex<BTreeSet<std::net::Ipv4Addr>>>, PathBuf)>,
     /// What the host's speaker is to be told, when this host has an endpoint.
     speaker: Option<tokio::sync::watch::Sender<Option<crate::speaker::Told>>>,
     /// What the host's speaker has answered for.
@@ -1267,6 +1270,54 @@ impl<C, P> Deref for Hand<C, P> {
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// Forgets the connections of the addresses that left their machine:
+    /// the programs' maps are walked with no lock held, and the network's
+    /// lock is taken only for each connection forgotten, which is kept if
+    /// its address has an owner again by then.
+    fn forget_connections(&self) {
+        let (Some(network), Some((marked, pins))) = (&self.parts.network, &self.to_forget) else {
+            return;
+        };
+        let addresses = std::mem::take(&mut *lock(marked));
+        if addresses.is_empty() {
+            return;
+        }
+        let found = match virtax_network::connections_of(pins, &addresses) {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(
+                    ?addresses,
+                    "the connections of addresses that left their machine are not read: they are tried again: {error:#}"
+                );
+                lock(marked).extend(addresses);
+                return;
+            }
+        };
+        let (mut forgotten, mut kept) = (0_usize, 0_usize);
+        for (map, key) in found {
+            let done = network
+                .lock()
+                .expect("the network is not poisoned")
+                .forget_connection(map, key);
+            match done {
+                Ok(true) => forgotten += 1,
+                Ok(false) => kept += 1,
+                Err(error) => {
+                    tracing::warn!(
+                        map,
+                        "a connection of an address that left its machine is not forgotten: {error:#}"
+                    );
+                }
+            }
+        }
+        tracing::info!(
+            ?addresses,
+            forgotten,
+            kept,
+            "the connections of addresses that left their machine are forgotten, but those of an address another machine has again"
+        );
+    }
+
     /// Brings what the speaker is to be told to every connected network, the
     /// nets the routes place here and the early ones.
     fn tell_speaker(&self, routes: &virtax_network::Routes) {
@@ -1632,6 +1683,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 enum Background {
     GiveUpUnused,
     SweepLeftOver,
+    ForgetConnections,
     LookAtOutside,
 }
 
@@ -2174,8 +2226,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let left = left_over::load(&left_over::path(&parts.paths.held));
         let arriving = kept_arriving(&arriving_path(&parts.paths.held));
         let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
+        let to_forget = parts.network.as_ref().map(|network| {
+            let network = network.lock().expect("the network is not poisoned");
+            (network.to_forget(), network.settings().pins.clone())
+        });
         let worker = Self {
             shared: Arc::new(Shared {
+                to_forget,
                 parts,
                 held: Mutex::new(held),
                 spares: Mutex::default(),
@@ -3591,6 +3648,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.freeze_what_the_state_froze(&state);
         self.make_disks(&state);
         self.route();
+        self.shared
+            .in_the_background(Background::ForgetConnections, Shared::forget_connections);
         if ticked {
             self.shared
                 .in_the_background(Background::LookAtOutside, Shared::look_at_outside);

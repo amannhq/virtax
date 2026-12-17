@@ -3461,3 +3461,84 @@ fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_a
         assert!(crate::outside_holds(&card, &nets).expect("nft runs"));
     });
 }
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_forget_of_a_gone_owners_connections_that_runs_late_never_takes_a_new_owners() {
+    isolated("forget-late", |settings| {
+        let pins = settings.pins.clone();
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-forget");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        let mut given = routes(&first);
+        given.nets[0].owner = String::from("mch_old");
+        given.nets[1].owner = String::from("mch_away");
+        network.apply(&given).expect("apply");
+        let key = |machine: [u8; 4], port: u8| maps::FlowKey {
+            machine,
+            caller: [192, 0, 2, 7],
+            machine_port: [0, 80],
+            caller_port: [0, port],
+            protocol: 6,
+            _pad: [0; 3],
+        };
+        let flow = |network: &mut Network, machine: [u8; 4], port: u8| {
+            table::<maps::FlowKey, maps::Through>(&mut network.ebpf, names::FLOWS)
+                .expect("the flows")
+                .insert(
+                    &key(machine, port),
+                    &maps::Through {
+                        ingress: [192, 168, 0, 20],
+                    },
+                    0,
+                )
+                .expect("a flow");
+        };
+        flow(&mut network, [10, 1, 2, 3], 1);
+        flow(&mut network, [10, 1, 2, 4], 2);
+
+        let reowned = given.nets[0].clone();
+        given.nets.clear();
+        network
+            .apply(&given)
+            .expect("both addresses leave their machines");
+        let mut again = reowned.clone();
+        again.owner = String::from("mch_new");
+        given.nets.push(again);
+        network
+            .apply(&given)
+            .expect("a new machine takes one of them");
+        flow(&mut network, [10, 1, 2, 3], 3);
+
+        let marked = std::mem::take(&mut *network.to_forget().lock().expect("the marks"));
+        assert_eq!(
+            marked,
+            [Ipv4Addr::new(10, 1, 2, 3), Ipv4Addr::new(10, 1, 2, 4)]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            "both were marked as they left, not forgotten under the lock"
+        );
+        let found = crate::connections_of(&pins, &marked).expect("walked with no lock");
+        for (map, key) in found {
+            network
+                .forget_connection(map, key)
+                .expect("forgotten or kept");
+        }
+        let flows: Vec<maps::FlowKey> =
+            table::<maps::FlowKey, maps::Through>(&mut network.ebpf, names::FLOWS)
+                .expect("the flows")
+                .keys()
+                .collect::<Result<_, _>>()
+                .expect("keys");
+        assert!(
+            flows.contains(&key([10, 1, 2, 3], 3)),
+            "the new owner's flow survives the late forget"
+        );
+        assert!(
+            !flows.iter().any(|flow| flow.machine == [10, 1, 2, 4]),
+            "the address that stayed gone is forgotten"
+        );
+    });
+}
