@@ -784,6 +784,14 @@ struct Expected {
 /// one attempt of its move.
 type PartsLaid = Arc<tokio::sync::watch::Sender<u32>>;
 
+/// The reader a move's rounds read through, and the regions it was made
+/// for: the last reads through it only while the machine's regions are
+/// still those.
+struct KeptReader {
+    reader: module_calls::Reader,
+    regions: Vec<module_calls::Placed>,
+}
+
 /// What a move's rounds leave for the switch.
 struct Rounds {
     /// What is left to send with the last.
@@ -799,7 +807,7 @@ struct Rounds {
     disks_wait: Option<String>,
     /// The rounds' reader, kept to read the last when the last is read
     /// through the same kind of reader: let go of after the hold.
-    reader: Option<module_calls::Reader>,
+    reader: Option<KeptReader>,
     /// How its connections were carried, when that was done before the
     /// rounds ended.
     carrying: Option<redirect::Carrying>,
@@ -8472,8 +8480,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             reader,
             ..
         } = rounds;
-        if let Some(reader) = reader {
-            module_calls::let_go(reader).await;
+        if let Some(kept) = reader {
+            module_calls::let_go(kept.reader).await;
         }
         drop(disks);
         let deepest = lock(&self.held)
@@ -9115,6 +9123,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         let fresh = module_calls::written(&memory, regions.clone())
                             .await
                             .context("the host module does not say what the machine wrote")?;
+                        // The next round's writing rate is counted from
+                        // this ask, not from the round's.
+                        asked_at = Instant::now();
                         let more: u64 = fresh.iter().map(|run| run.len).sum();
                         let passes = straight::one_more_round(left, more, sent.rate(), still, rest);
                         runs.extend(fresh);
@@ -9136,7 +9147,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // after the hold: undoing a mapping of a large machine takes long,
         // and the machine would run and write meanwhile.
         let reader = match memory.last_reads_as_rounds() {
-            true => Some(reader),
+            true => Some(KeptReader { reader, regions }),
             false => {
                 module_calls::let_go(reader).await;
                 None

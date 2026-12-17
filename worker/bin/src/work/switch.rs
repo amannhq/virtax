@@ -246,7 +246,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         built: Option<vmm::AsBuilt>,
         disks: Option<disks::DisksTold>,
         carrying: redirect::Carrying,
-        reader: Option<module_calls::Reader>,
+        reader: Option<super::KeptReader>,
         ended: Option<Instant>,
         window: &mut Option<durable::Window>,
     ) -> Switched {
@@ -445,7 +445,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         built: Option<vmm::AsBuilt>,
         disks: Option<disks::DisksTold>,
         carrying: redirect::Carrying,
-        reader: Option<module_calls::Reader>,
+        reader: Option<super::KeptReader>,
         ended: Option<Instant>,
     ) -> anyhow::Result<Ready> {
         let remaining = || at_most.saturating_sub(still.elapsed());
@@ -522,7 +522,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let written: u64 = fresh.iter().map(|run| run.len).sum();
         let mut runs = left;
         runs.extend(fresh);
-        let reader = match reader {
+        // The rounds' reader reads the last only while the machine's regions
+        // are those it was made for; otherwise it is let go of and the last
+        // gets a reader of its own, as before the rounds kept theirs.
+        let kept = match reader {
+            Some(kept) if kept.regions == regions => Some(kept.reader),
+            Some(kept) => {
+                tracing::info!(%id, %to, made_for = kept.regions.len(), now = regions.len(), "the machine's regions are not those its rounds' reader was made for: the last is read through a reader of its own");
+                module_calls::let_go(kept.reader).await;
+                None
+            }
+            None => None,
+        };
+        let reader = match kept {
             Some(reader) => reader,
             None => {
                 module_calls::reading(&memory, memory_name(id), regions, module_calls::For::Last)

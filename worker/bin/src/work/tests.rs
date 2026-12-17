@@ -432,6 +432,15 @@ const MIB: u64 = 1 << 20;
 
 #[derive(Default)]
 struct Module {
+    /// Reads a moving machine's memory region by region, as a worker that
+    /// puts memory away does: through a reader made for a list of regions,
+    /// which reads the pages as `paged`.
+    by_region: bool,
+    /// The regions each reader made region by region was made for.
+    region_lists: Vec<Vec<(RegionName, u64, u64)>>,
+    /// Called with the number of each ask of what was written, once it is
+    /// answered, with no lock held.
+    on_ask: Option<Box<dyn FnMut(usize) + Send>>,
     /// How many readers of a machine's memory were made.
     readers: usize,
     /// For each reader let go of, how many things the module had seen then.
@@ -541,6 +550,36 @@ impl crate::memory::PagesOut for WritesWhileRead {
         let written = std::mem::take(&mut module.during_read);
         module.pending.extend(written);
         Ok(())
+    }
+}
+
+/// What a page of a machine's memory read region by region holds: bytes
+/// that name where they are, none of them zero.
+fn paged(at: u64, into: &mut [u8]) {
+    for (i, byte) in into.iter_mut().enumerate() {
+        *byte = (((at + i as u64) * 31 % 251) as u8) | 1;
+    }
+}
+
+/// A reader of a machine's memory region by region (see `Module::by_region`).
+struct ByRegion(Arc<Mutex<Module>>);
+
+impl crate::memory::PagesOut for ByRegion {
+    fn read(&self, at: u64, into: &mut [u8]) -> anyhow::Result<()> {
+        paged(at, into);
+        self.0.lock().unwrap().seen.push(Seen::Read {
+            at,
+            len: into.len() as u64,
+        });
+        Ok(())
+    }
+}
+
+impl Drop for ByRegion {
+    fn drop(&mut self) {
+        let mut module = self.0.lock().unwrap();
+        let seen = module.seen.len();
+        module.let_go.push(seen);
     }
 }
 
@@ -739,6 +778,30 @@ impl Memory for FakeMemory {
         Ok(Arc::new(WritesWhileRead(Arc::clone(&self.0))))
     }
 
+    fn reading(
+        &self,
+        memory: &str,
+        regions: &[(RegionName, u64, u64)],
+    ) -> anyhow::Result<Arc<dyn crate::memory::PagesOut>> {
+        {
+            let mut module = self.0.lock().unwrap();
+            if module.by_region {
+                module.readers += 1;
+                module.region_lists.push(regions.to_vec());
+                return Ok(Arc::new(ByRegion(Arc::clone(&self.0))));
+            }
+        }
+        self.reader(memory)
+    }
+
+    fn reading_last(
+        &self,
+        memory: &str,
+        regions: &[(RegionName, u64, u64)],
+    ) -> anyhow::Result<Arc<dyn crate::memory::PagesOut>> {
+        self.reading(memory, regions)
+    }
+
     fn written(&self, _: &RegionName, _: u64) -> anyhow::Result<Vec<(u64, u64)>> {
         let mut module = self.0.lock().unwrap();
         let ask = module.asked;
@@ -752,6 +815,12 @@ impl Memory for FakeMemory {
         }
         let told = std::mem::take(&mut module.pending);
         module.seen.push(Seen::Written(told.clone()));
+        let hook = module.on_ask.take();
+        drop(module);
+        if let Some(mut hook) = hook {
+            hook(ask);
+            self.0.lock().unwrap().on_ask = Some(hook);
+        }
         Ok(told)
     }
 
