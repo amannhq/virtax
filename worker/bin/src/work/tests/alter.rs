@@ -398,3 +398,45 @@ async fn a_running_machine_is_resized_up_and_down_within_its_most_once_for_each_
     .expect("the wait is said to be over");
     trial.end().await;
 }
+
+/// A volume served at a new size, and the storage server started again:
+/// the size is given again on the new conversation, since the server may
+/// have ended before it took it.
+#[tokio::test]
+async fn a_size_given_before_a_storage_restart_is_given_again() {
+    let trial = running(None).await;
+    let (local, here) = (trial.local.clone(), trial.here.clone());
+    local
+        .change(|state| {
+            if let Some(volume) = state.volumes.get_mut(&VolumeName::from("m.root")) {
+                volume.size = 128 * MIB;
+            }
+        })
+        .unwrap();
+    let grown = ("m.root".to_owned(), 128 * MIB);
+    let count = || {
+        here.lock()
+            .unwrap()
+            .grown
+            .iter()
+            .filter(|order| **order == grown)
+            .count()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while count() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the grown volume is ordered served at its new size");
+    restart_storage(&here);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while count() < 2 {
+            change_machine(&local, &|_| {});
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the size is given again to the storage server started again");
+    trial.end().await;
+}
