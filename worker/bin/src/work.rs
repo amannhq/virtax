@@ -4852,6 +4852,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// here: what this opens takes no write until it is resumed.
     async fn warm_as(&self, id: &MachineId, disks: &[Disk], held: bool) -> anyhow::Result<()> {
         let volumes: Vec<VolumeName> = disks.iter().map(|disk| disk.volume.clone()).collect();
+        // Nothing is opened on a link before it said whether its store is
+        // new, and, if it is, before this worker named what is open here
+        // (KnownStore): a disk opened after that is never refused for it.
+        self.until_heard(
+            SERVER_SAYS,
+            "the storage server to say whether its store is new to it",
+            |_| false,
+            |heard| heard.sized && !heard.store.as_ref().is_some_and(|store| store.fresh),
+        )
+        .await?;
         let behind = self.behind();
         if let Some((volume, live)) = volumes
             .iter()

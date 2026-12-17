@@ -1582,7 +1582,7 @@ impl Engine {
             .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
         let recorded = LayerStore::exists(&self.shared.layers_root, name.as_str());
         if let Some(identity) = identity
-            && identity.fresh()
+            && identity.new_for(volume)
             && open_here
             && !recorded
         {

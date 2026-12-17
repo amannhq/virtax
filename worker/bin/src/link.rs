@@ -375,6 +375,9 @@ pub struct Heard {
     pub behind: BTreeMap<VolumeName, LayerName>,
     /// The storage server's store as it said on this link.
     pub store: Option<Store>,
+    /// Whether the storage server said its sizes on this link: its store
+    /// with them, when it has one.
+    pub sized: bool,
 }
 
 /// A storage server's local store, by its identity, and whether it is new to
@@ -406,6 +409,7 @@ impl Heard {
     fn forget_what_the_link_said(&mut self) {
         self.held.clear();
         self.store = None;
+        self.sized = false;
         self.server_holds = None;
         self.keeps_logs = false;
     }
@@ -1180,6 +1184,7 @@ async fn hear<C: Cluster>(
                     tracing::info!(?sizes, "told the pool volumes' sizes");
                     heard.change(|heard| {
                         heard.keeps_logs = sizes.keeps_logs;
+                        heard.sized = true;
                         heard.store = (!sizes.store.is_empty()).then(|| Store {
                             id: sizes.store.clone(),
                             fresh: sizes.fresh,

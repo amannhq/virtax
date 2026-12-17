@@ -41,6 +41,11 @@ pub enum Came {
 pub struct Identity {
     path: PathBuf,
     kept: Mutex<Kept>,
+    /// The volumes a worker named as open on it, the moment its KnownStore
+    /// came: from then on only those can be refused for the store being
+    /// new, so a disk ordered after it (plugged, or made) is never met by
+    /// that refusal. None until a KnownStore came.
+    named: Mutex<Option<std::collections::BTreeSet<String>>>,
 }
 
 impl Identity {
@@ -98,6 +103,7 @@ impl Identity {
         Self {
             path,
             kept: Mutex::new(kept),
+            named: Mutex::new(None),
         }
     }
 
@@ -115,6 +121,28 @@ impl Identity {
 
     pub fn fresh(&self) -> bool {
         self.kept_mut().fresh
+    }
+
+    /// A worker's KnownStore came, naming `volumes` as open on it.
+    pub fn named(&self, volumes: &[VolumeName]) {
+        *self.named.lock().unwrap_or_else(PoisonError::into_inner) = Some(
+            volumes
+                .iter()
+                .map(|volume| volume.as_str().to_owned())
+                .collect(),
+        );
+    }
+
+    /// Whether `volume` can be refused for the store being new: the store is
+    /// new, and no KnownStore came, or the last named it.
+    pub fn new_for(&self, volume: &VolumeName) -> bool {
+        self.fresh()
+            && self
+                .named
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_none_or(|named| named.contains(volume.as_str()))
     }
 
     /// Whether `layer` was refused and stays so.
