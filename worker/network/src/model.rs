@@ -43,6 +43,10 @@ pub struct Endpoint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outside {
     pub card: CardName,
+    /// The ports what leaves by the card may take as its source, when the
+    /// card's address is also a range that gives ports out: kept off them,
+    /// so that an answer to a machine never arrives on a port the range has.
+    pub source_ports: Option<std::ops::RangeInclusive<u16>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

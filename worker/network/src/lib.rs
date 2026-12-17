@@ -18,7 +18,9 @@ mod tests;
 pub use edge::edge_programs;
 pub use entries::egress_entries;
 pub use error::Error;
-pub use host::{HostPorts, HostSide, hand_across, host_programs, take_back, widest_outside};
+pub use host::{
+    HostPorts, HostSide, hand_across, host_programs, port_span, take_back, widest_outside,
+};
 pub use model::{
     Action, Block, CardName, ConnectedRoute, Connections, Edge, Egress, Endpoint, Flow, HostKind,
     HostRoute, NetRoute, NetworkId, Outside, OutsideFlow, Place, Ports, Position, Protocol,
