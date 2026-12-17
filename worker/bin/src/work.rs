@@ -900,7 +900,7 @@ struct Shared<C, P> {
     routed: Mutex<Option<virtax_network::Routes>>,
     /// The addresses whose connections are to be forgotten, and where the
     /// network's maps are pinned: both used without the network's lock.
-    to_forget: Option<(Arc<Mutex<BTreeSet<std::net::Ipv4Addr>>>, PathBuf)>,
+    to_forget: Option<(Arc<Mutex<virtax_network::Marks>>, PathBuf)>,
     /// What the host's speaker is to be told, when this host has an endpoint.
     speaker: Option<tokio::sync::watch::Sender<Option<crate::speaker::Told>>>,
     /// What the host's speaker has answered for.
@@ -1278,7 +1278,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let (Some(network), Some((marked, pins))) = (&self.parts.network, &self.to_forget) else {
             return;
         };
-        let addresses = std::mem::take(&mut *lock(marked));
+        // Being walked until this is done: an apply that gives one of them
+        // to a machine meanwhile forgets it at once under the lock.
+        let addresses = {
+            let mut marks = lock(marked);
+            let taken = std::mem::take(&mut marks.pending);
+            marks.walking.extend(taken.iter().copied());
+            taken
+        };
         if addresses.is_empty() {
             return;
         }
@@ -1289,11 +1296,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     ?addresses,
                     "the connections of addresses that left their machine are not read: they are tried again: {error:#}"
                 );
-                lock(marked).extend(addresses);
+                let mut marks = lock(marked);
+                for address in &addresses {
+                    marks.walking.remove(address);
+                    marks.pending.insert(*address);
+                }
                 return;
             }
         };
-        let (mut forgotten, mut kept) = (0_usize, 0_usize);
+        let mut forgotten = 0_usize;
+        let mut kept: BTreeSet<std::net::Ipv4Addr> = BTreeSet::new();
         for (map, key) in found {
             let done = network
                 .lock()
@@ -1301,7 +1313,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .forget_connection(map, key);
             match done {
                 Ok(true) => forgotten += 1,
-                Ok(false) => kept += 1,
+                Ok(false) => {
+                    kept.insert(std::net::Ipv4Addr::from(key.machine));
+                }
                 Err(error) => {
                     tracing::warn!(
                         map,
@@ -1310,11 +1324,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 }
             }
         }
+        {
+            let mut marks = lock(marked);
+            for address in &addresses {
+                marks.walking.remove(address);
+            }
+        }
         tracing::info!(
             ?addresses,
             forgotten,
-            kept,
-            "the connections of addresses that left their machine are forgotten, but those of an address another machine has again"
+            ?kept,
+            "the connections of addresses that left their machine are forgotten; those of an address a machine has again were forgotten as it took it, and are kept here"
         );
     }
 

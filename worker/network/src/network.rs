@@ -181,7 +181,10 @@ pub struct Network {
     owners: HashMap<Ipv4Addr, String>,
     /// The addresses that left their machine, whose connections are still to
     /// be forgotten: walked by the worker outside the network's lock.
-    to_forget: Arc<Mutex<BTreeSet<Ipv4Addr>>>,
+    to_forget: Arc<Mutex<Marks>>,
+    /// Whether the connections the maps kept from before this program
+    /// started were swept: those of no machine the first apply names.
+    swept: bool,
     /// The nets here that let nothing out because their rules cannot be
     /// carried out, as the last apply left them.
     pub(crate) shut: crate::shut::Shut,
@@ -211,6 +214,15 @@ pub struct Counted {
     /// The answers carried back through the ingress node instead of leaving
     /// from this worker, by the reason's name: delivered, not dropped.
     pub carried_back: Vec<(&'static str, u64)>,
+}
+
+/// The addresses whose connections are to be forgotten outside the lock:
+/// marked as their machine leaves, and being walked once a job took them,
+/// until it has finished with them.
+#[derive(Debug, Default)]
+pub struct Marks {
+    pub pending: BTreeSet<Ipv4Addr>,
+    pub walking: BTreeSet<Ipv4Addr>,
 }
 
 /// What a tap was set up as: the device's index, its program attached to
@@ -325,6 +337,7 @@ impl Network {
             settings,
             owners: HashMap::new(),
             to_forget: Arc::default(),
+            swept: false,
             shut: crate::shut::Shut::default(),
             tapped: HashMap::new(),
             dropped: Vec::new(),
@@ -1047,15 +1060,49 @@ impl Network {
             own.iter()
                 .any(|net| net.address == **address && !net.owner.is_empty())
         });
-        if !passed_on.is_empty() {
-            let forgotten = self.forget_connections_of(&passed_on)?;
-            info!(addresses = ?passed_on, forgotten, "the connections of addresses another machine has now are forgotten");
+        let owned: BTreeSet<Ipv4Addr> = own
+            .iter()
+            .filter(|net| !net.owner.is_empty())
+            .map(|net| net.address)
+            .collect();
+        // An address marked, or being walked, that a machine has again is
+        // forgotten at once as well: the walk would keep every connection
+        // of it, the old machine's with the new one's.
+        let mut at_once = passed_on;
+        if let Ok(mut marks) = self.to_forget.lock() {
+            let again: Vec<Ipv4Addr> = marks
+                .pending
+                .iter()
+                .chain(&marks.walking)
+                .filter(|address| owned.contains(address))
+                .copied()
+                .collect();
+            for address in &again {
+                marks.pending.remove(address);
+            }
+            at_once.extend(again);
+            marks.pending.extend(left.iter().copied());
+        }
+        at_once.sort_unstable();
+        at_once.dedup();
+        if !at_once.is_empty() {
+            let forgotten = self.forget_connections_of(&at_once)?;
+            info!(addresses = ?at_once, forgotten, "the connections of addresses another machine has now are forgotten");
         }
         if !left.is_empty() {
-            if let Ok(mut marked) = self.to_forget.lock() {
-                marked.extend(left.iter().copied());
-            }
             debug!(addresses = ?left, "the connections of addresses that left their machine are to be forgotten");
+        }
+        // The maps outlive the program, and marks do not: what they keep of
+        // a machine the first apply does not name is forgotten once, here.
+        if !self.swept {
+            let swept = self.forget_connections_but(&owned)?;
+            self.swept = true;
+            if swept > 0 {
+                info!(
+                    swept,
+                    "the connections kept from before this program started of machines no longer here are forgotten"
+                );
+            }
         }
         self.owners = own
             .iter()
@@ -1252,7 +1299,7 @@ impl Network {
     /// behind. Says how many entries went.
     /// The addresses that left their machine whose connections are still to
     /// be forgotten, as a set the caller takes without the network's lock.
-    pub fn to_forget(&self) -> Arc<Mutex<BTreeSet<Ipv4Addr>>> {
+    pub fn to_forget(&self) -> Arc<Mutex<Marks>> {
         Arc::clone(&self.to_forget)
     }
 
@@ -1271,6 +1318,26 @@ impl Network {
             _ => false,
         };
         Ok(removed)
+    }
+
+    /// Forgets every connection of a machine whose address is not one of
+    /// `kept`.
+    fn forget_connections_but(&mut self, kept: &BTreeSet<Ipv4Addr>) -> Result<usize, Error> {
+        let machines: Vec<Address> = [names::FLOWS, names::ANSWERS, names::OPENED, names::LEFT]
+            .into_iter()
+            .map(|name| machines_in(&mut self.ebpf, name))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .filter(|machine| !kept.contains(&Ipv4Addr::from(*machine)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if machines.is_empty() {
+            return Ok(0);
+        }
+        let addresses: Vec<Ipv4Addr> = machines.into_iter().map(Ipv4Addr::from).collect();
+        self.forget_connections_of(&addresses)
     }
 
     pub fn forget_connections_of(&mut self, addresses: &[Ipv4Addr]) -> Result<usize, Error> {
@@ -2066,6 +2133,30 @@ fn nanos(at: Duration) -> u64 {
 
 /// Removes every entry of map `name` whose machine is one of `machines`;
 /// says how many.
+/// The addresses of the machines map `name` keeps connections of.
+fn machines_in(ebpf: &mut Ebpf, name: &'static str) -> Result<BTreeSet<Address>, Error> {
+    let found = match name {
+        names::FLOWS => keys_of::<maps::Through>(ebpf, name)?,
+        names::ANSWERS => keys_of::<maps::Back>(ebpf, name)?,
+        names::OPENED => keys_of::<u64>(ebpf, name)?,
+        _ => keys_of::<maps::Left>(ebpf, name)?,
+    };
+    Ok(found.into_iter().map(|key| key.machine).collect())
+}
+
+fn keys_of<V: Pod>(ebpf: &mut Ebpf, name: &'static str) -> Result<Vec<maps::FlowKey>, Error> {
+    let map = table::<maps::FlowKey, V>(ebpf, name)?;
+    let mut keys = Vec::new();
+    for key in map.keys() {
+        match key {
+            Ok(key) => keys.push(key),
+            Err(MapError::KeyNotFound) => {}
+            Err(source) => return Err(Error::Map { name, source }),
+        }
+    }
+    Ok(keys)
+}
+
 fn forget_one<V: Pod>(
     ebpf: &mut Ebpf,
     name: &'static str,
