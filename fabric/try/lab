@@ -6,9 +6,9 @@
 # the tunnels' outer ends, which live on the helper host itself.
 #
 #     worker n1 ==lab-l1==  lab<pid>-l1 (AS 65201, VTEP 10.255.1.1)  VPC 1: VRF vpc1, VNI 5001, 65100:5001,
-#              \\                                                     host 10.80.1.10 (gateway 10.80.1.1)
+#              \\                                                     host 172.16.1.10 (gateway 172.16.1.1)
 #               ==lab-l2==  lab<pid>-l2 (AS 65202, VTEP 10.255.1.2)  VPC 2: VRF vpc2, VNI 5002, 65100:5002,
-#                                                                     host 10.80.2.10 (gateway 10.80.2.1)
+#                                                                     host 172.16.2.10 (gateway 172.16.2.1)
 #
 # The cables. Each worker is another machine reached over an ordinary IP network of 1500 bytes. Each of its two links
 # is a layer-2 tunnel (gretap) over that network, one end on the helper (made on the helper, then moved into the
@@ -219,10 +219,10 @@ up() {
         ns "$host" ip link set lo up
         ip link add "h$k" netns "$leaf" mtu 1450 type veth peer name eth0 netns "$host" mtu 1450
         ip -n "$leaf" link set "h$k" master "vpc$k" up
-        ip -n "$leaf" addr add "10.80.$k.1/24" dev "h$k"
-        ip -n "$host" addr add "10.80.$k.10/24" dev eth0
+        ip -n "$leaf" addr add "172.16.$k.1/24" dev "h$k"
+        ip -n "$host" addr add "172.16.$k.10/24" dev eth0
         ip -n "$host" link set eth0 up
-        ip -n "$host" route add default via "10.80.$k.1"
+        ip -n "$host" route add default via "172.16.$k.1"
         responder >"$dir/responder.py"
         ns "$host" setsid python3 "$dir/responder.py" </dev/null >"$dir/vpc$k.log" 2>&1 &
         echo $! >"$dir/vpc$k.pid"
@@ -237,9 +237,12 @@ up() {
         name=${names[$i]}; address=${addresses[$i]}
         local n=$((i + 1))
         {
+            # Each link's settings are set before it comes up, so it never takes anything from an advertisement.
             for j in 1 2; do
                 echo "ip link add lab-l$j type gretap local $address remote $here key $(( n * 100 + j )) ttl 64 nopmtudisc ignore-df"
-                echo "ip link set lab-l$j mtu 1500 up"
+                echo "ip link set lab-l$j mtu 1500"
+                echo "sysctl -qw net.ipv6.conf.lab-l$j.disable_ipv6=0 net.ipv6.conf.lab-l$j.accept_ra=0 net.ipv6.conf.lab-l$j.autoconf=0 net.ipv6.conf.lab-l$j.accept_redirects=0 net.ipv4.conf.lab-l$j.accept_redirects=0 net.ipv4.conf.lab-l$j.rp_filter=0 net.ipv4.conf.lab-l$j.ignore_routes_with_linkdown=1 net.ipv6.conf.lab-l$j.ignore_routes_with_linkdown=1"
+                echo "ip link set lab-l$j up"
             done
         } >"$dir/$name.make"
         printf 'ip link del lab-l1\nip link del lab-l2\n' >"$dir/$name.remove"
@@ -251,18 +254,15 @@ up() {
         {
             echo "ip addr add $endpoint/32 dev lo label lo:virtax"
             echo "sysctl -qw net.ipv4.fib_multipath_hash_policy=1"
-            for j in 1 2; do
-                echo "sysctl -qw net.ipv6.conf.lab-l$j.disable_ipv6=0 net.ipv6.conf.lab-l$j.accept_ra=0 net.ipv6.conf.lab-l$j.autoconf=0 net.ipv6.conf.lab-l$j.accept_redirects=0 net.ipv4.conf.lab-l$j.accept_redirects=0 net.ipv4.conf.lab-l$j.rp_filter=0 net.ipv4.conf.lab-l$j.ignore_routes_with_linkdown=1 net.ipv6.conf.lab-l$j.ignore_routes_with_linkdown=1"
-            done
         } >"$dir/$name.host"
         echo "ip addr del $endpoint/32 dev lo label lo:virtax" >"$dir/$name.unhost"
         printf "VIRTAX_ENDPOINT=%s\nVIRTAX_LINKS='lab-l1 lab-l2'\nVIRTAX_NODE_AT=%s\n" "$endpoint" "$address" >"$dir/$name.endpoint.env"
         cat <<EOF
 
 worker $name ($address)
-  1. its two links (run on $name, as root):
+  1. its two links, each given its settings before it comes up (run on $name, as root):
 $(sed 's/^/    /' "$dir/$name.make")
-  2. the host as its endpoint needs, as virtax-install endpoint up brings it (which refuses a gretap link today):
+  2. the endpoint address and the hash policy, as virtax-install endpoint up brings them (it refuses a gretap link today):
 $(sed 's/^/    /' "$dir/$name.host")
   3. worker/try/node and worker/try/rollout: VIRTAX_TRY_EVPN="$(cat "$dir/$name.evpn")", which puts this under the
      node.toml's [own], and rollout starts and checks its speaker for it:
@@ -275,8 +275,9 @@ EOF
     done
     echo
     for k in $(seq "$vpcs"); do
-        echo "VPC $k: on leaf $(vpc_leaf "$k"), VNI 500$k, route target 65100:500$k; its host 10.80.$k.10 answers ping and UDP and TCP on 7777"
-        echo "  a network connected to it: --evpn-vni 500$k --evpn-import 65100:500$k --evpn-export 65100:500$k, with a range out of 10.80.0.0/16"
+        echo "VPC $k: on leaf $(vpc_leaf "$k"), VNI 500$k, route target 65100:500$k; its host 172.16.$k.10 answers ping and UDP and TCP on 7777"
+        echo "  a network connected to it: --evpn-vni 500$k --evpn-import 65100:500$k --evpn-export 65100:500$k, with a range"
+        echo "  of its own outside the cluster's block (10.64.0.0/10) and the VPC hosts' (172.16.0.0/16), such as 10.5$k.8.0/24"
     done
     echo
     echo "from a VPC's host: fabric/try/lab ask $id vpc1 ADDRESS [SIZE]; fabric/try/lab exec $id vpc1 COMMAND..."
