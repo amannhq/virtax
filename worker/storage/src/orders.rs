@@ -8,8 +8,8 @@ use virtax_machine::VolumeName;
 
 use crate::blocks::Blocks;
 use crate::engine::{
-    AnyLayer, Engine, EngineError, LayerName, LocalLayer, PointId, PoolName, Refused, SeenFile,
-    Tail, Told,
+    AnyLayer, DropFor, Engine, EngineError, LayerName, LocalLayer, PointId, PoolName, Refused,
+    SeenFile, Tail, Told,
 };
 use crate::link::Link;
 use crate::memory::Module;
@@ -44,7 +44,10 @@ enum Job {
         point: PointId,
         seen: bool,
     },
-    Drop(VolumeName),
+    Drop {
+        volume: VolumeName,
+        removed: bool,
+    },
     Grow {
         volume: VolumeName,
         size: u64,
@@ -85,7 +88,7 @@ impl Job {
         match self {
             Self::Warm { volume, .. }
             | Self::Freeze { volume, .. }
-            | Self::Drop(volume)
+            | Self::Drop { volume, .. }
             | Self::Grow { volume, .. }
             | Self::Release(volume)
             | Self::Resume(volume)
@@ -133,8 +136,9 @@ impl Job {
                     point: point.as_str().to_owned(),
                     seen: *seen,
                 }),
-                Self::Drop(volume) => crate::ordered::Order::Drop(crate::OrderDrop {
+                Self::Drop { volume, removed } => crate::ordered::Order::Drop(crate::OrderDrop {
                     volume: volume.as_str().to_owned(),
+                    removed: *removed,
                 }),
                 Self::Grow { volume, size } => crate::ordered::Order::Grow(crate::OrderGrow {
                     volume: volume.as_str().to_owned(),
@@ -221,7 +225,7 @@ impl Job {
             Self::Bring(_) => Some("bring"),
             Self::Keep { .. } => Some("keep"),
             Self::Fetch { .. } => Some("fetch"),
-            Self::Drop(_) => Some("drop"),
+            Self::Drop { .. } => Some("drop"),
             Self::Grow { .. } => Some("grow"),
             Self::Forget(_) => Some("forget"),
             Self::Local | Self::KnownStore { .. } => None,
@@ -318,7 +322,7 @@ impl Orders {
             Order::Bring(layers) => layers.into_iter().map(Job::Bring).collect(),
             Order::Keep { point, state, seen } => vec![Job::Keep { point, state, seen }],
             Order::Fetch { point, seen } => vec![Job::Fetch { point, seen }],
-            Order::Drop(volume) => vec![Job::Drop(volume)],
+            Order::Drop { volume, removed } => vec![Job::Drop { volume, removed }],
             Order::Grow { volume, size } => vec![Job::Grow { volume, size }],
             Order::Forget(layers) => vec![Job::Forget(layers)],
             Order::Local => vec![Job::Local],
@@ -472,9 +476,13 @@ impl Orders {
             Job::Fetch { point, seen } => {
                 self.engine.fetch_state_seeing(point, *seen)?;
             }
-            Job::Drop(volume) => {
+            Job::Drop { volume, removed } => {
+                let dropping = match removed {
+                    true => DropFor::Removal,
+                    false => DropFor::Stop,
+                };
                 self.blocks.let_go(volume);
-                self.engine.drop_volume(volume)?;
+                self.engine.drop_volume_for(volume, dropping)?;
             }
             Job::Grow { volume, size } => {
                 if self.engine.grow(volume, *size)? {

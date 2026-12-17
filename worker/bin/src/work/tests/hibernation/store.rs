@@ -214,3 +214,45 @@ async fn a_drop_cut_by_a_restart_on_an_emptied_store_leaves_the_disk_held() {
     );
     staged.down().await;
 }
+
+/// The store that comes back, under a worker that runs on: the real store
+/// set aside (a disk that did not mount), the server started on an empty
+/// one, which refuses the disk and stops the machine; then the real store
+/// in its place again and the server started on it. What the server said
+/// on the link before is not believed: nothing is refused, and the machine
+/// starts again on its store. (Thanks to vf-s3a's read of #1447.)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_store_that_comes_back_under_a_running_worker_starts_the_machine_again() {
+    let mut staged = Staged::up(45).await;
+    until("the new store is known", || !store_of(&staged).0).await;
+    staged.machine("mch-back", SMALL).await;
+    let local = staged.directory.path().join("local");
+    let aside = staged.directory.path().join("local-aside");
+
+    staged.stop_storage().await;
+    std::fs::rename(&local, &aside).unwrap();
+    staged.start_storage(false);
+    staged.until_phase("mch-back", model::Phase::Stopped).await;
+    until("the disk is refused", || !store_of(&staged).1.is_empty()).await;
+
+    staged.stop_storage().await;
+    std::fs::remove_dir_all(&local).unwrap();
+    std::fs::rename(&aside, &local).unwrap();
+    staged.start_storage(false);
+    staged
+        .propose(cluster::change::Change::StartMachine(
+            cluster::StartMachine {
+                machine: "mch-back".into(),
+                on: String::new(),
+            },
+        ))
+        .await;
+    staged.until_phase("mch-back", model::Phase::Running).await;
+    let (fresh, behind) = store_of(&staged);
+    assert!(!fresh, "the store that came back is the one the server had");
+    assert!(
+        behind.is_empty(),
+        "nothing of the empty store's marks follows"
+    );
+    staged.down().await;
+}

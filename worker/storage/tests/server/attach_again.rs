@@ -71,6 +71,7 @@ async fn a_vmm_that_attaches_again_after_a_drop_that_was_called_off_is_served_at
 
     worker.order(ordered::Order::Drop(virtax_storage::OrderDrop {
         volume: "disk-back".to_owned(),
+        removed: false,
     }));
     assert!(matches!(worker.told().await, told::Told::Dropped(_)));
     assert!(!socket.exists(), "a drop ends what was served");
@@ -263,6 +264,7 @@ async fn a_storage_server_says_what_it_serves_and_follows_now() {
         .expect("let go");
     worker.order(ordered::Order::Drop(virtax_storage::OrderDrop {
         volume: "disk-served".to_owned(),
+        removed: false,
     }));
     assert!(matches!(worker.told().await, told::Told::Dropped(_)));
     assert_eq!(serving(&mut storage).await, none);

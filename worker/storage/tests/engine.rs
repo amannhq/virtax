@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 
 use virtax_machine::Bytes;
 use virtax_storage::engine::{
-    AnyLayer, Asking, Chain, Cluster, Disk, DiskError, Engine, EngineConfig, EngineError, FilePool,
-    InUse, LOG_BOUND_PERCENT, LayerName, LocalLayer, MemoryLayerName, NoSuchLayer, NoSuchPoint,
-    NoSuchVolume, NodeName, PageSink, PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo,
-    PoolName, ReadDone, Readability, Refused, RoomKept, Segment, Told, Use, Volume, VolumeName,
-    WriteDone, readability,
+    AnyLayer, Asking, Chain, Cluster, Disk, DiskError, DropFor, Engine, EngineConfig, EngineError,
+    FilePool, InUse, LOG_BOUND_PERCENT, LayerName, LocalLayer, MemoryLayerName, NoSuchLayer,
+    NoSuchPoint, NoSuchVolume, NodeName, PageSink, PageSource, Pages, PointId, PoolFailure,
+    PoolFull, PoolIo, PoolName, ReadDone, Readability, Refused, RoomKept, Segment, Told, Use,
+    Volume, VolumeName, WriteDone, readability,
 };
 
 const MIB: u64 = 1 << 20;
@@ -5941,4 +5941,77 @@ fn a_store_that_comes_back_after_an_empty_one_serves_its_newest_writes() {
     let mut read = vec![0; newest.len()];
     disk.read(0, &mut read).expect("a read");
     assert_eq!(read, newest, "the newest writes read back");
+}
+
+/// A worker on a store new to it, the volume's live layer `v-0` open here
+/// and nowhere in the store or the pool, and a KnownStore that comes
+/// between an order's two looks at the store: it marks the layer, then
+/// makes the store no longer new, as KnownStore does.
+fn known_store_between_the_looks() -> (Place, Arc<Engine>, VolumeName) {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let local = place.dir.path().join("worker-0");
+    std::fs::create_dir_all(&local).expect("the store's place is made");
+    let (identity, came) =
+        virtax_storage::identity::Identity::open(&local).expect("the store opens");
+    assert_eq!(came, virtax_storage::identity::Came::New);
+    let engine = place.worker("worker-0");
+    engine.keep_identity(Arc::new(identity));
+    engine.between_store_reads(|identity| {
+        identity
+            .refuse(&VolumeName::from("v"), &LayerName::from("v-0"))
+            .expect("the mark is kept");
+        identity.known(&identity.id()).expect("the store is known");
+    });
+    (place, engine, volume)
+}
+
+fn told_dropped(place: &Place, volume: &VolumeName) -> bool {
+    place
+        .record
+        .told()
+        .iter()
+        .any(|told| matches!(told, Told::Dropped(dropped) if dropped == volume))
+}
+
+/// An open that a KnownStore overtakes between its look at the marks and
+/// its look at whether the store is new (with the pool asked between) is
+/// refused: never opened from what the pool has.
+#[test]
+fn an_open_a_known_store_overtakes_between_its_looks_is_refused() {
+    let (_place, engine, volume) = known_store_between_the_looks();
+    match engine.warm(&volume) {
+        Err(EngineError::Behind {
+            volume: refused,
+            layer,
+        }) => {
+            assert_eq!((refused, layer), (volume, LayerName::from("v-0")));
+        }
+        Err(other) => panic!("refused for another reason: {other}"),
+        Ok(_) => panic!("opened from the pool after KnownStore marked it"),
+    }
+}
+
+/// A Drop for a stop that a KnownStore overtakes between its two looks is
+/// refused, never told dropped; one for a removal lets the volume go.
+#[test]
+fn a_drop_a_known_store_overtakes_between_its_looks_is_refused_unless_for_a_removal() {
+    let (place, engine, volume) = known_store_between_the_looks();
+    match engine.drop_volume_for(&volume, DropFor::Stop) {
+        Err(EngineError::Behind {
+            volume: refused, ..
+        }) => assert_eq!(refused, volume),
+        Err(other) => panic!("refused for another reason: {other}"),
+        Ok(()) => panic!("a Drop for a stop let go a volume KnownStore marked"),
+    }
+    assert!(!told_dropped(&place, &volume), "never told dropped");
+
+    let (place, engine, volume) = known_store_between_the_looks();
+    engine
+        .drop_volume_for(&volume, DropFor::Removal)
+        .expect("a Drop for a removal lets it go");
+    assert!(told_dropped(&place, &volume));
 }

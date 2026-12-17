@@ -86,7 +86,8 @@ async fn told_behind(worker: &mut FakeWorker, volume: &str) -> virtax_storage::T
 /// directory leaves it, and the server started again: the volume the record
 /// has open here is not in the store, and is refused,
 /// never opened empty, on this start and on the next, before and after a
-/// worker knows the store, until the volume is dropped.
+/// worker knows the store, until the volume is dropped for its machine's
+/// removal.
 #[tokio::test]
 async fn a_volume_open_here_in_neither_a_new_store_nor_the_pool_is_refused_until_dropped() {
     let directory = tempfile::tempdir().unwrap();
@@ -151,6 +152,7 @@ async fn a_volume_open_here_in_neither_a_new_store_nor_the_pool_is_refused_until
         .expect_err("still refused once the store is known");
     worker.order(ordered::Order::Drop(virtax_storage::OrderDrop {
         volume: "disk-behind".to_owned(),
+        removed: true,
     }));
     worker.answer_volume("disk-behind", 1 << 20).await;
     tokio::time::timeout(PATIENCE, async {
@@ -513,6 +515,7 @@ async fn a_drop_before_known_store_on_a_new_store_is_refused() {
     let mut worker = server.talk().await;
     worker.order(ordered::Order::Drop(virtax_storage::OrderDrop {
         volume: "disk-dropped".to_owned(),
+        removed: false,
     }));
     worker.answer_volume("disk-dropped", 1 << 20).await;
     let mut said = Vec::new();
@@ -540,6 +543,140 @@ async fn a_drop_before_known_store_on_a_new_store_is_refused() {
             .contains("disk-dropped"),
         "the store keeps it refused"
     );
+    drop(worker);
+    server.stop().await;
+}
+
+/// What a Drop of `volume` came to: dropped, or failed with why.
+async fn dropped_or_failed(worker: &mut FakeWorker, volume: &str) -> Result<(), String> {
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            match worker.told().await {
+                told::Told::Dropped(dropped) if dropped.volume == volume => return Ok(()),
+                told::Told::Failed(virtax_storage::TellFailed {
+                    order:
+                        Some(Ordered {
+                            order: Some(ordered::Order::Drop(drop)),
+                            ..
+                        }),
+                    why,
+                    ..
+                }) if drop.volume == volume => return Err(why),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the Drop is answered")
+}
+
+/// Orders `volume` dropped, for a removal of its machine or not, answers the
+/// question of its record, and answers what the Drop came to.
+async fn drop_for(worker: &mut FakeWorker, volume: &str, removed: bool) -> Result<(), String> {
+    worker.order(ordered::Order::Drop(virtax_storage::OrderDrop {
+        volume: volume.to_owned(),
+        removed,
+    }));
+    worker.answer_volume(volume, 1 << 20).await;
+    dropped_or_failed(worker, volume).await
+}
+
+/// Orders the store known with `volume` open here, answers the question of
+/// its record, and waits until the store is no longer new.
+async fn known_with(worker: &mut FakeWorker, local: &Path, volume: &str) {
+    worker.order(ordered::Order::KnownStore(
+        virtax_storage::OrderKnownStore {
+            store: store_of(local).0,
+            volumes: vec![volume.to_owned()],
+        },
+    ));
+    worker.answer_volume(volume, 1 << 20).await;
+    tokio::time::timeout(PATIENCE, async {
+        while store_of(local).1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the store is known");
+}
+
+fn kept_refused(local: &Path, volume: &str) -> bool {
+    std::fs::read_to_string(local.join("store"))
+        .expect("the store has an identity")
+        .contains(volume)
+}
+
+/// KnownStore's answer first, then a Drop not for a removal, as a Drop cut by
+/// a restart and given again on the new link can meet the server after the
+/// worker's KnownStore: the Drop is refused, the volume is told not served
+/// again, and the store keeps it refused.
+#[tokio::test]
+async fn a_drop_after_known_store_refused_it_is_refused_unless_for_a_removal() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = directory.path().join("local");
+    let server = start(&local).await;
+    let mut worker = server.talk().await;
+    known_with(&mut worker, &local, "disk-after").await;
+    told_behind(&mut worker, "disk-after").await;
+    let refused = drop_for(&mut worker, "disk-after", false)
+        .await
+        .expect_err("a Drop not for a removal is refused");
+    assert!(refused.contains("disk-after"), "{refused}");
+    assert!(
+        kept_refused(&local, "disk-after"),
+        "the store keeps it refused"
+    );
+    attach(&server, &mut worker, "disk-after", |to| to)
+        .await
+        .expect_err("still not served");
+
+    drop_for(&mut worker, "disk-after", true)
+        .await
+        .expect("a Drop for its machine's removal lets it go");
+    assert!(
+        !kept_refused(&local, "disk-after"),
+        "no longer refused once dropped"
+    );
+    drop(worker);
+    server.stop().await;
+}
+
+/// The Drop's answer first, on a store still new, then KnownStore: a Drop not
+/// for a removal is refused and the volume stays refused once the store is
+/// known; a Drop for a removal lets it go at once, without opening it, and
+/// KnownStore after it refuses nothing.
+#[tokio::test]
+async fn a_drop_before_known_store_is_refused_unless_for_a_removal() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = directory.path().join("local");
+    let server = start(&local).await;
+    let mut worker = server.talk().await;
+    drop_for(&mut worker, "disk-stopped", false)
+        .await
+        .expect_err("a Drop not for a removal is refused");
+    known_with(&mut worker, &local, "disk-stopped").await;
+    assert!(
+        kept_refused(&local, "disk-stopped"),
+        "the store keeps it refused"
+    );
+    drop_for(&mut worker, "disk-stopped", false)
+        .await
+        .expect_err("refused again once the store is known");
+    attach(&server, &mut worker, "disk-stopped", |to| to)
+        .await
+        .expect_err("still not served");
+    drop(worker);
+    server.stop().await;
+
+    let directory = tempfile::tempdir().unwrap();
+    let local = directory.path().join("local");
+    let server = start(&local).await;
+    let mut worker = server.talk().await;
+    drop_for(&mut worker, "disk-removed", true)
+        .await
+        .expect("a Drop for its machine's removal lets it go on a new store");
+    assert!(!kept_refused(&local, "disk-removed"), "nothing is refused");
+    assert!(store_of(&local).1, "the store is still new");
     drop(worker);
     server.stop().await;
 }

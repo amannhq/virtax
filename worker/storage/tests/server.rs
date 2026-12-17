@@ -853,6 +853,7 @@ async fn a_dropped_volume_is_no_longer_served_and_is_told_dropped() {
 
     worker.order(ordered::Order::Drop(virtax_storage::OrderDrop {
         volume: "disk-d".to_owned(),
+        removed: false,
     }));
     let dropped = told::Told::Dropped(virtax_storage::TellDropped {
         volume: "disk-d".to_owned(),
@@ -873,6 +874,7 @@ async fn a_dropped_volume_is_no_longer_served_and_is_told_dropped() {
     let mut again = server.talk().await;
     again.order(ordered::Order::Drop(virtax_storage::OrderDrop {
         volume: "never-here".to_owned(),
+        removed: false,
     }));
     let asked = again.asked().await;
     again.answer(

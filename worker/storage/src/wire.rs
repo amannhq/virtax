@@ -393,7 +393,10 @@ pub enum Order {
         point: PointId,
         seen: bool,
     },
-    Drop(VolumeName),
+    Drop {
+        volume: VolumeName,
+        removed: bool,
+    },
     Grow {
         volume: VolumeName,
         size: u64,
@@ -459,7 +462,10 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             point: point_id(fetch.point)?,
             seen: fetch.seen,
         }),
-        Some(crate::ordered::Order::Drop(drop)) => volume_name(drop.volume).map(Order::Drop),
+        Some(crate::ordered::Order::Drop(drop)) => Ok(Order::Drop {
+            volume: volume_name(drop.volume)?,
+            removed: drop.removed,
+        }),
         Some(crate::ordered::Order::Forget(forget)) => forget
             .layers
             .into_iter()

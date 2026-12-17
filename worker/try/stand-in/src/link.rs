@@ -50,7 +50,10 @@ impl From<Order> for wire::Ordered {
                     point: point.0,
                     seen: false,
                 }),
-                Order::Drop(volume) => O::Drop(wire::OrderDrop { volume: volume.0 }),
+                Order::Drop(volume) => O::Drop(wire::OrderDrop {
+                    volume: volume.0,
+                    removed: false,
+                }),
             }),
             trace: None,
         }
@@ -617,7 +620,7 @@ mod tests {
         };
         assert!(matches!(
             ordered.order,
-            Some(wire::ordered::Order::Drop(wire::OrderDrop { ref volume })) if volume == "root"
+            Some(wire::ordered::Order::Drop(wire::OrderDrop { ref volume, .. })) if volume == "root"
         ));
         let stored = Record::load(&directory.path().join("record.json")).unwrap();
         assert_eq!(stored.layers[&live].segments.len(), 1);
