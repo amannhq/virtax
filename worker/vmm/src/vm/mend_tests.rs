@@ -22,6 +22,9 @@ struct Away {
     /// Holds the join, as an attach to a wedged storage server does, until
     /// it is let go.
     hung: Arc<AtomicBool>,
+    /// Holds the start of its queues, as vhost-user messages to a wedged
+    /// storage server do, until it is let go.
+    starting_hung: Arc<AtomicBool>,
     /// The joins kept, and those let go as they came back to a held machine.
     kept: Arc<AtomicUsize>,
     undone: Arc<AtomicUsize>,
@@ -61,6 +64,9 @@ impl Backend for Away {
     }
     fn activate(&mut self, _activation: Activation) -> anyhow::Result<()> {
         wait_out(&self.away)?;
+        while self.starting_hung.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         self.activated.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -128,6 +134,7 @@ struct Rig {
     slot: usize,
     away: Arc<AtomicBool>,
     hung: Arc<AtomicBool>,
+    starting_hung: Arc<AtomicBool>,
     kept: Arc<AtomicUsize>,
     undone: Arc<AtomicUsize>,
     activated: Arc<AtomicUsize>,
@@ -149,6 +156,7 @@ fn rig() -> Rig {
         root: Arc::new(Mutex::new(pci::Root::new())),
         cpus: 1,
     };
+    let starting_hung = Arc::new(AtomicBool::new(false));
     let (hung, kept, undone) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicUsize::new(0)),
@@ -171,6 +179,7 @@ fn rig() -> Rig {
             Box::new(Away {
                 away: away.clone(),
                 hung: hung.clone(),
+                starting_hung: starting_hung.clone(),
                 kept: kept.clone(),
                 undone: undone.clone(),
                 rejoined: rejoined.clone(),
@@ -188,6 +197,7 @@ fn rig() -> Rig {
         slot,
         away,
         hung,
+        starting_hung,
         kept,
         undone,
         activated,
@@ -351,19 +361,91 @@ fn a_hold_never_waits_on_a_join_in_flight_and_what_it_opens_late_is_let_go() {
     assert!(lock(&rig.maker.root).lost().is_empty());
 }
 
-/// A join begun before a hold and back only after the resume that ended it
-/// is let go too: it was made for a machine that has been held since.
+/// A join begun while the machine ran, out across a hold and its resume,
+/// and back once the gate is open again: the resume found the device not yet
+/// lost and left it, so the join is kept and the device goes on, never left
+/// lost with no mend.
 #[test]
 #[cfg(target_arch = "x86_64")]
 #[ignore = "needs /dev/kvm"]
-fn a_join_begun_before_a_hold_and_back_after_its_resume_is_let_go() {
+fn a_join_out_across_a_hold_and_its_resume_joins_the_device() {
     let rig = rig();
     let (_, mended) = held_while_a_join_hangs(&rig);
     rig.maker.joins.let_go();
+    lock(&rig.maker.root).repair_lost();
+    assert_eq!(
+        rig.activated.load(Ordering::SeqCst),
+        1,
+        "the resume found nothing lost"
+    );
     rig.hung.store(false, Ordering::SeqCst);
     mended
         .recv_timeout(Duration::from_secs(5))
-        .expect("the mend ends");
-    assert_eq!(rig.kept.load(Ordering::SeqCst), 0);
+        .expect("the mend ends once the device goes on");
+    assert_eq!(
+        rig.kept.load(Ordering::SeqCst),
+        1,
+        "the join back to an open gate is kept"
+    );
+    assert_eq!(rig.undone.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        rig.activated.load(Ordering::SeqCst),
+        2,
+        "the device is started on it"
+    );
+    assert!(lock(&rig.maker.root).lost().is_empty());
+}
+
+/// A join back while the machine is held is let go, and the resume comes
+/// before the mend marks the device lost: the mend finds the gate open again
+/// and joins the device itself.
+#[test]
+#[cfg(target_arch = "x86_64")]
+#[ignore = "needs /dev/kvm"]
+fn a_join_let_go_as_held_is_tried_again_when_the_resume_came_first() {
+    let rig = rig();
+    let (_, mended) = held_while_a_join_hangs(&rig);
+    let root = lock(&rig.maker.root);
+    rig.hung.store(false, Ordering::SeqCst);
+    while rig.undone.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    rig.maker.joins.let_go();
+    drop(root);
+    mended
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the mend ends once the device goes on");
     assert_eq!(rig.undone.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rig.kept.load(Ordering::SeqCst),
+        1,
+        "joined again once the gate is open"
+    );
+    assert_eq!(rig.activated.load(Ordering::SeqCst), 2);
+    assert!(lock(&rig.maker.root).lost().is_empty());
+}
+
+/// The start of the device's queues on the new link hangs, as vhost-user
+/// messages to a wedged storage server do, under the PCI root's lock: a hold
+/// meanwhile still returns at once, since the start is not done under the
+/// gate.
+#[test]
+#[cfg(target_arch = "x86_64")]
+#[ignore = "needs /dev/kvm"]
+fn a_hold_never_waits_on_the_start_of_a_device_on_its_new_link() {
+    let rig = rig();
+    rig.starting_hung.store(true, Ordering::SeqCst);
+    let mended = broken(&rig);
+    while rig.kept.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let asked = Instant::now();
+    rig.maker.joins.hold();
+    let took = asked.elapsed();
+    assert!(took < Duration::from_millis(50), "the hold waited {took:?}");
+    rig.starting_hung.store(false, Ordering::SeqCst);
+    mended
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the mend ends");
 }

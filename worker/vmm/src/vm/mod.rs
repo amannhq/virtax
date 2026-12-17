@@ -143,40 +143,31 @@ const MEND_MOST: std::time::Duration = std::time::Duration::from_secs(2);
 /// not joined again meanwhile, by the mend or by anything else, but at the
 /// resume. A pause takes it at once, never waiting on a join in flight,
 /// which an attach to a wedged storage server can make as long as it likes:
-/// what that join opens is let go again as it comes back, and never
-/// started. Each hold is numbered, so that a join begun before a hold and
-/// back after its resume is let go too.
+/// what that join opens, back while the machine is held, is let go again
+/// and never started. A join back once the gate is open again is kept,
+/// whatever holds came and went while it was out: its attach landed on this
+/// worker's own storage server, which a move's receiving vmm never uses.
 #[derive(Default)]
-pub struct Joins(Mutex<JoinGate>);
-
-#[derive(Default, Clone, Copy)]
-struct JoinGate {
-    held: bool,
-    holds: u64,
-}
+pub struct Joins(Mutex<bool>);
 
 impl Joins {
     fn hold(&self) {
-        let mut gate = lock(&self.0);
-        gate.held = true;
-        gate.holds += 1;
+        *lock(&self.0) = true;
     }
 
     fn let_go(&self) {
-        lock(&self.0).held = false;
+        *lock(&self.0) = false;
     }
 
-    /// The holds so far, unless the machine is held now.
-    fn open(&self) -> Option<u64> {
-        let gate = *lock(&self.0);
-        (!gate.held).then_some(gate.holds)
+    fn held(&self) -> bool {
+        *lock(&self.0)
     }
 
-    /// Runs `keep` and answers true, unless the machine was held since
-    /// `open` answered `holds`: then nothing runs.
-    fn keep_if_open(&self, holds: u64, keep: &mut dyn FnMut()) -> bool {
-        let gate = lock(&self.0);
-        if gate.held || gate.holds != holds {
+    /// Runs `keep` and answers true, unless the machine is held: then nothing
+    /// runs.
+    fn keep_if_open(&self, keep: &mut dyn FnMut()) -> bool {
+        let held = lock(&self.0);
+        if *held {
             return false;
         }
         keep();
@@ -231,18 +222,13 @@ fn mend(
                 _ => return,
             }
         }
-        let Some(holds) = joins.open() else {
-            if let Some(root) = root.upgrade() {
-                let mut root = lock(&root);
-                if let Some(slot) = root.slot_of(label.kind, &label.name) {
-                    root.lose(slot);
-                }
+        let joined = match joins.held() {
+            true => Err(virtio::Unjoined::Held),
+            false => {
+                let keep = |keep: &mut dyn FnMut()| joins.keep_if_open(keep);
+                rejoin.map_or(Ok(()), |rejoin| rejoin(&keep))
             }
-            tracing::info!(device = %label.name, "a device whose link broke while the machine is held is joined again at its resume");
-            return;
         };
-        let keep = |keep: &mut dyn FnMut()| joins.keep_if_open(holds, keep);
-        let joined = rejoin.map_or(Ok(()), |rejoin| rejoin(&keep));
         let Some(root) = root.upgrade() else {
             return;
         };
@@ -251,21 +237,19 @@ fn mend(
             return;
         };
         let lost = match joined {
-            Ok(()) => {
-                let mut lost = true;
-                let open = joins.keep_if_open(holds, &mut || lost = root.repair(slot));
-                if !open {
-                    root.lose(slot);
+            Ok(()) => root.repair(slot),
+            Err(virtio::Unjoined::Gone) => return,
+            Err(virtio::Unjoined::Held) => {
+                // Lost before the gate is looked at again, under the root's
+                // lock: a resume that let the gate go before this found the
+                // device not lost and left it, so it is tried again here; one
+                // after this finds it lost and joins it itself.
+                root.lose(slot);
+                if joins.held() {
                     tracing::info!(device = %label.name, "a device whose link broke while the machine is held is joined again at its resume");
                     return;
                 }
-                lost
-            }
-            Err(virtio::Unjoined::Gone) => return,
-            Err(virtio::Unjoined::Held) => {
-                root.lose(slot);
-                tracing::info!(device = %label.name, "what was joined for a device as its machine came to be held is let go: it is joined again at the resume");
-                return;
+                true
             }
             Err(virtio::Unjoined::Failed(error)) => {
                 if tries == 1 {
