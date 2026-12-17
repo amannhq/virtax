@@ -77,7 +77,7 @@ fn handed_across(frame: Frame, packet: &Packet, source: Address) -> Option<Decis
     let port = u16::from_be_bytes(packet.ports()?.destination);
     let (veth, peer) = maps::single_node(packet.ip.destination, packet.ip.protocol, port)?;
     if !egress::allows(maps::egress(source), &Leaving::of(packet)) {
-        return Some(Decision::Drop(Reason::Egress));
+        return Some(Decision::Drop(Reason::NotHandedAcross));
     }
     let ethernet = frame.ethernet()?;
     ethernet.destination = peer;
