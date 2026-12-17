@@ -428,27 +428,27 @@ fn nodes(spec: &ClusterSpec) -> Vec<(&'static str, &str, &str)> {
         .collect()
 }
 
-/// Whether the nodes, by the machine id each one's host says, are all on one host (more than one node).
-pub(crate) fn all_on_one(ids: &[String]) -> bool {
-    ids.len() > 1 && !ids[0].trim().is_empty() && ids.iter().all(|id| id.trim() == ids[0].trim())
+/// Whether the nodes, by what each one's host says it is (its machine id and the id of the boot it runs, as
+/// preflight reads it), are all on one host: more than one node, every one on a host that said who it is.
+pub(crate) fn all_on_one(hosts: &[&str]) -> bool {
+    hosts.len() > 1
+        && hosts[0].starts_with("machine ")
+        && hosts.iter().all(|host| *host == hosts[0])
 }
 
-/// Asks each node's host for its machine id; when every node is on one host, asks that host for its addresses
-/// and routes and picks the range its nodes take their own addresses from, or refuses the host, naming each
-/// range and what it meets.
-pub(crate) async fn look(spec: &ClusterSpec) -> Result<Option<OneHost>> {
+/// When every node is on one host, as `hosts` (each node's host, as preflight read it) say, asks that host for its
+/// local port range, addresses and routes and picks the range its nodes take their own addresses from, or refuses
+/// the host, naming each range and what it meets.
+pub(crate) async fn look(
+    spec: &ClusterSpec,
+    hosts: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<OneHost>> {
     let nodes = nodes(spec);
-    if nodes.len() < 2 {
-        return Ok(None);
-    }
-    let mut ids = Vec::new();
-    for (kind, name, ssh) in &nodes {
-        let said = crate::ssh::run(ssh, "cat /etc/machine-id")
-            .await
-            .with_context(|| format!("failed to ask {kind} '{name}' ({ssh}) which host it is"))?;
-        ids.push(said.stdout);
-    }
-    if !all_on_one(&ids) {
+    let said: Vec<&str> = nodes
+        .iter()
+        .map(|(_, name, _)| hosts.get(*name).map_or("", String::as_str))
+        .collect();
+    if !all_on_one(&said) {
         return Ok(None);
     }
     let host = host_address(spec)?;

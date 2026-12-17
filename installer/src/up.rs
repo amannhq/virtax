@@ -307,8 +307,8 @@ pub async fn run(
             .unwrap_or("no package: this installer refuses its workers")
     );
 
-    let changes_a_running_cluster = preflight(&spec, &manifest, &state).await?;
-    if let Some(one) = crate::one_host::look(&spec).await? {
+    let (changes_a_running_cluster, hosts) = preflight(&spec, &manifest, &state).await?;
+    if let Some(one) = crate::one_host::look(&spec, &hosts).await? {
         crate::one_host::place(&mut spec, one)?;
         spec.validate()?;
         rendered = render_all(&spec, &state)?;
@@ -496,7 +496,7 @@ async fn preflight(
     spec: &ClusterSpec,
     manifest: &ReleaseManifest,
     state: &ClusterState,
-) -> Result<bool> {
+) -> Result<(bool, BTreeMap<String, String>)> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
     let mut asked = asking(spec)?;
@@ -582,7 +582,7 @@ async fn preflight(
     failed.extend(addresses_by_host(&hosts, &addresses(spec)));
     preflight_refusal(failed)?;
     not_this_cluster(others)?;
-    Ok(changes_release(&running, &manifest.version))
+    Ok((changes_release(&running, &manifest.version), hosts))
 }
 
 /// Whether a run that installs `version` changes the release of a host

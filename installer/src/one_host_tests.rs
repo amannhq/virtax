@@ -119,17 +119,28 @@ fn the_range_the_host_already_carries_for_its_nodes_is_kept() {
 }
 
 #[test]
-fn nodes_are_on_one_host_when_their_hosts_say_one_machine_id() {
-    let id = |text: &str| text.to_owned();
-    assert!(all_on_one(&[id("abc\n"), id("abc\n"), id("abc\n")]));
-    assert!(!all_on_one(&[id("abc\n"), id("abd\n"), id("abc\n")]));
+fn nodes_are_on_one_host_when_their_hosts_say_one_host() {
+    assert!(all_on_one(&[
+        "machine abc 1",
+        "machine abc 1",
+        "machine abc 1"
+    ]));
+    assert!(!all_on_one(&[
+        "machine abc 1",
+        "machine abd 1",
+        "machine abc 1"
+    ]));
     assert!(
-        !all_on_one(&[id("abc\n")]),
+        !all_on_one(&["machine abc 1", "machine abc 2"]),
+        "one machine id, two boots: two hosts cloned alike"
+    );
+    assert!(
+        !all_on_one(&["machine abc 1"]),
         "one node is no single node of three"
     );
     assert!(
-        !all_on_one(&[id("\n"), id("\n")]),
-        "a host that says nothing is not told one"
+        !all_on_one(&["node c", "node c"]),
+        "a host that says nothing of itself is a host of its own"
     );
 }
 
@@ -226,7 +237,7 @@ fn nodes_on_one_host_that_say_different_addresses_are_refused_by_name() {
 #[test]
 fn a_single_node_s_network_is_given_its_card_addresses_and_spans_and_its_nodes_their_flags() {
     let mut spec = ClusterSpec::parse(&SINGLE_NODE.replace(
-        "only = [{ from = 10000, to = 65535 }]",
+        "only = [{ from = 30000, to = 32767 }]",
         "only = [{ from = 30000, to = 32767 }, { from = 25565, to = 25565 }]",
     ))
     .expect("the single-node starter");
@@ -287,9 +298,9 @@ fn spans_that_cover_the_host_s_whole_local_port_range_leave_it_no_port_of_its_ow
     assert!(!leaves_local_ports((32768, 60999), &[(10000, 65535)]));
     assert!(!leaves_local_ports((32768, 60999), &[(1, 65535)]));
     let spec = ClusterSpec::parse(SINGLE_NODE).expect("the starter");
-    assert_eq!(spans(&spec, Ipv4Addr::new(192, 0, 2, 10)), [(10000, 65535)]);
+    assert_eq!(spans(&spec, Ipv4Addr::new(192, 0, 2, 10)), [(30000, 32767)]);
     assert_eq!(spans(&spec, Ipv4Addr::new(192, 0, 2, 11)), []);
-    let whole = SINGLE_NODE.replace("only = [{ from = 10000, to = 65535 }]\n", "");
+    let whole = SINGLE_NODE.replace("only = [{ from = 30000, to = 32767 }]\n", "");
     let spec = ClusterSpec::parse(&whole).expect("a range with no only");
     assert_eq!(spans(&spec, Ipv4Addr::new(192, 0, 2, 10)), [(1, 65535)]);
 }
