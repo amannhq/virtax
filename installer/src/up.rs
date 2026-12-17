@@ -309,9 +309,18 @@ pub async fn run(
 
     let changes_a_running_cluster = preflight(&spec, &manifest, &state).await?;
     if let Some(one) = crate::one_host::look(&spec).await? {
-        crate::one_host::place(&mut spec, one);
+        crate::one_host::place(&mut spec, one)?;
         spec.validate()?;
         rendered = render_all(&spec, &state)?;
+        if let (Some(single), Some(node)) = (&spec.single_node, spec.control.first()) {
+            crate::ssh::write_root_file(
+                &node.ssh,
+                crate::one_host::SINGLE_NODE_ENV,
+                &single.env(),
+                "0644",
+            )
+            .await?;
+        }
         println!(
             "virtax-install: every node is on one host, a single node: each takes an address of its own from {} (worker {}, ingress {}, control {}); the API is reached at {}",
             one.range,

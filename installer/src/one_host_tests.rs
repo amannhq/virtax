@@ -26,8 +26,11 @@ local 192.168.100.10 dev ens3 table local proto kernel scope host src 192.168.10
 broadcast 192.168.100.255 dev ens3 table local proto kernel scope link src 192.168.100.10
 ";
 
-fn machines() -> Prefix {
-    Prefix::parse("10.64.0.0/10").expect("a block")
+fn machines() -> Vec<(Prefix, String)> {
+    vec![(
+        Prefix::parse("10.64.0.0/10").expect("a block"),
+        "the machines' addresses".to_owned(),
+    )]
 }
 
 fn range(text: &str) -> Prefix {
@@ -56,7 +59,7 @@ fn a_host_s_addresses_and_routes_are_read_and_its_default_route_left_out() {
             .all(|(to, _)| !to.meets(range("8.8.8.8/32"))),
         "no default route"
     );
-    assert_eq!(pick(&seen, machines()), Ok(range("10.255.255.248/29")));
+    assert_eq!(pick(&seen, &machines()), Ok(range("10.255.255.248/29")));
 }
 
 #[test]
@@ -69,18 +72,24 @@ fn the_first_range_that_meets_nothing_of_the_host_is_picked() {
     assert_eq!(
         pick(
             &host("3: wg0    inet 10.255.255.250/32 scope global wg0\n", ""),
-            machines()
+            &machines()
         ),
         Ok(range("172.31.255.248/29")),
         "an address of the host in the first"
     );
     assert_eq!(
-        pick(&host("", "10.0.0.0/8 via 192.0.2.1 dev ens3\n"), machines()),
+        pick(
+            &host("", "10.0.0.0/8 via 192.0.2.1 dev ens3\n"),
+            &machines()
+        ),
         Ok(range("172.31.255.248/29")),
         "a route of the host over the first"
     );
     assert_eq!(
-        pick(&host("", ""), range("10.0.0.0/8")),
+        pick(
+            &host("", ""),
+            &[(range("10.0.0.0/8"), "the machines' addresses".to_owned())]
+        ),
         Ok(range("172.31.255.248/29")),
         "the machines' addresses over the first"
     );
@@ -90,7 +99,7 @@ fn the_first_range_that_meets_nothing_of_the_host_is_picked() {
                 "",
                 "10.0.0.0/8 via 192.0.2.1 dev ens3\n172.16.0.0/12 dev docker0\nunreachable 192.168.0.0/16\n"
             ),
-            machines()
+            &machines()
         ),
         Err(vec![
             "10.255.255.248/29 meets the host's route to 10.0.0.0/8 on ens3".to_owned(),
@@ -106,7 +115,7 @@ fn the_range_the_host_already_carries_for_its_nodes_is_kept() {
     let host = seen(
         "2: ens3    inet 192.0.2.10/24 scope global ens3\n7: vx-ing    inet 172.31.255.249/29 scope global vx-ing\n8: vx-ing    inet 172.31.255.251/29 scope global vx-ing\n---\n172.31.255.248/29 dev vx-ing proto kernel\n",
     );
-    assert_eq!(pick(&host, machines()), Ok(range("172.31.255.248/29")));
+    assert_eq!(pick(&host, &machines()), Ok(range("172.31.255.248/29")));
 }
 
 #[test]
@@ -133,7 +142,7 @@ fn a_single_node_s_nodes_take_their_own_addresses_and_the_api_stays_on_the_host_
         host,
         range: range("10.255.255.248/29"),
     };
-    place(&mut spec, one);
+    place(&mut spec, one).expect("placed");
     spec.validate().expect("still a cluster");
     assert_eq!(spec.worker[0].at, Ipv4Addr::new(10, 255, 255, 249));
     assert_eq!(spec.ingress[0].at, "10.255.255.250");
@@ -186,7 +195,8 @@ fn an_api_listen_the_file_says_is_kept_on_a_single_node() {
             host: Ipv4Addr::new(192, 0, 2, 10),
             range: range("10.255.255.248/29"),
         },
-    );
+    )
+    .expect("placed");
     assert_eq!(
         spec.control[0]
             .api_listen
@@ -210,5 +220,91 @@ fn nodes_on_one_host_that_say_different_addresses_are_refused_by_name() {
             "the nodes of this file are all on one host but do not say one address: 'ctl-0' says 192.0.2.10 and 'worker-0' says 192.0.2.11"
         ),
         "{refused}"
+    );
+}
+
+#[test]
+fn a_single_node_s_network_is_given_its_card_addresses_and_spans_and_its_nodes_their_flags() {
+    let mut spec = ClusterSpec::parse(&SINGLE_NODE.replace(
+        "only = [{ from = 10000, to = 65535 }]",
+        "only = [{ from = 30000, to = 32767 }, { from = 25565, to = 25565 }]",
+    ))
+    .expect("the single-node starter");
+    place(
+        &mut spec,
+        OneHost {
+            host: Ipv4Addr::new(192, 0, 2, 10),
+            range: range("10.255.255.248/29"),
+        },
+    )
+    .expect("placed");
+    let single = spec.single_node.as_ref().expect("a single node");
+    assert_eq!(
+        single.env(),
+        "VIRTAX_SINGLE_NODE_ARGS=\"--card eth0 --address 192.0.2.10 --worker-at 10.255.255.249 --ingress-at 10.255.255.250 --control-at 10.255.255.251 --prefix 29 --public-ports 30000-32767 --public-ports 25565-25565\"\n"
+    );
+    let temp = TempDir::new().expect("a directory");
+    let state = ClusterState::load_or_init(temp.path(), true).expect("a state");
+    let rendered = render_all(&spec, &state).expect("rendered");
+    assert_eq!(
+        rendered.workers[0].worker_env,
+        "VIRTAX_WORKER_ARGS=\"--outside eth0 --public-ports 30000-32767 --public-ports 25565-25565\"\n"
+    );
+    assert_eq!(
+        rendered.ingress[0].ingress_env,
+        "VIRTAX_INGRESS_ARGS=\"--edge vx-ing0 --pins /sys/fs/bpf/virtax-ingress --single-node-pins /sys/fs/bpf/virtax-single-node\"\n"
+    );
+}
+
+#[test]
+fn a_single_node_without_the_worker_s_card_is_refused() {
+    let mut spec =
+        ClusterSpec::parse(&SINGLE_NODE.replace("outside = \"eth0\"\n", "")).expect("valid alone");
+    let refused = format!(
+        "{:#}",
+        place(
+            &mut spec,
+            OneHost {
+                host: Ipv4Addr::new(192, 0, 2, 10),
+                range: range("10.255.255.248/29"),
+            },
+        )
+        .expect_err("refused")
+    );
+    assert!(
+        refused.starts_with("a single node needs the worker's outside"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn spans_that_cover_the_host_s_whole_local_port_range_leave_it_no_port_of_its_own() {
+    use crate::one_host::{leaves_local_ports, local_port_range, spans};
+    assert_eq!(local_port_range("32768\t60999\n"), Some((32768, 60999)));
+    assert_eq!(local_port_range("60999 32768"), None);
+    assert!(leaves_local_ports((32768, 60999), &[(30000, 32767)]));
+    assert!(leaves_local_ports((32768, 60999), &[(10000, 60998)]));
+    assert!(!leaves_local_ports((32768, 60999), &[(10000, 65535)]));
+    assert!(!leaves_local_ports((32768, 60999), &[(1, 65535)]));
+    let spec = ClusterSpec::parse(SINGLE_NODE).expect("the starter");
+    assert_eq!(spans(&spec, Ipv4Addr::new(192, 0, 2, 10)), [(10000, 65535)]);
+    assert_eq!(spans(&spec, Ipv4Addr::new(192, 0, 2, 11)), []);
+    let whole = SINGLE_NODE.replace("only = [{ from = 10000, to = 65535 }]\n", "");
+    let spec = ClusterSpec::parse(&whole).expect("a range with no only");
+    assert_eq!(spans(&spec, Ipv4Addr::new(192, 0, 2, 10)), [(1, 65535)]);
+}
+
+#[test]
+fn a_range_is_not_picked_where_it_meets_a_range_of_the_cluster() {
+    use crate::one_host::cluster_blocks;
+    let spec = ClusterSpec::parse(&SINGLE_NODE.replace(
+        "blocks = [\"192.0.2.10/32\"]\nonly",
+        "blocks = [\"10.255.255.250/32\"]\nonly",
+    ))
+    .expect("valid");
+    let empty = seen("");
+    assert_eq!(
+        pick(&empty, &cluster_blocks(&spec).expect("blocks")),
+        Ok(range("172.31.255.248/29"))
     );
 }

@@ -24,6 +24,9 @@ pub struct ClusterSpec {
     pub worker: Vec<WorkerNode>,
     #[serde(default)]
     pub ingress: Vec<IngressNode>,
+    /// A single node's network, set by the installer when every node is on one host: never in the file.
+    #[serde(skip)]
+    pub single_node: Option<crate::one_host::SingleNode>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -335,6 +338,9 @@ pub struct WorkerNode {
     pub stretches: Vec<String>,
     /// This host's endpoint in an EVPN fabric (`evpn = { as = ..., endpoint = "..." }`)
     pub evpn: Option<WorkerEvpn>,
+    /// On a single node, the spans of ports the host's address gives out (`--public-ports LO-HI`): never in the file
+    #[serde(skip)]
+    pub public_ports: Vec<String>,
     /// Storage configuration (NVMe-oF namespaces or file-backed pools)
     pub storage: WorkerStorageSpec,
 }
@@ -457,6 +463,9 @@ pub struct IngressNode {
     /// Optional network interfaces to attach edge eBPF programs to (`--edge`)
     #[serde(default)]
     pub edge: Vec<String>,
+    /// On a single node, set apart in its namespace with pins of its own: never in the file
+    #[serde(skip)]
+    pub set_apart: bool,
 }
 
 impl IngressNode {

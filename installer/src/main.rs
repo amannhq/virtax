@@ -31,6 +31,8 @@ mod one_host_tests;
 #[cfg(test)]
 mod reconcile_tests;
 mod render;
+#[cfg(test)]
+mod single_node_tests;
 mod spec;
 mod ssh;
 mod state;

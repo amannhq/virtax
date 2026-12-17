@@ -608,17 +608,24 @@ fn render_worker_env(node: &WorkerNode) -> Result<String> {
         args.push("--vmm-assets".to_owned());
         args.push(vmm_assets.clone());
     }
+    for span in &node.public_ports {
+        args.push("--public-ports".to_owned());
+        args.push(span.clone());
+    }
     Ok(format!("VIRTAX_WORKER_ARGS=\"{}\"\n", args.join(" ")))
 }
 
 fn render_ingress_env(node: &IngressNode) -> String {
-    if node.edge.is_empty() {
+    if node.edge.is_empty() && !node.set_apart {
         return "VIRTAX_INGRESS_ARGS=\"\"\n".to_owned();
     }
     let mut args = Vec::new();
     for card in &node.edge {
         args.push("--edge".to_owned());
         args.push(card.clone());
+    }
+    if node.set_apart {
+        args.extend(crate::one_host::INGRESS_FLAGS.map(str::to_owned));
     }
     format!("VIRTAX_INGRESS_ARGS=\"{}\"\n", args.join(" "))
 }
