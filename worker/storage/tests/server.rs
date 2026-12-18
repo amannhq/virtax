@@ -46,6 +46,8 @@ impl Default for Record {
 mod attach_again;
 #[path = "server/known_store.rs"]
 mod known_store;
+#[path = "server/stop_stall.rs"]
+mod stop_stall;
 
 #[derive(Clone, Default)]
 struct FakeCluster(Arc<Mutex<Record>>);

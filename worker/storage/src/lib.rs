@@ -297,9 +297,12 @@ pub async fn serve(
             let until = *signalled.get_or_init(Instant::now) + push_before_stop;
             let waiting = link.clone();
             let _ = tokio::task::spawn_blocking(move || {
+                // The disks are served while the push runs, so a machine
+                // writing on goes on through the stop's push; what it writes
+                // meanwhile is pushed with the rest, until the deadline.
+                push_before_stopping(&engine, &waiting, until);
                 blocks.stop();
                 engine.write_out();
-                push_before_stopping(&engine, &waiting, until);
             })
             .await;
             link.stop();
