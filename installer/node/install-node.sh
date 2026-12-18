@@ -963,7 +963,7 @@ module_buildable_rpm() {
     fi
     # dkms asks for the newest kernel's headers, and they for that kernel (kernel-devel-matched): on a host that does
     # not run it, installing dkms would bring a kernel, and with it what a half-upgraded host lacks.
-    newest=$(dnf -q repoquery --installonly --latest-limit=1 --qf '%{version}-%{release}.%{arch}\n' kernel-core 2>/dev/null | tail -n 1)
+    newest=$(dnf -q repoquery --available --installonly --latest-limit=1 --qf '%{version}-%{release}.%{arch}\n' kernel-core 2>/dev/null | tail -n 1)
     if [ -n "$newest" ] && [ "$newest" != "$running" ] && ! rpm -q dkms >/dev/null 2>&1; then
         echo "this host runs kernel $running, and installing dkms would bring kernel $newest with it (dkms asks for the newest kernel's headers): start the host on its newest kernel first: sudo dnf upgrade --refresh, then a restart" >&2
         return 1
@@ -1176,8 +1176,14 @@ install_module_rpm() {
 }
 
 install_package_module() {
-    local package=$1 source=$2 running deb needed=() compiler built said parameters old="" kept=no
+    local package=$1 source=$2 running deb needed=() compiler built said parameters old="" kept=no loaded_before=no
     running=$(uname -r)
+    # Whether a module was loaded before the package: one loaded while it installs (a package of the transaction that
+    # restarts systemd-modules-load loads the module the package just built, as Fedora's do) is the new one, not one
+    # to swap.
+    if grep -q '^virtax_host ' /proc/modules; then
+        loaded_before=yes
+    fi
     # Whether the loaded module stays is told before anything changes: once the package's module is installed and
     # extra/'s is gone, the loaded module's file may be none of them.
     if grep -q '^virtax_host ' /proc/modules && module_kept_for_source "$source"; then
@@ -1253,7 +1259,7 @@ install_package_module() {
     fi
     # An earlier release's module in extra/ goes only once nothing can refuse the swap any more (a loaded module of
     # the same source stays; another is unloaded first), so that a refusal leaves the disk as it was.
-    if grep -q '^virtax_host ' /proc/modules; then
+    if [ "$loaded_before" = yes ] && grep -q '^virtax_host ' /proc/modules; then
         if [ "$kept" = yes ]; then
             drop_prebuilt_module "$running"
             say "the loaded host module is built from the release's source $source: it stays loaded"
