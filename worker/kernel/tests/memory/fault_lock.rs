@@ -177,7 +177,7 @@ impl Waits {
 fn a_first_touch_waits_little_while_the_same_process_unmaps_another_region_in_pieces() {
     const PAGES: u64 = 256 * MIB / PAGE;
     const PIECE: usize = MIB as usize;
-    let control = Control::open().expect("the host module is loaded");
+    let control = crate::common::open().expect("the host module is loaded");
     let mut touches = Waits::default();
     let mut unmaps = Waits::default();
     for round in 0..4 {
@@ -229,7 +229,7 @@ fn a_first_touch_waits_little_while_a_fault_of_the_same_process_waits_for_room_b
     const SECOND: u64 = 64 * MIB / PAGE;
     const FIRST: u64 = 128 * MIB / PAGE;
     const HOLD: Duration = Duration::from_secs(3);
-    let control = Control::open().expect("the host module is loaded");
+    let control = crate::common::open().expect("the host module is loaded");
     // The second region's pages are its own and in memory before the limit
     // is ordered, so that reading them needs no room. Its layer is older
     // than the first region's, which the eviction hand reaches first: the
@@ -391,7 +391,7 @@ fn a_read_through_get_user_pages_that_waits_for_room_holds_up_no_mmap_writer_of_
     const FIRST: u64 = 128 * MIB / PAGE;
     const READ: usize = MIB as usize;
     const HOLD: Duration = Duration::from_secs(3);
-    let control = Control::open().expect("the host module is loaded");
+    let control = crate::common::open().expect("the host module is loaded");
     let file = File::made("gup-waits", 4 * MIB);
     let keep = control
         .held()
