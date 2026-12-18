@@ -296,3 +296,60 @@ fn a_host_of_debian_s_family_is_known_by_what_it_says_of_itself_and_another_is_n
         "{said}"
     );
 }
+
+/// Runs the preflight's check of the host's C library, the release needing `needed`, on a host whose getconf says
+/// `said` (none when empty): whether it passed, and what it said.
+fn glibc(needed: Option<&str>, said: &str) -> (bool, String) {
+    let dir = TempDir::new().expect("a directory");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    executable(
+        &bin.join("getconf"),
+        &format!("#!/bin/sh\n[ -n '{said}' ] && echo 'glibc {said}'\n"),
+    );
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "set -eu\nexport PATH={}:$PATH\n{}",
+            bin.display(),
+            crate::up::glibc_check(needed)
+        ))
+        .output()
+        .expect("sh runs");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    )
+}
+
+#[test]
+fn a_host_whose_c_library_is_older_than_the_programs_need_is_refused_in_words() {
+    assert_eq!(
+        glibc(Some("2.34"), "2.41"),
+        (true, String::new()),
+        "Debian 13"
+    );
+    assert_eq!(glibc(Some("2.34"), "2.34"), (true, String::new()));
+    assert_eq!(
+        glibc(Some("2.34"), "2.31"),
+        (
+            false,
+            "this host has glibc 2.31, and virtax's programs need 2.34 or later".to_owned()
+        ),
+        "Debian 11"
+    );
+    assert!(
+        glibc(Some("2.9"), "2.10").0,
+        "versions are compared as versions, not as words"
+    );
+    assert!(
+        glibc(Some("2.34"), "")
+            .1
+            .starts_with("this host has no GNU C library that getconf can tell")
+    );
+    assert_eq!(
+        glibc(None, "2.17"),
+        (true, String::new()),
+        "a release that does not say asks nothing"
+    );
+}

@@ -37,6 +37,10 @@ pub(crate) struct ReleaseManifest {
     /// worker gets its module from; none before releases carried one.
     #[serde(default)]
     host_module_deb: Option<String>,
+    /// The GNU C library the release's programs need at the least: the highest version any of them requires of
+    /// it, weak requirements left out; none before releases said it, and then nothing is asked of the host's.
+    #[serde(default)]
+    pub(crate) glibc: Option<String>,
     /// The rules the release's build applies, as its built program says
     /// them; none before releases said it, taken as from the first rules to
     /// rules not known.
@@ -548,7 +552,7 @@ async fn preflight(
     for node in &spec.control {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = strict_checks("control");
+        let check = strict_checks("control") + &glibc_check(manifest.glibc.as_deref());
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
@@ -569,7 +573,7 @@ async fn preflight(
         if let Some(outside) = &node.outside {
             check.push_str(&outside_check(&name, outside));
         }
-        let strict = strict_checks("worker");
+        let strict = strict_checks("worker") + &glibc_check(manifest.glibc.as_deref());
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, Some(&check), &strict).await?;
@@ -581,7 +585,7 @@ async fn preflight(
     for node in &spec.ingress {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = strict_checks("ingress");
+        let check = strict_checks("ingress") + &glibc_check(manifest.glibc.as_deref());
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
@@ -1103,6 +1107,29 @@ pub(crate) fn endpoints_by_host(
         }
     }
     refusals
+}
+
+/// A host's check that its GNU C library is as new as the release's programs need (`needed`, from the release's
+/// manifest), refused in words before any host is changed; nothing for a release that does not say.
+pub(crate) fn glibc_check(needed: Option<&str>) -> String {
+    let Some(needed) = needed else {
+        return String::new();
+    };
+    format!(
+        r#"needed={needed}
+have=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{{print $2}}')
+if [ -z "$have" ]; then
+    echo "this host has no GNU C library that getconf can tell, and virtax's programs need glibc $needed or later" >&2
+    exit 1
+fi
+if [ "$(printf '%s
+' "$needed" "$have" | sort -V | head -n 1)" != "$needed" ]; then
+    echo "this host has glibc $have, and virtax's programs need $needed or later" >&2
+    exit 1
+fi
+"#,
+        needed = shell_quote(needed)
+    )
 }
 
 /// A host's check that it is of a kind the installer knows: a distribution of Debian's family, as it says of itself

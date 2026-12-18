@@ -13,6 +13,12 @@ fn the_manifest_reads_without_kernels_and_still_reads_an_older_one() {
     )
     .expect("a manifest of a release that carries the module only as its source");
     assert_eq!(new.version, "r2");
+    assert_eq!(new.glibc, None, "a release before it said no C library");
+    let said: ReleaseManifest = serde_json::from_str(
+        r#"{"version":"r3","host_module_deb":"virtax-host-dkms_r3_all.deb","guest_library":"g","glibc":"2.34"}"#,
+    )
+    .expect("a manifest that says the C library its programs need");
+    assert_eq!(said.glibc.as_deref(), Some("2.34"));
     let old: ReleaseManifest = serde_json::from_str(
         r#"{"version":"r1","kernel_release":"6.17.0-42-generic","kernel_releases":["6.17.0-42-generic"],"kernel_compilers":{"6.17.0-42-generic":"gcc-13"},"guest_library":"g"}"#,
     )
