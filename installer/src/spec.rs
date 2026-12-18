@@ -261,6 +261,8 @@ pub struct ControlNode {
     pub listen: Option<IpAddr>,
     /// Console HTTP listen socket (defaults to `<listen>:7480`)
     pub console_listen: Option<SocketAddr>,
+    /// The address and port the API also listens at for callers (vx, the SDKs), beside port 7400 of `listen`
+    pub api_listen: Option<SocketAddr>,
 }
 
 impl ControlNode {
@@ -273,6 +275,14 @@ impl ControlNode {
                     self.name, self.at
                 )
             }),
+        }
+    }
+
+    /// Where callers reach this control node's API: `api_listen`, else port 7400 of `listen`.
+    pub fn api_listen_addr(&self) -> Result<SocketAddr> {
+        match self.api_listen {
+            Some(addr) => Ok(addr),
+            None => Ok(SocketAddr::new(self.listen_ip()?, virtax_control_api::PORT)),
         }
     }
 
@@ -516,7 +526,16 @@ impl ClusterSpec {
             check_unique_name(&mut names, &node.name, "control")?;
             check_non_empty(&node.ssh, "control.ssh", &node.name)?;
             check_non_empty(&node.at, "control.at", &node.name)?;
-            node.console_listen_addr()?;
+            let console = node.console_listen_addr()?;
+            if let Some(api) = node.api_listen
+                && virtax_cluster::configuration::clash(api, console)
+            {
+                bail!(
+                    "control '{}' api_listen {api} cannot be bound beside the console beside it at {console}: both take port {}; give api_listen another address or port, or leave it out",
+                    node.name,
+                    api.port()
+                );
+            }
         }
 
         // Track (from, to, worker_name, pool_name) per normalized NVMe namespace NGUID so no two

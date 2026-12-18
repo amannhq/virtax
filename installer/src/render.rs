@@ -286,6 +286,12 @@ fn own_for_control(node: &ControlNode) -> Result<toml::map::Map<String, toml::Va
         "listen".to_owned(),
         toml::Value::String(node.listen_ip()?.to_string()),
     );
+    if let Some(api_listen) = node.api_listen {
+        own.insert(
+            "api_listen".to_owned(),
+            toml::Value::String(api_listen.to_string()),
+        );
+    }
     own.insert(
         "keep".to_owned(),
         toml::Value::String("/var/lib/virtax".to_owned()),
@@ -498,6 +504,9 @@ fn validate_virtax_config(node: &str, text: &str) -> Result<()> {
     parsed.check().with_context(|| {
         format!("rendered configuration for node '{node}' failed Virtax checks")
     })?;
+    parsed
+        .api_listen_clash()
+        .with_context(|| format!("control node '{node}' cannot listen as the cluster file says"))?;
     Ok(())
 }
 
