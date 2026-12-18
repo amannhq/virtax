@@ -509,6 +509,13 @@ pub mod reason {
     /// What left a device for names was no answer from the gateway to a net
     /// of its routed network on this worker.
     pub const NOT_AN_ANSWER: u32 = 28;
+    /// A machine's packet for a single node's public address, handed across
+    /// into the ingress node's namespace as a caller's from outside: no drop,
+    /// counted with them so that the hairpin shows beside its refusals.
+    pub const HANDED_ACROSS: u32 = 29;
+    /// A machine's packet for a single node's public address its egress
+    /// rules do not let out.
+    pub const NOT_HANDED_ACROSS: u32 = 30;
     /// How many reasons the drops' counts have room for.
     pub const MOST: u32 = 32;
 
@@ -554,6 +561,8 @@ pub mod reason {
             NOT_AN_ENDPOINT => "not-a-far-endpoint",
             NO_NAMES => "no-names-for-the-routed-network",
             NOT_AN_ANSWER => "not-an-answer-of-names",
+            HANDED_ACROSS => "handed-across",
+            NOT_HANDED_ACROSS => "not-handed-across",
             _ => "other",
         }
     }

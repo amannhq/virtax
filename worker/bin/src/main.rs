@@ -159,6 +159,11 @@ struct NodeFlags {
     /// by the card takes its source ports outside them.
     #[arg(long = "public-ports", requires = "outside")]
     public_ports: Vec<String>,
+    /// A single node's pins, as `virtax-ingress single-node up` pinned them:
+    /// a machine here reaches a port the ingress node has on the host's
+    /// public address as a caller from outside does.
+    #[arg(long)]
+    single_node_pins: Option<PathBuf>,
     #[arg(long, requires = "assets")]
     library: Option<String>,
     #[arg(long)]
@@ -710,6 +715,7 @@ fn network(
         answered_from: answered_from_worker(answered_from)?,
         largest_segments: Vec::new(),
         endpoint: endpoint.map(fabric_endpoint).transpose()?,
+        single_node: flags.single_node_pins.clone(),
     })?)
 }
 

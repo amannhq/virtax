@@ -180,6 +180,7 @@ pub fn settings(
         answered_from: v4,
         largest_segments: segments,
         endpoint: None,
+        single_node: None,
     })
 }
 
