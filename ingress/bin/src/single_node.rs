@@ -177,6 +177,70 @@ fn shown(spans: &[RangeInclusive<u16>]) -> String {
         .join(", ")
 }
 
+/// The address a line of /proc's socket tables holds: four bytes for IPv4,
+/// sixteen for IPv6, each word written in the host's byte order.
+fn listed_address(text: &str) -> Option<std::net::IpAddr> {
+    let words: Option<Vec<[u8; 4]>> = (0..text.len() / 8)
+        .map(|word| {
+            u32::from_str_radix(text.get(word * 8..word * 8 + 8)?, 16)
+                .ok()
+                .map(u32::to_ne_bytes)
+        })
+        .collect();
+    match words?.concat().as_slice() {
+        [a, b, c, d] => Some(Ipv4Addr::new(*a, *b, *c, *d).into()),
+        bytes => <[u8; 16]>::try_from(bytes)
+            .ok()
+            .map(|bytes| std::net::Ipv6Addr::from(bytes).into()),
+    }
+}
+
+/// Whether a socket of this host's own listens on `port` of `transport` where
+/// a caller of `address` meets it: on the address, or on every address.
+fn listened(
+    address: Ipv4Addr,
+    transport: virtax_network::Transport,
+    port: u16,
+) -> anyhow::Result<bool> {
+    let (tables, listening): (&[&str], Option<&str>) = match transport {
+        virtax_network::Transport::Tcp => (&["tcp", "tcp6"], Some("0A")),
+        virtax_network::Transport::Udp => (&["udp", "udp6"], None),
+    };
+    for table in tables {
+        let path = format!("/proc/thread-self/net/{table}");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("reading {path}")),
+        };
+        for line in text.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (Some(local), Some(state)) = (fields.get(1), fields.get(3)) else {
+                continue;
+            };
+            let Some((at, on)) = local.split_once(':') else {
+                continue;
+            };
+            if u16::from_str_radix(on, 16).ok() != Some(port)
+                || listening.is_some_and(|wanted| *state != wanted)
+            {
+                continue;
+            }
+            let meets = match listed_address(at) {
+                Some(std::net::IpAddr::V4(at)) => at.is_unspecified() || at == address,
+                Some(std::net::IpAddr::V6(at)) => {
+                    at.is_unspecified() || at.to_ipv4_mapped() == Some(address)
+                }
+                None => false,
+            };
+            if meets {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 impl SingleNode {
     fn block(&self) -> String {
         let mask = u32::MAX
@@ -198,6 +262,21 @@ impl SingleNode {
         // The range's ports are kept from the host's own connections: a
         // range that covers the host's whole local port range would leave it
         // none, and nothing is made.
+        // The ingress node serves 53, 80 and 443 on the address itself, and
+        // the host hands them across whatever the range: a listener of the
+        // host's own there would never be reached, and nothing is made.
+        for (transport, port) in virtax_network::SERVED_HERE {
+            if listened(self.address, transport, port)? {
+                bail!(
+                    "something of the host's own listens on {}:{port} ({}): on a single node the ingress node serves 53, 80 and 443 on the address itself; stop it, or have it listen on another address",
+                    self.address,
+                    match transport {
+                        virtax_network::Transport::Tcp => "tcp",
+                        virtax_network::Transport::Udp => "udp",
+                    }
+                );
+            }
+        }
         let local = local_range()?;
         let mut kept = ports(&reserved()?);
         kept.extend(ports(&self.public_ports));
@@ -272,7 +351,20 @@ impl SingleNode {
             ],
         )?;
         std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").context("forwarding on the host")?;
-        let mut reserve = ports(&reserved()?);
+        // What this run adds to the reserved ports, with what an earlier run
+        // added that is reserved still: `down` takes out exactly those, and
+        // what the operator reserved before stays.
+        let before = ports(&reserved()?);
+        let mut added: std::collections::BTreeSet<u16> = ports(&self.public_ports)
+            .difference(&before)
+            .copied()
+            .collect();
+        added.extend(
+            ports(&virtax_network::reserved_by_up(&self.pins))
+                .intersection(&before)
+                .copied(),
+        );
+        let mut reserve = before;
         reserve.extend(ports(&self.public_ports));
         write_reserved(&spans_of(&reserve))?;
         let source = virtax_network::masquerade_span(&self.public_ports)
@@ -292,6 +384,8 @@ impl SingleNode {
         virtax_network::hand_across(&virtax_network::SingleNodeSide {
             pins: self.pins.clone(),
             address: self.address,
+            given: self.public_ports.clone(),
+            added: spans_of(&added),
             card: self.card.clone(),
             veth: VETH.to_owned(),
             peer: PEER_HARDWARE,
@@ -310,6 +404,7 @@ impl SingleNode {
 
     /// Takes back all that `up` made. What is gone already is let be.
     pub fn down(&self) -> anyhow::Result<()> {
+        let added = ports(&virtax_network::reserved_by_up(&self.pins));
         virtax_network::take_back(&self.pins)?;
         if device_here(VETH) {
             ip(&["link", "del", VETH])?;
@@ -321,7 +416,7 @@ impl SingleNode {
             tracing::debug!("the host's table was gone already");
         }
         let mut reserve = ports(&reserved()?);
-        for port in ports(&self.public_ports) {
+        for port in added {
             reserve.remove(&port);
         }
         write_reserved(&spans_of(&reserve))?;
@@ -361,6 +456,20 @@ mod tests {
             0
         );
         assert_eq!(local_ports_left(&local, &ports(&[32_768..=60_998])), 1);
+    }
+
+    #[test]
+    fn the_proc_tables_addresses_read_in_the_hosts_byte_order() {
+        let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
+        assert_eq!(
+            listed_address(&format!("{loopback:08X}")),
+            Some(Ipv4Addr::LOCALHOST.into())
+        );
+        assert_eq!(
+            listed_address("00000000000000000000000000000000"),
+            Some(std::net::Ipv6Addr::UNSPECIFIED.into())
+        );
+        assert_eq!(listed_address("zz"), None);
     }
 
     #[test]

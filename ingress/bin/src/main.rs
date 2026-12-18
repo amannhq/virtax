@@ -28,7 +28,12 @@ enum Command {
 
 #[derive(Subcommand)]
 enum SingleNodeAction {
-    /// Make the ingress node's namespace, its veth, the nodes' addresses and the host's programs; what is there is kept
+    /// Make the ingress node's namespace, its veth, the nodes' addresses and the host's programs; what is there is kept.
+    ///
+    /// The host hands across only ports in the --public-ports spans, and 53, 80 and 443, which the ingress node serves itself:
+    /// nothing of the host's may listen on those three on the address, or nothing is made. A port the cluster gives out
+    /// anywhere else stays the host's. A fragment after the first carries no port and stays the host's: such a datagram
+    /// to a port in the set is lost, as it is at an ingress node of its own.
     Up(SingleNodeFlags),
     /// Take back all that `up` made
     Down(SingleNodeFlags),
