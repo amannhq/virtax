@@ -249,6 +249,18 @@ impl Server {
         pools: Option<String>,
         local: Option<PathBuf>,
     ) -> Self {
+        Self::start_pushing(module, serving, pools, local, 1).await
+    }
+
+    /// As [`Self::start_in`], pushing at most `push_before_stop` seconds when
+    /// told to stop.
+    async fn start_pushing(
+        module: FakeModule,
+        serving: Arc<dyn Module>,
+        pools: Option<String>,
+        local: Option<PathBuf>,
+        push_before_stop: u64,
+    ) -> Self {
         static LOGS: std::sync::Once = std::sync::Once::new();
         LOGS.call_once(virtax_program::logs);
         let directory = tempfile::tempdir().expect("the fixture works");
@@ -275,7 +287,7 @@ impl Server {
         std::fs::write(
             &config,
             format!(
-                "node = \"worker-test\"\nlocal = \"{}\"\nqueues = 2\npush_before_stop_seconds = 1\n\n{pools}",
+                "node = \"worker-test\"\nlocal = \"{}\"\nqueues = 2\npush_before_stop_seconds = {push_before_stop}\n\n{pools}",
                 local.display(),
             ),
         )

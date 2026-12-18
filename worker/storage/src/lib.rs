@@ -11,6 +11,8 @@ mod pools;
 /// storage server does.
 #[doc(hidden)]
 pub mod vhost;
+#[cfg(feature = "testing")]
+pub use vhost::reserve_for_tests;
 mod wire;
 
 /// Reads what the cluster says of a volume as the engine knows it, for a program
@@ -53,9 +55,14 @@ fn vhost_directory(blocks: &Path) -> PathBuf {
 
 /// Pushes what the pool lacks until `until`, the end of the time the stop
 /// gives the push from its signal, or until no worker can be answered.
-fn push_before_stopping(engine: &engine::Engine, link: &link::Link, until: Instant) {
+fn push_before_stopping(
+    engine: &engine::Engine,
+    link: &link::Link,
+    marks: &engine::Marks,
+    until: Instant,
+) {
     let started = Instant::now();
-    while !engine.settle(Duration::from_secs(1)) {
+    while !engine.settle_to(marks, Duration::from_secs(1)) {
         if Instant::now() >= until || link.unanswerable() {
             tracing::warn!(left = ?engine.left_to_push(), "stopping with layers not yet in the pool; they are on this worker's disk and are pushed when their volume is warm here again");
             return;
@@ -286,21 +293,26 @@ pub async fn serve(
     let push_before_stop = config.push_before_stop;
     // When the stop was signalled: both pushes of a stop share its time.
     let signalled = Arc::new(std::sync::OnceLock::<Instant>::new());
+    // Where every layer ended when the stop was told: what both pushes
+    // push, and no more.
+    let marked = Arc::new(std::sync::OnceLock::<engine::Marks>::new());
     let ending = tokio::spawn({
         let link = link.clone();
         let stop = stop.clone();
         let blocks = blocks.clone();
         let engine = engine.clone();
         let signalled = Arc::clone(&signalled);
+        let marked = Arc::clone(&marked);
         async move {
             stop.cancelled().await;
             let until = *signalled.get_or_init(Instant::now) + push_before_stop;
+            let _ = marked.set(engine.mark());
             let waiting = link.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 // The disks are served while the push runs, so a machine
                 // writing on goes on through the stop's push; what it writes
                 // meanwhile is pushed with the rest, until the deadline.
-                push_before_stopping(&engine, &waiting, until);
+                push_before_stopping(&engine, &waiting, marked.get().expect("marked"), until);
                 blocks.stop();
                 engine.write_out();
             })
@@ -340,7 +352,10 @@ pub async fn serve(
     let left = push_before_stop.saturating_sub(signalled.get_or_init(Instant::now).elapsed());
     let _ = tokio::task::spawn_blocking(move || {
         stopping.stop();
-        engine.push_then_stop(left);
+        match marked.get() {
+            Some(marks) => engine.push_to_then_stop(marks, left),
+            None => engine.push_then_stop(left),
+        };
     })
     .await;
     served?;

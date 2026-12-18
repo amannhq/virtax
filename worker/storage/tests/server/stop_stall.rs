@@ -56,7 +56,7 @@ fn descriptor(memory: &GuestMemoryMmap, index: u16, at: u64, len: u32, flags: u1
 
 /// A machine that writes 4 KiB at a time through the disk's vhost-user
 /// socket, one request after another, until a request is not answered
-/// within a second: the times each was answered.
+/// within 5 s: the times each was answered.
 fn write_on(socket: &Path, writing: &AtomicBool) -> Vec<Instant> {
     let file = memfd();
     let region = MmapRegion::from_file(
@@ -155,7 +155,7 @@ fn write_on(socket: &Path, writing: &AtomicBool) -> Vec<Instant> {
             if used == sent {
                 break true;
             }
-            if asked.elapsed() > Duration::from_secs(1) {
+            if asked.elapsed() > Duration::from_secs(5) {
                 break false;
             }
             std::thread::sleep(Duration::from_micros(200));
@@ -171,12 +171,28 @@ fn write_on(socket: &Path, writing: &AtomicBool) -> Vec<Instant> {
     answered
 }
 
-/// A machine writing through the storage server's stop: its disk is served
-/// for the whole push (push_before_stop is a second here), and unserved only
-/// from the push's end to the server's own end, not from the signal.
-#[tokio::test]
-async fn a_machine_writing_through_the_stop_is_served_for_the_whole_push() {
-    let server = Server::start().await;
+/// The reserve below which a storage server's writes wait for room, set
+/// under the size of the file system its test's local store is on, so that
+/// the test measures the stop and not the room.
+fn reserve_under_the_temp_directory() {
+    let path = std::ffi::CString::new(std::env::temp_dir().as_os_str().as_encoded_bytes())
+        .expect("a path");
+    // SAFETY: statvfs fills the struct it is given from a nul-terminated path.
+    let mut seen: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::statvfs(path.as_ptr(), &mut seen) }, 0);
+    let total = seen.f_blocks.saturating_mul(seen.f_frsize);
+    virtax_storage::reserve_for_tests(total / 4);
+}
+
+/// Stops a server whose disk a machine writes, or no machine, and answers
+/// how long the stop took, how long the disk was served after the signal,
+/// the longest wait between two writes, and how long it was unserved before
+/// the server ended.
+async fn stop_under(writing: bool) -> (Duration, Duration, Duration, Duration) {
+    reserve_under_the_temp_directory();
+    let module = FakeModule::default();
+    let server = Server::start_pushing(module.clone(), Arc::new(module), None, None, 30).await;
     let worker = server.talk().await;
     let answering = tokio::spawn(answer_everything(worker, 256 << 20));
     server
@@ -188,40 +204,56 @@ async fn a_machine_writing_through_the_stop_is_served_for_the_whole_push() {
         .await
         .expect("the disk is served");
     let socket = virtax_storage::vhost_socket(&server.blocks(), &"disk-stall".into());
-    let writing = Arc::new(AtomicBool::new(true));
+    let on = Arc::new(AtomicBool::new(true));
     let machine = std::thread::spawn({
-        let (socket, writing) = (socket.clone(), Arc::clone(&writing));
-        move || write_on(&socket, &writing)
+        let (socket, on) = (socket.clone(), Arc::clone(&on));
+        move || write_on(&socket, &on)
     });
     tokio::time::sleep(Duration::from_millis(500)).await;
-
+    if !writing {
+        on.store(false, Ordering::SeqCst);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let signalled = Instant::now();
     server.stop().await;
     let ended = Instant::now();
-    writing.store(false, Ordering::SeqCst);
+    on.store(false, Ordering::SeqCst);
     let answered = machine.join().expect("the machine ran");
     answering.abort();
-
-    let through: Vec<Instant> = answered
-        .iter()
-        .copied()
-        .filter(|at| *at >= signalled)
-        .collect();
-    let last = *through.last().expect("writes answered after the signal");
+    let last = answered.last().copied().unwrap_or(signalled);
     let longest = answered
         .windows(2)
+        .filter(|pair| pair[1] >= signalled)
         .map(|pair| pair[1] - pair[0])
         .max()
-        .expect("writes");
-    let served = last - signalled;
-    let unserved = ended.saturating_duration_since(last);
+        .unwrap_or_default();
+    (
+        ended - signalled,
+        last.saturating_duration_since(signalled),
+        longest,
+        ended.saturating_duration_since(last.max(signalled)),
+    )
+}
+
+/// A machine writing without pause through its storage server's stop, with
+/// push_before_stop at 30 s on a pool that takes writes fast: the stop
+/// pushes what the pool lacked when it was told, serving the disk
+/// meanwhile, and does not wait for what the machine writes after. It takes
+/// about as long as a stop with no machine writing, not the 30 s.
+#[tokio::test]
+async fn a_machine_writing_through_the_stop_neither_stalls_nor_holds_the_stop() {
+    let (quiet, ..) = stop_under(false).await;
+    let (busy, served, longest, unserved) = stop_under(true).await;
     eprintln!(
-        "stall at a stop: served {served:?} after the signal ({} writes), longest wait between two writes {longest:?}, unserved {unserved:?} before the server ended",
-        through.len()
+        "stop with no machine writing {quiet:?}; with one writing {busy:?}: served {served:?} after the signal, longest wait between two writes {longest:?}, unserved {unserved:?} before the server ended"
     );
     assert!(
-        served >= Duration::from_millis(800),
-        "the disk is served through the push: {served:?}"
+        busy < quiet + Duration::from_secs(2),
+        "a busy machine does not hold the stop: {busy:?}, quiet {quiet:?}"
+    );
+    assert!(
+        busy < Duration::from_secs(5),
+        "nowhere near the 30 s: {busy:?}"
     );
     assert!(
         longest < Duration::from_millis(500),
