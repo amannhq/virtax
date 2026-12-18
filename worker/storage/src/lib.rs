@@ -51,12 +51,12 @@ fn vhost_directory(blocks: &Path) -> PathBuf {
         .map_or_else(|| PathBuf::from("vhost"), |parent| parent.join("vhost"))
 }
 
-const LAST_PUSH: Duration = Duration::from_secs(60);
-
-fn push_before_stopping(engine: &engine::Engine, link: &link::Link) {
+/// Pushes what the pool lacks until `until`, the end of the time the stop
+/// gives the push from its signal, or until no worker can be answered.
+fn push_before_stopping(engine: &engine::Engine, link: &link::Link, until: Instant) {
     let started = Instant::now();
     while !engine.settle(Duration::from_secs(1)) {
-        if started.elapsed() > LAST_PUSH || link.unanswerable() {
+        if Instant::now() >= until || link.unanswerable() {
             tracing::warn!(left = ?engine.left_to_push(), "stopping with layers not yet in the pool; they are on this worker's disk and are pushed when their volume is warm here again");
             return;
         }
@@ -283,18 +283,23 @@ pub async fn serve(
     let orders = orders::Orders::new(engine.clone(), link.clone(), module, blocks.clone());
     tokio::spawn(tell_disk(engine.clone(), link.clone(), stop.clone()));
     tokio::spawn(tell_waiting(engine.clone(), link.clone(), stop.clone()));
+    let push_before_stop = config.push_before_stop;
+    // When the stop was signalled: both pushes of a stop share its time.
+    let signalled = Arc::new(std::sync::OnceLock::<Instant>::new());
     let ending = tokio::spawn({
         let link = link.clone();
         let stop = stop.clone();
         let blocks = blocks.clone();
         let engine = engine.clone();
+        let signalled = Arc::clone(&signalled);
         async move {
             stop.cancelled().await;
+            let until = *signalled.get_or_init(Instant::now) + push_before_stop;
             let waiting = link.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 blocks.stop();
                 engine.write_out();
-                push_before_stopping(&engine, &waiting);
+                push_before_stopping(&engine, &waiting, until);
             })
             .await;
             link.stop();
@@ -329,10 +334,10 @@ pub async fn serve(
     }
     link.stop();
     let stopping = blocks.clone();
-    let push_before_stop = config.push_before_stop;
+    let left = push_before_stop.saturating_sub(signalled.get_or_init(Instant::now).elapsed());
     let _ = tokio::task::spawn_blocking(move || {
         stopping.stop();
-        engine.push_then_stop(push_before_stop);
+        engine.push_then_stop(left);
     })
     .await;
     served?;
