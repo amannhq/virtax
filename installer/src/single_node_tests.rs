@@ -560,3 +560,39 @@ fn as_root_a_node_starts_once_the_single_node_s_network_is_made_and_outlives_its
         std::panic::resume_unwind(panic);
     }
 }
+
+/// What ensure_packages asks apt to install for ROLE on a host that has none of the packages, on a single node or not.
+fn packages_for(role: &str, single_node: bool) -> String {
+    let root = TempDir::new().expect("a directory");
+    std::fs::create_dir_all(root.path().join("etc/virtax")).expect("etc");
+    if single_node {
+        std::fs::write(
+            root.path().join("etc/virtax/single-node.env"),
+            "VIRTAX_SINGLE_NODE_ARGS=\"--card ens3\"\n",
+        )
+        .expect("env");
+    }
+    sh(&format!(
+        "role={role}\nsingle_node_root={root}\nsay() {{ :; }}\ndpkg() {{ return 1; }}\napt_get() {{ [ \"$1\" != install ] || echo \"${{*:5}}\" >> {root}/asked; }}\n{}ensure_packages\ncat {root}/asked",
+        function("ensure_packages"),
+        root = root.path().display(),
+    ))
+}
+
+#[test]
+fn on_a_single_node_the_control_node_s_run_brings_nft_which_makes_the_network() {
+    assert_eq!(packages_for("control", false), "ca-certificates curl\n");
+    assert_eq!(
+        packages_for("control", true),
+        "ca-certificates curl nftables\n",
+        "the first run of a single node makes its network with nft: Debian has none of its own"
+    );
+    assert_eq!(
+        packages_for("worker", true),
+        "ca-certificates curl kmod nftables e2fsprogs\n"
+    );
+    assert_eq!(
+        packages_for("ingress", false),
+        "ca-certificates curl nftables\n"
+    );
+}

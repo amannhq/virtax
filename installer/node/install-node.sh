@@ -389,6 +389,10 @@ ensure_packages() {
     worker) packages+=(kmod nftables e2fsprogs) ;;
     ingress) packages+=(nftables) ;;
     esac
+    # A single node's network is made by whichever node's run comes first, with nft: not every distribution has it.
+    if [ -s "${single_node_root:-}/etc/virtax/single-node.env" ] && [ "$role" = control ]; then
+        packages+=(nftables)
+    fi
 
     local missing=()
     local pkg
@@ -418,7 +422,8 @@ apt_lock_again=5
 apt_get() {
     local others said status started=$SECONDS
     if [ -z "${apt_wait_said:-}" ]; then
-        others=$(pgrep -a -x 'apt|apt-get|dpkg|unattended-upgr' 2>/dev/null | awk '{print $2 " (" $1 ")"}' | paste -sd, - || true)
+        others=$(pgrep -a -x 'apt|apt-get|dpkg|unattended-upgr' 2>/dev/null |
+            awk '{ program = ($2 ~ /python/ && $3 != "") ? $3 : $2; print program " (" $1 ")" }' | paste -sd, - || true)
         if [ -n "$others" ]; then
             say "another package manager runs on the host ($others): apt waits up to $((apt_lock_wait / 60)) minutes for it at each step" >&4
             apt_wait_said=1
@@ -778,10 +783,11 @@ take_back_single_node() {
     fi
 }
 
+# Whether kernel $1 is new enough for the host module, saying where a newer one comes from when it is not. POSIX sh,
+# as module_buildable, which calls it.
 kernel_new_enough() {
-    local running=$1
-    if [ "$(printf '%s\n' 6.17 "${running%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
-        echo "this host runs kernel $running, and the host module needs 6.17 or later" >&2
+    if [ "$(printf '%s\n' 6.17 "${1%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
+        echo "this host runs kernel $1, and the host module needs 6.17 or later: start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (with trixie-backports in apt's sources: apt install -t trixie-backports linux-image-amd64)" >&2
         return 1
     fi
 }
@@ -815,10 +821,7 @@ apt_has() {
 # missing when it cannot. POSIX sh, so that the installer's preflight runs it as it stands.
 module_buildable() {
     running=$1
-    if [ "$(printf '%s\n' 6.17 "${running%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
-        echo "this host runs kernel $running, and the host module needs 6.17 or later" >&2
-        return 1
-    fi
+    kernel_new_enough "$running" || return 1
     headers=/lib/modules/$running/build/include/config/auto.conf
     if [ -f "$headers" ]; then
         config=$headers
@@ -828,28 +831,54 @@ module_buildable() {
         echo "this host runs kernel $running, and the host module cannot be built for it: its configuration is in neither /lib/modules/$running/build nor /boot/config-$running" >&2
         return 1
     fi
+    # What is here already: the kernel's compiler (its kind and major version; a clang kernel is refused below), and
+    # dkms new enough. What is not is looked up in apt.
+    compiler_here=1
+    if [ "$(sed -n 's/^CONFIG_CC_IS_CLANG=//p' "$config")" != y ]; then
+        major=$(($(sed -n 's/^CONFIG_GCC_VERSION=//p' "$config") / 10000))
+        own=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$config" | sed 's/^"//' | cut -d' ' -f1)
+        if ! { command -v "$own" >/dev/null 2>&1 && [ "$("$own" -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ]; } &&
+            ! command -v "gcc-$major" >/dev/null 2>&1 &&
+            [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" != "$major" ]; then
+            compiler_here=0
+        fi
+    fi
+    installed=$(dpkg-query -W -f '${Version}' dkms 2>/dev/null) || installed=""
+    dkms_here=0
+    if [ -n "$installed" ] && dpkg --compare-versions "$installed" ge 3.0.11; then
+        dkms_here=1
+    fi
+    # With no lists apt knows of no package at all, and would be said to lack each one it is asked for.
+    if [ ! -f "$headers" ] || [ "$compiler_here" -eq 0 ] || [ "$dkms_here" -eq 0 ]; then
+        listed=0
+        for list in "${aptlists:-/var/lib/apt/lists}"/*_Packages*; do
+            [ ! -e "$list" ] || listed=1
+        done
+        if [ "$listed" -eq 0 ]; then
+            echo "this host runs kernel $running, and what the host module's build needs cannot be looked up here: apt has no lists of packages (apt-get update has not run on this host); run apt-get update, and up again" >&2
+            return 1
+        fi
+    fi
     missing=""
+    # The module write-protects a mapping and records its dirty pages with the kernel's helpers for dirty shared
+    # mappings, which a kernel has only when something it carries selects them (vmwgfx does): a distribution's generic
+    # kernel has them, a cloud or minimal flavour may not.
+    if [ "$(sed -n 's/^CONFIG_MAPPING_DIRTY_HELPERS=//p' "$config")" != y ]; then
+        missing="$missing; a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as a cloud or minimal flavour may be, such as Debian's linux-image-cloud-amd64: the distribution's generic kernel has it)"
+    fi
     if [ ! -f "$headers" ] && ! apt_has "linux-headers-$running"; then
-        missing="$missing; the kernel's headers (linux-headers-$running, which apt does not have: the build needs the kernel's build directory at /lib/modules/$running/build, as the kernel's own build made it, with the compiler that built the kernel)"
+        missing="$missing; the kernel's headers (linux-headers-$running, which apt does not have: the build needs the kernel's build directory at /lib/modules/$running/build, as the kernel's own build made it, with the compiler that built the kernel; a distribution whose archive keeps only its newest kernel's headers, as a rolling one does, wants the host started on that kernel first)"
     fi
     if [ "$(sed -n 's/^CONFIG_CC_IS_CLANG=//p' "$config")" = y ]; then
         # A clang kernel's build needs lld and llvm's tools of the same version too, and the package has not been
         # tried with one.
         missing="$missing; a kernel built by gcc (this one was built by clang, which the host module's package is not yet tried with)"
-    else
-        major=$(($(sed -n 's/^CONFIG_GCC_VERSION=//p' "$config") / 10000))
-        own=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$config" | sed 's/^"//' | cut -d' ' -f1)
-        if ! { command -v "$own" >/dev/null 2>&1 && [ "$("$own" -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ]; } &&
-            ! command -v "gcc-$major" >/dev/null 2>&1 &&
-            [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" != "$major" ] && ! apt_has "gcc-$major"; then
-            missing="$missing; gcc $major, which built the kernel (gcc-$major, which apt does not have)"
-        fi
+    elif [ "$compiler_here" -eq 0 ] && ! apt_has "gcc-$major"; then
+        missing="$missing; gcc $major, which built the kernel (gcc-$major, which apt does not have)"
     fi
     # dkms 3.0.11 or later, installed or to be had from apt (the package asks apt for it).
-    installed=$(dpkg-query -W -f '${Version}' dkms 2>/dev/null) || installed=""
     candidate=$(apt-cache policy dkms 2>/dev/null | sed -n 's/^ *Candidate: //p' | grep -v '(none)') || candidate=""
-    if ! { [ -n "$installed" ] && dpkg --compare-versions "$installed" ge 3.0.11; } &&
-        ! { [ -n "$candidate" ] && dpkg --compare-versions "$candidate" ge 3.0.11; }; then
+    if [ "$dkms_here" -eq 0 ] && ! { [ -n "$candidate" ] && dpkg --compare-versions "$candidate" ge 3.0.11; }; then
         missing="$missing; dkms 3.0.11 or later (installed: ${installed:-none}; apt has: ${candidate:-none})"
     fi
     # What the run installs from the distribution's archive: the headers and the kernel's compiler when they are not

@@ -203,3 +203,159 @@ fn a_port_the_ingress_node_takes_for_itself_where_the_host_listens_already_is_na
         "the host's resolver on its loopback is not the host address's"
     );
 }
+
+/// Runs the preflight's check of the host's distribution on a host whose /etc/os-release is `said` (none when empty),
+/// with apt-get and dpkg when `apt` says so: whether it passed, and what it said.
+fn distribution(said: &str, apt: bool) -> (bool, String) {
+    let dir = TempDir::new().expect("a directory");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let awk = Command::new("sh")
+        .args(["-c", "command -v awk"])
+        .output()
+        .expect("sh runs");
+    let awk = String::from_utf8_lossy(&awk.stdout).trim().to_owned();
+    std::os::unix::fs::symlink(&awk, bin.join("awk")).expect("awk");
+    if apt {
+        for tool in ["apt-get", "dpkg"] {
+            executable(&bin.join(tool), "#!/bin/sh\nexit 0\n");
+        }
+    }
+    let release = dir.path().join("os-release");
+    if !said.is_empty() {
+        std::fs::write(&release, said).expect("os-release");
+    }
+    let output = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "set -eu\nPATH={}\nosrelease={}\n{}",
+            bin.display(),
+            release.display(),
+            crate::up::DISTRIBUTION_CHECK
+        ))
+        .output()
+        .expect("sh runs");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    )
+}
+
+#[test]
+fn a_host_of_debian_s_family_is_known_by_what_it_says_of_itself_and_another_is_named() {
+    for known in [
+        "PRETTY_NAME=\"Ubuntu 24.04.3 LTS\"\nID=ubuntu\nID_LIKE=debian\n",
+        "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nID=debian\n",
+        "PRETTY_NAME=\"Kali GNU/Linux Rolling\"\nID=kali\nID_LIKE=debian\n",
+        "NAME=\"Linux Mint\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\n",
+        "NAME=\"Pop!_OS\"\nID=pop\nID_LIKE=\"ubuntu debian\"\n",
+    ] {
+        assert_eq!(distribution(known, true), (true, String::new()), "{known}");
+    }
+    let knows = "it knows Debian's family (Ubuntu, Debian and what is built on them)";
+    assert_eq!(
+        distribution("NAME=\"Fedora Linux\"\nID=fedora\n", true),
+        (
+            false,
+            format!("this host is fedora, which the installer does not know yet: {knows}")
+        )
+    );
+    assert_eq!(
+        distribution(
+            "NAME=\"Rocky Linux\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n",
+            true
+        ),
+        (
+            false,
+            format!(
+                "this host is rocky, of the family of rhel, centos and fedora, which the installer does not know yet: {knows}"
+            )
+        )
+    );
+    assert_eq!(
+        distribution(
+            "NAME=\"openSUSE Tumbleweed\"\nID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n",
+            true
+        )
+        .1,
+        format!(
+            "this host is opensuse-tumbleweed, of the family of opensuse and suse, which the installer does not know yet: {knows}"
+        )
+    );
+    assert_eq!(
+        distribution("ID=debian\n", false),
+        (
+            false,
+            "this host is debian, of Debian's family, and has no apt-get: the installer installs packages with apt and dpkg".to_owned()
+        )
+    );
+    let (passed, said) = distribution("", true);
+    assert!(!passed);
+    assert!(
+        said.starts_with("there is no /etc/os-release on this host (nor /usr/lib/os-release)"),
+        "{said}"
+    );
+    let (passed, said) = distribution("NAME=\"Something\"\n", true);
+    assert!(!passed);
+    assert!(
+        said.starts_with("this host does not say which distribution it is ("),
+        "{said}"
+    );
+}
+
+/// Runs the preflight's check of the host's C library, the release needing `needed`, on a host whose getconf says
+/// `said` (none when empty): whether it passed, and what it said.
+fn glibc(needed: Option<&str>, said: &str) -> (bool, String) {
+    let dir = TempDir::new().expect("a directory");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    executable(
+        &bin.join("getconf"),
+        &format!("#!/bin/sh\n[ -n '{said}' ] && echo 'glibc {said}'\n"),
+    );
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "set -eu\nexport PATH={}:$PATH\n{}",
+            bin.display(),
+            crate::up::glibc_check(needed)
+        ))
+        .output()
+        .expect("sh runs");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    )
+}
+
+#[test]
+fn a_host_whose_c_library_is_older_than_the_programs_need_is_refused_in_words() {
+    assert_eq!(
+        glibc(Some("2.34"), "2.41"),
+        (true, String::new()),
+        "Debian 13"
+    );
+    assert_eq!(glibc(Some("2.34"), "2.34"), (true, String::new()));
+    assert_eq!(
+        glibc(Some("2.34"), "2.31"),
+        (
+            false,
+            "this host has glibc 2.31, and virtax's programs need 2.34 or later".to_owned()
+        ),
+        "Debian 11"
+    );
+    assert!(
+        glibc(Some("2.9"), "2.10").0,
+        "versions are compared as versions, not as words"
+    );
+    assert!(
+        glibc(Some("2.34"), "")
+            .1
+            .starts_with("this host has no GNU C library that getconf can tell")
+    );
+    assert_eq!(
+        glibc(None, "2.17"),
+        (true, String::new()),
+        "a release that does not say asks nothing"
+    );
+}

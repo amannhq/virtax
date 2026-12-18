@@ -68,6 +68,7 @@ worker/try/behind-test
 worker/try/control-round-trip-test
 release/carries-licenses-test
 release/preview-test
+release/glibc-needed-test
 (cd worker/ebpf && cargo fmt --check && cargo clippy --release)
 (cd ingress/ebpf && cargo fmt --check && cargo clippy --release)
 (cd ingress/ebpf/single-node && cargo fmt --check && cargo clippy --release)
