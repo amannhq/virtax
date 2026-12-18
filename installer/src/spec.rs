@@ -402,6 +402,7 @@ pub struct WorkerStorageSpec {
     pub chunk: Option<u64>,
     pub queues: Option<NonZeroU16>,
     /// Seconds the storage server keeps pushing unpushed writes to the pool on shutdown (defaults to 100)
+    #[serde(alias = "push_before_stop")]
     pub push_before_stop_seconds: Option<u64>,
     /// Shared NVMe-oF TCP target (required when any pool uses `nguid`)
     pub target: Option<NvmeTargetSpec>,
@@ -477,7 +478,16 @@ impl ClusterSpec {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let spec: Self = toml::from_str(text).context("failed to parse TOML")?;
+        let mut file: toml::Table = toml::from_str(text).context("failed to parse TOML")?;
+        let spec: Self = match crate::cluster_part::says_any(&file) {
+            false => toml::from_str(text).context("failed to parse TOML")?,
+            true => {
+                crate::cluster_part::fill(&mut file)?;
+                toml::Value::Table(file)
+                    .try_into()
+                    .context("failed to parse TOML")?
+            }
+        };
         spec.validate()?;
         Ok(spec)
     }
