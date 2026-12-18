@@ -618,13 +618,13 @@ async fn preflight(
     Ok((changes_release(&running, &manifest.version), hosts, ours))
 }
 
-/// What a run says when the cluster the nodes `ours` run, with the keys of a state that held no API key, has no
-/// member: a first run made them and stopped before the cluster was whole.
+/// What a run says when the cluster the nodes `ours` run, with the keys of a state that held no API key, never had
+/// a key of whoever runs it: a first run made them and stopped before the cluster was whole.
 pub(crate) fn first_run_left(mut ours: Vec<String>) -> String {
     ours.sort();
     ours.dedup();
     format!(
-        "virtax-install: {} {} this state's keys, and no worker or ingress node ever joined the cluster: a first run stopped before the cluster was whole, and this run carries it on",
+        "virtax-install: {} {} this state's keys, and the cluster never had a key of whoever runs it: a first run stopped before the cluster was whole, and this run carries it on",
         ours.join(", "),
         if ours.len() == 1 { "holds" } else { "hold" }
     )
@@ -633,10 +633,11 @@ pub(crate) fn first_run_left(mut ours: Vec<String>) -> String {
 /// How the run takes hosts `ours` that run with the keys of a state holding no API key, before it changes anything:
 /// whether it changes a running cluster, as the preflight found (`changes`), or carries a first run on. A first
 /// control node that was installed and never started made no cluster, and the run begins again on its host. One that
-/// ran has the key made anew through it, as it runs, and is asked which nodes joined: none, and a first run stopped
-/// before the cluster was whole, so no rules are asked; some, and it is a whole cluster whose key was lost, its rules
-/// asked as any running cluster's. A first control node that ran and does not answer is refused: whether the
-/// cluster was ever whole cannot be asked.
+/// ran is asked, as it runs and before any key is made, whether the cluster ever had a key of whoever runs it: none,
+/// and a first run stopped before the cluster was whole (a run makes that key before any other node joins), so no
+/// rules are asked; one, and it is a whole cluster whose key was lost from the state, however many of its nodes have
+/// left since: a key is made anew and its rules are asked as any running cluster's. A first control node that ran
+/// and does not answer is refused: whether the cluster was ever whole cannot be asked.
 async fn first_run_or_lost_key(
     spec: &ClusterSpec,
     state: &mut ClusterState,
@@ -660,39 +661,39 @@ async fn first_run_or_lost_key(
         );
         return Ok(false);
     }
-    let Ok(key) = mint_key(first, 30).await else {
+    let Ok(keys) = ssh::run(&first.ssh, OPERATOR_KEYS).await else {
         bail!(
             "preflight refused the rollout before any node was changed:\n  {}: the state holds no API key, and the control node ran and does not answer now, so whether a first run stopped there or a whole cluster lost its key cannot be asked of it; look at the control node (systemctl status virtax-control on {}) and run up again",
             first.name,
             first.ssh
         );
     };
-    state.save_api_key(&key)?;
-    println!(
-        "virtax-install: the state held no API key: one is made anew through control node '{}' and saved to {}",
-        first.name,
-        state.api_key_path().display()
-    );
-    let session = ControlSession::connect_leader(&spec.control, &key).await?;
-    let nodes = session.nodes().await;
-    session.close().await;
-    let members: Vec<String> = nodes?
-        .members
-        .iter()
-        .filter_map(|member| {
-            crate::control_api::member_name_and_kind(member).map(|(name, _)| name.to_owned())
-        })
-        .collect();
-    if members.is_empty() {
+    if keys.stdout.trim() == "0" {
         println!("{}", first_run_left(ours.to_vec()));
         return Ok(false);
     }
+    let key = mint_key(first, 30).await?;
+    state.save_api_key(&key)?;
     println!(
-        "virtax-install: the cluster has members ({}): a whole cluster whose API key was lost, its rules asked as any running cluster's",
-        members.join(", ")
+        "virtax-install: the cluster had a key of whoever runs it, lost from the state: one is made anew through control node '{}' and saved to {}, and the cluster's rules are asked as any running cluster's",
+        first.name,
+        state.api_key_path().display()
     );
     Ok(changes)
 }
+
+/// Says how many keys of whoever runs the cluster the control node on this host has ever made and still lists, read
+/// as it runs and changing nothing; tried for up to 30 s, and fails when it does not answer.
+const OPERATOR_KEYS: &str = r#"sudo bash -euo pipefail -c '
+for _ in $(seq 1 30); do
+    if keys=$(/usr/local/bin/virtax-control --config /etc/virtax/control.toml keys 2>/dev/null); then
+        printf "%s\n" "$keys" | sed 1d | grep -c . || true
+        exit 0
+    fi
+    sleep 1
+done
+exit 1
+'"#;
 
 /// Says "started" on a control node's host where control ever ran: its data is there.
 const CONTROL_STARTED: &str = "sudo -n sh -c '[ -n \"$(ls -A /var/lib/virtax/control 2>/dev/null)\" ] && echo started || echo never'";
