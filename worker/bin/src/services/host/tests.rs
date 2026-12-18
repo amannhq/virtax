@@ -10,6 +10,7 @@ id -G > "$OUT/groups.$$"
 printf '%s\n' "$@" > "$OUT/.args.$$"
 mv "$OUT/.args.$$" "$OUT/args.$$"
 if [ -n "$END" ]; then exit 3; fi
+if [ -n "$STUBBORN" ]; then trap '' TERM; fi
 exec sleep 600
 "#;
 
@@ -118,7 +119,7 @@ impl Trial {
     }
 
     fn pid(&self) -> Option<u32> {
-        found(&self.place.path().join("pids/echo"))
+        found(&self.place.path().join("pids/echo")).map(|(pid, _)| pid)
     }
 }
 
@@ -219,6 +220,160 @@ async fn a_restarted_worker_finds_its_host_service_running_and_starts_no_other()
     assert_eq!(trial.started("args").len(), 1);
     assert_eq!(trial.pid(), Some(pid));
     again.cancel();
+}
+
+impl Trial {
+    fn secret(&self, value: &[u8]) {
+        self.secrets
+            .lock()
+            .unwrap()
+            .insert(("st".to_owned(), "tok".to_owned()), value.to_vec());
+    }
+
+    /// A copy started by one worker, which then stops as a worker restarting
+    /// does: its copy runs on.
+    async fn started_by_a_worker_before(&self, service: &HostService) -> u32 {
+        let first = CancellationToken::new();
+        self.hosts().keep(std::slice::from_ref(service), &first);
+        self.until_started(1).await;
+        let pid = self.pid().unwrap();
+        first.cancel();
+        pid
+    }
+
+    fn directory(&self) -> PathBuf {
+        self.place.path().join("host/echo")
+    }
+}
+
+/// Whether `pid` still runs, a zombie of the test's own not counted.
+fn runs(pid: u32) -> bool {
+    stat(pid).is_some_and(|stat| !matches!(stat.state, 'Z' | 'X'))
+}
+
+async fn until_ended(pid: u32) {
+    for _ in 0..500 {
+        if !runs(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the copy {pid} never ends");
+}
+
+#[tokio::test]
+async fn a_restarted_worker_replaces_a_copy_whose_config_changed() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+
+    let mut changed = trial.service("");
+    changed.config = Some(serde_json::json!({ "greeting": "hello" }));
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[changed], &again);
+    trial.until_started(2).await;
+    until_ended(old).await;
+    let new = trial.pid().unwrap();
+    assert_ne!(new, old);
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(trial.directory().join("config.json")).unwrap()).unwrap();
+    assert_eq!(config, serde_json::json!({ "greeting": "hello" }));
+    again.cancel();
+}
+
+#[tokio::test]
+async fn a_restarted_worker_replaces_a_copy_whose_secret_changed_and_keeps_no_value() {
+    let trial = Trial::new();
+    trial.secret(b"first-value");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+    let record = fs::read_to_string(trial.place.path().join("pids/.started/echo")).unwrap();
+    assert!(!record.contains("first-value"), "{record}");
+    assert!(record.contains(r#""store":"st","name":"tok""#), "{record}");
+
+    trial.secret(b"second-value");
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &again);
+    trial.until_started(2).await;
+    until_ended(old).await;
+    assert!(
+        trial.started("env")[1]
+            .lines()
+            .any(|line| line == "TOKEN=second-value")
+    );
+    again.cancel();
+}
+
+#[tokio::test]
+async fn a_restarted_worker_that_cannot_read_a_secret_yet_keeps_the_copy_until_it_can() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+    trial.secrets.lock().unwrap().clear();
+
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &again);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(trial.pid(), Some(old));
+    trial.secret(b"s");
+    tokio::time::sleep(RECHECK + Duration::from_secs(2)).await;
+    assert_eq!(trial.pid(), Some(old));
+    assert_eq!(trial.started("args").len(), 1);
+    again.cancel();
+}
+
+#[tokio::test]
+async fn a_restarted_worker_ends_a_service_no_longer_listed_and_removes_its_directory() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+    assert!(trial.directory().is_dir());
+
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[], &again);
+    until_ended(old).await;
+    for _ in 0..100 {
+        if !trial.directory().exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!trial.directory().exists());
+    assert!(!trial.place.path().join("pids/echo").exists());
+    assert!(!trial.place.path().join("pids/.started/echo").exists());
+    assert_eq!(trial.started("args").len(), 1);
+    again.cancel();
+}
+
+#[tokio::test]
+async fn a_copy_that_does_not_end_when_asked_is_killed_after_the_patience() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial
+        .started_by_a_worker_before(&trial.service(r#", STUBBORN = "yes""#))
+        .await;
+
+    let since = Instant::now();
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[], &again);
+    tokio::time::sleep(PATIENCE / 2).await;
+    assert!(
+        runs(old),
+        "it ignores the signal, so it runs until the patience is over"
+    );
+    until_ended(old).await;
+    assert!(since.elapsed() >= PATIENCE);
+    again.cancel();
+}
+
+#[test]
+fn the_keyed_digest_is_hmac_sha256() {
+    assert_eq!(
+        hex(&keyed(
+            b"key",
+            b"The quick brown fox jumps over the lazy dog"
+        )),
+        "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    );
 }
 
 #[test]
