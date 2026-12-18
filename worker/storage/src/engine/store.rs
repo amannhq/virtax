@@ -110,8 +110,10 @@ impl Buffers {
         buffer
     }
 
+    /// Keeps `buffer` for a fetch to come if it is one of a piece, exactly:
+    /// so that what the list holds is never more than `BUFFERS_KEPT` pieces.
     fn give(&self, buffer: Vec<u8>) {
-        if buffer.capacity() < PIECE as usize {
+        if buffer.capacity() != PIECE as usize {
             return;
         }
         let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2055,6 +2057,61 @@ mod tests {
         let mut again = vec![0; 4096];
         store.read(8192, &mut again).expect("a read after the drop");
         assert_eq!(again, bytes[8192..8192 + 4096], "the pool's bytes again");
+    }
+
+    /// A buffer used again, full of an earlier chunk's bytes, taken for a
+    /// smaller read and for a larger one: each answers the pool's bytes and
+    /// none of the old.
+    #[test]
+    fn a_buffer_used_again_answers_only_the_pools_bytes() {
+        use super::super::pool::{FilePool, PoolIo};
+        let pooled = tempfile::tempdir().expect("a temporary directory");
+        let pool =
+            FilePool::create(&pooled.path().join("pool"), 4 * PIECE, 512).expect("a file pool");
+        let bytes: Vec<u8> = (0..2 * PIECE).map(|at| (at % 251) as u8 + 1).collect();
+        pool.write(0, &bytes).expect("the pool takes the bytes");
+        let old = |len: usize| {
+            let mut buffer = Vec::with_capacity(PIECE as usize);
+            buffer.resize(len, 0xee);
+            buffer
+        };
+        let buffers = Buffers {
+            free: Mutex::new(vec![old(PIECE as usize), old(4096)]),
+        };
+        let read = |at: u64, len: usize| {
+            let buffer = buffers.take(len);
+            assert_eq!(buffer.capacity(), PIECE as usize, "a buffer of the list");
+            let (send, receive) = std::sync::mpsc::channel();
+            pool.read_into_then(
+                at,
+                buffer,
+                Box::new(move |read| send.send(read).expect("answered")),
+            );
+            receive
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the read is answered")
+                .expect("the read")
+        };
+        let larger = read(4096, 65536);
+        assert_eq!(
+            larger,
+            bytes[4096..4096 + 65536],
+            "taken from a buffer of 4 KiB"
+        );
+        let smaller = read(PIECE, 8192);
+        assert_eq!(
+            smaller,
+            bytes[PIECE as usize..PIECE as usize + 8192],
+            "taken from a whole piece's"
+        );
+        buffers.give(larger);
+        buffers.give(Vec::with_capacity(2 * PIECE as usize));
+        buffers.give(Vec::with_capacity(4096));
+        assert_eq!(
+            buffers.free.lock().expect("the list").len(),
+            1,
+            "only a buffer of a piece, exactly, is kept"
+        );
     }
 
     #[test]
