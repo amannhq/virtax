@@ -41,6 +41,13 @@ const HTTPS: u16 = 443;
 const HOSTS_OWN: u16 = 22;
 const FAR: u16 = 9_999;
 const SERVED: u16 = 80;
+/// A UDP public port to the machine's port SERVED, and a TCP one to its
+/// port BULKY, which takes a large upload and answers a large download.
+const DATAGRAMS: u16 = 30_003;
+const BULK: u16 = 30_004;
+const BULKY: u16 = 81;
+/// Many times any segment, the card's MTU and the machine's alike.
+const BULK_SIZE: usize = 4 << 20;
 const PATIENCE: Duration = Duration::from_secs(3);
 
 fn run(program: &str, arguments: &[&str]) {
@@ -253,14 +260,17 @@ fn worker_routes() -> Routes {
 }
 
 fn public(port: u16) -> PublicRoute {
+    let (protocol, address, to) = match port {
+        OTHERS => (Transport::Tcp, OTHER, SERVED),
+        DATAGRAMS => (Transport::Udp, MACHINE, SERVED),
+        BULK => (Transport::Tcp, MACHINE, BULKY),
+        _ => (Transport::Tcp, MACHINE, SERVED),
+    };
     PublicRoute {
         address: PUBLIC,
         port,
-        protocol: Transport::Tcp,
-        to: Target {
-            address: if port == OTHERS { OTHER } else { MACHINE },
-            port: SERVED,
-        },
+        protocol,
+        to: Target { address, port: to },
         from: None,
     }
 }
@@ -282,7 +292,7 @@ fn ingress_routes(ports: &[u16]) -> Routes {
         public: ports
             .iter()
             .copied()
-            .chain(std::iter::once(OTHERS))
+            .chain([OTHERS, DATAGRAMS, BULK])
             .map(public)
             .collect(),
         connected: Vec::new(),
@@ -336,6 +346,8 @@ fn ingress(names: &Names, ports: Vec<u16>) -> std::sync::mpsc::Sender<Vec<u16>> 
                 ports.iter().map(|port| (Transport::Tcp, *port)).collect();
             handed.push((Transport::Tcp, HTTPS));
             handed.push((Transport::Tcp, OTHERS));
+            handed.push((Transport::Udp, DATAGRAMS));
+            handed.push((Transport::Tcp, BULK));
             set.keep(&handed).expect("the set kept");
         };
         carry(&mut network, &ports);
@@ -401,6 +413,21 @@ fn machine_at(namespace: &str, tap: &str, address: Ipv4Addr, word: &'static str)
     inside(&["address", "add", &format!("{address}/10"), "dev", "eth0"]);
     inside(&["link", "set", "eth0", "up"]);
     inside(&["route", "add", "default", "via", &GATEWAY.to_string()]);
+    // What the machine opens leaves from a port the range gives out, so that
+    // only the worker's masquerade, keeping its source ports off the range,
+    // lets the answer come back to the machine rather than go across to the
+    // ingress node.
+    run(
+        "ip",
+        &[
+            "netns",
+            "exec",
+            namespace,
+            "sysctl",
+            "-qw",
+            &format!("net.ipv4.ip_local_port_range={PORT} {PORT}"),
+        ],
+    );
     answering(
         Some(namespace),
         SocketAddrV4::new(address, SERVED),
@@ -408,8 +435,101 @@ fn machine_at(namespace: &str, tap: &str, address: Ipv4Addr, word: &'static str)
     );
 }
 
+/// The byte at `at` of a large transfer.
+fn bulk_byte(at: usize) -> u8 {
+    u8::try_from(at % 251).unwrap_or(0)
+}
+
+/// The machine's UDP echo on SERVED and its large transfers on BULKY: it
+/// reads all a caller sends, then says how many bytes came and sends
+/// BULK_SIZE of its own.
+fn machine_serves(namespace: &str) {
+    in_namespace(namespace, || {
+        let socket =
+            std::net::UdpSocket::bind(SocketAddrV4::new(MACHINE, SERVED)).expect("a UDP socket");
+        std::thread::spawn(move || {
+            let mut buffer = [0_u8; 1500];
+            while let Ok((got, from)) = socket.recv_from(&mut buffer) {
+                let mut answer = b"machine heard ".to_vec();
+                answer.extend_from_slice(&buffer[..got]);
+                drop(socket.send_to(&answer, from));
+            }
+        });
+        let listener = TcpListener::bind(SocketAddrV4::new(MACHINE, BULKY)).expect("a listener");
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut came = 0_usize;
+                    let mut whole = true;
+                    let mut buffer = vec![0_u8; 65_536];
+                    while let Ok(got) = stream.read(&mut buffer) {
+                        if got == 0 {
+                            break;
+                        }
+                        whole &= buffer[..got]
+                            .iter()
+                            .enumerate()
+                            .all(|(index, byte)| *byte == bulk_byte(came + index));
+                        came += got;
+                    }
+                    let said = format!("{came} {whole}\n");
+                    let mut answer = said.into_bytes();
+                    answer.extend((0..BULK_SIZE).map(bulk_byte));
+                    drop(stream.write_all(&answer));
+                });
+            }
+        });
+    });
+}
+
+/// What the machine answers a datagram sent to `to` from the namespace
+/// given, from `to` alone: None when nothing does.
+fn datagram(namespace: &str, to: SocketAddrV4) -> Option<String> {
+    in_namespace(namespace, move || {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect(to).ok()?;
+        socket
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .ok()?;
+        (0..6).find_map(|_| {
+            socket.send(b"hello").ok()?;
+            let mut buffer = [0_u8; 1500];
+            let got = socket.recv(&mut buffer).ok()?;
+            Some(String::from_utf8_lossy(&buffer[..got]).into_owned())
+        })
+    })
+}
+
+/// Sends BULK_SIZE bytes to `to` from the namespace given and reads the
+/// answer: what the machine said of the upload, and whether the download
+/// came whole.
+fn transferred(namespace: &str, to: SocketAddrV4) -> Option<(String, bool)> {
+    in_namespace(namespace, move || {
+        let mut stream = TcpStream::connect_timeout(&SocketAddr::V4(to), PATIENCE).ok()?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .ok()?;
+        let upload: Vec<u8> = (0..BULK_SIZE).map(bulk_byte).collect();
+        stream.write_all(&upload).ok()?;
+        stream.shutdown(std::net::Shutdown::Write).ok()?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).ok()?;
+        let line = answer.iter().position(|byte| *byte == b'\n')?;
+        let said = String::from_utf8_lossy(&answer[..line]).into_owned();
+        let download = &answer[line + 1..];
+        let whole = download.len() == BULK_SIZE
+            && download
+                .iter()
+                .enumerate()
+                .all(|(index, byte)| *byte == bulk_byte(index));
+        Some((said, whole))
+    })
+}
+
 fn machine(names: &Names) {
     machine_at(&names.machine, TAP, MACHINE, "machine");
+    machine_serves(&names.machine);
     machine_at(&names.other, OTHER_TAP, OTHER, "other machine");
 }
 
@@ -483,6 +603,16 @@ fn carries(names: &Names, what: &str) {
     assert!(
         answers(world, at(HTTPS), "machine"),
         "{what}: a host through the ingress node reaches the machine"
+    );
+    assert_eq!(
+        datagram(&names.world, at(DATAGRAMS)).as_deref(),
+        Some("machine heard hello"),
+        "{what}: a UDP public port reaches the machine, answered from the public address"
+    );
+    assert_eq!(
+        transferred(&names.world, at(BULK)),
+        Some((format!("{BULK_SIZE} true"), true)),
+        "{what}: a large upload and a large download through a public port come whole"
     );
     assert!(
         answers(world, at(HOSTS_OWN), "host"),
