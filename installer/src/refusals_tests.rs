@@ -404,11 +404,11 @@ fn what_a_run_would_install_is_refused_when_it_brings_a_kernel_or_a_newer_c_libr
     assert_eq!(
         side(
             "rpm",
-            "Installing dependencies:\n kernel-rt-core x86_64 0:6.12.0 baseos 1 MiB\n kernel-64k-core aarch64 0:6.12.0 baseos 1 MiB\n kernel-uki-virt x86_64 0:6.12.0 baseos 1 MiB\n kernel-tools x86_64 0:6.12.0 baseos 1 MiB\n kernel-headers x86_64 0:6.12.0 baseos 1 MiB\nOperation aborted.\n",
+            "Installing dependencies:\n kernel-rt-core x86_64 0:6.12.0 baseos 1 MiB\n kernel-64k-core aarch64 0:6.12.0 baseos 1 MiB\n kernel-uki-virt x86_64 0:6.12.0 baseos 1 MiB\n kernel-tools x86_64 0:6.12.0 baseos 1 MiB\n kernel-headers x86_64 0:6.12.0 baseos 1 MiB\n kernel-srpm-macros noarch 0:1.0 fedora 10 KiB\n kernel-abi-stablelists noarch 0:6.12.0 baseos 1 MiB\n kernel-devel-matched x86_64 0:6.12.0 baseos 0 B\n kernel x86_64 0:6.12.0 baseos 0 B\n kernel-modules-extra x86_64 0:6.12.0 baseos 1 MiB\nOperation aborted.\n",
             "dkms"
         ),
-        "kernel-64k-core kernel-rt-core kernel-uki-virt",
-        "every kernel's name, its headers' and tools' not"
+        "kernel kernel-64k-core kernel-modules-extra kernel-rt-core kernel-uki-virt",
+        "the packages that boot, not its headers', tools', macros' or lists'"
     );
     let dnf_clean = "Package Arch Version Repository Size\nInstalling:\n kernel-devel x86_64 0:7.3.9-200.fc44 updates 70 MiB\n gcc x86_64 0:16.0.1-0.10.fc44 updates 40 MiB\nInstalling dependencies:\n cpp x86_64 0:16.0.1-0.10.fc44 updates 10 MiB\nOperation aborted by the user.\n";
     assert_eq!(
@@ -514,7 +514,7 @@ fn a_dry_run_that_does_not_complete_is_refused_not_taken_for_nothing_to_refuse()
     assert!(!ok);
     assert_eq!(
         said,
-        "dnf cannot say what installing what the run needs (dkms) would do (it says: Error: This command has to be run with superuser privileges (under the root user on most systems).); nothing on the host is changed"
+        "dnf cannot say what installing what the run needs (dkms) would do (it says: Error: This command has to be run with superuser privileges (under the root user on most systems).); nothing on the host is changed: see to what it says, and run up again"
     );
 }
 

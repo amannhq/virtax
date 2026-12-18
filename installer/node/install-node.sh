@@ -420,8 +420,8 @@ side_upgrades() {
     else
         awk '
             /^[A-Z][a-z ]*:$/ { section = $0; next }
-            /^ / && section ~ /^(Installing|Upgrading)/ && $1 ~ /^kernel(-[a-z0-9]+)*$/ &&
-                $1 !~ /-(devel|headers|tools|doc|devel-matched)(-|$)/ { print $1 }
+            /^ / && section ~ /^(Installing|Upgrading)/ && $1 ~ /^kernel(-[a-z0-9]+)*$/ && $1 !~ /devel/ &&
+                ($1 == "kernel" || $1 ~ /-core$/ || $1 ~ /-modules/ || $1 ~ /-uki-/) { print $1 }
             /^ / && section ~ /^Upgrading/ && $1 == "glibc" { print $1 }'
     fi | sort -u | paste -sd ' ' -
 }
@@ -441,14 +441,14 @@ no_side_upgrade() {
         done
         [ "$listed" -eq 1 ] || return 0
         if ! plan=$(LC_ALL=C apt-get -s install --no-install-recommends "$@" 2>&1); then
-            echo "apt cannot say what installing what the run needs ($*) would do (it says: $(printf '%s\n' "$plan" | grep -m 1 '^E:' | sed 's/^E: //')); nothing on the host is changed" >&2
+            echo "apt cannot say what installing what the run needs ($*) would do (it says: $(printf '%s\n' "$plan" | grep -m 1 '^E:' | sed 's/^E: //')); nothing on the host is changed: see to what it says, and run up again" >&2
             return 1
         fi
         update="sudo apt-get update && sudo apt-get upgrade"
     else
         plan=$(LC_ALL=C sudo -n dnf install --assumeno --setopt=install_weak_deps=False "$@" 2>&1) || true
         if ! printf '%s\n' "$plan" | grep -qE 'Operation aborted|Nothing to do'; then
-            echo "dnf cannot say what installing what the run needs ($*) would do (it says: $(printf '%s\n' "$plan" | grep -m 1 -iE 'error|no match|problem' || printf '%s\n' "$plan" | tail -n 1)); nothing on the host is changed" >&2
+            echo "dnf cannot say what installing what the run needs ($*) would do (it says: $(printf '%s\n' "$plan" | grep -m 1 -iE 'error|no match|problem' || printf '%s\n' "$plan" | tail -n 1)); nothing on the host is changed: see to what it says, and run up again" >&2
             return 1
         fi
         update="sudo dnf upgrade --refresh"
@@ -698,6 +698,44 @@ install_unit() {
     mark_restart "$name"
 }
 
+# The worker's program $1 (the release's, unpacked, or the one in place) reads the storage server's and the worker's
+# configurations as a start does, before anything of the worker is stopped, its module swapped, kvm loaded again or a
+# unit enabled: one it cannot read stops the run in its words, the programs running as they were. A program of a
+# release before check-config is not asked; one that cannot even say how it is asked is refused.
+programs_read_their_configurations() {
+    local program help said etc=${virtax_etc:-/etc/virtax} place left
+    # Run from a directory of the run's own under /var/lib/virtax, not from /tmp, which a hardened host mounts noexec.
+    place=$(mktemp -d -p "${virtax_lib:-/var/lib/virtax}" .reading.XXXXXX)
+    program="$place/virtax-worker"
+    cp "$1" "$program"
+    chmod 0755 "$program"
+    left="the storage server and the worker are not started again, and run as they were, though this run's storage.toml and worker.toml are in place in $etc and a later start of either reads them: put the cluster file back as it was and run up again"
+    if ! help=$("$program" check-config --help 2>&1); then
+        if grep -qiE "unrecognized subcommand|unexpected argument 'check-config'" <<<"$help"; then
+            rm -rf "$place"
+            return 0
+        fi
+        rm -rf "$place"
+        echo "the worker's program $1 does not run ($(printf '%s\n' "$help" | head -n 1)): $left" >&2
+        exit 1
+    fi
+    if ! grep -q -- '--as' <<<"$help"; then
+        rm -rf "$place"
+        return 0
+    fi
+    if ! said=$("$program" check-config --as storage --config "$etc/storage.toml" 2>&1); then
+        rm -rf "$place"
+        echo "the storage server's program cannot read $etc/storage.toml ($said): $left" >&2
+        exit 1
+    fi
+    if ! said=$("$program" check-config --as worker --config "$etc/worker.toml" 2>&1); then
+        rm -rf "$place"
+        echo "the worker's program cannot read $etc/worker.toml ($said): $left" >&2
+        exit 1
+    fi
+    rm -rf "$place"
+}
+
 install_server_bundle() {
     local stamp="/var/lib/virtax/installed-server-version-$role"
     if record_holds "$stamp" "$version"; then
@@ -711,6 +749,7 @@ install_server_bundle() {
         worker)
             if [ -x /usr/local/bin/virtax-worker ] && [ -x /usr/local/bin/virtax-vmm ] &&
                 /sbin/modinfo -n virtax_host >/dev/null 2>&1 && single_node_has_its_program; then
+                programs_read_their_configurations /usr/local/bin/virtax-worker
                 say "worker binaries $version are already installed"
                 return 0
             fi
@@ -761,6 +800,7 @@ install_server_bundle() {
             echo "release $version's manifest names no package of the host module's source, or not its source" >&2
             exit 1
         fi
+        programs_read_their_configurations "$unpack/bin/virtax-worker"
         if ! module_swap_waited "$holds_wait" "$source"; then
             exit 1
         fi
@@ -2169,6 +2209,7 @@ restarts_for_its_program() {
     fi
     return 1
 }
+
 
 ensure_service() {
     local unit=$1 should_restart=$2
