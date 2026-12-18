@@ -1149,6 +1149,334 @@ fn reopening_keeps_what_the_maps_hold_and_the_links_in_place() {
     });
 }
 
+/// The size of the header a tap's queue opened with a virtio header puts
+/// before each frame.
+const VIRTIO_HEADER: usize = 10;
+
+/// A machine's question for the gateway's hardware address, as its tap
+/// carries it, numbered `sequence` in the frame's padding: the program
+/// answers in place, so the answer carries the number back.
+fn asks_for_the_gateway(machine: Ipv4Addr, sequence: u32) -> Vec<u8> {
+    let own = maps::hardware(machine.octets());
+    let mut frame = vec![0_u8; VIRTIO_HEADER];
+    frame.extend([0xff; 6]);
+    frame.extend(own);
+    frame.extend([0x08, 0x06, 0, 1, 0x08, 0x00, 6, 4, 0, 1]);
+    frame.extend(own);
+    frame.extend(machine.octets());
+    frame.extend([0; 6]);
+    frame.extend(GATEWAY.octets());
+    frame.extend(sequence.to_be_bytes());
+    frame.resize(VIRTIO_HEADER + 60, 0);
+    frame
+}
+
+/// Where the number of an ARP frame read from a tap's queue is.
+const SEQUENCE_AT: usize = VIRTIO_HEADER + 42;
+
+/// The number of the warm-up question, never one of the counted ones.
+const WARM_UP: u32 = u32::MAX;
+
+/// What came of a machine's questions while its worker's network was
+/// opened again: the tap's program before and after, how many questions it
+/// sent and how many were answered.
+struct AcrossTheRestart {
+    before: Vec<u32>,
+    after: Vec<u32>,
+    sent: u32,
+    /// Of `sent`, how many while the network was dropped, opened again and
+    /// taking the taps.
+    during: u32,
+    answered: u32,
+    /// Every question not answered, said with when it was sent against the
+    /// change, the tap's counters and the programs' drops.
+    unanswered: String,
+}
+
+/// A counter of `tap` as the kernel keeps it in the test's own namespace
+/// (`/proc/thread-self/net/dev`: the test's threads are in it, `/sys` is the
+/// host's), or the packets the kernel's backlogs dropped on every processor
+/// for `backlog_dropped`.
+fn counter(tap: &str, name: &str) -> u64 {
+    if name == "backlog_dropped" {
+        return std::fs::read_to_string("/proc/net/softnet_stat")
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(1))
+            .filter_map(|dropped| u64::from_str_radix(dropped, 16).ok())
+            .sum();
+    }
+    let at = match name {
+        "rx_packets" => 1,
+        "rx_dropped" => 3,
+        "tx_packets" => 9,
+        "tx_dropped" => 11,
+        _ => return 0,
+    };
+    std::fs::read_to_string("/proc/thread-self/net/dev")
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| {
+            let (device, counts) = line.split_once(':')?;
+            (device.trim() == tap).then(|| {
+                counts
+                    .split_whitespace()
+                    .nth(at)
+                    .and_then(|count| count.parse().ok())
+                    .unwrap_or(0)
+            })
+        })
+        .unwrap_or(0)
+}
+
+const COUNTERS: [&str; 5] = [
+    "rx_packets",
+    "rx_dropped",
+    "tx_packets",
+    "tx_dropped",
+    "backlog_dropped",
+];
+
+/// A machine on a tap of `settings`' network asks for the gateway every
+/// 0.2 ms while the network is dropped, `between` runs, the network opens
+/// again, `first` runs on it, and it takes the taps of the machines found
+/// running, this one among them.
+#[allow(clippy::too_many_lines)]
+fn across_the_restart(
+    settings: &Settings,
+    name: &str,
+    between: impl FnOnce(&Settings),
+    first: impl FnOnce(&mut Network),
+) -> AcrossTheRestart {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    let mut network = Network::open(settings.clone()).expect("the network opens");
+    let machine = Ipv4Addr::new(10, 1, 2, 3);
+    let tapped = tap(name);
+    let index = network
+        .tap(&tapped, crate::Scope::Cluster, machine)
+        .expect("the tap");
+    network.apply(&routes(&tapped)).expect("apply");
+    let before = programs(&[(index, TcAttachType::Ingress)]);
+    let counted: Vec<u64> = COUNTERS
+        .iter()
+        .map(|counter_name| counter(name, counter_name))
+        .collect();
+
+    let queue = crate::system::queue(&tapped).expect("the tap's queue");
+    let mut reading = queue.try_clone().expect("the queue again");
+    let start = Instant::now();
+    let sending = Arc::new(AtomicBool::new(true));
+    let sent: Arc<Mutex<Vec<Duration>>> = Arc::default();
+    let answered: Arc<Mutex<BTreeSet<u32>>> = Arc::default();
+    {
+        let answered = Arc::clone(&answered);
+        std::thread::spawn(move || {
+            let mut frame = [0_u8; 2048];
+            while let Ok(got) = reading.read(&mut frame) {
+                let arp = &frame[VIRTIO_HEADER.min(got)..got];
+                if arp.len() >= 22
+                    && arp[12..14] == [0x08, 0x06]
+                    && arp[20..22] == [0, 2]
+                    && got >= SEQUENCE_AT + 4
+                {
+                    let mut number = [0_u8; 4];
+                    number.copy_from_slice(&frame[SEQUENCE_AT..SEQUENCE_AT + 4]);
+                    answered
+                        .lock()
+                        .expect("the answers")
+                        .insert(u32::from_be_bytes(number));
+                }
+            }
+        });
+    }
+    // The tap's queue may drop the first frame it gives the reader under
+    // load (its own tx_dropped): a warm-up question, outside the count, is
+    // asked until it is answered, so that what is counted is the change.
+    let mut queue = queue;
+    let warmed = (0..50).any(|_| {
+        queue
+            .write_all(&asks_for_the_gateway(machine, WARM_UP))
+            .expect("the machine sends");
+        std::thread::sleep(Duration::from_millis(100));
+        answered.lock().expect("the answers").remove(&WARM_UP)
+    });
+    assert!(warmed, "the warm-up question is never answered");
+    let sender = {
+        let (sending, sent) = (Arc::clone(&sending), Arc::clone(&sent));
+        std::thread::spawn(move || {
+            let mut sequence: u32 = 0;
+            while sending.load(Ordering::SeqCst) {
+                queue
+                    .write_all(&asks_for_the_gateway(machine, sequence))
+                    .expect("the machine sends");
+                sent.lock().expect("the questions").push(start.elapsed());
+                sequence += 1;
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+
+    let dropped_at = start.elapsed();
+    drop(network);
+    between(settings);
+    let mut network = Network::open(settings.clone()).expect("the network opens again");
+    let opened_at = start.elapsed();
+    first(&mut network);
+    network.take_the_taps(&[crate::FoundTap {
+        tap: tapped.clone(),
+        scope: crate::Scope::Cluster,
+        address: machine,
+    }]);
+    let taken_at = start.elapsed();
+    std::thread::sleep(Duration::from_millis(300));
+    sending.store(false, Ordering::SeqCst);
+    sender.join().expect("the sender");
+    let sent = sent.lock().expect("the questions").clone();
+    let total = u32::try_from(sent.len()).expect("a count");
+    // Where the test before this one counted: half a second after the last
+    // question. An answer read after it was made in time and read late.
+    std::thread::sleep(Duration::from_millis(500));
+    let at_half_a_second = answered.lock().expect("the answers").clone();
+    // Every answer the program made is read, however slow the reader is
+    // under load: waited for, not guessed.
+    let waited = Instant::now();
+    while u32::try_from(answered.lock().expect("the answers").len()).expect("a count") < total
+        && waited.elapsed() < Duration::from_secs(5)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let after = programs(&[(index, TcAttachType::Ingress)]);
+    assert_eq!(
+        attached(index, TcAttachType::Ingress),
+        [kernel_name("at_the_machine")],
+        "one program on the tap, the machine's"
+    );
+    let answers = answered.lock().expect("the answers").clone();
+    let missing: Vec<String> = (0..total)
+        .filter(|sequence| !answers.contains(sequence))
+        .map(|sequence| {
+            let at = sent[usize::try_from(sequence).expect("an index")];
+            format!("#{sequence} sent at {at:?}")
+        })
+        .collect();
+    let counters: Vec<String> = COUNTERS
+        .iter()
+        .zip(&counted)
+        .map(|(counter_name, was)| format!("{counter_name} +{}", counter(name, counter_name) - was))
+        .collect();
+    let late: Vec<u32> = answers.difference(&at_half_a_second).copied().collect();
+    println!(
+        "ACROSS {name}: sent {total}, answered {}, read only after half a second {late:?} (last sent #{}), the tap {counters:?}",
+        answers.len(),
+        total.saturating_sub(1)
+    );
+    let unanswered = format!(
+        "unanswered: {missing:?}; the network dropped at {dropped_at:?}, opened again at {opened_at:?}, took the taps at {taken_at:?}; the tap: {counters:?}; the programs' drops: {:?}",
+        network.drops_since()
+    );
+    let during = sent
+        .iter()
+        .filter(|at| **at >= dropped_at && **at <= taken_at)
+        .count();
+    let result = AcrossTheRestart {
+        before,
+        after,
+        sent: total,
+        during: u32::try_from(during).expect("a count"),
+        answered: u32::try_from(answers.len()).expect("a count"),
+        unanswered,
+    };
+    drop(network);
+    result
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_reopened_network_puts_its_own_program_on_a_running_machines_tap_dropping_none_of_its_packets()
+{
+    isolated("retake", |settings| {
+        let across = across_the_restart(&settings, "vx-retake", |_| {}, |_| {});
+        assert_ne!(
+            across.after, across.before,
+            "the tap runs the program the network loaded again"
+        );
+        assert!(
+            across.during > 0,
+            "the machine sent nothing while the network was opened again"
+        );
+        assert_eq!(
+            across.answered, across.sent,
+            "every question across the change is answered: {}",
+            across.unanswered
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_tap_whose_link_refuses_the_new_program_keeps_its_old_one_and_answers_on() {
+    isolated("retake-refused", |settings| {
+        let pin = settings.pins.join(TAPS).join("vx-refused");
+        let across = across_the_restart(
+            &settings,
+            "vx-refused",
+            |_| {},
+            |network| network.refuse_updates = true,
+        );
+        assert_eq!(
+            across.after, across.before,
+            "the tap keeps the program it had"
+        );
+        assert!(pin.exists(), "the tap's link stays pinned");
+        assert!(
+            across.during > 0,
+            "the machine sent nothing while the network was opened again"
+        );
+        assert_eq!(
+            across.answered, across.sent,
+            "no question is left unanswered: {}",
+            across.unanswered
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_tap_whose_map_another_build_made_anew_is_entered_again_before_its_program_changes() {
+    isolated("retake-remade", |settings| {
+        let across = across_the_restart(
+            &settings,
+            "vx-remade",
+            |settings| {
+                // What a build with another layout of the taps' map does: the
+                // pinned map is not taken, and one is made anew, empty.
+                std::fs::remove_file(settings.pins.join(names::TAPS)).expect("the taps' map pin");
+            },
+            |network| {
+                assert!(
+                    read::<u32, maps::Tap>(network, names::TAPS).is_empty(),
+                    "the taps' map was made anew, empty"
+                );
+            },
+        );
+        assert_ne!(across.after, across.before, "the tap runs the new program");
+        assert!(
+            across.during > 0,
+            "the machine sent nothing while the network was opened again"
+        );
+        assert_eq!(
+            across.answered, across.sent,
+            "the machine is answered across the change: {}",
+            across.unanswered
+        );
+    });
+}
+
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn seen_says_how_long_ago_each_net_here_had_a_packet() {

@@ -1131,6 +1131,9 @@ pub struct Worker<C, P> {
     /// at every pass, and until then no machine without a vmm known here is
     /// started.
     unanswered: BTreeSet<PathBuf>,
+    /// The nets of the machines found running at start, whose taps take this
+    /// worker's program once the first pass has applied the routes.
+    found_running: Option<Vec<(MachineId, Vec<crate::state::Net>)>>,
     /// The still copies of machines that moved away, and what their workers
     /// were asked: see `still_copies`.
     copies: BTreeMap<MachineId, Copy>,
@@ -2515,6 +2518,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             absent: None,
             woken,
             unanswered: BTreeSet::new(),
+            found_running: Some(Vec::new()),
             copies: BTreeMap::new(),
             send_again: BTreeMap::new(),
             gone_copies: BTreeMap::new(),
@@ -2719,6 +2723,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             self.forget_called_off();
             self.shared.unfollow_not_coming();
             self.pass(ticked).await;
+            self.take_the_taps();
             ticked = false;
             let mut stopped = false;
             let asking = {
@@ -3275,6 +3280,51 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         Ok(())
     }
 
+    /// Once, after the first pass whose routes were applied: puts this
+    /// worker's program on the taps of
+    /// the machines that ran on through its restart. Each tap is told its
+    /// net's address, as the vmm says it, and its scope, as the cluster's
+    /// state gives it; a tap whose net the state does not give keeps the
+    /// program it had, which the network says.
+    fn take_the_taps(&mut self) {
+        // Only once the routes are in: a pass held up, or one whose apply
+        // failed, leaves the old programs on their old maps, as before.
+        if self.found_running.is_none() || lock(&self.shared.routed).is_none() {
+            return;
+        }
+        let Some(found) = self.found_running.take() else {
+            return;
+        };
+        let Some(network) = self.shared.parts.network.clone() else {
+            return;
+        };
+        let state = self.shared.parts.cluster.state();
+        let mut taps = Vec::new();
+        for (id, nets) in &found {
+            let wanted = state.machines.get(id);
+            for net in nets {
+                let scope = wanted
+                    .and_then(|machine| machine.shape.nets.iter().find(|wanted| wanted.is(net)))
+                    .and_then(crate::net::scope_of_net);
+                let tap = crate::vmm::tap_name(&self.shared.parts.paths.taps, &id.0, &net.name.0);
+                match (tap.parse(), net.address.parse(), scope) {
+                    (Ok(tap), Ok(address), Some(scope)) => taps.push(virtax_network::FoundTap {
+                        tap,
+                        scope,
+                        address,
+                    }),
+                    _ => {
+                        tracing::warn!(%id, %tap, "the state does not say this net of a machine found running: its tap keeps the program it had")
+                    }
+                }
+            }
+        }
+        network
+            .lock()
+            .expect("the network is not poisoned")
+            .take_the_taps(&taps);
+    }
+
     /// Looks at one vmm found on this worker: a spare one is kept spare, one
     /// that holds a machine is that machine's, and a socket nothing listens
     /// on any more is removed. A vmm that is there but does not answer, or
@@ -3322,6 +3372,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             Ok(Holding::Machine(id, phase, has, boots, ..)) => {
                 tracing::info!(%id, %phase, socket = %socket.display(), "found a machine running");
+                if let Some(found) = &mut self.found_running {
+                    found.push((id.clone(), has.nets.clone()));
+                }
                 runs::found(&self.shared.runs, &id, phase == Phase::Running);
                 run_freely(&mut orders, &id, &self.shared.maybe_slowed).await;
                 crate::waiting::found(&id);
