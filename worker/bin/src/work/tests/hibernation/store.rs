@@ -380,6 +380,21 @@ async fn a_disk_not_served_removed_alone_is_let_go() {
             .is_some_and(|volume| volume.open.as_deref() == Some("worker-0"))
     };
     until("the plugged disk is open here", || open_here(&staged)).await;
+    // Served on the old store, and so named to the new one: a disk never
+    // served there had nothing written to it, and a new store refuses
+    // only what was.
+    let held = staged.directory.path().join("held.json");
+    until("the plugged disk is served", || {
+        std::fs::read(&held)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|held| {
+                held["mch-plugged"]["served"]
+                    .as_array()
+                    .is_some_and(|served| served.iter().any(|disk| disk == "dsk-data"))
+            })
+    })
+    .await;
 
     staged.restart_storage(true).await;
     staged
