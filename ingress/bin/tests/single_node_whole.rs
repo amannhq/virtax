@@ -666,6 +666,13 @@ fn a_single_node_carries_its_public_ports_and_keeps_the_hosts_through_every_rest
         let mut ingress_network = ingress(&names, vec![PORT]);
         proxy(&names);
         carries(&names, "at first");
+        let counted = worker_network.drops_since().dropped;
+        assert!(
+            counted
+                .iter()
+                .any(|(reason, count)| *reason == "handed-across" && *count > 0),
+            "the hairpin's hand-overs are counted by name: {counted:?}"
+        );
 
         let world_ns = Some(names.world.as_str());
         let later = SocketAddrV4::new(PUBLIC, LATER);

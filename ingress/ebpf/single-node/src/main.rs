@@ -27,6 +27,8 @@ const IPV4: [u8; 2] = [0x08, 0x00];
 const ETHERNET: usize = 14;
 const KIND: usize = 12;
 const FRAGMENT_OFFSET: u16 = 0x1fff;
+/// An IPv4 header's fixed part, with no options.
+const MINIMUM_HEADER: usize = 20;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -78,6 +80,11 @@ pub fn to_the_ingress(ctx: TcContext) -> i32 {
         return TCX_NEXT;
     }
     let header = usize::from(ip.version_length & 0x0f) * 4;
+    // A header shorter than its fixed part is no packet: refused, as the
+    // edge refuses it.
+    if header < MINIMUM_HEADER {
+        return TC_ACT_SHOT;
+    }
     let Some(key) = handed(&ctx, &ip, header, config.address) else {
         return TCX_NEXT;
     };
@@ -122,6 +129,9 @@ fn handed(ctx: &TcContext, ip: &Ipv4, header: usize, address: Address) -> Option
                 return None;
             }
             let inner = usize::from(quoted.version_length & 0x0f) * 4;
+            if inner < MINIMUM_HEADER {
+                return None;
+            }
             let port: [u8; 2] = ctx.load(at + ICMP_HEADER + inner).ok()?;
             Some(single_node_port(quoted.protocol, u16::from_be_bytes(port)))
         }

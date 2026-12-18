@@ -20,6 +20,8 @@ const ROUTER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
 const CARD: &str = "vx-card";
 const PORT: u16 = 30_000;
 const HOSTS_OWN: u16 = 22;
+/// A port in the host's local port range, outside the range's spans.
+const HOSTS_LOCAL: u16 = 40_000;
 const FAR: u16 = 9_999;
 const PATIENCE: Duration = Duration::from_secs(2);
 
@@ -186,6 +188,52 @@ fn quoted_ports_received(within: Duration) -> Vec<u16> {
     ports
 }
 
+/// What a connection to `to` from `from`, a port of this thread's own,
+/// answers: None when it is refused or never answered.
+fn asked_from(from: SocketAddrV4, to: SocketAddrV4) -> Option<String> {
+    let address = |at: SocketAddrV4| libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: at.port().to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(at.ip().octets()),
+        },
+        sin_zero: [0; 8],
+    };
+    let size = u32::try_from(size_of::<libc::sockaddr_in>()).unwrap_or(0);
+    // SAFETY: socket takes no pointer; the descriptor it answers is owned at once.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: the descriptor was just made and is owned by nothing else.
+    let socket = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    let patience = libc::timeval {
+        tv_sec: 3,
+        tv_usec: 0,
+    };
+    let (from, to) = (address(from), address(to));
+    // SAFETY: every pointer is to a value that lives across its call, with its size given.
+    let connected = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&raw const patience).cast(),
+            u32::try_from(size_of::<libc::timeval>()).unwrap_or(0),
+        ) == 0
+            && libc::bind(socket.as_raw_fd(), (&raw const from).cast(), size) == 0
+            && libc::connect(socket.as_raw_fd(), (&raw const to).cast(), size) == 0
+    };
+    if !connected {
+        return None;
+    }
+    let mut stream = TcpStream::from(socket);
+    stream.set_read_timeout(Some(PATIENCE)).ok()?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).ok()?;
+    Some(answer)
+}
+
 fn reserved() -> String {
     std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_reserved_ports")
         .expect("the reserved ports")
@@ -236,6 +284,23 @@ fn a_single_nodes_host_hands_the_ingress_nodes_ports_across_and_keeps_the_rest()
             !std::path::Path::new(&format!("/run/netns/{namespace}")).exists(),
             "and nothing is made"
         );
+        // Something of the host's own on the address's 80, which the ingress
+        // node serves itself: refused in words, and nothing made.
+        let listening = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 80)).expect("a listener of the host's");
+        let refused = host.up().expect_err("a host listener on 80 is refused");
+        assert!(
+            refused.to_string().contains("listens on") && refused.to_string().contains(":80"),
+            "refused in words: {refused:#}"
+        );
+        assert!(
+            !std::path::Path::new(&format!("/run/netns/{namespace}")).exists(),
+            "and nothing is made"
+        );
+        drop(listening);
+        // What the operator reserved before, one port inside the range's
+        // spans and one outside, is the operator's: `down` leaves both.
+        std::fs::write("/proc/sys/net/ipv4/ip_local_reserved_ports", "30005,50000\n")
+            .expect("the operator's reserved ports");
         host.up().expect("the host is made ready");
         assert!(
             reserved().contains(&format!("{PORT}-{}", PORT + 10)),
@@ -276,6 +341,30 @@ fn a_single_nodes_host_hands_the_ingress_nodes_ports_across_and_keeps_the_rest()
             asked(None, SocketAddrV4::new(ROUTER, FAR)).as_deref(),
             Some("world"),
             "the host's own connection out from the public address is answered"
+        );
+        // The cluster gives out a port on 22 and one in the host's own local
+        // port range, outside the range's spans: neither is handed across.
+        ports
+            .keep(&[
+                (Transport::Tcp, PORT),
+                (Transport::Tcp, HOSTS_OWN),
+                (Transport::Tcp, HOSTS_LOCAL),
+            ])
+            .expect("ports given out outside the spans");
+        assert_eq!(
+            asked(Some(&world), public(HOSTS_OWN)).as_deref(),
+            Some("host"),
+            "a port given out on 22 leaves the host's sshd the host's"
+        );
+        assert_eq!(
+            asked_from(public(HOSTS_LOCAL), SocketAddrV4::new(ROUTER, FAR)).as_deref(),
+            Some("world"),
+            "a port given out in the host's local range leaves the answers to the host's own connection from it the host's"
+        );
+        assert_eq!(
+            asked(Some(&world), public(PORT)).as_deref(),
+            Some("ingress"),
+            "a port in the spans is still handed across"
         );
         assert_eq!(
             asked(Some(&namespace), SocketAddrV4::new(ROUTER, FAR)).as_deref(),
@@ -323,10 +412,10 @@ fn a_single_nodes_host_hands_the_ingress_nodes_ports_across_and_keeps_the_rest()
         assert!(!pins.exists(), "the host's pins are gone");
         let veth = Command::new("ip").args(["link", "show", "dev", VETH]).output().expect("ip runs");
         assert!(!veth.status.success(), "the veth is gone");
-        assert!(
-            !reserved().contains(&format!("{PORT}-")),
-            "the range's ports are the host's again: {}",
-            reserved()
+        assert_eq!(
+            reserved(),
+            "30005,50000\n",
+            "down takes out only what up added; the operator's reserved ports stay"
         );
         run("ip", &["netns", "del", &world]);
     })

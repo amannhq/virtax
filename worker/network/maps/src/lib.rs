@@ -35,6 +35,28 @@ pub struct SingleNodeConfig {
     pub card: u32,
     pub peer: Hardware,
     pub _pad: [u8; 2],
+    /// How many of `given` and of `added` are said.
+    pub spans: u32,
+    pub added_spans: u32,
+    /// The range's spans of ports: the only ports, with the node's own 53, 80
+    /// and 443, that the host hands across; the rest are the host's whatever
+    /// the cluster gives out.
+    pub given: [PortSpan; MOST_SPANS],
+    /// What `single-node up` added to the host's reserved ports, and so what
+    /// `single-node down` takes out again: what the operator reserved before
+    /// stays.
+    pub added: [PortSpan; MOST_SPANS],
+}
+
+/// The most spans a single node's range, or what `up` reserved of it, has.
+pub const MOST_SPANS: usize = 32;
+
+/// A span of ports, both ends in it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PortSpan {
+    pub low: u16,
+    pub high: u16,
 }
 
 /// The key of a port the host hands across: its protocol and its number.
@@ -487,6 +509,13 @@ pub mod reason {
     /// What left a device for names was no answer from the gateway to a net
     /// of its routed network on this worker.
     pub const NOT_AN_ANSWER: u32 = 28;
+    /// A machine's packet for a single node's public address, handed across
+    /// into the ingress node's namespace as a caller's from outside: no drop,
+    /// counted with them so that the hairpin shows beside its refusals.
+    pub const HANDED_ACROSS: u32 = 29;
+    /// A machine's packet for a single node's public address its egress
+    /// rules do not let out.
+    pub const NOT_HANDED_ACROSS: u32 = 30;
     /// How many reasons the drops' counts have room for.
     pub const MOST: u32 = 32;
 
@@ -532,6 +561,8 @@ pub mod reason {
             NOT_AN_ENDPOINT => "not-a-far-endpoint",
             NO_NAMES => "no-names-for-the-routed-network",
             NOT_AN_ANSWER => "not-an-answer-of-names",
+            HANDED_ACROSS => "handed-across",
+            NOT_HANDED_ACROSS => "not-handed-across",
             _ => "other",
         }
     }

@@ -28,6 +28,7 @@ pub enum Reason {
     NotAnEndpoint = reason::NOT_AN_ENDPOINT,
     NoNames = reason::NO_NAMES,
     NotAnAnswer = reason::NOT_AN_ANSWER,
+    NotHandedAcross = reason::NOT_HANDED_ACROSS,
 }
 
 pub enum Decision {
@@ -72,13 +73,17 @@ impl Decision {
                     ..Trace::default()
                 },
             ),
-            Self::Peer { ifindex } => (
-                peer(ifindex),
-                Trace {
-                    ifindex,
-                    ..Trace::default()
-                },
-            ),
+            Self::Peer { ifindex } => {
+                maps::dropped(reason::HANDED_ACROSS);
+                (
+                    peer(ifindex),
+                    Trace {
+                        ifindex,
+                        reason: reason::HANDED_ACROSS,
+                        ..Trace::default()
+                    },
+                )
+            }
             Self::Wrap { remote, wrapped } => {
                 match wrap::wrap(ctx, config, remote, wrapped, wrap::NO_INGRESS) {
                     Ok(()) => (
