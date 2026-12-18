@@ -242,7 +242,7 @@ fn package_then(host: Host, then: &str) -> Ran {
             format!(
                 "echo \"apt-get $*\" >> {calls}\n\
                  case \"$*\" in\n\
-                 *\" -s \"*) cat {d}/plan 2>/dev/null || true ;;\n\
+                 \"-s \"* | *\" -s \"*) cat {d}/plan 2>/dev/null || true ;;\n\
                  *purge*) {removal} {} ;;\n\
                  *install*.deb*) {} printf 'rebuilt' > {dkms}; printf '{SOURCE}' > {dkms}.source; echo 0.2.0 > {d}/dpkg-version; echo 'install ok installed' > {d}/dpkg-status; : > {d}/package; {} ;;\n\
                  esac\n",
@@ -330,6 +330,8 @@ fn package_then(host: Host, then: &str) -> Ran {
         "package_plan_others",
         "apt_get",
         "packaging",
+        "side_upgrades",
+        "no_side_upgrade",
         "module_package_for_host",
         "install_module_rpm",
         "rpm_plan_others",

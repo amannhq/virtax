@@ -374,33 +374,22 @@ fn a_host_whose_c_library_is_older_than_the_programs_need_is_refused_in_words() 
     );
 }
 
-/// What side_upgrades says of installing `packages` where the package manager `kind` (deb or rpm) answers its dry
-/// run with `plan`.
-fn side(kind: &str, plan: &str, packages: &str) -> String {
-    let dir = TempDir::new().expect("a directory");
-    let bin = dir.path().join("bin");
-    std::fs::create_dir_all(&bin).expect("bin");
-    let tool = match kind {
-        "deb" => "apt-get",
-        _ => "dnf",
-    };
-    std::fs::write(dir.path().join("plan"), plan).expect("the plan");
-    executable(
-        &bin.join(tool),
-        &format!("#!/bin/sh\ncat {}\n", dir.path().join("plan").display()),
-    );
-    let functions = ["side_upgrades"]
-        .iter()
-        .map(|name| crate::up::install_node_function(name).unwrap_or_default())
-        .collect::<String>();
-    let output = Command::new("sh")
+/// What side_upgrades reads in a package manager's dry run `plan`, apt-get -s's when `kind` is deb and dnf's
+/// otherwise.
+fn side(kind: &str, plan: &str, _packages: &str) -> String {
+    let mut child = Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "PATH={}:$PATH\npackaging() {{ echo {kind}; }}\n{functions}side_upgrades {packages}",
-            bin.display()
+            "{}side_upgrades {kind}",
+            crate::up::install_node_function("side_upgrades").unwrap_or_default()
         ))
-        .output()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
         .expect("sh runs");
+    std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), plan.as_bytes())
+        .expect("the plan");
+    let output = child.wait_with_output().expect("sh ends");
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
@@ -411,6 +400,15 @@ fn what_a_run_would_install_is_refused_when_it_brings_a_kernel_or_a_newer_c_libr
         side("rpm", dnf_kernel, "dkms"),
         "glibc kernel-core kernel-modules",
         "Fedora's dkms on a host that does not run its newest kernel"
+    );
+    assert_eq!(
+        side(
+            "rpm",
+            "Installing dependencies:\n kernel-rt-core x86_64 0:6.12.0 baseos 1 MiB\n kernel-64k-core aarch64 0:6.12.0 baseos 1 MiB\n kernel-uki-virt x86_64 0:6.12.0 baseos 1 MiB\n kernel-tools x86_64 0:6.12.0 baseos 1 MiB\n kernel-headers x86_64 0:6.12.0 baseos 1 MiB\nOperation aborted.\n",
+            "dkms"
+        ),
+        "kernel-64k-core kernel-rt-core kernel-uki-virt",
+        "every kernel's name, its headers' and tools' not"
     );
     let dnf_clean = "Package Arch Version Repository Size\nInstalling:\n kernel-devel x86_64 0:7.3.9-200.fc44 updates 70 MiB\n gcc x86_64 0:16.0.1-0.10.fc44 updates 40 MiB\nInstalling dependencies:\n cpp x86_64 0:16.0.1-0.10.fc44 updates 10 MiB\nOperation aborted by the user.\n";
     assert_eq!(
@@ -468,4 +466,82 @@ fn a_kernel_too_old_is_told_where_its_own_distribution_has_a_newer_one() {
         format!("{lead}Amazon Linux 2023 ships 6.18 as its kernel6.18 package")
     );
     assert!(told("ID=debian\n").contains("Debian 13's from its backports"));
+}
+
+/// What no_side_upgrade says of `packages` on a host that takes the .rpm, where `sudo -n dnf … --assumeno` prints
+/// `plan`: whether the run may go on, and its words.
+fn dnf_judged(plan: &str) -> (bool, String) {
+    let dir = TempDir::new().expect("a directory");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    std::fs::write(dir.path().join("plan"), plan).expect("the plan");
+    executable(
+        &bin.join("sudo"),
+        &format!(
+            "#!/bin/sh\ncat {}\nexit 1\n",
+            dir.path().join("plan").display()
+        ),
+    );
+    let functions = ["side_upgrades", "no_side_upgrade"]
+        .iter()
+        .map(|name| crate::up::install_node_function(name).unwrap_or_default())
+        .collect::<String>();
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "PATH={}:$PATH\npackaging() {{ echo rpm; }}\n{functions}no_side_upgrade dkms",
+            bin.display()
+        ))
+        .output()
+        .expect("sh runs");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    )
+}
+
+#[test]
+fn a_dry_run_that_does_not_complete_is_refused_not_taken_for_nothing_to_refuse() {
+    assert_eq!(
+        dnf_judged(
+            "Package Arch Version Repository Size\nInstalling:\n dkms noarch 0:3.5.1 epel 1 MiB\nOperation aborted.\n"
+        ),
+        (true, String::new())
+    );
+    let (ok, said) = dnf_judged(
+        "Error: This command has to be run with superuser privileges (under the root user on most systems).\n",
+    );
+    assert!(!ok);
+    assert_eq!(
+        said,
+        "dnf cannot say what installing what the run needs (dkms) would do (it says: Error: This command has to be run with superuser privileges (under the root user on most systems).); nothing on the host is changed"
+    );
+}
+
+#[test]
+fn the_family_the_check_finds_decides_how_packages_are_installed() {
+    let kind = |said: &str| {
+        let dir = TempDir::new().expect("a directory");
+        let release = dir.path().join("os-release");
+        std::fs::write(&release, said).expect("os-release");
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "osrelease={}\n{}packaging",
+                release.display(),
+                crate::up::install_node_function("packaging").unwrap_or_default()
+            ))
+            .output()
+            .expect("sh runs");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    assert_eq!(kind("ID=fedora\n"), "rpm");
+    assert_eq!(kind("ID=rocky\nID_LIKE=\"rhel centos fedora\"\n"), "rpm");
+    assert_eq!(kind("ID=pop\nID_LIKE=\"ubuntu debian\"\n"), "deb");
+    assert_eq!(
+        kind("ID=mixed\nID_LIKE=\"ubuntu fedora\"\n"),
+        "deb",
+        "the first id it knows, as the check reads it"
+    );
+    assert_eq!(kind("ID=mixed\nID_LIKE=\"fedora debian\"\n"), "rpm");
 }

@@ -573,7 +573,7 @@ fn packages_for(role: &str, single_node: bool) -> String {
         .expect("env");
     }
     sh(&format!(
-        "role={role}\nsingle_node_root={root}\nsay() {{ :; }}\npackaging() {{ echo deb; }}\ndpkg() {{ return 1; }}\napt_get() {{ [ \"$1\" != install ] || echo \"${{*:5}}\" >> {root}/asked; }}\n{}ensure_packages\ncat {root}/asked",
+        "role={role}\nsingle_node_root={root}\nsay() {{ :; }}\nno_side_upgrade() {{ :; }}\npackaging() {{ echo deb; }}\ndpkg() {{ return 1; }}\napt_get() {{ [ \"$1\" != install ] || echo \"${{*:5}}\" >> {root}/asked; }}\n{}ensure_packages\ncat {root}/asked",
         [function("base_packages"), function("ensure_packages")].concat(),
         root = root.path().display(),
     ))
@@ -601,12 +601,52 @@ fn on_a_single_node_the_control_node_s_run_brings_nft_which_makes_the_network() 
 fn a_host_that_takes_the_rpm_has_its_missing_packages_installed_by_dnf() {
     let root = TempDir::new().expect("a directory");
     let said = sh(&format!(
-        "role=worker\nsingle_node_root={root}\nsay() {{ :; }}\npackaging() {{ echo rpm; }}\nrpm() {{ [ \"$2\" = curl ]; }}\ndnf_do() {{ echo \"$*\" >> {root}/asked; }}\n{}ensure_packages\ncat {root}/asked",
+        "role=worker\nsingle_node_root={root}\nsay() {{ :; }}\nno_side_upgrade() {{ :; }}\npackaging() {{ echo rpm; }}\nrpm() {{ [ \"$2\" = curl ]; }}\ndnf_do() {{ echo \"$*\" >> {root}/asked; }}\n{}ensure_packages\ncat {root}/asked",
         [function("base_packages"), function("ensure_packages")].concat(),
         root = root.path().display(),
     ));
     assert_eq!(
         said, "install ca-certificates kmod nftables e2fsprogs\n",
         "what rpm says is installed is not asked again"
+    );
+}
+
+/// What ensure_packages does on a host of Debian's family whose dry run, asked again after apt's update, says
+/// `refused` (nothing when it brings nothing by the way): each step in order, and whether the run went on.
+fn packages_after_update(refused: &str) -> (bool, String) {
+    let root = TempDir::new().expect("a directory");
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "role=ingress\nsingle_node_root={root}\nsay() {{ :; }}\npackaging() {{ echo deb; }}\ndpkg() {{ return 1; }}\napt_get() {{ echo \"apt-get $1\" >> {root}/asked; }}\nno_side_upgrade() {{ echo \"checked $*\" >> {root}/asked; [ -z '{refused}' ] || {{ echo '{refused}' >&2; return 1; }}; }}\n{}(ensure_packages); status=$?\ncat {root}/asked\nexit $status",
+            [function("base_packages"), function("ensure_packages")].concat(),
+            root = root.path().display(),
+        ))
+        .output()
+        .expect("bash runs");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+#[test]
+fn the_packages_are_asked_again_after_apt_s_update_and_nothing_is_installed_when_they_would_bring_an_upgrade()
+ {
+    assert_eq!(
+        packages_after_update(""),
+        (
+            true,
+            "apt-get update\nchecked ca-certificates curl nftables\napt-get install\n".to_owned()
+        ),
+        "after the update, before the install"
+    );
+    assert_eq!(
+        packages_after_update("installing what the run needs would also bring this host libc6"),
+        (
+            false,
+            "apt-get update\nchecked ca-certificates curl nftables\n".to_owned()
+        ),
+        "new lists that would bring libc6: nothing is installed"
     );
 }

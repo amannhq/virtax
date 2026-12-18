@@ -409,19 +409,19 @@ not_installed() {
     done
 }
 
-# What installing packages $@ would also bring the host that is no part of what the run needs: a kernel, or a newer C
-# library, as the package manager says it would do it (apt-get -s, dnf --assumeno), one name each; nothing when none.
-# POSIX sh, as the preflight runs it.
+# Of a package manager's dry run on stdin, apt-get -s's when $1 is deb and dnf --assumeno's otherwise, what it would
+# also bring the host that no run needs: a kernel, or a newer C library, one name each; nothing when none. POSIX sh,
+# as the preflight runs it.
 side_upgrades() {
-    [ "$#" -gt 0 ] || return 0
-    if [ "$(packaging)" = deb ]; then
-        LC_ALL=C apt-get -s install --no-install-recommends "$@" 2>/dev/null | awk '
+    if [ "$1" = deb ]; then
+        awk '
             $1 == "Inst" && $2 ~ /^linux-image-/ { print $2 }
             $1 == "Inst" && $2 ~ /^libc6(:|$)/ && $3 ~ /^\[/ { print $2 }'
     else
-        LC_ALL=C dnf install --assumeno --setopt=install_weak_deps=False "$@" 2>/dev/null | awk '
+        awk '
             /^[A-Z][a-z ]*:$/ { section = $0; next }
-            /^ / && section ~ /^(Installing|Upgrading)/ && $1 ~ /^kernel(-core|-modules|-modules-core|-ml|-ml-core)?$/ { print $1 }
+            /^ / && section ~ /^(Installing|Upgrading)/ && $1 ~ /^kernel(-[a-z0-9]+)*$/ &&
+                $1 !~ /-(devel|headers|tools|doc|devel-matched)(-|$)/ { print $1 }
             /^ / && section ~ /^Upgrading/ && $1 == "glibc" { print $1 }'
     fi | sort -u | paste -sd ' ' -
 }
@@ -429,12 +429,32 @@ side_upgrades() {
 # Refuses, before the host is changed, a run whose packages $@ would bring the host a kernel or a newer C library
 # with them. POSIX sh, as the preflight runs it.
 no_side_upgrade() {
-    also=$(side_upgrades "$@")
+    [ "$#" -gt 0 ] || return 0
+    kind=$(packaging)
+    # The dry run is the package manager's whole answer, or a refusal: dnf 4 says nothing of a transaction to a user,
+    # so it is asked under sudo, as the install is made.
+    if [ "$kind" = deb ]; then
+        # With no lists apt can say nothing yet; the run asks again once its update has made them.
+        listed=0
+        for list in "${aptlists:-/var/lib/apt/lists}"/*_Packages*; do
+            [ ! -e "$list" ] || listed=1
+        done
+        [ "$listed" -eq 1 ] || return 0
+        if ! plan=$(LC_ALL=C apt-get -s install --no-install-recommends "$@" 2>&1); then
+            echo "apt cannot say what installing what the run needs ($*) would do (it says: $(printf '%s\n' "$plan" | grep -m 1 '^E:' | sed 's/^E: //')); nothing on the host is changed" >&2
+            return 1
+        fi
+        update="sudo apt-get update && sudo apt-get upgrade"
+    else
+        plan=$(LC_ALL=C sudo -n dnf install --assumeno --setopt=install_weak_deps=False "$@" 2>&1) || true
+        if ! printf '%s\n' "$plan" | grep -qE 'Operation aborted|Nothing to do'; then
+            echo "dnf cannot say what installing what the run needs ($*) would do (it says: $(printf '%s\n' "$plan" | grep -m 1 -iE 'error|no match|problem' || printf '%s\n' "$plan" | tail -n 1)); nothing on the host is changed" >&2
+            return 1
+        fi
+        update="sudo dnf upgrade --refresh"
+    fi
+    also=$(printf '%s\n' "$plan" | side_upgrades "$kind")
     [ -n "$also" ] || return 0
-    case $(packaging) in
-    deb) update="sudo apt-get update && sudo apt-get upgrade" ;;
-    *) update="sudo dnf upgrade --refresh" ;;
-    esac
     echo "installing what the run needs ($*) would also bring this host $also, and a run never upgrades a host by the way: bring the host up to date ($update), restart it, and run up again" >&2
     return 1
 }
@@ -455,11 +475,14 @@ ensure_packages() {
     if [ "${#missing[@]}" -gt 0 ]; then
         say "installing packages: ${missing[*]}"
         if [ "$kind" = rpm ]; then
+            no_side_upgrade "${missing[@]}" || exit 1
             dnf_do install "${missing[@]}" >/dev/null
             return 0
         fi
         export DEBIAN_FRONTEND=noninteractive
         apt_get update -qq
+        # The lists are new now: what the preflight's dry run found on the old ones is asked again.
+        no_side_upgrade "${missing[@]}" || exit 1
         apt_get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
     fi
 }
@@ -503,14 +526,26 @@ apt_get() {
     done 3>&1
 }
 
-# How this host installs packages: deb (apt and dpkg, Debian's family) or rpm (dnf and rpm, Fedora), as the
-# preflight found it of a kind the installer knows. POSIX sh, as module_buildable, which calls it.
+# How this host installs packages: deb (apt and dpkg, Debian's family) or rpm (dnf and rpm, Fedora's and RHEL's), by
+# the family the preflight's check finds in /etc/os-release (the first id it knows), and by its tools only where it
+# names none. POSIX sh, as module_buildable, which calls it.
 packaging() {
-    if command -v dpkg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-        echo deb
-    else
-        echo rpm
+    family=""
+    # shellcheck source=/dev/null
+    for word in $(. "${osrelease:-/etc/os-release}" 2>/dev/null && echo "${ID:-} ${ID_LIKE:-}"); do
+        case $word in
+        debian | ubuntu) [ -n "$family" ] || family=deb ;;
+        fedora | rhel) [ -n "$family" ] || family=rpm ;;
+        esac
+    done
+    if [ -z "$family" ]; then
+        if command -v dpkg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+            family=deb
+        else
+            family=rpm
+        fi
     fi
+    echo "$family"
 }
 
 # dnf with ARGS, answering yes, quietly, and bringing nothing a package only recommends.
@@ -1004,8 +1039,6 @@ module_buildable() {
         [ -z "${major:-}" ] || command -v "gcc-$major" >/dev/null 2>&1 ||
             [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ] || fetched="$fetched gcc-$major"
         [ -n "$installed" ] || fetched="$fetched dkms"
-        # shellcheck disable=SC2086
-        [ -z "$fetched" ] || no_side_upgrade $fetched || return 1
         if [ -n "$fetched" ]; then
             # shellcheck disable=SC2086
             if ! uris=$(apt-get -qq --print-uris install $fetched 2>&1); then
@@ -1021,6 +1054,8 @@ module_buildable() {
         echo "this host runs kernel $running, and the host module cannot be built for it here: it lacks ${missing#; }" >&2
         return 1
     fi
+    # shellcheck disable=SC2086
+    [ -z "${fetched:-}" ] || no_side_upgrade $fetched
 }
 
 # module_buildable on a host that takes the .rpm, for kernel $1 whose configuration is $2 and whose build directory's
@@ -1236,6 +1271,7 @@ install_module_rpm() {
     [ "$have" != "$want" ] || return 0
     say "installing $(basename "$file"): DKMS builds the host module for kernel $running"
     rpm_plan_others "$file"
+    no_side_upgrade "$file" || exit 1
     if [ -n "$have" ] && ! version_at_least "$want" "$have"; then
         verb=downgrade
     fi
@@ -1284,9 +1320,11 @@ install_package_module() {
     if [ "${#needed[@]}" -gt 0 ]; then
         say "installing ${needed[*]} to build the host module for kernel $running"
         if [ "$(packaging)" = rpm ]; then
+            no_side_upgrade "${needed[@]}" || exit 1
             dnf_do install "${needed[@]}" >/dev/null
         else
             apt_get update -qq
+            no_side_upgrade "${needed[@]}" || exit 1
             apt_get install -y -qq --no-install-recommends "${needed[@]}" >/dev/null
         fi
     fi
@@ -1302,6 +1340,7 @@ install_package_module() {
         # allows it for its whole transaction, so apt is asked first (-s) what that transaction would do, and it is
         # refused before anything changes when it would downgrade or remove any package but this one.
         package_plan_others "$deb"
+        no_side_upgrade "$deb" || exit 1
         # Only what the package depends on: dkms, and through it gcc and make; not the compilers of other languages
         # and the build tools dkms and dpkg-dev only recommend.
         if ! apt_get install -y -qq --no-install-recommends --allow-downgrades "$deb" >"$scratch/package.log" 2>&1; then
