@@ -7,6 +7,7 @@ mod metered;
 pub mod proxy;
 pub mod public;
 pub mod report;
+pub mod single_node;
 pub mod state;
 
 use std::net::SocketAddr;

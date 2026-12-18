@@ -14,6 +14,14 @@ pub enum Error {
     )]
     PinsHeld { path: std::path::PathBuf },
     #[error(
+        "{what} are {spans}, more than the {most} a single node keeps: give the range fewer spans"
+    )]
+    TooManySpans {
+        what: &'static str,
+        spans: usize,
+        most: usize,
+    },
+    #[error(
         "the pinned map {map} is of another shape than this build's (its {property} is {actual}, not {expected}): the host's speaker made it or keeps it, so the worker does not make it anew; a speaker and a worker of one build agree on it"
     )]
     SpeakersMap {
