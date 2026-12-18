@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use vm_memory::GuestAddress;
+use vm_memory::{Bytes, GuestAddress};
 
 use super::*;
 
@@ -323,4 +323,82 @@ fn a_device_is_shown_by_its_kind_and_name_and_the_only_one_of_its_kind_by_its_na
     assert_eq!(shown(saved::Kind::Block, "root"), "block root");
     assert_eq!(shown(saved::Kind::Vsock, "vsock"), "vsock");
     assert_eq!(shown(saved::Kind::Balloon, "balloon"), "balloon");
+}
+
+/// A backend that keeps where each of its activations starts ring 0.
+struct Remembering(Arc<std::sync::Mutex<Vec<(Activated, u16, u16)>>>);
+
+impl Backend for Remembering {
+    fn id(&self) -> u16 {
+        2
+    }
+    fn class(&self) -> u32 {
+        0x01_8000
+    }
+    fn features(&self) -> u64 {
+        1 << 32
+    }
+    fn queues(&self) -> u16 {
+        1
+    }
+    fn queue_size(&self) -> u16 {
+        256
+    }
+    fn read_config(&self, _offset: u64, data: &mut [u8]) {
+        data.fill(0);
+    }
+    fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
+        let queue = &activation.queues[0].as_ref().expect("ring 0").queue;
+        self.0
+            .lock()
+            .unwrap()
+            .push((activation.activated, queue.next_avail(), queue.next_used()));
+        Ok(())
+    }
+    fn quiesce(&mut self) -> anyhow::Result<Positions> {
+        Ok(vec![None])
+    }
+    fn reset(&mut self) {}
+}
+
+/// A block whose storage server went away with no save (it restarted, or
+/// its link broke) while the machine wrote: the device goes on from the
+/// used index in the machine's memory, so each request the machine gave
+/// and was not answered is asked again, once, and none it was answered is.
+#[test]
+#[cfg(target_arch = "x86_64")]
+#[ignore = "needs /dev/kvm"]
+fn a_block_whose_link_broke_while_the_machine_wrote_asks_again_exactly_what_was_not_answered() {
+    let kvm = kvm_ioctls::Kvm::new().expect("KVM");
+    let vm = kvm.create_vm().expect("a VM");
+    vm.create_irq_chip().expect("an interrupt chip");
+    let routes = Arc::new(Routes::new(Arc::new(vm)).expect("routes"));
+    let memory = memory();
+    let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut device = Transport::new(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("root"),
+        },
+        Box::new(Remembering(starts.clone())),
+        routes,
+        Arc::new(Windows(Vec::new())),
+        memory.clone(),
+        0xe000_0000,
+    )
+    .expect("a transport");
+    started(&mut device, 0x1000);
+    memory
+        .write_obj(7u16, GuestAddress(0x2002))
+        .expect("the machine gave 7 requests");
+    memory
+        .write_obj(4u16, GuestAddress(0x3002))
+        .expect("and was answered 4");
+    device.repair();
+    assert!(device.running() && !device.lost(), "the device goes on");
+    assert_eq!(
+        *starts.lock().unwrap(),
+        [(Activated::ByDriver, 0, 0), (Activated::AfterPause, 4, 4)],
+        "requests 4, 5 and 6 are asked again; 0 to 3 are not"
+    );
 }
