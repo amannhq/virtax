@@ -1027,7 +1027,6 @@ done
 echo "takeoff its configuration, with the other state's keys: sudo rm -rf /etc/virtax"
 [ ! -e "$root/var/lib/virtax" ] || echo "takeoff what it recorded: sudo rm -rf /var/lib/virtax"
 [ ! -d "$root/usr/share/virtax" ] || echo "takeoff its empty /usr/share/virtax: sudo rmdir /usr/share/virtax"
-echo "takeoff nothing else: the packages it installed from the distribution (ca-certificates, curl, nftables) stay, and a new run takes them as they are"
 "#;
 
 /// What [`LEFTOVERS_LOOK`] said, as the things to take off a host.
