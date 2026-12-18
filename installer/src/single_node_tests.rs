@@ -691,15 +691,20 @@ fn configurations_read(help: Help, storage_unread: bool) -> (bool, String) {
     let output = Command::new("bash")
         .arg("-c")
         .arg(format!(
-            "set -euo pipefail\nvirtax_etc={}\n{}(programs_read_their_configurations {}); echo \"went on $?\"",
-            dir.path().display(),
+            "set -euo pipefail\nvirtax_etc={d}\nvirtax_lib={d}\n{}status=0\n(programs_read_their_configurations {}) || status=$?\necho \"went on $status\"; ls -A {d} | grep -c '^\\.reading' || true",
             function("programs_read_their_configurations"),
-            program.display()
+            program.display(),
+            d = dir.path().display(),
         ))
         .output()
         .expect("bash runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.trim_end().ends_with("\n0"),
+        "the run's own directory is removed whatever the answer: {stdout}"
+    );
     (
-        String::from_utf8_lossy(&output.stdout).contains("went on 0"),
+        stdout.contains("went on 0"),
         String::from_utf8_lossy(&output.stderr).trim().to_owned(),
     )
 }
@@ -715,7 +720,8 @@ fn the_release_s_program_reads_storage_s_and_the_worker_s_configurations_before_
     assert!(!went_on);
     assert!(
         said.starts_with("the storage server's program cannot read ")
-            && said.ends_with("storage.toml (error: the pool local names no file): the storage server and the worker are not started again, and run as they were"),
+            && said.contains("storage.toml (error: the pool local names no file): the storage server and the worker are not started again, and run as they were, though this run's storage.toml and worker.toml are in place in ")
+            && said.ends_with("put the cluster file back as it was and run up again"),
         "{said}"
     );
     assert_eq!(

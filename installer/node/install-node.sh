@@ -703,23 +703,37 @@ install_unit() {
 # unit enabled: one it cannot read stops the run in its words, the programs running as they were. A program of a
 # release before check-config is not asked; one that cannot even say how it is asked is refused.
 programs_read_their_configurations() {
-    local program=$1 help said etc=${virtax_etc:-/etc/virtax}
+    local program help said etc=${virtax_etc:-/etc/virtax} place left
+    # Run from a directory of the run's own under /var/lib/virtax, not from /tmp, which a hardened host mounts noexec.
+    place=$(mktemp -d -p "${virtax_lib:-/var/lib/virtax}" .reading.XXXXXX)
+    program="$place/virtax-worker"
+    cp "$1" "$program"
+    chmod 0755 "$program"
+    left="the storage server and the worker are not started again, and run as they were, though this run's storage.toml and worker.toml are in place in $etc and a later start of either reads them: put the cluster file back as it was and run up again"
     if ! help=$("$program" check-config --help 2>&1); then
         if grep -qiE "unrecognized subcommand|unexpected argument 'check-config'" <<<"$help"; then
+            rm -rf "$place"
             return 0
         fi
-        echo "the worker's program $program does not run ($(printf '%s\n' "$help" | head -n 1)): the storage server and the worker are not started again, and run as they were" >&2
+        rm -rf "$place"
+        echo "the worker's program $1 does not run ($(printf '%s\n' "$help" | head -n 1)): $left" >&2
         exit 1
     fi
-    grep -q -- '--as' <<<"$help" || return 0
+    if ! grep -q -- '--as' <<<"$help"; then
+        rm -rf "$place"
+        return 0
+    fi
     if ! said=$("$program" check-config --as storage --config "$etc/storage.toml" 2>&1); then
-        echo "the storage server's program cannot read $etc/storage.toml ($said): the storage server and the worker are not started again, and run as they were" >&2
+        rm -rf "$place"
+        echo "the storage server's program cannot read $etc/storage.toml ($said): $left" >&2
         exit 1
     fi
     if ! said=$("$program" check-config --as worker --config "$etc/worker.toml" 2>&1); then
-        echo "the worker's program cannot read $etc/worker.toml ($said): the storage server and the worker are not started again, and run as they were" >&2
+        rm -rf "$place"
+        echo "the worker's program cannot read $etc/worker.toml ($said): $left" >&2
         exit 1
     fi
+    rm -rf "$place"
 }
 
 install_server_bundle() {
