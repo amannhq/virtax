@@ -877,6 +877,7 @@ take_back_single_node() {
 # as module_buildable, which calls it.
 kernel_new_enough() {
     if [ "$(printf '%s\n' 6.17 "${1%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
+        # shellcheck source=/dev/null
         ids=" $(. "${osrelease:-/etc/os-release}" 2>/dev/null && echo "${ID:-} ${ID_LIKE:-}") "
         case $ids in
         *" amzn "*) hint="Amazon Linux 2023 ships 6.18 as its kernel6.18 package" ;;
