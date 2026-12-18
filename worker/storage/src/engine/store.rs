@@ -1465,3 +1465,7 @@ mod tests {
         assert!(!store.dir().join("1").exists(), "a read makes no file");
     }
 }
+
+#[cfg(test)]
+#[path = "store_bench.rs"]
+mod bench;
