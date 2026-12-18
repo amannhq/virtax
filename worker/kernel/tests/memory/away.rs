@@ -79,10 +79,35 @@ pub(crate) struct PuttingAway<'a> {
     file: &'a File,
 }
 
+/// The put-away is turned off when the test lets it go: unlimited, then off,
+/// unless the test turned it off itself (no room and nothing put away): ordered
+/// again into the same file, the put-away would be on once more, and its
+/// second turn-off may find the module busy. A turn-off that does not happen
+/// (the module still busy after the 10 s `ordered` waits) is never silent: it
+/// fails the test that ordered it, or, when that test is failing already, is
+/// said beside its failure.
 impl Drop for PuttingAway<'_> {
     fn drop(&mut self) {
-        let _ = ordered(self.control, Some(&self.file.host()), None);
-        let _ = ordered(self.control, None, None);
+        if self
+            .control
+            .held()
+            .is_ok_and(|now| now.room.0 == 0 && now.put_away.0 == 0)
+        {
+            return;
+        }
+        let turned = ordered(self.control, Some(&self.file.host()), None)
+            .and_then(|()| ordered(self.control, None, None));
+        if let Err(error) = turned {
+            let said = format!(
+                "the put-away into {} was not turned off: {error}; the tests after this one run with it still on",
+                self.file.0.display()
+            );
+            if std::thread::panicking() {
+                eprintln!("virtax-try: {said}");
+            } else {
+                panic!("{said}");
+            }
+        }
     }
 }
 

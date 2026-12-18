@@ -357,7 +357,6 @@ fn a_first_touch_waits_little_while_a_fault_of_the_same_process_waits_for_room_b
         filler.join().expect("the filler did not fail");
         (touches, protects, held_while)
     });
-    drop(away);
     println!(
         "virtax-try: a fault waited for room ({} MiB in memory, {} MiB put away, {} MiB room) for {} s while another thread mprotected: first touches of a second 64 MiB region: {}; mprotects: {}",
         held_while.in_memory.0 / MIB,
@@ -373,7 +372,10 @@ fn a_first_touch_waits_little_while_a_fault_of_the_same_process_waits_for_room_b
     unsafe { libc::munmap(scratch, SCRATCH) };
     gone(&control, &first);
     gone(&control, &second);
-    let _ = control.put_away(None, None);
+    // Let go once the regions are gone, and with them every page put away: the
+    // module turns no put-away off while pages are put away into it.
+    drop(away);
+    crate::away::stop_putting_away(&control);
     assert!(
         touches.worst < HOLD / 2,
         "a first touch of the second region waited {:.3} s, behind the fault that waited for room",
@@ -513,7 +515,6 @@ fn a_read_through_get_user_pages_that_waits_for_room_holds_up_no_mmap_writer_of_
         filler.join().expect("the filler did not fail");
         (read_took, protects, held_while)
     });
-    drop(away);
     println!(
         "virtax-try: a process_vm_readv of 1 MiB put away waited {:.0} ms for room ({} MiB in memory, {} MiB put away, {} MiB room) while another thread mprotected: {}",
         read_took.as_secs_f64() * 1000.0,
@@ -530,7 +531,9 @@ fn a_read_through_get_user_pages_that_waits_for_room_holds_up_no_mmap_writer_of_
     // SAFETY: the scratch mapping made above, no longer used.
     unsafe { libc::munmap(scratch, SCRATCH) };
     gone(&control, &first);
-    let _ = control.put_away(None, None);
+    // Let go once the region is gone, and with it every page put away.
+    drop(away);
+    crate::away::stop_putting_away(&control);
     assert!(
         read_took > HOLD / 2,
         "the read waited for room ({:.0} ms): the test shows nothing otherwise",
