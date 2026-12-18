@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use virtax_host_module::{
-    Control, Memory, MemoryLayerName, MemoryName, PAGE, Pages, Region, Storage, Under,
+    Control, Memory, MemoryLayerName, MemoryName, PAGE, Pages, Region, RegionName, Storage, Under,
 };
 use virtax_machine::{Bytes, HostFile};
 
@@ -10,8 +11,97 @@ use crate::mapping::{Address, Mapping};
 
 pub(crate) const PAGES: u64 = 64;
 
+/// Every layer name the tests have made, in order, so that a test that fails
+/// can forget those it made (see [`Opened`]).
+static NAMED: Mutex<Vec<MemoryLayerName>> = Mutex::new(Vec::new());
+
 pub(crate) fn layer(name: &str) -> MemoryLayerName {
-    MemoryLayerName::try_from(name).expect("the test machine can do this")
+    let layer = MemoryLayerName::try_from(name).expect("the test machine can do this");
+    NAMED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(layer.clone());
+    layer
+}
+
+/// The module's control as a test opens it. A test that fails takes out of
+/// the module, as it unwinds, what it made there: every region made since it
+/// opened the control, every layer named since, and the put-away it ordered.
+/// Without that, a failed test leaves pages put away, the module refuses the
+/// next test's put-away file while they are (EBUSY), and one failure takes the
+/// tests after it with it. A test that passes is left to remove what it made,
+/// as each does, and removal::nothing_is_left_once_everything_is_removed
+/// checks that it did.
+pub(crate) struct Opened {
+    control: Control,
+    regions: Vec<RegionName>,
+    named: usize,
+}
+
+pub(crate) fn open() -> std::io::Result<Opened> {
+    let control = Control::open()?;
+    let regions = control
+        .regions()?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|listed| listed.region)
+        .collect();
+    let named = NAMED.lock().unwrap_or_else(PoisonError::into_inner).len();
+    Ok(Opened {
+        control,
+        regions,
+        named,
+    })
+}
+
+impl std::ops::Deref for Opened {
+    type Target = Control;
+
+    fn deref(&self) -> &Control {
+        &self.control
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let made: Vec<RegionName> = self
+            .control
+            .regions()
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|listed| listed.region)
+            .filter(|region| !self.regions.contains(region))
+            .collect();
+        let removed = made
+            .iter()
+            .filter(|region| matches!(self.control.remove(region), Ok(Ok(_))))
+            .count();
+        let named: Vec<MemoryLayerName> =
+            NAMED.lock().unwrap_or_else(PoisonError::into_inner)[self.named..].to_vec();
+        // Forgotten again until no more go: a layer goes only once none lies over it.
+        let mut forgotten = 0;
+        loop {
+            let gone = named
+                .iter()
+                .filter(|layer| matches!(self.control.forget(layer), Ok(Ok(_))))
+                .count();
+            if gone == 0 {
+                break;
+            }
+            forgotten += gone;
+        }
+        let off = self.control.put_away(None, None).is_ok();
+        eprintln!(
+            "virtax-try: the test failed: of what it made, {removed} of {} regions removed and {forgotten} layers forgotten, the put-away {}",
+            made.len(),
+            if off { "off" } else { "not turned off" }
+        );
+    }
 }
 
 pub(crate) fn own() -> MemoryLayerName {
