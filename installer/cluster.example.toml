@@ -182,7 +182,9 @@ blocks = ["203.0.113.11/32"]
 # image = "ghcr.io/example/metadata:latest"
 # # command = ["/usr/local/bin/metadata"]
 # # args = ["--port", "8080"]
-# # variables = { ENV = "prod", API_TOKEN = { store = "default", name = "metadata-token" } }
+# # A variable may come from a secret: its store's id (sto_…), as `vx secret store create`
+# # shows it once the store is made, and the secret's name in that store.
+# # variables = { ENV = "prod", API_TOKEN = { store = "sto_0123456789abcdef0123", name = "metadata-token" } }
 #
 # [[cluster.guest_services]]
 # name = "agent"
