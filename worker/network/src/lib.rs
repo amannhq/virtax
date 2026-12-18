@@ -32,8 +32,8 @@ pub use network::{
 };
 pub use programs::programs;
 pub use single_node::{
-    SERVED_HERE, SingleNodePorts, SingleNodeSide, hand_across, port_span, reserved_by_up,
-    single_node_programs, take_back, widest_outside,
+    SERVED_HERE, SingleNodePorts, SingleNodeSide, hand_across, masquerade_span, port_span,
+    reserved_by_up, single_node_programs, take_back, widest_outside,
 };
 pub use virtax_network_maps::{MOST_RULES, MTU, PIN_DIRECTORY, SINGLE_NODE_PIN_DIRECTORY};
 

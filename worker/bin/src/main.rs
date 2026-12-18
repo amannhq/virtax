@@ -684,7 +684,7 @@ fn network(
     let source_ports = match public_ports.is_empty() {
         true => None,
         false => Some(
-            virtax_network::widest_outside(&public_ports)
+            virtax_network::masquerade_span(&public_ports)
                 .context("--public-ports leave the outside card no port to send from")?,
         ),
     };

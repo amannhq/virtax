@@ -348,6 +348,28 @@ pub fn port_span(text: &str) -> Option<std::ops::RangeInclusive<u16>> {
     (low != 0 && low <= high).then_some(low..=high)
 }
 
+/// Below this many source ports a masquerade's span limits how many flows
+/// the machines behind it can open at once to any one destination.
+pub const NARROW_SOURCE_SPAN: u32 = 4096;
+
+/// The span a masquerade on an address whose ports `given` are a range's
+/// takes its source ports from: the widest outside them, said when narrow.
+pub fn masquerade_span(
+    given: &[std::ops::RangeInclusive<u16>],
+) -> Option<std::ops::RangeInclusive<u16>> {
+    let span = widest_outside(given)?;
+    let width = u32::from(*span.end()) - u32::from(*span.start()) + 1;
+    if width < NARROW_SOURCE_SPAN {
+        tracing::warn!(
+            low = span.start(),
+            high = span.end(),
+            width,
+            "the range leaves the masquerade few source ports: the machines can open no more than this many flows at once to any one destination"
+        );
+    }
+    Some(span)
+}
+
 /// The widest span of ports from 1024 up that meets none of `given`: where a
 /// masquerade on the public address takes its source ports, so that what it
 /// opens is never answered on a port the range gives out. None when the

@@ -36,19 +36,7 @@ pub struct SingleNode {
 
 /// A span of ports as the flag gives it: `30000-32767`, or one port.
 pub fn span(text: &str) -> anyhow::Result<RangeInclusive<u16>> {
-    let (low, high) = text.split_once('-').unwrap_or((text, text));
-    let low: u16 = low
-        .trim()
-        .parse()
-        .with_context(|| format!("{text} is no span of ports"))?;
-    let high: u16 = high
-        .trim()
-        .parse()
-        .with_context(|| format!("{text} is no span of ports"))?;
-    if low == 0 || low > high {
-        bail!("{text} is no span of ports");
-    }
-    Ok(low..=high)
+    virtax_network::port_span(text).with_context(|| format!("{text} is no span of ports"))
 }
 
 fn hardware(address: [u8; 6]) -> String {
@@ -379,7 +367,7 @@ impl SingleNode {
         let mut reserve = before;
         reserve.extend(ports(&self.public_ports));
         write_reserved(&spans_of(&reserve))?;
-        let source = virtax_network::widest_outside(&self.public_ports)
+        let source = virtax_network::masquerade_span(&self.public_ports)
             .context("the range's ports leave the host none to send out from")?;
         nft(&format!(
             "table ip {TABLE} {{\n\
