@@ -146,19 +146,21 @@ impl ReleaseManifest {
     }
 }
 
-/// The worker's check that the host module can be built on it from the
-/// release's package, the one way a worker gets its module (install-node.sh's
-/// own `module_buildable`), or, for a release that carries no package, its
-/// refusal: this installer installs no module built ahead of time.
 /// The worker host's check that it has the card the file names as its way to the outside: refused, before anything on
 /// any host is changed, with the cards the host has (its own and virtax's left out) and the one its own traffic leaves
-/// by. The cards are read under `$sysnet` (the host's /sys/class/net unless a test gives another).
+/// by. A card's other name (an altname) is refused with its own name, the one the worker's rules match it by. The
+/// cards are read under `$sysnet` (the host's /sys/class/net unless a test gives another).
 pub(crate) fn outside_check(name: &str, outside: &str) -> String {
     format!(
         r#"outside={outside}
 worker={name}
 net=${{sysnet:-/sys/class/net}}
 if [ ! -e "$net/$outside" ]; then
+    own=$(ip -o link show dev "$outside" 2>/dev/null | awk -F': ' 'NF > 2 {{ sub(/@.*/, "", $2); print $2; exit }}')
+    if [ -n "$own" ]; then
+        echo "worker '$worker' says outside = \"$outside\", another name of the card $own: write $own, the name the worker's rules match the card by" >&2
+        exit 1
+    fi
     cards=$(ls "$net" | grep -vxE 'lo|virtax-.*|vx-.*' | paste -sd, - | sed 's/,/, /g')
     leaves=$(ip -4 route show default 2>/dev/null | awk '{{for (i = 1; i < NF; i++) if ($i == "dev") {{ print $(i + 1); exit }}}}')
     echo "worker '$worker' says outside = \"$outside\", and the host has no such card: it has ${{cards:-none}}; its own traffic leaves by ${{leaves:-no card (it has no default route)}}" >&2
@@ -170,6 +172,10 @@ fi
     )
 }
 
+/// The worker's check that the host module can be built on it from the
+/// release's package, the one way a worker gets its module (install-node.sh's
+/// own `module_buildable`), or, for a release that carries no package, its
+/// refusal: this installer installs no module built ahead of time.
 pub(crate) fn kernel_check(version: &str, package: bool) -> String {
     let version = shell_quote(version);
     if !package {
@@ -294,6 +300,9 @@ pub async fn run(
     license: Option<&str>,
 ) -> Result<()> {
     let mut spec = ClusterSpec::load(cluster_path)?;
+    for warning in spec.example_name_warnings() {
+        println!("virtax-install: warning: {warning}");
+    }
     let state_path = match state_dir {
         Some(path) => path.to_path_buf(),
         None => default_state_dir(cluster_path),

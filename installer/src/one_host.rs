@@ -184,6 +184,12 @@ pub(crate) fn listening(said: &str) -> Vec<(String, u16, &'static str, String)> 
     sockets
 }
 
+/// Whether a socket ss shows at `address` holds the host's IPv4 address `host`: one bound to it, to 0.0.0.0, or to
+/// every address of both families (`*`). One bound to `[::]` alone is IPv6's only, and holds no IPv4 port.
+fn holds_the_address(address: &str, host: &str) -> bool {
+    [host, "0.0.0.0", "*"].contains(&address)
+}
+
 /// The host's own sockets that a span would take: listening on the host's address, or on every address, at a port
 /// the spans give out. A single node's own programs listen at addresses of their own and are never among them.
 pub(crate) fn taken_ports(
@@ -195,7 +201,7 @@ pub(crate) fn taken_ports(
     sockets
         .iter()
         .filter(|(address, port, _, _)| {
-            [host.as_str(), "0.0.0.0", "*", "::"].contains(&address.as_str())
+            holds_the_address(address, &host)
                 && spans.iter().any(|(from, to)| (*from..=*to).contains(port))
         })
         .map(|(address, port, protocol, program)| {
@@ -254,7 +260,7 @@ pub(crate) fn taken_own_ports(
     sockets
         .iter()
         .filter(|(address, port, protocol, _)| {
-            [host.as_str(), "0.0.0.0", "*", "::"].contains(&address.as_str())
+            holds_the_address(address, &host)
                 && own.iter().any(|(wanted, wanted_protocol, _)| {
                     wanted == port && wanted_protocol == protocol
                 })

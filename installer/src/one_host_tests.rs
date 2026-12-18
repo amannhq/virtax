@@ -494,7 +494,8 @@ fn spans_that_take_a_port_the_host_listens_on_are_named_with_its_program() {
     );
     assert_eq!(
         taken_ports(&sockets, &[(22, 22)], host),
-        ["sshd on 0.0.0.0:22/tcp", "sshd on :::22/tcp"]
+        ["sshd on 0.0.0.0:22/tcp"],
+        "sshd's socket on [::] alone is IPv6's"
     );
     assert_eq!(
         taken_ports(&sockets, &[(60, 100)], host),

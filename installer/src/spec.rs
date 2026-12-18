@@ -723,8 +723,8 @@ impl ClusterSpec {
         self.check_example_names()
     }
 
-    /// Refuses a name the file gives for the API, the console, the sign-in's console or the cluster's DNS server that
-    /// is one kept for examples: such a name is the starter's, left as it was, and never reaches the cluster.
+    /// Refuses a name the file gives for the API, the console or the sign-in's console that is one kept for examples:
+    /// such a name is the starter's, left as it was, and never reaches the cluster.
     fn check_example_names(&self) -> Result<()> {
         let hostname = |table: &Option<toml::Value>| {
             table
@@ -741,23 +741,14 @@ impl ClusterSpec {
             .and_then(toml::Value::as_str)
             .and_then(|console| reqwest::Url::parse(console).ok())
             .and_then(|url| url.host_str().map(str::to_owned));
-        let mut named = vec![
+        let named = [
+            ("[cluster.api] hostname", hostname(&self.cluster.api)),
             (
-                "[cluster.api] hostname".to_owned(),
-                hostname(&self.cluster.api),
-            ),
-            (
-                "[cluster.console] hostname".to_owned(),
+                "[cluster.console] hostname",
                 hostname(&self.cluster.console),
             ),
-            ("[cluster.sign_in] console".to_owned(), sign_in),
+            ("[cluster.sign_in] console", sign_in),
         ];
-        for node in &self.ingress {
-            named.push((
-                format!("ingress '{}' dns name", node.name),
-                node.dns.as_ref().map(|dns| dns.name.clone()),
-            ));
-        }
         for (place, name) in named {
             let Some(name) = name else {
                 continue;
@@ -769,6 +760,21 @@ impl ClusterSpec {
             }
         }
         Ok(())
+    }
+
+    /// What is said, and not refused, of an ingress node that answers DNS under a name kept for examples: nothing
+    /// depends on the name until a zone is delegated to it, and leaving the line out would end the DNS it answers.
+    pub fn example_name_warnings(&self) -> Vec<String> {
+        self.ingress
+            .iter()
+            .filter_map(|node| Some((&node.name, &node.dns.as_ref()?.name)))
+            .filter(|(_, name)| kept_for_examples(name).is_some())
+            .map(|(node, name)| {
+                format!(
+                    "ingress '{node}' answers DNS as {name:?}, a name kept for examples: the zones the cluster answers name a server nobody reaches; give the name that is delegated to this address"
+                )
+            })
+            .collect()
     }
 }
 

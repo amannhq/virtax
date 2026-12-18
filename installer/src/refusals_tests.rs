@@ -13,6 +13,16 @@ const SINGLE_NODE: &str = include_str!("../single-node.example.toml");
 /// Runs the worker's check of its card to the outside on a host whose cards are `cards`, its default route by
 /// `leaves` (none when empty): what it said on stderr, and whether it passed.
 fn outside(card: &str, cards: &[&str], leaves: &str) -> (bool, String) {
+    outside_named(card, cards, leaves, &[])
+}
+
+/// As [`outside`], on a host whose cards also go by other names: each (other name, the card's own).
+fn outside_named(
+    card: &str,
+    cards: &[&str],
+    leaves: &str,
+    altnames: &[(&str, &str)],
+) -> (bool, String) {
     let dir = TempDir::new().expect("a directory");
     let net = dir.path().join("net");
     std::fs::create_dir_all(&net).expect("net");
@@ -25,7 +35,18 @@ fn outside(card: &str, cards: &[&str], leaves: &str) -> (bool, String) {
         true => String::new(),
         false => format!("default via 192.0.2.1 dev {leaves} proto dhcp src 192.0.2.10 metric 100"),
     };
-    executable(&bin.join("ip"), &format!("#!/bin/sh\necho '{route}'\n"));
+    let links: String = altnames
+        .iter()
+        .map(|(other, own)| {
+            format!(
+                "[ \"$5\" = {other} ] && {{ echo '2: {own}: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\\    link/ether 52:54:00:12:34:56 brd ff:ff:ff:ff:ff:ff\\    altname {other}'; exit 0; }}\n"
+            )
+        })
+        .collect();
+    executable(
+        &bin.join("ip"),
+        &format!("#!/bin/sh\nif [ \"$1\" = -o ]; then\n{links}exit 1\nfi\necho '{route}'\n"),
+    );
     let output = Command::new("sh")
         .arg("-c")
         .arg(format!(
@@ -61,6 +82,13 @@ fn a_worker_s_card_to_the_outside_that_the_host_does_not_have_is_refused_with_th
         )
     );
     assert_eq!(
+        outside_named("enp0s3", &cards, "enp3s0", &[("enp0s3", "enp3s0")]),
+        (
+            false,
+            "worker 'worker-0' says outside = \"enp0s3\", another name of the card enp3s0: write enp3s0, the name the worker's rules match the card by".to_owned()
+        )
+    );
+    assert_eq!(
         outside("eth0", &["lo", "enp3s0"], ""),
         (
             false,
@@ -87,7 +115,7 @@ fn names_kept_for_examples_are_told_from_names_of_one_s_own() {
 }
 
 #[test]
-fn a_file_that_gives_the_cluster_a_name_kept_for_examples_is_refused_where_it_stands() {
+fn a_name_kept_for_examples_is_refused_for_the_api_and_the_consoles_and_said_for_dns() {
     let refused = |text: &str| format!("{:#}", ClusterSpec::parse(text).expect_err("refused"));
     let with =
         |line: &str| SINGLE_NODE.replacen("[[control]]", &format!("{line}\n\n[[control]]"), 1);
@@ -113,9 +141,20 @@ fn a_file_that_gives_the_cluster_a_name_kept_for_examples_is_refused_where_it_st
         "dns = { address = \"192.0.2.10\", name = \"ns1.example.com\" }",
     );
     assert_ne!(dns, SINGLE_NODE);
-    assert!(refused(&dns).contains("ingress 'ingress-0' dns name is \"ns1.example.com\""));
-    ClusterSpec::parse(SINGLE_NODE)
-        .expect("the starter's commented lines keep their example names");
+    assert_eq!(
+        ClusterSpec::parse(&dns)
+            .expect("an example name for DNS is said, not refused")
+            .example_name_warnings(),
+        [
+            "ingress 'ingress-0' answers DNS as \"ns1.example.com\", a name kept for examples: the zones the cluster answers name a server nobody reaches; give the name that is delegated to this address"
+        ]
+    );
+    assert!(
+        ClusterSpec::parse(SINGLE_NODE)
+            .expect("the starter's commented lines keep their example names")
+            .example_name_warnings()
+            .is_empty()
+    );
     ClusterSpec::parse(&with("[cluster.api]\nhostname = \"api.cluster.internal\""))
         .expect("a name of one's own");
 }
@@ -125,6 +164,7 @@ const SOCKETS: &str = r#"LISTEN 0      511          0.0.0.0:80        0.0.0.0:* 
 LISTEN 0      4096   127.0.0.53%lo:53        0.0.0.0:* users:(("systemd-resolve",pid=520,fd=15))
 LISTEN 0      32     192.168.100.10:53       0.0.0.0:* users:(("dnsmasq",pid=901,fd=5))
 LISTEN 0      4096         0.0.0.0:22        0.0.0.0:* users:(("sshd",pid=1464,fd=3))
+LISTEN 0      511             [::]:443          [::]:* users:(("nginx",pid=812,fd=8))
 ---
 UNCONN 0      0      192.168.100.10:53       0.0.0.0:* users:(("dnsmasq",pid=901,fd=4))
 UNCONN 0      0      127.0.0.53%lo:53        0.0.0.0:* users:(("systemd-resolve",pid=520,fd=14))
