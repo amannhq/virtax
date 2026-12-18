@@ -2,6 +2,7 @@
 //! that these tests do not change the ones in `work/tests.rs`.
 
 use super::*;
+use virtax_cluster::configuration::Hook;
 
 /// The messages of init's proto as release/before has it (tests/init-before).
 #[allow(dead_code, clippy::all, clippy::pedantic)]
@@ -693,6 +694,7 @@ async fn guest_services_are_told_before_a_capture_and_after_a_start_from_a_point
 /// answering after-wake only after `slow`.
 async fn hibernated_with_a_slow_wake(
     slow: Duration,
+    hooks: &[virtax_cluster::configuration::Hook],
 ) -> (
     Trial,
     Arc<ServicesProcesses>,
@@ -707,6 +709,7 @@ async fn hibernated_with_a_slow_wake(
     let parts = trial.directory.path().join("services");
     let guests = crate::services::Guests::default();
     guests.put("echo", service_part(&parts, "echo"));
+    guests.hears_of("echo", hooks);
     let processes = Arc::new(ServicesProcesses::default());
     want(
         &trial.local,
@@ -754,7 +757,7 @@ async fn wake(trial: &Trial) {
 #[tokio::test]
 async fn a_begin_task_replaced_while_a_wake_is_told_tells_it_once_and_before_the_machine_runs() {
     let (trial, processes, guests, working) =
-        hibernated_with_a_slow_wake(Duration::from_millis(1500)).await;
+        hibernated_with_a_slow_wake(Duration::from_millis(1500), &[Hook::AfterWake]).await;
     let before = processes.said().len();
     wake(&trial).await;
     processes.until_said("asked HOOK_AFTER_WAKE").await;
@@ -783,9 +786,32 @@ async fn a_begin_task_replaced_while_a_wake_is_told_tells_it_once_and_before_the
 }
 
 #[tokio::test]
+async fn a_machine_whose_services_asked_for_no_wake_runs_without_waiting_for_one() {
+    let (trial, processes, _guests, working) =
+        hibernated_with_a_slow_wake(Duration::from_millis(3000), &[Hook::BeforeCapture]).await;
+    let since = Instant::now();
+    wake(&trial).await;
+    want(&trial.local, phase_of("m", Phase::Running)).await;
+    assert!(
+        since.elapsed() < Duration::from_millis(2500),
+        "it waited {:?} for a moment none of its services asked for",
+        since.elapsed()
+    );
+    assert!(
+        !processes
+            .said()
+            .iter()
+            .any(|said| said == "answered HOOK_AFTER_WAKE"),
+        "{:?}",
+        processes.said()
+    );
+    trial.end(working).await;
+}
+
+#[tokio::test]
 async fn a_capture_asked_while_a_wake_is_told_waits_for_it() {
     let (trial, processes, _guests, working) =
-        hibernated_with_a_slow_wake(Duration::from_millis(1000)).await;
+        hibernated_with_a_slow_wake(Duration::from_millis(1000), &[Hook::AfterWake]).await;
     let before = processes.said().len();
     wake(&trial).await;
     processes.until_said("asked HOOK_AFTER_WAKE").await;

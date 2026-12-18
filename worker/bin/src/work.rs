@@ -666,33 +666,6 @@ async fn moment_told(machine: &MachineId, after: &After, orders: &Orders) {
         .await;
 }
 
-/// Before a capture is told: the moment of the start before it, told first.
-/// It waits as long as a capture waits for its answers; a moment that has not
-/// begun to be told by then is not told at all, so that no service hears of
-/// a wake after the capture that came after it.
-async fn moment_before_capture(machine: &MachineId, after: &After) {
-    let mut seen = after.subscribe();
-    let waited = tokio::time::timeout(
-        crate::services::hooks::WAIT,
-        seen.wait_for(|now| *now == Moment::None),
-    )
-    .await;
-    if waited.is_err() {
-        after.send_if_modified(|now| match *now {
-            Moment::Waiting { moment, .. } => {
-                tracing::warn!(
-                    %machine,
-                    moment = moment.as_str_name(),
-                    "the moment of the machine's start was not told before the capture; it is not told after it"
-                );
-                *now = Moment::None;
-                true
-            }
-            Moment::None | Moment::Telling { .. } => false,
-        });
-    }
-}
-
 impl Running {
     fn reached(&self, wanted: &Machine) -> bool {
         wanted.begin.is_none()
@@ -6526,6 +6499,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     running.boots = boots;
                     running.telling = None;
                     running.begun = Arc::new(AtomicBool::new(false));
+                    running.after.send_replace(Moment::None);
                     running.library_checked = Arc::default();
                     running.given = Given::default();
                     running.altered = alter::Altered::default();
@@ -7450,6 +7424,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             beginning.answered();
             answering.store(true, Ordering::Release);
             moment_told(&machine, &after, &told_orders).await;
+            // A machine carried on had begun already: once its services have
+            // heard, it runs, without waiting for the library's check.
+            let report = match (begun.load(Ordering::Acquire), report) {
+                (true, Some((cluster, running))) => {
+                    cluster.register(running);
+                    None
+                }
+                (_, report) => report,
+            };
             if let Some(library) = library {
                 match crate::services::library::ensure(&machine, &mut told_orders, &library).await {
                     Ok(_) => library_checked.store(true, Ordering::Release),
@@ -7937,8 +7920,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     true => None,
                     false => crate::services::hooks::after_start(state, id, wanted.from.as_ref()),
                 };
-                let holds =
-                    !crate::services::guest::services_of(wanted.begin.as_deref()).is_empty();
+                let holds = moment
+                    .is_some_and(|moment| self.shared.guests.hear(wanted.begin.as_deref(), moment));
                 let since = Instant::now();
                 running
                     .after
@@ -8494,7 +8477,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
         let was = running.phase;
         if was == Phase::Running && found.begin.is_some() && held_for == HeldFor::Point {
-            moment_before_capture(id, &running.after).await;
+            // The moment of the start before it is told first, by this
+            // capture when nothing has begun to tell it: once, in order.
+            moment_told(id, &running.after, &running.orders).await;
             crate::services::hooks::tell(
                 id,
                 &mut running.orders,
