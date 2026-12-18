@@ -1148,6 +1148,9 @@ fn asks_for_the_gateway(machine: Ipv4Addr, sequence: u32) -> Vec<u8> {
 /// Where the number of an ARP frame read from a tap's queue is.
 const SEQUENCE_AT: usize = VIRTIO_HEADER + 42;
 
+/// The number of the warm-up question, never one of the counted ones.
+const WARM_UP: u32 = u32::MAX;
+
 /// What came of a machine's questions while its worker's network was
 /// opened again: the tap's program before and after, how many questions it
 /// sent and how many were answered.
@@ -1264,9 +1267,20 @@ fn across_the_restart(
             }
         });
     }
+    // The tap's queue may drop the first frame it gives the reader under
+    // load (its own tx_dropped): a warm-up question, outside the count, is
+    // asked until it is answered, so that what is counted is the change.
+    let mut queue = queue;
+    let warmed = (0..50).any(|_| {
+        queue
+            .write_all(&asks_for_the_gateway(machine, WARM_UP))
+            .expect("the machine sends");
+        std::thread::sleep(Duration::from_millis(100));
+        answered.lock().expect("the answers").remove(&WARM_UP)
+    });
+    assert!(warmed, "the warm-up question is never answered");
     let sender = {
         let (sending, sent) = (Arc::clone(&sending), Arc::clone(&sent));
-        let mut queue = queue;
         std::thread::spawn(move || {
             let mut sequence: u32 = 0;
             while sending.load(Ordering::SeqCst) {
