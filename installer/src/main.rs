@@ -93,10 +93,11 @@ Quickstart:
        virtax-install up cluster.toml
 
 Requirements:
-  - Target hosts: Ubuntu 24.04 x86_64 with systemd
+  - Target hosts: a Debian-based Linux on x86_64 with systemd, such as Ubuntu 24.04 or later or Debian
   - Access: non-interactive SSH (~/.ssh/config, ssh-agent, ProxyJump) and passwordless sudo
-  - Workers: /dev/kvm, NVMe-oF storage (a file pool only in a cluster of one worker), and exactly
-    a kernel the release carries virtax_host.ko for (6.17 or later; no Debian kernel)
+  - Workers: /dev/kvm, NVMe-oF storage (a file pool only in a cluster of one worker), and a
+    kernel of 6.17 or later the host module is built for on the worker (a distribution's
+    generic kernel: some cloud flavours lack what the module needs)
 
 State & Releases:
   - Generated cluster secrets (kek, node-key, default CA, operator api-key) are saved in
@@ -121,7 +122,7 @@ drained first, added nodes are joined, and removed nodes are drained and left cl
 #[derive(Parser)]
 #[command(
     name = "virtax-install",
-    about = "Install and configure a Virtax cluster on Ubuntu servers over SSH",
+    about = "Install and configure a Virtax cluster on Debian-based servers over SSH",
     after_help = ROOT_AFTER_HELP
 )]
 struct Flags {

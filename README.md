@@ -209,7 +209,7 @@ The SDKs come with short programs for the things people build most:
 | `virtax` on npm | your programs | `sdk/typescript/` |
 | `virtax` on crates.io | your Rust programs | `sdk/rust/` |
 
-Every node runs Linux on x86-64, and workers need KVM and a kernel the release has virtax's host module for. [Install a cluster](https://docs.virtax.dev/setup/install) says how to set up a cluster from a release. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
+Every node runs a Debian-based Linux on x86-64, such as Ubuntu 24.04 or later or Debian 13; distributions that take the .rpm are coming. Workers need KVM and a kernel of 6.17 or later, which DKMS builds virtax's host module for. [Install a cluster](https://docs.virtax.dev/setup/install) says how to set up a cluster from a release. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
 
 ## Documentation
 
