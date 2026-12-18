@@ -318,6 +318,10 @@ fn package_then(host: Host, then: &str) -> Ran {
         "drop_prebuilt_module",
         "package_plan_others",
         "apt_get",
+        "packaging",
+        "module_package_for_host",
+        "install_module_rpm",
+        "rpm_plan_others",
         "install_package_module",
     ]
     .map(|name| here(install_node_function(name)))

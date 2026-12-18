@@ -193,8 +193,12 @@ exit 1
     let functions = [
         "apt_has",
         "archive_unanswered",
+        "dnf_has",
         "kernel_new_enough",
         "module_buildable",
+        "module_buildable_rpm",
+        "packaging",
+        "version_at_least",
     ]
     .iter()
     .map(|name| install_node_function(name).unwrap_or_default())
@@ -1132,39 +1136,56 @@ fi
     )
 }
 
-/// A host's check that it is of a kind the installer knows: a distribution of Debian's family, as it says of itself
-/// (its id, or an id it says it is like, is debian or ubuntu), that installs packages with apt and dpkg. Another is
-/// refused with what it says it is. Read from `$osrelease` (the host's /etc/os-release, else /usr/lib/os-release,
+/// A host's check that it is of a kind the installer knows, as it says of itself (its id, or an id it says it is
+/// like): a distribution of Debian's family (debian or ubuntu) that installs packages with apt and dpkg, or Fedora
+/// (fedora) with dnf and rpm. RHEL's family (rhel or centos) is refused for its kernel, any other as not known. Read from `$osrelease` (the host's /etc/os-release, else /usr/lib/os-release,
 /// unless a test gives another).
 pub(crate) const DISTRIBUTION_CHECK: &str = r#"if [ -z "${osrelease:-}" ]; then
     osrelease=/etc/os-release
     [ -r "$osrelease" ] || [ ! -r /usr/lib/os-release ] || osrelease=/usr/lib/os-release
 fi
 if [ ! -r "$osrelease" ]; then
-    echo "there is no /etc/os-release on this host (nor /usr/lib/os-release) to say which distribution it is: the installer knows Debian's family (Ubuntu, Debian and what is built on them)" >&2
+    echo "there is no /etc/os-release on this host (nor /usr/lib/os-release) to say which distribution it is: the installer knows Debian's family (Ubuntu, Debian and what is built on them) and Fedora" >&2
     exit 1
 fi
 os_id=$( [ -r "$osrelease" ] && . "$osrelease" && echo "${ID:-}" || true)
 os_like=$( [ -r "$osrelease" ] && . "$osrelease" && echo "${ID_LIKE:-}" || true)
-debian_family=0
+family=""
 for word in $os_id $os_like; do
-    case $word in debian | ubuntu) debian_family=1 ;; esac
+    case $word in
+    debian | ubuntu) [ -n "$family" ] || family=debian ;;
+    rhel | centos) family=rhel ;;
+    fedora) [ "$family" = rhel ] || [ -n "$family" ] || family=fedora ;;
+    esac
 done
-if [ "$debian_family" -eq 0 ]; then
-    known="it knows Debian's family (Ubuntu, Debian and what is built on them)"
+known="it knows Debian's family (Ubuntu, Debian and what is built on them) and Fedora"
+case $family in
+debian) tools="apt-get dpkg" ;;
+fedora) tools="dnf rpm" ;;
+rhel)
+    echo "this host is $os_id, of RHEL's family, whose kernel is 6.12, and the host module needs 6.17 or later: $known" >&2
+    exit 1
+    ;;
+*)
     if [ -z "$os_id" ]; then
         echo "this host does not say which distribution it is ($osrelease names none), which the installer needs: $known" >&2
     elif [ -z "$os_like" ]; then
         echo "this host is $os_id, which the installer does not know yet: $known" >&2
     else
-        family=$(echo $os_like | awk '{ for (i = 1; i <= NF; i++) printf "%s%s", (i == 1 ? "" : (i == NF ? " and " : ", ")), $i }')
-        echo "this host is $os_id, of the family of $family, which the installer does not know yet: $known" >&2
+        named=$(echo $os_like | awk '{ for (i = 1; i <= NF; i++) printf "%s%s", (i == 1 ? "" : (i == NF ? " and " : ", ")), $i }')
+        echo "this host is $os_id, of the family of $named, which the installer does not know yet: $known" >&2
     fi
     exit 1
-fi
-for tool in apt-get dpkg; do
-    command -v "$tool" >/dev/null 2>&1 ||
-        { echo "this host is $os_id, of Debian's family, and has no $tool: the installer installs packages with apt and dpkg" >&2; exit 1; }
+    ;;
+esac
+for tool in $tools; do
+    command -v "$tool" >/dev/null 2>&1 || {
+        case $family in
+        debian) echo "this host is $os_id, of Debian's family, and has no $tool: the installer installs packages with apt and dpkg" >&2 ;;
+        fedora) echo "this host is $os_id, of Fedora's family, and has no $tool: the installer installs packages with dnf and rpm" >&2 ;;
+        esac
+        exit 1
+    }
 done
 "#;
 

@@ -573,7 +573,7 @@ fn packages_for(role: &str, single_node: bool) -> String {
         .expect("env");
     }
     sh(&format!(
-        "role={role}\nsingle_node_root={root}\nsay() {{ :; }}\ndpkg() {{ return 1; }}\napt_get() {{ [ \"$1\" != install ] || echo \"${{*:5}}\" >> {root}/asked; }}\n{}ensure_packages\ncat {root}/asked",
+        "role={role}\nsingle_node_root={root}\nsay() {{ :; }}\npackaging() {{ echo deb; }}\ndpkg() {{ return 1; }}\napt_get() {{ [ \"$1\" != install ] || echo \"${{*:5}}\" >> {root}/asked; }}\n{}ensure_packages\ncat {root}/asked",
         function("ensure_packages"),
         root = root.path().display(),
     ))
@@ -594,5 +594,19 @@ fn on_a_single_node_the_control_node_s_run_brings_nft_which_makes_the_network() 
     assert_eq!(
         packages_for("ingress", false),
         "ca-certificates curl nftables\n"
+    );
+}
+
+#[test]
+fn a_host_that_takes_the_rpm_has_its_missing_packages_installed_by_dnf() {
+    let root = TempDir::new().expect("a directory");
+    let said = sh(&format!(
+        "role=worker\nsingle_node_root={root}\nsay() {{ :; }}\npackaging() {{ echo rpm; }}\nrpm() {{ [ \"$2\" = curl ]; }}\ndnf_do() {{ echo \"$*\" >> {root}/asked; }}\n{}ensure_packages\ncat {root}/asked",
+        function("ensure_packages"),
+        root = root.path().display(),
+    ));
+    assert_eq!(
+        said, "install ca-certificates kmod nftables e2fsprogs\n",
+        "what rpm says is installed is not asked again"
     );
 }

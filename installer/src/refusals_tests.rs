@@ -205,8 +205,10 @@ fn a_port_the_ingress_node_takes_for_itself_where_the_host_listens_already_is_na
 }
 
 /// Runs the preflight's check of the host's distribution on a host whose /etc/os-release is `said` (none when empty),
-/// with apt-get and dpkg when `apt` says so: whether it passed, and what it said.
-fn distribution(said: &str, apt: bool) -> (bool, String) {
+/// with the package tools `tools`: whether it passed, and what it said.
+const APT_TOOLS: &[&str] = &["apt-get", "dpkg"];
+
+fn distribution(said: &str, tools: &[&str]) -> (bool, String) {
     let dir = TempDir::new().expect("a directory");
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).expect("bin");
@@ -216,10 +218,8 @@ fn distribution(said: &str, apt: bool) -> (bool, String) {
         .expect("sh runs");
     let awk = String::from_utf8_lossy(&awk.stdout).trim().to_owned();
     std::os::unix::fs::symlink(&awk, bin.join("awk")).expect("awk");
-    if apt {
-        for tool in ["apt-get", "dpkg"] {
-            executable(&bin.join(tool), "#!/bin/sh\nexit 0\n");
-        }
+    for tool in tools {
+        executable(&bin.join(tool), "#!/bin/sh\nexit 0\n");
     }
     let release = dir.path().join("os-release");
     if !said.is_empty() {
@@ -242,7 +242,8 @@ fn distribution(said: &str, apt: bool) -> (bool, String) {
 }
 
 #[test]
-fn a_host_of_debian_s_family_is_known_by_what_it_says_of_itself_and_another_is_named() {
+fn a_host_of_debian_s_family_or_fedora_is_known_by_what_it_says_of_itself_and_another_is_named() {
+    const DNF: &[&str] = &["dnf", "rpm"];
     for known in [
         "PRETTY_NAME=\"Ubuntu 24.04.3 LTS\"\nID=ubuntu\nID_LIKE=debian\n",
         "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nID=debian\n",
@@ -250,32 +251,58 @@ fn a_host_of_debian_s_family_is_known_by_what_it_says_of_itself_and_another_is_n
         "NAME=\"Linux Mint\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\n",
         "NAME=\"Pop!_OS\"\nID=pop\nID_LIKE=\"ubuntu debian\"\n",
     ] {
-        assert_eq!(distribution(known, true), (true, String::new()), "{known}");
+        assert_eq!(
+            distribution(known, APT_TOOLS),
+            (true, String::new()),
+            "{known}"
+        );
     }
-    let knows = "it knows Debian's family (Ubuntu, Debian and what is built on them)";
     assert_eq!(
-        distribution("NAME=\"Fedora Linux\"\nID=fedora\n", true),
-        (
-            false,
-            format!("this host is fedora, which the installer does not know yet: {knows}")
-        )
+        distribution("NAME=\"Fedora Linux\"\nID=fedora\nVERSION_ID=44\n", DNF),
+        (true, String::new()),
+        "Fedora, with dnf and rpm"
     );
     assert_eq!(
-        distribution(
+        distribution("NAME=\"Fedora Linux\"\nID=fedora\n", APT_TOOLS),
+        (
+            false,
+            "this host is fedora, of Fedora's family, and has no dnf: the installer installs packages with dnf and rpm".to_owned()
+        )
+    );
+    let knows = "it knows Debian's family (Ubuntu, Debian and what is built on them) and Fedora";
+    for (said, id) in [
+        (
             "NAME=\"Rocky Linux\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n",
-            true
+            "rocky",
         ),
         (
-            false,
-            format!(
-                "this host is rocky, of the family of rhel, centos and fedora, which the installer does not know yet: {knows}"
-            )
-        )
-    );
+            "NAME=\"Red Hat Enterprise Linux\"\nID=\"rhel\"\nID_LIKE=\"fedora\"\n",
+            "rhel",
+        ),
+        (
+            "NAME=\"CentOS Stream\"\nID=\"centos\"\nID_LIKE=\"rhel fedora\"\n",
+            "centos",
+        ),
+        (
+            "NAME=\"AlmaLinux\"\nID=\"almalinux\"\nID_LIKE=\"rhel centos fedora\"\n",
+            "almalinux",
+        ),
+    ] {
+        assert_eq!(
+            distribution(said, DNF),
+            (
+                false,
+                format!(
+                    "this host is {id}, of RHEL's family, whose kernel is 6.12, and the host module needs 6.17 or later: {knows}"
+                )
+            ),
+            "{said}"
+        );
+    }
     assert_eq!(
         distribution(
             "NAME=\"openSUSE Tumbleweed\"\nID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n",
-            true
+            &["zypper", "rpm"]
         )
         .1,
         format!(
@@ -283,19 +310,23 @@ fn a_host_of_debian_s_family_is_known_by_what_it_says_of_itself_and_another_is_n
         )
     );
     assert_eq!(
-        distribution("ID=debian\n", false),
+        distribution("NAME=\"Arch Linux\"\nID=arch\n", &[]).1,
+        format!("this host is arch, which the installer does not know yet: {knows}")
+    );
+    assert_eq!(
+        distribution("ID=debian\n", &[]),
         (
             false,
             "this host is debian, of Debian's family, and has no apt-get: the installer installs packages with apt and dpkg".to_owned()
         )
     );
-    let (passed, said) = distribution("", true);
+    let (passed, said) = distribution("", APT_TOOLS);
     assert!(!passed);
     assert!(
         said.starts_with("there is no /etc/os-release on this host (nor /usr/lib/os-release)"),
         "{said}"
     );
-    let (passed, said) = distribution("NAME=\"Something\"\n", true);
+    let (passed, said) = distribution("NAME=\"Something\"\n", APT_TOOLS);
     assert!(!passed);
     assert!(
         said.starts_with("this host does not say which distribution it is ("),
