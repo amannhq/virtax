@@ -1120,6 +1120,14 @@ async fn hear<C: Cluster>(
                     );
                     let answered = order.clone();
                     heard.change(|heard| {
+                        // A KnownStore that failed is ordered again at the
+                        // next look: until it is answered, warms wait.
+                        if let Order::KnownStore { store, .. } = &order
+                            && let Some(kept) =
+                                heard.store.as_mut().filter(|kept| kept.id == *store)
+                        {
+                            kept.fresh = true;
+                        }
                         if let Order::GiveUp(volume) = &order {
                             heard.giving_up.remove(volume);
                             if failed.takes_writes {
