@@ -4078,8 +4078,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// detached from a machine that is not removed, which no letting go of
     /// a machine's disks reaches. The storage server asked for the volume's
     /// record of this worker's view, and a view only moves on, so a volume
-    /// gone from it is removed; one being made is not gone.
+    /// gone from it is removed, once the worker follows the cluster; one being
+    /// made is not gone.
     fn drop_removed_not_served(&self, state: &State) {
+        // A worker that does not follow the cluster yet, one started again,
+        // may have a view that lacks a volume agreed before its start: gone
+        // from it is no sign of a removal until it follows.
+        if !self.shared.parts.cluster.follows_now() {
+            return;
+        }
         let heard = &self.shared.parts.link.heard;
         let gone: Vec<VolumeName> = heard.read(|heard| {
             heard
