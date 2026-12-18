@@ -273,7 +273,7 @@ pub async fn run(
     drain_timeout: Duration,
     license: Option<&str>,
 ) -> Result<()> {
-    let spec = ClusterSpec::load(cluster_path)?;
+    let mut spec = ClusterSpec::load(cluster_path)?;
     let state_path = match state_dir {
         Some(path) => path.to_path_buf(),
         None => default_state_dir(cluster_path),
@@ -281,7 +281,7 @@ pub async fn run(
 
     let need_default_ca = spec.cluster.issuers.is_empty();
     let mut state = ClusterState::load_or_init(&state_path, need_default_ca)?;
-    let rendered = render_all(&spec, &state)?;
+    let mut rendered = render_all(&spec, &state)?;
     if let Some(text) = license {
         virtax_license::read_for_any_cluster(text)
             .map_err(|why| crate::failure::Failure::NotTaken { why })?;
@@ -295,7 +295,8 @@ pub async fn run(
         return Ok(());
     }
 
-    let base_url = spec.release.url.trim_end_matches('/');
+    let base_url = spec.release.url.trim_end_matches('/').to_owned();
+    let base_url = base_url.as_str();
     let manifest = fetch_manifest(base_url, &spec.release.version).await?;
     println!(
         "virtax-install: target release {} (the host module built on each worker from {})",
@@ -306,10 +307,28 @@ pub async fn run(
             .unwrap_or("no package: this installer refuses its workers")
     );
 
-    let changes_a_running_cluster = preflight(&spec, &manifest, &state).await?;
+    let (changes_a_running_cluster, hosts) = preflight(&spec, &manifest, &state).await?;
+    if let Some(one) = crate::one_host::look(&spec, &hosts).await? {
+        crate::one_host::place(&mut spec, one)?;
+        spec.validate()?;
+        rendered = render_all(&spec, &state)?;
+        println!(
+            "virtax-install: every node is on one host, a single node: each takes an address of its own from {} (worker {}, ingress {}, control {}); the API is reached at {}",
+            one.range,
+            one.worker(),
+            one.ingress(),
+            one.control(),
+            spec.control
+                .first()
+                .and_then(|node| node.api_listen)
+                .map(|at| at.to_string())
+                .unwrap_or_default()
+        );
+    }
     rules_followed(&spec, &manifest, &state, changes_a_running_cluster).await?;
     somewhere_to_move(&spec, &rendered, &manifest.version, &state).await?;
 
+    single_node_files(&spec).await?;
     install_controls(&spec, &rendered, base_url, &manifest.version).await?;
     ensure_operator_key(&spec, &mut state).await?;
 
@@ -469,7 +488,7 @@ async fn preflight(
     spec: &ClusterSpec,
     manifest: &ReleaseManifest,
     state: &ClusterState,
-) -> Result<bool> {
+) -> Result<(bool, BTreeMap<String, String>)> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
     let mut asked = asking(spec)?;
@@ -555,7 +574,7 @@ async fn preflight(
     failed.extend(addresses_by_host(&hosts, &addresses(spec)));
     preflight_refusal(failed)?;
     not_this_cluster(others)?;
-    Ok(changes_release(&running, &manifest.version))
+    Ok((changes_release(&running, &manifest.version), hosts))
 }
 
 /// Whether a run that installs `version` changes the release of a host
@@ -679,6 +698,34 @@ async fn somewhere_to_move(
         Some(failure) => Err(failure.into()),
         None => Ok(()),
     }
+}
+
+/// The first change of a run, after its last refusal: on a single node, what makes its network is written to its
+/// host before control is installed there; on any other cluster it is removed from every node's host, so that a host
+/// that was a single node is taken back from it as its nodes are installed again (install-node.sh takes the network
+/// off a host without the file).
+async fn single_node_files(spec: &ClusterSpec) -> Result<()> {
+    for (target, env) in crate::one_host::single_node_files(spec) {
+        match env {
+            Some(env) => {
+                ssh::write_root_file(&target, crate::one_host::SINGLE_NODE_ENV, &env, "0644")
+                    .await?;
+            }
+            None => {
+                let removed = ssh::run(
+                    &target,
+                    &format!("sudo rm -fv -- {}", crate::one_host::SINGLE_NODE_ENV),
+                )
+                .await?;
+                if !removed.stdout.trim().is_empty() {
+                    println!(
+                        "virtax-install: {target} is no single node any more: its single node's network is taken off as its nodes are installed"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The higher of the rules answered so far and `rules`: every control node
