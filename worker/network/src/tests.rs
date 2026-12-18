@@ -1143,85 +1143,188 @@ fn asks_for_the_gateway(machine: Ipv4Addr, sequence: u16) -> Vec<u8> {
     frame
 }
 
-#[test]
-#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
-fn a_reopened_network_puts_its_own_program_on_a_running_machines_tap_dropping_none_of_its_packets()
-{
+/// What came of a machine's questions while its worker's network was
+/// opened again: the tap's program before and after, how many questions it
+/// sent and how many were answered.
+struct AcrossTheRestart {
+    before: Vec<u32>,
+    after: Vec<u32>,
+    sent: u32,
+    /// Of `sent`, how many while the network was dropped, opened again and
+    /// taking the taps.
+    during: u32,
+    answered: u32,
+}
+
+/// A machine on a tap of `settings`' network asks for the gateway every
+/// 0.2 ms while the network is dropped, `between` runs, the network opens
+/// again, `first` runs on it, and it takes the taps of the machines found
+/// running, this one among them.
+fn across_the_restart(
+    settings: &Settings,
+    name: &str,
+    between: impl FnOnce(&Settings),
+    first: impl FnOnce(&mut Network),
+) -> AcrossTheRestart {
     use std::io::{Read, Write};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+    let mut network = Network::open(settings.clone()).expect("the network opens");
+    let machine = Ipv4Addr::new(10, 1, 2, 3);
+    let name = tap(name);
+    let index = network
+        .tap(&name, crate::Scope::Cluster, machine)
+        .expect("the tap");
+    network.apply(&routes(&name)).expect("apply");
+    let before = programs(&[(index, TcAttachType::Ingress)]);
+
+    let queue = crate::system::queue(&name).expect("the tap's queue");
+    let mut reading = queue.try_clone().expect("the queue again");
+    let (sending, answered, sent) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU32::new(0)),
+    );
+    {
+        let answered = Arc::clone(&answered);
+        std::thread::spawn(move || {
+            let mut frame = [0_u8; 2048];
+            while let Ok(got) = reading.read(&mut frame) {
+                let arp = &frame[VIRTIO_HEADER.min(got)..got];
+                if arp.len() >= 22 && arp[12..14] == [0x08, 0x06] && arp[20..22] == [0, 2] {
+                    answered.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+    }
+    let sender = {
+        let (sending, sent) = (Arc::clone(&sending), Arc::clone(&sent));
+        let mut queue = queue;
+        std::thread::spawn(move || {
+            let mut sequence: u16 = 0;
+            while sending.load(Ordering::SeqCst) {
+                queue
+                    .write_all(&asks_for_the_gateway(machine, sequence))
+                    .expect("the machine sends");
+                sent.fetch_add(1, Ordering::SeqCst);
+                sequence = sequence.wrapping_add(1);
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+
+    let sent_before = sent.load(Ordering::SeqCst);
+    drop(network);
+    between(settings);
+    let mut network = Network::open(settings.clone()).expect("the network opens again");
+    first(&mut network);
+    network.take_the_taps(&[crate::FoundTap {
+        tap: name.clone(),
+        scope: crate::Scope::Cluster,
+        address: machine,
+    }]);
+    let during = sent.load(Ordering::SeqCst) - sent_before;
+    std::thread::sleep(Duration::from_millis(300));
+    sending.store(false, Ordering::SeqCst);
+    sender.join().expect("the sender");
+    // Every question sent has had time to be answered: an answer comes back
+    // within microseconds.
+    std::thread::sleep(Duration::from_millis(500));
+    let after = programs(&[(index, TcAttachType::Ingress)]);
+    assert_eq!(
+        attached(index, TcAttachType::Ingress),
+        [kernel_name("at_the_machine")],
+        "one program on the tap, the machine's"
+    );
+    let result = AcrossTheRestart {
+        before,
+        after,
+        sent: sent.load(Ordering::SeqCst),
+        during,
+        answered: answered.load(Ordering::SeqCst),
+    };
+    drop(network);
+    result
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_reopened_network_puts_its_own_program_on_a_running_machines_tap_dropping_none_of_its_packets()
+{
     isolated("retake", |settings| {
-        let mut network = Network::open(settings.clone()).expect("the network opens");
-        let machine = Ipv4Addr::new(10, 1, 2, 3);
-        let name = tap("vx-retake");
-        let index = network
-            .tap(&name, crate::Scope::Cluster, machine)
-            .expect("the tap");
-        network.apply(&routes(&name)).expect("apply");
-        let before = programs(&[(index, TcAttachType::Ingress)]);
-
-        let queue = crate::system::queue(&name).expect("the tap's queue");
-        let mut reading = queue.try_clone().expect("the queue again");
-        let (sending, answered, sent) = (
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(AtomicU32::new(0)),
-            Arc::new(AtomicU32::new(0)),
-        );
-        let reader = {
-            let answered = Arc::clone(&answered);
-            std::thread::spawn(move || {
-                let mut frame = [0_u8; 2048];
-                while let Ok(got) = reading.read(&mut frame) {
-                    let arp = &frame[VIRTIO_HEADER..got];
-                    if arp.len() >= 22 && arp[12..14] == [0x08, 0x06] && arp[20..22] == [0, 2] {
-                        answered.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-            })
-        };
-        let sender = {
-            let (sending, sent) = (Arc::clone(&sending), Arc::clone(&sent));
-            let mut queue = queue;
-            std::thread::spawn(move || {
-                let mut sequence: u16 = 0;
-                while sending.load(Ordering::SeqCst) {
-                    queue
-                        .write_all(&asks_for_the_gateway(machine, sequence))
-                        .expect("the machine sends");
-                    sent.fetch_add(1, Ordering::SeqCst);
-                    sequence = sequence.wrapping_add(1);
-                    std::thread::sleep(Duration::from_micros(200));
-                }
-            })
-        };
-        std::thread::sleep(Duration::from_millis(300));
-
-        drop(network);
-        let network = Network::open(settings).expect("the network opens again");
-        std::thread::sleep(Duration::from_millis(300));
-        sending.store(false, Ordering::SeqCst);
-        sender.join().expect("the sender");
-        std::thread::sleep(Duration::from_millis(300));
-
-        let after = programs(&[(index, TcAttachType::Ingress)]);
-        assert_eq!(
-            attached(index, TcAttachType::Ingress),
-            [kernel_name("at_the_machine")],
-            "one program on the tap, the machine's"
-        );
+        let across = across_the_restart(&settings, "vx-retake", |_| {}, |_| {});
         assert_ne!(
-            after, before,
+            across.after, across.before,
             "the tap runs the program the network loaded again"
         );
-        let (sent, answered) = (sent.load(Ordering::SeqCst), answered.load(Ordering::SeqCst));
-        assert!(sent > 500, "the machine sent {sent}");
+        assert!(
+            across.during > 0,
+            "the machine sent nothing while the network was opened again"
+        );
         assert_eq!(
-            answered, sent,
+            across.answered, across.sent,
             "every question across the change is answered"
         );
-        drop(network);
-        drop(reader);
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_tap_whose_link_refuses_the_new_program_keeps_its_old_one_and_answers_on() {
+    isolated("retake-refused", |settings| {
+        let pin = settings.pins.join(TAPS).join("vx-refused");
+        let across = across_the_restart(
+            &settings,
+            "vx-refused",
+            |_| {},
+            |network| network.refuse_updates = true,
+        );
+        assert_eq!(
+            across.after, across.before,
+            "the tap keeps the program it had"
+        );
+        assert!(pin.exists(), "the tap's link stays pinned");
+        assert!(
+            across.during > 0,
+            "the machine sent nothing while the network was opened again"
+        );
+        assert_eq!(
+            across.answered, across.sent,
+            "no question is left unanswered"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_tap_whose_map_another_build_made_anew_is_entered_again_before_its_program_changes() {
+    isolated("retake-remade", |settings| {
+        let across = across_the_restart(
+            &settings,
+            "vx-remade",
+            |settings| {
+                // What a build with another layout of the taps' map does: the
+                // pinned map is not taken, and one is made anew, empty.
+                std::fs::remove_file(settings.pins.join(names::TAPS)).expect("the taps' map pin");
+            },
+            |network| {
+                assert!(
+                    read::<u32, maps::Tap>(network, names::TAPS).is_empty(),
+                    "the taps' map was made anew, empty"
+                );
+            },
+        );
+        assert_ne!(across.after, across.before, "the tap runs the new program");
+        assert!(
+            across.during > 0,
+            "the machine sent nothing while the network was opened again"
+        );
+        assert_eq!(
+            across.answered, across.sent,
+            "the machine is answered across the change"
+        );
     });
 }
 

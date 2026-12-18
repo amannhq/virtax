@@ -232,6 +232,9 @@ pub struct Network {
     /// How many times the translation was written, for the tests.
     pub(crate) translations: u64,
     _watch: Watch,
+    /// A test's way to have every link update refused.
+    #[cfg(test)]
+    pub(crate) refuse_updates: bool,
 }
 
 /// What the packet programs counted over a while.
@@ -274,6 +277,15 @@ struct Tapped {
     index: u32,
     scope: Scope,
     address: Ipv4Addr,
+}
+
+/// A tap of a machine that ran on through the worker's restart, as the
+/// worker found it: the tap's name, and its net's scope and address.
+#[derive(Debug, Clone)]
+pub struct FoundTap {
+    pub tap: TapName,
+    pub scope: Scope,
+    pub address: Ipv4Addr,
 }
 
 /// The addresses whose connections are to be forgotten once `routes` apply
@@ -400,6 +412,8 @@ impl Network {
             translated: None,
             translations: 0,
             _watch: watch,
+            #[cfg(test)]
+            refuse_updates: false,
         };
         network.configure()?;
         attach(
@@ -414,7 +428,6 @@ impl Network {
             Hook::new(device, TcAttachType::Egress, Order::Last),
             &network.settings.pins.join(Program::FromThisHost.name()),
         )?;
-        network.take_the_taps()?;
         network.fabric = network.open_fabric()?;
         if let Some(outside) = &network.settings.outside {
             outside::keep(outside)?;
@@ -430,29 +443,41 @@ impl Network {
         Ok(network)
     }
 
-    /// Puts this build's program at the machine on every tap a worker before
-    /// it set up and that is there still, in the tap's pinned link: the
-    /// link takes the new program at once, so the machine's packets go on
-    /// with none dropped and none of its connections end. A machine that ran
-    /// on through the worker's restart is then under the same program as one
-    /// started after it, and no program of another build reads the maps.
-    /// A tap whose device is gone is left to be forgotten as before.
-    fn take_the_taps(&mut self) -> Result<(), Error> {
-        for pin in pinned_in(&self.settings.pins.join(TAPS))? {
+    /// Puts this build's program on the tap of every machine that ran on
+    /// through the worker's restart, as `found` says them: their entries in
+    /// the taps' maps first (made anew empty when a build changed their
+    /// layout), then the program in each tap's pinned link, updated in place
+    /// so that no packet of the machine meets a tap with no program. A tap
+    /// this network set up itself has its program already. A pinned tap that
+    /// no machine found has, or whose entry or link cannot be written, keeps
+    /// the program it had, said as an error: a running machine's tap is
+    /// never left without one.
+    pub fn take_the_taps(&mut self, found: &[FoundTap]) {
+        let pinned = match pinned_in(&self.settings.pins.join(TAPS)) {
+            Ok(pinned) => pinned,
+            Err(error) => {
+                error!(error = %error, "the taps' pins cannot be read: every running machine keeps the program it had");
+                return;
+            }
+        };
+        for pin in pinned {
             let Some(name) = pin.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
+            if self.tapped.keys().any(|tapped| tapped.as_str() == name) {
+                continue;
+            }
             let Some(index) = system::index(name) else {
                 continue;
             };
-            let connected = table::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS)?
-                .get(&index, 0)
-                .is_ok();
-            let program = match connected {
-                true => Program::AtTheConnectedMachine,
-                false => Program::AtTheMachine,
+            let Some(tap) = found.iter().find(|tap| tap.tap.as_str() == name) else {
+                error!(
+                    tap = name,
+                    index, "no machine found running has this tap: it keeps the program it had"
+                );
+                continue;
             };
-            if connected && !self.connected {
+            if matches!(tap.scope, Scope::Evpn(_)) && !self.connected {
                 error!(
                     tap = name,
                     index,
@@ -460,20 +485,112 @@ impl Network {
                 );
                 continue;
             }
-            attach(
-                &mut self.ebpf,
+            if let Err(error) = self.enter_tap(index, tap.scope, tap.address) {
+                error!(tap = name, index, error = %error, "the tap's entry cannot be written: it keeps the program it had");
+                continue;
+            }
+            let program = Program::at_the_tap(tap.scope);
+            match self.update(
                 program,
                 Hook::new(index, TcAttachType::Ingress, Order::Last),
                 &pin,
-            )?;
-            info!(
-                tap = name,
-                index,
-                program = program.name(),
-                "the tap runs this worker's program"
-            );
+            ) {
+                Ok(()) => {
+                    self.tapped.insert(
+                        tap.tap.clone(),
+                        Tapped {
+                            index,
+                            scope: tap.scope,
+                            address: tap.address,
+                        },
+                    );
+                    info!(
+                        tap = name,
+                        index,
+                        program = program.name(),
+                        "the tap of a machine that ran on runs this worker's program"
+                    );
+                }
+                Err(error) => {
+                    error!(tap = name, index, error = %error, "the tap's link cannot take this worker's program: it keeps the program it had");
+                }
+            }
         }
+        self.share_taps();
+    }
+
+    /// Puts `program` in the link pinned at `pin`, in place: the link is
+    /// opened and left pinned, so that whatever fails, the device keeps the
+    /// program it had.
+    fn update(&mut self, program: Program, hook: Hook, pin: &Path) -> Result<(), Error> {
+        #[cfg(test)]
+        if self.refuse_updates {
+            return Err(Error::Link {
+                path: pin.to_owned(),
+                source: aya::programs::links::LinkError::InvalidLink,
+            });
+        }
+        let link = FdLink::from(PinnedLink::from_pin(pin).map_err(|source| Error::Link {
+            path: pin.to_owned(),
+            source,
+        })?);
+        if !hook.holds(program, &link, pin)? {
+            return Err(Error::NoDevice(format!(
+                "{} is pinned for another device than {}",
+                pin.display(),
+                hook.index
+            )));
+        }
+        let classifier = classifier(&mut self.ebpf, program)?;
+        let failed = |source| Error::Program {
+            name: program.name(),
+            source,
+        };
+        let id = SchedClassifierLink::try_from(link)
+            .map_err(aya::programs::ProgramError::from)
+            .and_then(|link| classifier.attach_to_link(link))
+            .map_err(failed)?;
+        // The pin holds the link: this handle on it is let go, not detached.
+        drop(classifier.take_link(id).map_err(failed)?);
         Ok(())
+    }
+
+    /// Writes the entry of the tap at `index` for its net's `scope` and
+    /// `address`, and takes away one in the other scope's map.
+    fn enter_tap(&mut self, index: u32, scope: Scope, address: Ipv4Addr) -> Result<(), Error> {
+        match scope {
+            Scope::Cluster => {
+                forget::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS, &index)?;
+            }
+            Scope::Evpn(_) => forget::<u32, maps::Tap>(&mut self.ebpf, names::TAPS, &index)?,
+        }
+        match scope {
+            Scope::Cluster => table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?
+                .insert(
+                    &index,
+                    &maps::Tap {
+                        address: address.octets(),
+                    },
+                    0,
+                )
+                .map_err(|source| Error::Map {
+                    name: names::TAPS,
+                    source,
+                }),
+            Scope::Evpn(vni) => table::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS)?
+                .insert(
+                    &index,
+                    &maps::Scoped {
+                        vni: vni.get(),
+                        address: address.octets(),
+                    },
+                    0,
+                )
+                .map_err(|source| Error::Map {
+                    name: names::SCOPED_TAPS,
+                    source,
+                }),
+        }
     }
 
     /// The tunnel device to the fabric, made and given its program when this
@@ -795,39 +912,7 @@ impl Network {
             Hook::new(index, TcAttachType::Ingress, Order::Last),
             &pin,
         )?;
-        match scope {
-            Scope::Cluster => {
-                forget::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS, &index)?;
-            }
-            Scope::Evpn(_) => forget::<u32, maps::Tap>(&mut self.ebpf, names::TAPS, &index)?,
-        }
-        match scope {
-            Scope::Cluster => table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?
-                .insert(
-                    &index,
-                    &maps::Tap {
-                        address: address.octets(),
-                    },
-                    0,
-                )
-                .map_err(|source| Error::Map {
-                    name: names::TAPS,
-                    source,
-                })?,
-            Scope::Evpn(vni) => table::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS)?
-                .insert(
-                    &index,
-                    &maps::Scoped {
-                        vni: vni.get(),
-                        address: address.octets(),
-                    },
-                    0,
-                )
-                .map_err(|source| Error::Map {
-                    name: names::SCOPED_TAPS,
-                    source,
-                })?,
-        }
+        self.enter_tap(index, scope, address)?;
         self.tapped.insert(
             name.clone(),
             Tapped {
