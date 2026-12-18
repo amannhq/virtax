@@ -3886,6 +3886,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.slots
             .retain(|id, slot| slot.busy.is_some() || slot.running.is_some() || here.contains(id));
         self.drop_idle_volumes(&state);
+        self.drop_removed_not_served(&state);
         self.freeze_what_the_state_froze(&state);
         self.make_disks(&state);
         self.route();
@@ -4067,6 +4068,42 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         for volume in idle {
             if let LettingGo::By(order) = self.shared.letting_go(&volume, false) {
                 tracing::info!(%volume, "no machine here uses this warm volume; it is dropped");
+                self.shared.parts.link.order(order);
+            }
+        }
+    }
+
+    /// Lets go, as for a removal, each disk the storage server does not
+    /// serve whose volume the cluster no longer has: one removed alone,
+    /// detached from a machine that is not removed, which no letting go of
+    /// a machine's disks reaches. The storage server asked for the volume's
+    /// record of this worker's view, and a view only moves on, so a volume
+    /// gone from it is removed; one being made is not gone.
+    fn drop_removed_not_served(&self, state: &State) {
+        let heard = &self.shared.parts.link.heard;
+        let gone: Vec<VolumeName> = heard.read(|heard| {
+            heard
+                .behind
+                .keys()
+                .filter(|volume| {
+                    !state.volumes.contains_key(*volume)
+                        && !state.making.contains_key(*volume)
+                        && !heard.dropped.contains(*volume)
+                })
+                .cloned()
+                .collect()
+        });
+        for volume in gone {
+            let ordered = !heard
+                .unanswered(&|order| {
+                    matches!(order, Order::Drop { volume: of, removed: true } if *of == volume)
+                })
+                .is_empty();
+            if ordered {
+                continue;
+            }
+            if let LettingGo::By(order) = self.shared.letting_go(&volume, true) {
+                tracing::info!(%volume, "a disk this worker's storage server does not serve is removed: it is let go");
                 self.shared.parts.link.order(order);
             }
         }
