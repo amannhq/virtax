@@ -650,3 +650,58 @@ fn the_packages_are_asked_again_after_apt_s_update_and_nothing_is_installed_when
         "new lists that would bring libc6: nothing is installed"
     );
 }
+
+/// What programs_read_their_configurations does with a worker's program that has check-config --as when `has_as`,
+/// and that reads storage.toml unless `storage_unread`: whether the run goes on, and its words.
+fn configurations_read(has_as: bool, storage_unread: bool) -> (bool, String) {
+    let dir = TempDir::new().expect("a directory");
+    let program = dir.path().join("virtax-worker");
+    executable(
+        &program,
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*--help*) {} ;;\n*'--as storage'*) {} ;;\n*) exit 0 ;;\nesac\n",
+            if has_as {
+                "echo '      --as <READ_AS>'"
+            } else {
+                "echo '      --config <CONFIG>'"
+            },
+            if storage_unread {
+                "echo 'error: the pool local names no file' >&2; exit 1"
+            } else {
+                "echo ok"
+            }
+        ),
+    );
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "set -euo pipefail\nworker_program={}\nvirtax_etc={}\n{}(programs_read_their_configurations); echo \"went on $?\"",
+            program.display(),
+            dir.path().display(),
+            function("programs_read_their_configurations")
+        ))
+        .output()
+        .expect("bash runs");
+    (
+        String::from_utf8_lossy(&output.stdout).contains("went on 0"),
+        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    )
+}
+
+#[test]
+fn the_program_in_place_reads_storage_s_and_the_worker_s_configurations_before_they_are_started_again()
+ {
+    assert_eq!(configurations_read(true, false), (true, String::new()));
+    let (went_on, said) = configurations_read(true, true);
+    assert!(!went_on);
+    assert!(
+        said.starts_with("the storage server's program in place cannot read ")
+            && said.ends_with("storage.toml (error: the pool local names no file): the storage server and the worker are not started again, and run as they were"),
+        "{said}"
+    );
+    assert_eq!(
+        configurations_read(false, true),
+        (true, String::new()),
+        "a program of a release before check-config --as is not asked"
+    );
+}

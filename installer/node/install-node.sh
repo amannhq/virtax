@@ -420,8 +420,8 @@ side_upgrades() {
     else
         awk '
             /^[A-Z][a-z ]*:$/ { section = $0; next }
-            /^ / && section ~ /^(Installing|Upgrading)/ && $1 ~ /^kernel(-[a-z0-9]+)*$/ &&
-                $1 !~ /-(devel|headers|tools|doc|devel-matched)(-|$)/ { print $1 }
+            /^ / && section ~ /^(Installing|Upgrading)/ && $1 ~ /^kernel(-[a-z0-9]+)*$/ && $1 !~ /devel/ &&
+                ($1 == "kernel" || $1 ~ /-core$/ || $1 ~ /-modules/ || $1 ~ /-uki-/) { print $1 }
             /^ / && section ~ /^Upgrading/ && $1 == "glibc" { print $1 }'
     fi | sort -u | paste -sd ' ' -
 }
@@ -441,14 +441,14 @@ no_side_upgrade() {
         done
         [ "$listed" -eq 1 ] || return 0
         if ! plan=$(LC_ALL=C apt-get -s install --no-install-recommends "$@" 2>&1); then
-            echo "apt cannot say what installing what the run needs ($*) would do (it says: $(printf '%s\n' "$plan" | grep -m 1 '^E:' | sed 's/^E: //')); nothing on the host is changed" >&2
+            echo "apt cannot say what installing what the run needs ($*) would do (it says: $(printf '%s\n' "$plan" | grep -m 1 '^E:' | sed 's/^E: //')); nothing on the host is changed: see to what it says, and run up again" >&2
             return 1
         fi
         update="sudo apt-get update && sudo apt-get upgrade"
     else
         plan=$(LC_ALL=C sudo -n dnf install --assumeno --setopt=install_weak_deps=False "$@" 2>&1) || true
         if ! printf '%s\n' "$plan" | grep -qE 'Operation aborted|Nothing to do'; then
-            echo "dnf cannot say what installing what the run needs ($*) would do (it says: $(printf '%s\n' "$plan" | grep -m 1 -iE 'error|no match|problem' || printf '%s\n' "$plan" | tail -n 1)); nothing on the host is changed" >&2
+            echo "dnf cannot say what installing what the run needs ($*) would do (it says: $(printf '%s\n' "$plan" | grep -m 1 -iE 'error|no match|problem' || printf '%s\n' "$plan" | tail -n 1)); nothing on the host is changed: see to what it says, and run up again" >&2
             return 1
         fi
         update="sudo dnf upgrade --refresh"
@@ -2170,6 +2170,22 @@ restarts_for_its_program() {
     return 1
 }
 
+# Before the storage server and the worker are started again on the program in place, that program reads their
+# configurations as a start does: one it cannot read stops the run with its words, the programs running as they were.
+# A program of a release before it could say (no check-config --as) is not asked.
+programs_read_their_configurations() {
+    local program=${worker_program:-/usr/local/bin/virtax-worker} said
+    "$program" check-config --help 2>/dev/null | grep -q -- '--as' || return 0
+    if ! said=$("$program" check-config --as storage --config "${virtax_etc:-/etc/virtax}/storage.toml" 2>&1); then
+        echo "the storage server's program in place cannot read ${virtax_etc:-/etc/virtax}/storage.toml ($said): the storage server and the worker are not started again, and run as they were" >&2
+        exit 1
+    fi
+    if ! said=$("$program" check-config --as worker --config "${virtax_etc:-/etc/virtax}/worker.toml" 2>&1); then
+        echo "the worker's program in place cannot read ${virtax_etc:-/etc/virtax}/worker.toml ($said): the storage server and the worker are not started again, and run as they were" >&2
+        exit 1
+    fi
+}
+
 ensure_service() {
     local unit=$1 should_restart=$2
     systemctl enable "$unit" >/dev/null
@@ -2221,6 +2237,9 @@ control)
     ;;
 worker)
     systemctl enable virtax-storage.service virtax-worker.service >/dev/null
+    if [ "$restart_storage" -eq 1 ] || [ "$restart_worker" -eq 1 ]; then
+        programs_read_their_configurations
+    fi
     if [ "$restart_storage" -eq 1 ]; then
         if systemctl is-active --quiet virtax-worker.service; then
             systemctl stop virtax-worker.service
