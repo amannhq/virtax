@@ -777,32 +777,26 @@ fn a_host_that_holds_only_a_first_run_s_control_node_is_told_what_to_take_off() 
         "the service virtax-control: sudo systemctl disable --now virtax-control.service",
         "the service virtax-single-node: sudo systemctl disable --now virtax-single-node.service",
         "its units: sudo rm -rf /etc/systemd/system/virtax-*.service /etc/systemd/system/virtax-*.service.d && sudo systemctl daemon-reload",
-        "its programs: sudo rm -f /usr/local/bin/virtax-*",
+        "its programs: sudo rm -f /usr/local/bin/virtax-control",
         "its configuration, with the other state's keys: sudo rm -rf /etc/virtax",
         "what it recorded: sudo rm -rf /var/lib/virtax",
+        "nothing else: the packages it installed from the distribution (ca-certificates, curl, nftables) stay, and a new run takes them as they are",
     ];
     assert_eq!(
         left(false, None),
         all,
         "control never started: no cluster at all"
     );
-    assert_eq!(
-        left(true, Some("ID\tNAME\tMADE\tUSED\n")),
-        all,
-        "control ran and its cluster never had a key: nothing ever joined it"
-    );
-    assert!(
-        left(
-            true,
-            Some("ID\tNAME\tMADE\tUSED\nkey_1\tvirtax-install\t2026-12-18T16:58:59Z\t-\n")
-        )
-        .is_empty(),
-        "a cluster that had a key was whole: nothing is said of taking it off"
-    );
-    assert!(
-        left(true, None).is_empty(),
-        "control ran and does not answer: nothing can be said"
-    );
+    for keys in [
+        Some("ID\tNAME\tMADE\tUSED\n"),
+        Some("ID\tNAME\tMADE\tUSED\nkey_1\tvirtax-install\t2026-12-18T16:58:59Z\t-\n"),
+        None,
+    ] {
+        assert!(
+            left(true, keys).is_empty(),
+            "a control node that ran is never named, its keys listed, revoked or not answering: {keys:?}"
+        );
+    }
 }
 
 /// Steps that stop at the first file of a making until `go` says so, or until

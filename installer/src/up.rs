@@ -618,13 +618,14 @@ async fn preflight(
     Ok((changes_release(&running, &manifest.version), hosts, ours))
 }
 
-/// What a run says when the cluster the nodes `ours` run, with the keys of a state that held no API key, never had
-/// a key of whoever runs it: a first run made them and stopped before the cluster was whole.
+/// What a run says when the cluster the nodes `ours` run, with the keys of a state that held no API key, has no key
+/// of whoever runs it and no member but its control nodes: a first run made them and stopped before the cluster was
+/// whole.
 pub(crate) fn first_run_left(mut ours: Vec<String>) -> String {
     ours.sort();
     ours.dedup();
     format!(
-        "virtax-install: {} {} this state's keys, and the cluster never had a key of whoever runs it: a first run stopped before the cluster was whole, and this run carries it on",
+        "virtax-install: {} {} this state's keys, and the cluster has no key of whoever runs it and no worker or ingress node: a first run stopped before the cluster was whole, and this run carries it on",
         ours.join(", "),
         if ours.len() == 1 { "holds" } else { "hold" }
     )
@@ -633,11 +634,12 @@ pub(crate) fn first_run_left(mut ours: Vec<String>) -> String {
 /// How the run takes hosts `ours` that run with the keys of a state holding no API key, before it changes anything:
 /// whether it changes a running cluster, as the preflight found (`changes`), or carries a first run on. A first
 /// control node that was installed and never started made no cluster, and the run begins again on its host. One that
-/// ran is asked, as it runs and before any key is made, whether the cluster ever had a key of whoever runs it: none,
-/// and a first run stopped before the cluster was whole (a run makes that key before any other node joins), so no
-/// rules are asked; one, and it is a whole cluster whose key was lost from the state, however many of its nodes have
-/// left since: a key is made anew and its rules are asked as any running cluster's. A first control node that ran
-/// and does not answer is refused: whether the cluster was ever whole cannot be asked.
+/// ran is asked, as it runs, whether the cluster has a key of whoever runs it and whether it has a member (a worker or
+/// an ingress node). Neither, and a first run stopped before the cluster was whole (a run makes that key before any
+/// other node joins), so no rules are asked. Either, and it is a whole cluster, its key lost, its nodes gone or its
+/// keys all revoked: its rules are asked as any running cluster's. Both readings have a key made through it: the
+/// members are asked with it. A first control node that ran and does not answer is refused: whether the cluster was
+/// ever whole cannot be asked.
 async fn first_run_or_lost_key(
     spec: &ClusterSpec,
     state: &mut ClusterState,
@@ -668,14 +670,35 @@ async fn first_run_or_lost_key(
             first.ssh
         );
     };
-    if keys.stdout.trim() == "0" {
-        println!("{}", first_run_left(ours.to_vec()));
-        return Ok(false);
-    }
+    let none = keys.stdout.trim() == "0";
+    // Both readings need the key: the first run's own step makes it, and a whole cluster's has it made anew.
     let key = mint_key(first, 30).await?;
     state.save_api_key(&key)?;
+    if none {
+        let session = ControlSession::connect_leader(&spec.control, &key).await?;
+        let nodes = session.nodes().await;
+        session.close().await;
+        let members: Vec<String> = nodes?
+            .members
+            .iter()
+            .filter_map(|member| {
+                crate::control_api::member_name_and_kind(member).map(|(name, _)| name.to_owned())
+            })
+            .collect();
+        if members.is_empty() {
+            println!("{}", first_run_left(ours.to_vec()));
+            return Ok(false);
+        }
+        println!(
+            "virtax-install: the cluster has no key of whoever runs it but has members ({}): a whole cluster whose keys were all revoked; one is made anew through control node '{}' and saved to {}, and the cluster's rules are asked as any running cluster's",
+            members.join(", "),
+            first.name,
+            state.api_key_path().display()
+        );
+        return Ok(changes);
+    }
     println!(
-        "virtax-install: the cluster had a key of whoever runs it, lost from the state: one is made anew through control node '{}' and saved to {}, and the cluster's rules are asked as any running cluster's",
+        "virtax-install: the cluster has a key of whoever runs it, lost from the state: one is made anew through control node '{}' and saved to {}, and the cluster's rules are asked as any running cluster's",
         first.name,
         state.api_key_path().display()
     );
@@ -960,18 +983,13 @@ pub(crate) fn not_this_cluster(
 }
 
 /// The look at a control node's host that holds another state's keys: what to take off it, one `takeoff` line each,
-/// when all it holds is a first run's that stopped before its cluster was whole. That is so when control never
-/// started there (no data), or when it runs and its cluster has no operator key, which every join and every whole
-/// cluster has; nothing is said where control ran and does not answer, or the cluster has a key. It changes nothing.
+/// when all it holds is a first run's that stopped before its control node ever started (no data). A control node
+/// that ran is never named: whether its cluster has a key or a member cannot be asked of it without that cluster's
+/// key, and a cluster that has either is a whole one. It changes nothing.
 pub(crate) const LEFTOVERS_LOOK: &str = r#"set -u
 root=${leftovers_root:-}
-control=${virtax_control:-/usr/local/bin/virtax-control}
 [ -e "$root/etc/virtax/control.toml" ] || exit 0
-if [ -n "$(ls -A "$root/var/lib/virtax/control" 2>/dev/null)" ]; then
-    keys=$("$control" --config "$root/etc/virtax/control.toml" keys 2>/dev/null) || exit 0
-    [ "$(printf '%s
-' "$keys" | grep -c .)" -le 1 ] || exit 0
-fi
+[ -z "$(ls -A "$root/var/lib/virtax/control" 2>/dev/null)" ] || exit 0
 for unit in virtax-console virtax-control virtax-ingress virtax-worker virtax-storage virtax-single-node; do
     [ ! -e "$root/etc/systemd/system/$unit.service" ] ||
         echo "takeoff the service $unit: sudo systemctl disable --now $unit.service"
@@ -979,11 +997,15 @@ done
 if ls "$root"/etc/systemd/system/virtax-* >/dev/null 2>&1; then
     echo "takeoff its units: sudo rm -rf /etc/systemd/system/virtax-*.service /etc/systemd/system/virtax-*.service.d && sudo systemctl daemon-reload"
 fi
-if ls "$root"/usr/local/bin/virtax-* >/dev/null 2>&1; then
-    echo "takeoff its programs: sudo rm -f /usr/local/bin/virtax-*"
-fi
+programs=""
+for program in virtax-control virtax-console virtax-worker virtax-vmm virtax-ingress; do
+    [ ! -e "$root/usr/local/bin/$program" ] || programs="$programs /usr/local/bin/$program"
+done
+[ -z "$programs" ] || echo "takeoff its programs: sudo rm -f$programs"
 echo "takeoff its configuration, with the other state's keys: sudo rm -rf /etc/virtax"
 [ ! -e "$root/var/lib/virtax" ] || echo "takeoff what it recorded: sudo rm -rf /var/lib/virtax"
+[ ! -d "$root/usr/share/virtax" ] || echo "takeoff its empty /usr/share/virtax: sudo rmdir /usr/share/virtax"
+echo "takeoff nothing else: the packages it installed from the distribution (ca-certificates, curl, nftables) stay, and a new run takes them as they are"
 "#;
 
 /// What [`LEFTOVERS_LOOK`] said, as the things to take off a host.
