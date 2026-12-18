@@ -4937,7 +4937,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// taken under the guard, the file written once the guard is let go.
     /// Notes as served every volume of a held machine that its storage
     /// server says is warm; says whether any was not noted yet.
-    fn mark_served(&self) -> bool {
+    pub(super) fn mark_served(&self) -> bool {
         let warm = self.parts.link.heard.read(|heard| heard.warm.clone());
         let mut held = lock(&self.held);
         let mut added = false;
@@ -4953,14 +4953,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         added
     }
 
-    /// Keeps what this worker holds. What its storage server has served is
-    /// noted first, and kept synced whenever that grows: a volume served and
-    /// not noted would not be named to a new store.
+    /// Keeps what this worker holds, what its storage server has served noted
+    /// first: a volume served and not noted would not be named to a new store.
+    /// Every write of it before a machine can write its disks is synced: a
+    /// start's and a plug's at once, one in a held-still window as the window
+    /// ends (an arriving machine, whose disks the record has left by the
+    /// worker they came from, which no new store refuses).
     fn keep_held(&self, keeping: durable::Keeping) {
-        let keeping = match self.mark_served() {
-            true => durable::Keeping::Synced,
-            false => keeping,
-        };
+        self.mark_served();
         let (bytes, generation, left) = {
             let held = lock(&self.held);
             (
@@ -5236,12 +5236,6 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         waiting::over(id, waiting::Source::View);
         if warmed.is_err() {
             self.find_unreadable(&volumes).await;
-            return warmed;
-        }
-        // Kept before the machine can write: once its storage server serves
-        // a volume, a store gone with the server may have writes of it.
-        if self.mark_served() {
-            self.keep_held(durable::Keeping::Synced);
         }
         warmed
     }

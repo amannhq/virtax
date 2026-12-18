@@ -334,11 +334,13 @@ async fn a_disk_served_is_kept_as_served_before_its_machine_runs() {
     staged.stop_worker().await;
     staged.restart_storage(true).await;
     staged.start_worker();
+    let identity = staged.directory.path().join("local").join("store");
     until("the disk is refused by the new store", || {
-        store_of(&staged)
-            .1
-            .values()
-            .any(|volume| volume.as_str() == Some("dsk-mch-served"))
+        identity.exists()
+            && store_of(&staged)
+                .1
+                .values()
+                .any(|volume| volume.as_str() == Some("dsk-mch-served"))
     })
     .await;
     staged.down().await;
