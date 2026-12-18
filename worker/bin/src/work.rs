@@ -3216,12 +3216,18 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         Ok(())
     }
 
-    /// Once, after the first pass: puts this worker's program on the taps of
+    /// Once, after the first pass whose routes were applied: puts this
+    /// worker's program on the taps of
     /// the machines that ran on through its restart. Each tap is told its
     /// net's address, as the vmm says it, and its scope, as the cluster's
     /// state gives it; a tap whose net the state does not give keeps the
     /// program it had, which the network says.
     fn take_the_taps(&mut self) {
+        // Only once the routes are in: a pass held up, or one whose apply
+        // failed, leaves the old programs on their old maps, as before.
+        if self.found_running.is_none() || lock(&self.shared.routed).is_none() {
+            return;
+        }
         let Some(found) = self.found_running.take() else {
             return;
         };
