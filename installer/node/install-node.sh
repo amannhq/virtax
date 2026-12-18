@@ -103,6 +103,10 @@ say() {
     printf 'virtax-node[%s]: %s\n' "$role" "$*"
 }
 
+# The script's own output, kept apart, for what is said from inside a command whose output its caller sends elsewhere
+# (apt_get's lines, under an apt whose output goes to /dev/null or a log).
+exec 4>&1
+
 # What this worker itself still holds of any machine, from the host alone, one
 # line each: the machines its held.json names, the regions in the host module,
 # and the taps of machines (named with the worker's --taps; the worker's own
@@ -416,7 +420,7 @@ apt_get() {
     if [ -z "${apt_wait_said:-}" ]; then
         others=$(pgrep -a -x 'apt|apt-get|dpkg|unattended-upgr' 2>/dev/null | awk '{print $2 " (" $1 ")"}' | paste -sd, - || true)
         if [ -n "$others" ]; then
-            say "another package manager runs on the host ($others): apt waits up to $((apt_lock_wait / 60)) minutes for it at each step"
+            say "another package manager runs on the host ($others): apt waits up to $((apt_lock_wait / 60)) minutes for it at each step" >&4
             apt_wait_said=1
         fi
     fi
@@ -432,8 +436,8 @@ apt_get() {
             continue
         fi
         [ -z "$said" ] || printf '%s\n' "$said" >&2
-        if [ "$status" -ne 0 ] && grep -q 'Could not get lock' <<<"$said"; then
-            say "gave up after $((apt_lock_wait / 60)) minutes: another package manager still holds the host's package locks; run up again once it has finished"
+        if [ "$status" -ne 0 ] && grep -qE 'Could not get lock|Unable to acquire the dpkg frontend lock' <<<"$said"; then
+            say "gave up after $((apt_lock_wait / 60)) minutes: another package manager still holds the host's package locks; run up again once it has finished" >&4
         fi
         return "$status"
     done 3>&1

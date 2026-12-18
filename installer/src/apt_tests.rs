@@ -39,7 +39,7 @@ fn run(apt: &str, others: &str, script: &str) -> (String, String, Vec<String>) {
     let output = Command::new("bash")
         .arg("-c")
         .arg(format!(
-            "export PATH={}:$PATH\nsay() {{ echo \"virtax-node: $*\"; }}\n{}\napt_lock_again=0\n{script}",
+            "export PATH={}:$PATH\nsay() {{ echo \"virtax-node: $*\"; }}\nexec 4>&1\n{}\napt_lock_again=0\n{script}",
             dir.path().display(),
             helper()
         ))
@@ -143,4 +143,21 @@ fn apt_that_still_finds_the_locks_held_after_the_wait_says_it_gave_up() {
             "apt's words are read in its own language: {calls:?}"
         );
     }
+}
+
+#[test]
+fn apt_s_own_words_for_a_dpkg_lock_still_held_are_given_up_on_too() {
+    let (said, told, _) = run(
+        "echo 'E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?' >&2; exit 100",
+        "",
+        "apt_get install -y tree >/dev/null; echo \"exit $?\"",
+    );
+    assert_eq!(
+        said,
+        "virtax-node: gave up after 5 minutes: another package manager still holds the host's package locks; run up again once it has finished\nexit 100\n"
+    );
+    assert!(
+        told.contains("Unable to acquire the dpkg frontend lock"),
+        "{told}"
+    );
 }
