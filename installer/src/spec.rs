@@ -720,8 +720,77 @@ impl ClusterSpec {
             }
         }
 
+        self.check_example_names()
+    }
+
+    /// Refuses a name the file gives for the API, the console or the sign-in's console that is one kept for examples:
+    /// such a name is the starter's, left as it was, and never reaches the cluster.
+    fn check_example_names(&self) -> Result<()> {
+        let hostname = |table: &Option<toml::Value>| {
+            table
+                .as_ref()
+                .and_then(|table| table.get("hostname"))
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+        };
+        let sign_in = self
+            .cluster
+            .sign_in
+            .as_ref()
+            .and_then(|table| table.get("console"))
+            .and_then(toml::Value::as_str)
+            .and_then(|console| reqwest::Url::parse(console).ok())
+            .and_then(|url| url.host_str().map(str::to_owned));
+        let named = [
+            ("[cluster.api] hostname", hostname(&self.cluster.api)),
+            (
+                "[cluster.console] hostname",
+                hostname(&self.cluster.console),
+            ),
+            ("[cluster.sign_in] console", sign_in),
+        ];
+        for (place, name) in named {
+            let Some(name) = name else {
+                continue;
+            };
+            if let Some(kept) = kept_for_examples(&name) {
+                bail!(
+                    "{place} is {name:?}, a name kept for examples ({kept}) that no cluster is reached at: give the cluster's own name in DNS, or leave the line out"
+                );
+            }
+        }
         Ok(())
     }
+
+    /// What is said, and not refused, of an ingress node that answers DNS under a name kept for examples: nothing
+    /// depends on the name until a zone is delegated to it, and leaving the line out would end the DNS it answers.
+    pub fn example_name_warnings(&self) -> Vec<String> {
+        self.ingress
+            .iter()
+            .filter_map(|node| Some((&node.name, &node.dns.as_ref()?.name)))
+            .filter(|(_, name)| kept_for_examples(name).is_some())
+            .map(|(node, name)| {
+                format!(
+                    "ingress '{node}' answers DNS as {name:?}, a name kept for examples: the zones the cluster answers name a server nobody reaches; give the name that is delegated to this address"
+                )
+            })
+            .collect()
+    }
+}
+
+/// The names kept for examples that `name` is or lies under: example.com, example.org, example.net, and every name
+/// under .example, .test or .invalid.
+pub(crate) fn kept_for_examples(name: &str) -> Option<&'static str> {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    for kept in ["example.com", "example.org", "example.net"] {
+        if name == kept || name.ends_with(&format!(".{kept}")) {
+            return Some(kept);
+        }
+    }
+    let last = name.rsplit('.').next().unwrap_or("");
+    [".example", ".test", ".invalid"]
+        .into_iter()
+        .find(|kept| kept[1..] == *last)
 }
 
 /// Every worker's endpoint in a fabric, its own table with the cluster part, judged as its own

@@ -388,6 +388,6 @@ addresses = ["203.0.113.10", "203.0.113.11"]
 # Optional: authoritative DNS listener (UDP/TCP 53) for zones managed via `vx zone`
 # and ACME dns-01 challenges. `address` must be one of `addresses` above; `name`
 # is the public NS hostname delegated to this IP.
-dns = { address = "203.0.113.11", name = "ns1.example.com" }
+# dns = { address = "203.0.113.11", name = "ns1.example.com" }
 # Optional: host NIC(s) to attach Virtax's eBPF edge data plane to (`--edge`).
 # edge = ["eth0"]
