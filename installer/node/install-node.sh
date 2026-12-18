@@ -525,7 +525,14 @@ version_at_least() {
 
 # The newest version of package $1 that dnf can install, or nothing. POSIX sh, as module_buildable.
 dnf_has() {
-    dnf -q repoquery --available --latest-limit=1 --qf '%{version}\n' "$1" 2>/dev/null | tail -n 1
+    dnf -q repoquery --available --latest-limit=1 --qf '%{version}\n' "$1" 2>/dev/null | grep . | tail -n 1
+}
+
+# The package dnf can install that holds the headers of kernel $1, by what it provides (kernel-devel-uname-r), as
+# Fedora's kernel-devel and ELRepo's kernel-ml-devel both say; nothing when none. POSIX sh, as module_buildable.
+dnf_headers() {
+    dnf -q repoquery --available --latest-limit=1 --qf '%{name}-%{version}-%{release}.%{arch}\n' \
+        --whatprovides "kernel-devel-uname-r = $1" 2>/dev/null | grep . | tail -n 1
 }
 
 # The release's package of the host module's source for this host: the .rpm beside the .deb the manifest names on a
@@ -1024,8 +1031,8 @@ module_buildable_rpm() {
     if [ "$(sed -n 's/^CONFIG_MAPPING_DIRTY_HELPERS=//p' "$config")" != y ]; then
         missing="$missing; a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as a cloud or minimal flavour may be: the distribution's generic kernel has it)"
     fi
-    if [ ! -f "$headers" ] && [ -z "$(dnf_has "kernel-devel-$running")" ]; then
-        missing="$missing; the kernel's headers (kernel-devel-$running, which dnf does not have: a distribution whose repositories keep only its first and its newest kernel's headers, as Fedora's do, wants the host started on its newest kernel first: dnf upgrade --refresh, then a restart)"
+    if [ ! -f "$headers" ] && [ -z "$(dnf_headers "$running")" ]; then
+        missing="$missing; the kernel's headers (a package that provides kernel-devel-uname-r = $running, which dnf's enabled repositories do not have: Fedora's keep only its first and its newest kernel's, so start the host on its newest kernel first; for a kernel from ELRepo, enable its repository: sudo dnf config-manager --set-enabled elrepo-kernel)"
     fi
     if [ "$(sed -n 's/^CONFIG_CC_IS_CLANG=//p' "$config")" = y ]; then
         missing="$missing; a kernel built by gcc (this one was built by clang, which the host module's package is not yet tried with)"
@@ -1041,7 +1048,7 @@ module_buildable_rpm() {
     if ! { [ -n "$installed" ] && version_at_least "$installed" 3.0.11; }; then
         candidate=$(dnf_has dkms)
         { [ -n "$candidate" ] && version_at_least "$candidate" 3.0.11; } ||
-            missing="$missing; dkms 3.0.11 or later (installed: ${installed:-none}; dnf has: ${candidate:-none})"
+            missing="$missing; dkms 3.0.11 or later (installed: ${installed:-none}; dnf has: ${candidate:-none}; RHEL and the distributions built on it have it from EPEL: sudo dnf install epel-release)"
     fi
     if [ -n "$missing" ]; then
         echo "this host runs kernel $running, and the host module cannot be built for it here: it lacks ${missing#; }" >&2
@@ -1050,7 +1057,7 @@ module_buildable_rpm() {
     # dkms asks for the newest kernel's headers, and they for that kernel (kernel-devel-matched), so on a host that does
     # not run its newest kernel dkms would bring one: what the build needs is asked of dnf as a whole.
     needed=""
-    [ -f "$headers" ] || needed="$needed kernel-devel-$running"
+    [ -f "$headers" ] || needed="$needed $(dnf_headers "$running")"
     [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" = "${major:-}" ] || needed="$needed gcc"
     rpm -q dkms >/dev/null 2>&1 || needed="$needed dkms"
     # shellcheck disable=SC2086
@@ -1265,7 +1272,7 @@ install_package_module() {
     if [ ! -f "/lib/modules/$running/build/include/config/auto.conf" ]; then
         case $(packaging) in
         deb) needed+=("linux-headers-$running") ;;
-        rpm) needed+=("kernel-devel-$running") ;;
+        rpm) needed+=("kernel-devel-uname-r = $running") ;;
         esac
     fi
     compiler=$(module_compiler_package "$running")

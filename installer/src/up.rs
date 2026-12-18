@@ -194,6 +194,7 @@ exit 1
         "apt_has",
         "archive_unanswered",
         "dnf_has",
+        "dnf_headers",
         "kernel_new_enough",
         "module_buildable",
         "module_buildable_rpm",
