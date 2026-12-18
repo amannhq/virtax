@@ -27,7 +27,10 @@ fn run(apt: &str, others: &str, script: &str) -> (String, String, Vec<String>) {
     let log = dir.path().join("asked");
     executable(
         &dir.path().join("apt-get"),
-        &format!("#!/bin/bash\necho \"$*\" >> {}\n{apt}\n", log.display()),
+        &format!(
+            "#!/bin/bash\necho \"LC_ALL=$LC_ALL $*\" >> {}\n{apt}\n",
+            log.display()
+        ),
     );
     executable(
         &dir.path().join("pgrep"),
@@ -63,13 +66,13 @@ fn apt_waits_for_the_dpkg_lock_and_says_once_for_which_program() {
     );
     assert_eq!(
         said,
-        "virtax-node: another package manager runs on the host (unattended-upgr (1234)): apt waits up to 5 minutes for it to finish\nexit 0\n"
+        "virtax-node: another package manager runs on the host (unattended-upgr (1234)): apt waits up to 5 minutes for it at each step\nexit 0\n"
     );
     assert_eq!(
         asked,
         [
-            "-o DPkg::Lock::Timeout=300 install -y tree",
-            "-o DPkg::Lock::Timeout=300 install -y jq"
+            "LC_ALL=C -o DPkg::Lock::Timeout=300 install -y tree",
+            "LC_ALL=C -o DPkg::Lock::Timeout=300 install -y jq"
         ]
     );
     let (said, _, _) = run("exit 0", "", "apt_get install -y tree");
@@ -95,7 +98,49 @@ fn update_is_tried_again_while_the_lists_are_locked_and_ends_at_once_on_anything
         "",
         "apt_lock_wait=0; apt_get update -qq; echo \"exit $?\"",
     );
-    assert_eq!(said, "exit 100\n");
+    assert!(
+        said.ends_with("run up again once it has finished\nexit 100\n"),
+        "a lock held past the wait is given up on, and said: {said}"
+    );
     assert_eq!(asked.len(), 1);
     assert!(told.contains("Could not get lock"), "{told}");
+}
+
+#[test]
+fn apt_that_still_finds_the_locks_held_after_the_wait_says_it_gave_up() {
+    for (asked, lock) in [
+        (
+            "apt_lock_wait=0; LANG=de_DE.UTF-8 apt_get update -qq",
+            "/var/lib/apt/lists/lock",
+        ),
+        (
+            "LANG=de_DE.UTF-8 apt_get install -y tree",
+            "/var/lib/dpkg/lock-frontend",
+        ),
+    ] {
+        let (said, told, calls) = run(
+            &format!(
+                "echo 'E: Could not get lock {lock}. It is held by process 99 (unattended-upgr)' >&2; exit 100"
+            ),
+            "",
+            &format!("{asked}; echo \"exit $?\""),
+        );
+        assert_eq!(
+            said,
+            format!(
+                "virtax-node: gave up after {} minutes: another package manager still holds the host's package locks; run up again once it has finished\nexit 100\n",
+                if asked.starts_with("apt_lock_wait=0") {
+                    0
+                } else {
+                    5
+                }
+            ),
+            "{asked}"
+        );
+        assert!(told.contains("Could not get lock"), "{told}");
+        assert!(
+            calls.iter().all(|call| call.starts_with("LC_ALL=C ")),
+            "apt's words are read in its own language: {calls:?}"
+        );
+    }
 }
