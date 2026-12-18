@@ -657,6 +657,10 @@ async fn rules_followed(
 /// machines: they would have nowhere to move, and today's drain would fail only after control was changed. Asked
 /// only of a cluster that runs (the state holds its API key) with one worker in the file, which is a member of it;
 /// a control plane that cannot be reached leaves the question to the drain, as before.
+/// How long the check before any change waits for the control plane to name its leader: a control plane that does
+/// not answer in that time leaves the question to the drain, as it did before, without holding the run up.
+pub(crate) const LEADER_FOR_THE_CHECK: Duration = Duration::from_secs(5);
+
 async fn somewhere_to_move(
     spec: &ClusterSpec,
     rendered: &RenderedCluster,
@@ -670,7 +674,12 @@ async fn somewhere_to_move(
     ) else {
         return Ok(());
     };
-    let Ok(session) = ControlSession::connect_leader(&spec.control, key).await else {
+    let Ok(Ok(session)) = tokio::time::timeout(
+        LEADER_FOR_THE_CHECK,
+        ControlSession::connect_leader(&spec.control, key),
+    )
+    .await
+    else {
         return Ok(());
     };
     let refused = async {
