@@ -1,11 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 
-usage="usage: keeper [--dir DIR] [--layer-gib N]: how fast fetched chunks are kept on a real disk"
+usage="usage: keeper [--dir DIR] [--layer-gib N] [--keepers N] [--rates 1,3,6,10]: how fast fetched chunks are kept on a real disk"
 while [ $# -gt 0 ]; do
     case "$1" in
         --dir) export VIRTAX_KEEPER_DIR=${2:?$usage}; shift 2 ;;
         --layer-gib) export VIRTAX_KEEPER_LAYER_GIB=${2:?$usage}; shift 2 ;;
+        --keepers) export VIRTAX_KEEPER_THREADS=${2:?$usage}; shift 2 ;;
+        --rates) export VIRTAX_KEEPER_RATES=${2:?$usage}; shift 2 ;;
         *) echo "$usage" >&2; exit 2 ;;
     esac
 done

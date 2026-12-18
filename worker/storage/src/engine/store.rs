@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use super::format::{HAVE_BYTES, LayerState, PIECE, decode_have, encode_have};
@@ -53,6 +53,9 @@ pub struct Fetch {
     recorded: std::sync::atomic::AtomicBool,
     state: Mutex<FetchState>,
     arrived: Condvar,
+    /// The chunk's bytes once every piece has come: read by its readers and
+    /// written by the keeper with no lock between them.
+    whole: std::sync::OnceLock<Arc<Vec<u8>>>,
 }
 
 pub struct Stored {
@@ -60,37 +63,235 @@ pub struct Stored {
     fetch: Arc<Fetch>,
 }
 
+/// How many threads keep fetched chunks on the worker's disk.
+const KEEPERS: usize = 4;
+/// The most a keeper writes before one sync of the segments it wrote.
+const KEEP_BATCH: usize = 8;
+/// The most memory fetched chunks may hold while they wait to be kept; a chunk
+/// fetched past it is handed to its readers and not kept, as when the disk is
+/// tight, and is fetched again when it is read again.
+pub const KEEP_WAITING_MOST: u64 = 1 << 30;
+/// How often at most the store says that chunks go unkept.
+const UNKEPT_SAID_EVERY: Duration = Duration::from_secs(60);
+
 /// Keeps each fetched chunk on the worker's disk, unless the disk is `tight`:
 /// then the chunk is only handed to whoever waits for it, so that what a read
 /// brings from the pool does not fill the disk again as room is being made.
 /// A chunk kept is a copy of what the pool has: it is said on the writer's
 /// `droppable`.
 pub fn chunk_writer(tight: Arc<std::sync::atomic::AtomicBool>) -> ChunkWriter {
-    let (sender, receiver) = mpsc::channel::<Stored>();
+    chunk_writer_with(tight, KEEPERS, KEEP_WAITING_MOST)
+}
+
+fn chunk_writer_with(
+    tight: Arc<std::sync::atomic::AtomicBool>,
+    keepers: usize,
+    most: u64,
+) -> ChunkWriter {
+    let (keeping, queue) = Keeping::new(most);
     let droppable = super::shared::Droppable::default();
-    let said = Arc::clone(&droppable);
-    std::thread::Builder::new()
-        .name("virtax-chunks".to_owned())
-        .spawn(move || {
-            for stored in receiver {
-                if tight.load(Ordering::Acquire) {
-                    stored.store.fetch_ended(stored.fetch.chunk);
-                } else if stored.store.keep(&stored.fetch) {
-                    super::shared::said_droppable(&said);
+    for _ in 0..keepers {
+        let (queue, tight, said) = (
+            Arc::clone(&queue),
+            Arc::clone(&tight),
+            Arc::clone(&droppable),
+        );
+        std::thread::Builder::new()
+            .name("virtax-chunks".to_owned())
+            .spawn(move || {
+                while let Some(batch) = queue.batch(KEEP_BATCH) {
+                    if tight.load(Ordering::Acquire) {
+                        for stored in &batch {
+                            stored.store.fetch_ended(stored.fetch.chunk);
+                        }
+                    } else if keep_all(&batch) {
+                        super::shared::said_droppable(&said);
+                    }
+                    for stored in &batch {
+                        queue.went(stored.store.chunk);
+                    }
                 }
-            }
-        })
-        .map_err(|error| tracing::error!(%error, "the chunk writer did not start"))
-        .ok();
+            })
+            .map_err(|error| tracing::error!(%error, "a chunk keeper did not start"))
+            .ok();
+    }
     ChunkWriter {
-        chunks: sender,
+        chunks: keeping,
         droppable,
+    }
+}
+
+/// Keeps a batch, each store's chunks together; answers whether any was kept.
+fn keep_all(batch: &[Stored]) -> bool {
+    let mut kept = false;
+    let mut done = vec![false; batch.len()];
+    for at in 0..batch.len() {
+        if done[at] {
+            continue;
+        }
+        let store = &batch[at].store;
+        let together: Vec<usize> = (at..batch.len())
+            .filter(|other| !done[*other] && Arc::ptr_eq(&batch[*other].store, store))
+            .collect();
+        let fetches: Vec<&Fetch> = together.iter().map(|other| &*batch[*other].fetch).collect();
+        kept |= store.keep_batch(&fetches).into_iter().any(|one| one);
+        for other in together {
+            done[other] = true;
+        }
+    }
+    kept
+}
+
+/// Where fetched chunks wait to be kept: in memory, within a bound.
+#[derive(Clone)]
+pub struct Keeping {
+    handle: Arc<KeepHandle>,
+}
+
+/// Stops the keepers once no store can hand them a chunk.
+struct KeepHandle {
+    queue: Arc<KeepQueue>,
+}
+
+impl Drop for KeepHandle {
+    fn drop(&mut self) {
+        self.queue.stop();
+    }
+}
+
+struct KeepQueue {
+    waiting: Mutex<(std::collections::VecDeque<Stored>, bool)>,
+    more: Condvar,
+    bytes: AtomicU64,
+    most: u64,
+    most_held: AtomicU64,
+    unkept: AtomicU64,
+    said: Mutex<Option<Instant>>,
+}
+
+impl Keeping {
+    fn new(most: u64) -> (Self, Arc<KeepQueue>) {
+        let queue = Arc::new(KeepQueue {
+            waiting: Mutex::new((std::collections::VecDeque::new(), false)),
+            more: Condvar::new(),
+            bytes: AtomicU64::new(0),
+            most,
+            most_held: AtomicU64::new(0),
+            unkept: AtomicU64::new(0),
+            said: Mutex::new(None),
+        });
+        let handle = Arc::new(KeepHandle {
+            queue: Arc::clone(&queue),
+        });
+        (Self { handle }, queue)
+    }
+
+    /// Takes `stored` to be kept, or hands it back when the chunks waiting
+    /// already hold the bound.
+    fn offer(&self, stored: Stored) -> Result<(), Stored> {
+        let queue = &self.handle.queue;
+        let bytes = stored.store.chunk;
+        let held = queue.bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        if held > queue.most {
+            queue.bytes.fetch_sub(bytes, Ordering::AcqRel);
+            queue.unkept(bytes);
+            return Err(stored);
+        }
+        queue.most_held.fetch_max(held, Ordering::AcqRel);
+        let mut waiting = queue.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        if waiting.1 {
+            drop(waiting);
+            queue.bytes.fetch_sub(bytes, Ordering::AcqRel);
+            return Err(stored);
+        }
+        waiting.0.push_back(stored);
+        queue.more.notify_one();
+        Ok(())
+    }
+
+    /// The memory fetched chunks hold while they wait to be kept, now and at
+    /// the most since the start, and what went unkept for want of room.
+    #[cfg(test)]
+    fn held(&self) -> (u64, u64, u64) {
+        let queue = &self.handle.queue;
+        (
+            queue.bytes.load(Ordering::Acquire),
+            queue.most_held.load(Ordering::Acquire),
+            queue.unkept.load(Ordering::Acquire),
+        )
+    }
+
+    /// The next chunk waiting, for a test that keeps by hand.
+    #[cfg(test)]
+    fn next(&self, within: Duration) -> Option<Stored> {
+        let queue = &self.handle.queue;
+        let deadline = Instant::now() + within;
+        let mut waiting = queue.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(stored) = waiting.0.pop_front() {
+                drop(waiting);
+                queue.went(stored.store.chunk);
+                return Some(stored);
+            }
+            let left = deadline.checked_duration_since(Instant::now())?;
+            waiting = queue
+                .more
+                .wait_timeout(waiting, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+impl KeepQueue {
+    fn stop(&self) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1 = true;
+        self.more.notify_all();
+    }
+
+    /// Up to `most` chunks, waiting for one; none once stopped and empty.
+    fn batch(&self, most: usize) -> Option<Vec<Stored>> {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if !waiting.0.is_empty() {
+                let take = waiting.0.len().min(most);
+                return Some(waiting.0.drain(..take).collect());
+            }
+            if waiting.1 {
+                return None;
+            }
+            waiting = self
+                .more
+                .wait(waiting)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn went(&self, bytes: u64) {
+        self.bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    fn unkept(&self, bytes: u64) {
+        self.unkept.fetch_add(bytes, Ordering::AcqRel);
+        crate::metered::unkept(bytes);
+        let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        if said.is_none_or(|at| at.elapsed() >= UNKEPT_SAID_EVERY) {
+            *said = Some(Instant::now());
+            tracing::warn!(
+                waiting = self.bytes.load(Ordering::Acquire),
+                bound = self.most,
+                "fetched chunks come faster than this worker's disk keeps them: past the bound of memory they may hold while they wait, they are handed to their readers and not kept, and are fetched again when read again"
+            );
+        }
     }
 }
 
 /// Where fetched chunks go to be kept, and the count each one kept is said on.
 pub struct ChunkWriter {
-    pub chunks: mpsc::Sender<Stored>,
+    pub chunks: Keeping,
     pub droppable: super::shared::Droppable,
 }
 
@@ -106,7 +307,7 @@ pub struct LayerStore {
     have_file: Mutex<Option<File>>,
     fetching: Mutex<HashMap<u64, Arc<Fetch>>>,
     fetched: Condvar,
-    writer: Mutex<mpsc::Sender<Stored>>,
+    writer: Keeping,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,7 +389,7 @@ impl LayerStore {
         segment: u64,
         chunk: u64,
         opening: Opening,
-        writer: mpsc::Sender<Stored>,
+        writer: Keeping,
     ) -> Result<Option<Arc<Self>>, StoreError> {
         let dir = root.join(escaped(name));
         let found = fs::read(dir.join("layer"))
@@ -240,7 +441,7 @@ impl LayerStore {
             have_file: Mutex::new(None),
             fetching: Mutex::new(HashMap::new()),
             fetched: Condvar::new(),
-            writer: Mutex::new(writer),
+            writer,
         });
         if keep {
             store.load_have()?;
@@ -599,7 +800,10 @@ impl LayerStore {
     pub fn sync(&self, ordinal: u32) -> Result<(), StoreError> {
         self.file(ordinal)?
             .sync_data()
-            .map_err(io(format!("syncing layer {} locally", self.name)))
+            .map_err(io(format!("syncing layer {} locally", self.name)))?;
+        #[cfg(test)]
+        tests::synced_segment(ordinal);
+        Ok(())
     }
 
     pub fn read_local(&self, address: u64, into: &mut [u8]) -> Result<(), StoreError> {
@@ -687,6 +891,15 @@ impl LayerStore {
             self.read_local(chunk * self.chunk + within, into)?;
             return Ok(Came::Here);
         };
+        let came = match started {
+            true => Came::Fetched(asked.elapsed()),
+            false => Came::Joined,
+        };
+        let from = within as usize;
+        if let Some(whole) = fetch.whole.get() {
+            into.copy_from_slice(&whole[from..from + into.len()]);
+            return Ok(came);
+        }
         let first = (within / GRAIN) as usize;
         let last = ((within + into.len() as u64 - 1) / GRAIN) as usize;
         let mut state = fetch.state.lock().map_err(|_| StoreError::Stopped)?;
@@ -700,12 +913,11 @@ impl LayerStore {
                 }
             }
             if ready {
-                let from = within as usize;
-                into.copy_from_slice(&state.data[from..from + into.len()]);
-                return Ok(match started {
-                    true => Came::Fetched(asked.elapsed()),
-                    false => Came::Joined,
-                });
+                match fetch.whole.get() {
+                    Some(whole) => into.copy_from_slice(&whole[from..from + into.len()]),
+                    None => into.copy_from_slice(&state.data[from..from + into.len()]),
+                }
+                return Ok(came);
             }
             state = fetch.arrived.wait(state).map_err(|_| StoreError::Stopped)?;
         }
@@ -717,12 +929,14 @@ impl LayerStore {
         within: u64,
         len: u64,
     ) -> Result<Option<(Arc<Fetch>, bool)>, StoreError> {
-        let mut fetching = self.fetching.lock().map_err(|_| StoreError::Stopped)?;
-        if let Some(fetch) = fetching.get(&chunk) {
-            return Ok(Some((Arc::clone(fetch), false)));
-        }
-        if self.has(chunk) {
-            return Ok(None);
+        {
+            let fetching = self.fetching.lock().map_err(|_| StoreError::Stopped)?;
+            if let Some(fetch) = fetching.get(&chunk) {
+                return Ok(Some((Arc::clone(fetch), false)));
+            }
+            if self.has(chunk) {
+                return Ok(None);
+            }
         }
         let address = chunk * self.chunk;
         let ordinal = self.ordinal(address);
@@ -737,7 +951,15 @@ impl LayerStore {
                 pieces: vec![PieceState::Waiting; grains],
             }),
             arrived: Condvar::new(),
+            whole: std::sync::OnceLock::new(),
         });
+        let mut fetching = self.fetching.lock().map_err(|_| StoreError::Stopped)?;
+        if let Some(raced) = fetching.get(&chunk) {
+            return Ok(Some((Arc::clone(raced), false)));
+        }
+        if self.has(chunk) {
+            return Ok(None);
+        }
         fetching.insert(chunk, Arc::clone(&fetch));
         drop(fetching);
         let start = place.at + address % self.segment;
@@ -783,6 +1005,7 @@ impl LayerStore {
                         .swap(true, std::sync::atomic::Ordering::AcqRel)
                 {
                     fetched = Some(crate::metered::Moved::Bytes(self.chunk));
+                    let _ = fetch.whole.set(Arc::new(std::mem::take(&mut state.data)));
                 }
                 done
             }
@@ -809,21 +1032,55 @@ impl LayerStore {
                 store: Arc::clone(self),
                 fetch: Arc::clone(fetch),
             };
-            let sent = self.writer.lock().map(|writer| writer.send(stored).is_ok());
-            if !matches!(sent, Ok(true)) {
+            if self.writer.offer(stored).is_err() {
                 self.fetch_ended(fetch.chunk);
             }
         }
     }
 
     /// Keeps a fetched chunk here; answers whether it was kept.
+    #[cfg(test)]
     fn keep(&self, fetch: &Fetch) -> bool {
-        let kept = self.keep_chunk(fetch);
-        if let Err(error) = &kept {
-            tracing::warn!(layer = self.name, chunk = fetch.chunk, %error, "a fetched chunk was not kept");
+        self.keep_batch(&[fetch]).first().copied().unwrap_or(false)
+    }
+
+    /// Keeps fetched chunks here: each written through the page cache, every
+    /// segment written synced once, and only then each chunk recorded in
+    /// `have`, so a crash never leaves a chunk recorded whose bytes are not on
+    /// the disk. Answers which were kept; every one's fetch has ended.
+    fn keep_batch(&self, fetches: &[&Fetch]) -> Vec<bool> {
+        let written: Vec<Option<u32>> = fetches
+            .iter()
+            .map(|fetch| {
+                self.write_chunk(fetch)
+                    .map_err(|error| tracing::warn!(layer = self.name, chunk = fetch.chunk, %error, "a fetched chunk was not kept"))
+                    .ok()
+            })
+            .collect();
+        let ordinals: std::collections::BTreeSet<u32> = written.iter().flatten().copied().collect();
+        let synced: std::collections::BTreeSet<u32> = ordinals
+            .into_iter()
+            .filter(|ordinal| {
+                self.sync(*ordinal)
+                    .map_err(|error| tracing::warn!(layer = self.name, ordinal, %error, "fetched chunks were not kept: their segment did not sync"))
+                    .is_ok()
+            })
+            .collect();
+        let kept = fetches
+            .iter()
+            .zip(&written)
+            .map(|(fetch, written)| {
+                written.is_some_and(|ordinal| synced.contains(&ordinal))
+                    && self
+                        .record(fetch.chunk)
+                        .map_err(|error| tracing::warn!(layer = self.name, chunk = fetch.chunk, %error, "a fetched chunk was not recorded kept"))
+                        .is_ok()
+            })
+            .collect();
+        for fetch in fetches {
+            self.fetch_ended(fetch.chunk);
         }
-        self.fetch_ended(fetch.chunk);
-        kept.is_ok()
+        kept
     }
 
     pub(super) fn fetch_ended(&self, chunk: u64) {
@@ -845,13 +1102,17 @@ impl LayerStore {
         }
     }
 
-    fn keep_chunk(&self, fetch: &Fetch) -> Result<(), StoreError> {
+    /// Writes a fetched chunk to its segment's file, not synced; answers the
+    /// segment.
+    fn write_chunk(&self, fetch: &Fetch) -> Result<u32, StoreError> {
         let address = fetch.chunk * self.chunk;
-        {
-            let state = fetch.state.lock().map_err(|_| StoreError::Stopped)?;
-            self.write_local(address, &state.data)?;
-        }
-        self.sync(self.ordinal(address))?;
+        let whole = fetch.whole.get().ok_or(StoreError::Stopped)?;
+        self.write_local(address, whole)?;
+        Ok(self.ordinal(address))
+    }
+
+    /// Records a chunk kept, once its bytes are synced.
+    fn record(&self, chunk: u64) -> Result<(), StoreError> {
         let mut have = self.have_file.lock().map_err(|_| StoreError::Stopped)?;
         if have.is_none() {
             let path = self.dir.join("have");
@@ -864,13 +1125,12 @@ impl LayerStore {
             );
         }
         if let Some(file) = have.as_mut() {
-            file.write_all(&encode_have(fetch.chunk))
-                .map_err(io(format!(
-                    "recording chunk {} of {}",
-                    fetch.chunk, self.name
-                )))?;
+            file.write_all(&encode_have(chunk))
+                .map_err(io(format!("recording chunk {chunk} of {}", self.name)))?;
         }
-        self.mark(fetch.chunk);
+        #[cfg(test)]
+        tests::recorded(chunk);
+        self.mark(chunk);
         Ok(())
     }
 
@@ -887,6 +1147,8 @@ mod tests {
     enum Event {
         Synced,
         Cached,
+        SyncedSegment(u32),
+        Recorded(u64),
     }
 
     thread_local! {
@@ -895,6 +1157,14 @@ mod tests {
 
     pub(super) fn synced() {
         EVENTS.with(|events| events.borrow_mut().push(Event::Synced));
+    }
+
+    pub(super) fn synced_segment(ordinal: u32) {
+        EVENTS.with(|events| events.borrow_mut().push(Event::SyncedSegment(ordinal)));
+    }
+
+    pub(super) fn recorded(chunk: u64) {
+        EVENTS.with(|events| events.borrow_mut().push(Event::Recorded(chunk)));
     }
 
     pub(super) fn cached() {
@@ -1356,7 +1626,7 @@ mod tests {
 
     fn pooled_store(
         root: &Path,
-        writer: mpsc::Sender<Stored>,
+        writer: Keeping,
         bytes: &[u8],
     ) -> (Arc<LayerStore>, tempfile::TempDir) {
         use super::super::cluster::{NodeName, PoolName, Segment, Use};
@@ -1401,8 +1671,8 @@ mod tests {
     {
         let root = tempfile::tempdir().expect("a temporary directory");
         let bytes: Vec<u8> = (0..1u32 << 20).map(|at| (at % 251) as u8 + 1).collect();
-        let (writer, kept) = mpsc::channel::<Stored>();
-        let (store, _pool) = pooled_store(root.path(), writer, &bytes);
+        let (kept, _queue) = Keeping::new(u64::MAX);
+        let (store, _pool) = pooled_store(root.path(), kept.clone(), &bytes);
         let mut read = vec![0; 4096];
         store.read(8192, &mut read).expect("a read from the pool");
         assert_eq!(
@@ -1411,7 +1681,7 @@ mod tests {
             "the read has the pool's bytes"
         );
         let stored = kept
-            .recv_timeout(Duration::from_secs(5))
+            .next(Duration::from_secs(5))
             .expect("the fetched chunk waits to be kept");
 
         let dropping = {
@@ -1441,6 +1711,153 @@ mod tests {
             bytes[8192..8192 + 4096],
             "the pool's bytes, never zeros"
         );
+    }
+
+    fn layer_bytes() -> Vec<u8> {
+        (0..1u32 << 20).map(|at| (at % 251) as u8 + 1).collect()
+    }
+
+    /// A batch of fetched chunks is written, its segment synced once, and only
+    /// then is each chunk recorded in `have`: a crash at any point before leaves
+    /// no recorded chunk whose bytes are not on the disk. Opened again, the
+    /// store has them.
+    #[test]
+    fn a_chunk_is_recorded_kept_only_after_the_sync_that_covers_its_bytes() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let bytes = layer_bytes();
+        let (kept, _queue) = Keeping::new(u64::MAX);
+        let (store, pool) = pooled_store(root.path(), kept.clone(), &bytes);
+        let mut read = vec![0; bytes.len()];
+        store
+            .read(0, &mut read)
+            .expect("a read of the whole segment");
+        assert_eq!(read, bytes, "the pool's bytes");
+        let batch: Vec<Stored> = (0..4)
+            .map(|_| {
+                kept.next(Duration::from_secs(5))
+                    .expect("a chunk waits to be kept")
+            })
+            .collect();
+        let fetches: Vec<&Fetch> = batch.iter().map(|stored| &*stored.fetch).collect();
+        let events = events_of(|| {
+            assert_eq!(store.keep_batch(&fetches), [true; 4], "every chunk kept");
+        });
+        assert_eq!(
+            events,
+            [
+                Event::SyncedSegment(0),
+                Event::Recorded(batch[0].fetch.chunk),
+                Event::Recorded(batch[1].fetch.chunk),
+                Event::Recorded(batch[2].fetch.chunk),
+                Event::Recorded(batch[3].fetch.chunk),
+            ],
+            "one sync of the segment, before any chunk is recorded"
+        );
+        drop(fetches);
+        drop(batch);
+        drop(store);
+        let (again, _queue) = Keeping::new(u64::MAX);
+        let reopened = LayerStore::open(
+            root.path(),
+            "v-0",
+            1 << 20,
+            (1 << 20) / 4,
+            Opening::Pooled { end: 1 << 20 },
+            again,
+        )
+        .expect("the store opens")
+        .expect("the store is there");
+        assert!(
+            (0..4).all(|chunk| reopened.has(chunk)),
+            "the kept chunks are known again"
+        );
+        let mut local = vec![0; bytes.len()];
+        reopened.read_local(0, &mut local).expect("a local read");
+        assert_eq!(local, bytes, "the kept bytes are the pool's");
+        drop(pool);
+    }
+
+    /// Past the bound on the memory waiting to be kept, a fetched chunk is
+    /// handed to its reader and not kept: the read has its bytes, the chunk is
+    /// not recorded, and it is counted as unkept.
+    #[test]
+    fn past_the_bound_a_fetched_chunk_is_handed_to_its_reader_and_not_kept() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let bytes = layer_bytes();
+        let chunk = (1u64 << 20) / 4;
+        let (kept, _queue) = Keeping::new(chunk);
+        let (store, _pool) = pooled_store(root.path(), kept.clone(), &bytes);
+        let settled = |want: (u64, u64, u64)| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while kept.held() != want && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            kept.held()
+        };
+        let mut read = vec![0; 4096];
+        store.read(0, &mut read).expect("the first chunk");
+        assert_eq!(
+            settled((chunk, chunk, 0)),
+            (chunk, chunk, 0),
+            "the first waits to be kept"
+        );
+        store.read(chunk, &mut read).expect("the second chunk");
+        assert_eq!(
+            read,
+            bytes[chunk as usize..chunk as usize + 4096],
+            "the pool's bytes"
+        );
+        assert_eq!(
+            settled((chunk, chunk, chunk)),
+            (chunk, chunk, chunk),
+            "the second went unkept"
+        );
+        assert!(!store.has(1), "the unkept chunk is not recorded");
+        assert!(
+            store
+                .fetching
+                .lock()
+                .expect("the fetches")
+                .get(&1)
+                .is_none(),
+            "its fetch has ended, so a read of it again fetches it again"
+        );
+    }
+
+    /// A chunk that has come whole is read with no lock the keeper takes:
+    /// a reader is never held back by the disk.
+    #[test]
+    fn a_whole_chunk_is_read_while_its_fetch_is_held() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let bytes = layer_bytes();
+        let (kept, _queue) = Keeping::new(u64::MAX);
+        let (store, _pool) = pooled_store(root.path(), kept.clone(), &bytes);
+        let mut read = vec![0; 4096];
+        store.read(0, &mut read).expect("a read from the pool");
+        let stored = kept
+            .next(Duration::from_secs(5))
+            .expect("the chunk waits to be kept");
+        let held = stored.fetch.state.lock().expect("the fetch's state");
+        let reading = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                let mut again = vec![0; 4096];
+                store
+                    .read(8192, &mut again)
+                    .expect("a read of the chunk here");
+                again
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !reading.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            reading.is_finished(),
+            "the read did not wait for the held fetch"
+        );
+        drop(held);
+        assert_eq!(reading.join().expect("the read"), bytes[8192..8192 + 4096]);
     }
 
     #[test]

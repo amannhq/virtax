@@ -2,7 +2,8 @@
 //! the store, a real local store on the disk under `VIRTAX_KEEPER_DIR` (the
 //! build tree's `target/keeper-bench` by default, never a tmpfs), and a table of
 //! the rate fetched, the rate kept, the most memory waiting to be kept and the
-//! longest a reader of a chunk already here waited. Run by `try/keeper`.
+//! longest a reader of a chunk already here waited (on the disk or in memory;
+//! a chunk handed out unkept and fetched again is not counted). Run by `try/keeper`.
 
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
@@ -133,53 +134,6 @@ impl PoolIo for Rated {
     }
 }
 
-/// What the keeper did while a case ran.
-#[derive(Default)]
-struct Gauge {
-    waiting: AtomicU64,
-    most_waiting: AtomicU64,
-    kept: AtomicU64,
-    handed: AtomicU64,
-}
-
-impl Gauge {
-    fn came(&self, bytes: u64) {
-        let now = self.waiting.fetch_add(bytes, Ordering::AcqRel) + bytes;
-        self.most_waiting.fetch_max(now, Ordering::AcqRel);
-    }
-
-    fn went(&self, bytes: u64, kept: bool) {
-        self.waiting.fetch_sub(bytes, Ordering::AcqRel);
-        match kept {
-            true => self.kept.fetch_add(bytes, Ordering::AcqRel),
-            false => self.handed.fetch_add(bytes, Ordering::AcqRel),
-        };
-    }
-}
-
-/// The engine's keeper as it is: `chunk_writer`'s loop, behind a hand-off that
-/// counts what waits for it. Ends when the store's sender is dropped.
-fn keeper(gauge: Arc<Gauge>) -> (mpsc::Sender<Stored>, std::thread::JoinHandle<()>) {
-    let (to_store, from_store) = mpsc::channel::<Stored>();
-    let (to_keeper, from_forwarder) = mpsc::channel::<Stored>();
-    let counting = Arc::clone(&gauge);
-    std::thread::spawn(move || {
-        for stored in from_store {
-            counting.came(stored.store.chunk);
-            if to_keeper.send(stored).is_err() {
-                return;
-            }
-        }
-    });
-    let keeping = std::thread::spawn(move || {
-        for stored in from_forwarder {
-            let kept = stored.store.keep(&stored.fetch);
-            gauge.went(stored.store.chunk, kept);
-        }
-    });
-    (to_store, keeping)
-}
-
 fn root() -> PathBuf {
     std::env::var_os("VIRTAX_KEEPER_DIR").map_or_else(
         || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/keeper-bench"),
@@ -204,7 +158,7 @@ struct Measured {
     held_back: u64,
 }
 
-fn case(rate: u64, shape: Shape, layer: u64) -> Measured {
+fn case(rate: u64, shape: Shape, layer: u64, keepers: usize) -> Measured {
     let root = root();
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).expect("the bench's directory");
@@ -215,15 +169,15 @@ fn case(rate: u64, shape: Shape, layer: u64) -> Measured {
         HashMap::from([(PoolName::from("rated"), Arc::clone(&pool))]),
     )
     .expect("the pools");
-    let gauge = Arc::new(Gauge::default());
-    let (writer, keeping) = keeper(Arc::clone(&gauge));
+    let writer = chunk_writer_with(Arc::default(), keepers, KEEP_WAITING_MOST);
+    let keeping = writer.chunks.clone();
     let store = LayerStore::open(
         &root,
         "v-bench",
         SEGMENT,
         CHUNK,
         Opening::Pooled { end: layer },
-        writer,
+        writer.chunks,
     )
     .expect("the store opens")
     .expect("the store is there");
@@ -249,6 +203,11 @@ fn case(rate: u64, shape: Shape, layer: u64) -> Measured {
         std::thread::spawn(move || {
             let mut longest = Duration::ZERO;
             let mut held_back = 0;
+            let mut longest_local = Duration::ZERO;
+            let mut longest_memory = Duration::ZERO;
+            let mut longest_control = Duration::ZERO;
+            let control_from = vec![7_u8; 4096];
+            let mut control_into = vec![0_u8; 4096];
             let mut into = vec![0; 4096];
             let mut n: u64 = 0;
             while reading.load(Ordering::Acquire) {
@@ -268,12 +227,29 @@ fn case(rate: u64, shape: Shape, layer: u64) -> Measured {
                 };
                 let at = chunk * CHUNK + (n * 4096) % CHUNK;
                 let started = Instant::now();
-                store.read(at, &mut into).expect("a read of a chunk here");
+                let mut how = None;
+                store
+                    .read_counted(at, &mut into, &mut |_, came| how = Some(came))
+                    .expect("a read of a chunk here");
                 let took = started.elapsed();
                 assert_eq!(into[0], byte_at(at), "the chunk's bytes");
+                match how {
+                    Some(Came::Fetched(_)) => continue,
+                    Some(Came::Here) => longest_local = longest_local.max(took),
+                    Some(Came::Joined) | None => longest_memory = longest_memory.max(took),
+                }
                 longest = longest.max(took);
                 held_back += u64::from(took > Duration::from_millis(1));
+                let control = Instant::now();
+                control_into.copy_from_slice(std::hint::black_box(&control_from));
+                longest_control = longest_control.max(control.elapsed());
             }
+            eprintln!(
+                "  longest read of a kept chunk {:.1} ms, of one in memory {:.1} ms, of the thread's own 4 KiB {:.1} ms",
+                longest_local.as_secs_f64() * 1000.0,
+                longest_memory.as_secs_f64() * 1000.0,
+                longest_control.as_secs_f64() * 1000.0
+            );
             (longest, held_back)
         })
     };
@@ -314,20 +290,21 @@ fn case(rate: u64, shape: Shape, layer: u64) -> Measured {
         thread.join().expect("a reader");
     }
     let fetched = started.elapsed();
-    while gauge.kept.load(Ordering::Acquire) + gauge.handed.load(Ordering::Acquire) < layer {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let kept = started.elapsed();
     reading.store(false, Ordering::Release);
     let (longest_here, held_back) = rereader.join().expect("the re-reader");
+    while keeping.held().0 > 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let kept_at = started.elapsed();
+    let (_, most_waiting, handed) = keeping.held();
+    let kept = (0..chunks).filter(|chunk| store.has(*chunk)).count() as u64 * CHUNK;
     drop(store);
-    let _ = keeping;
     let _ = fs::remove_dir_all(&root);
     Measured {
         fetched: layer as f64 / GIB as f64 / fetched.as_secs_f64(),
-        kept: gauge.kept.load(Ordering::Acquire) as f64 / GIB as f64 / kept.as_secs_f64(),
-        most_waiting: gauge.most_waiting.load(Ordering::Acquire),
-        handed: gauge.handed.load(Ordering::Acquire),
+        kept: kept as f64 / GIB as f64 / kept_at.as_secs_f64(),
+        most_waiting,
+        handed,
         longest_here,
         held_back,
     }
@@ -341,9 +318,13 @@ fn keeper_bench() {
         .and_then(|gib| gib.parse::<u64>().ok())
         .unwrap_or(4)
         * GIB;
-    let mut table = format!(
-        "| pool GiB/s | read | fetched GiB/s | kept GiB/s | most waiting MiB | handed, not kept, MiB | longest read of a chunk here | reads of a chunk here over 1 ms |\n|---|---|---|---|---|---|---|---|\n"
+    let mut table = String::from(
+        "| pool GiB/s | read | fetched GiB/s | kept GiB/s | most waiting MiB | handed, not kept, MiB | longest read of a chunk here | reads of a chunk here over 1 ms |\n|---|---|---|---|---|---|---|---|\n",
     );
+    let keepers = std::env::var("VIRTAX_KEEPER_THREADS")
+        .ok()
+        .and_then(|threads| threads.parse().ok())
+        .unwrap_or(KEEPERS);
     let rates: Vec<u64> =
         std::env::var("VIRTAX_KEEPER_RATES")
             .ok()
@@ -355,7 +336,7 @@ fn keeper_bench() {
             });
     for rate in rates {
         for shape in [Shape::Sequential, Shape::Burst] {
-            let measured = case(rate * GIB, shape, layer);
+            let measured = case(rate * GIB, shape, layer, keepers);
             let row = format!(
                 "| {rate} | {shape:?} | {:.2} | {:.2} | {} | {} | {:.1} ms | {} |\n",
                 measured.fetched,
@@ -370,9 +351,10 @@ fn keeper_bench() {
         }
     }
     println!(
-        "\n{} GiB layers, {} MiB chunks, under {}\n\n{table}",
+        "\n{} GiB layers, {} MiB chunks, {keepers} keepers, at most {} MiB waiting, under {}\n\n{table}",
         layer / GIB,
         CHUNK / MIB,
+        KEEP_WAITING_MOST / MIB,
         root().display()
     );
 }
