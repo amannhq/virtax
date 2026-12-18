@@ -1134,8 +1134,16 @@ fi
 
 /// A host's check that it is of a kind the installer knows: a distribution of Debian's family, as it says of itself
 /// (its id, or an id it says it is like, is debian or ubuntu), that installs packages with apt and dpkg. Another is
-/// refused with what it says it is. Read from `$osrelease` (the host's /etc/os-release unless a test gives another).
-pub(crate) const DISTRIBUTION_CHECK: &str = r#"osrelease=${osrelease:-/etc/os-release}
+/// refused with what it says it is. Read from `$osrelease` (the host's /etc/os-release, else /usr/lib/os-release,
+/// unless a test gives another).
+pub(crate) const DISTRIBUTION_CHECK: &str = r#"if [ -z "${osrelease:-}" ]; then
+    osrelease=/etc/os-release
+    [ -r "$osrelease" ] || [ ! -r /usr/lib/os-release ] || osrelease=/usr/lib/os-release
+fi
+if [ ! -r "$osrelease" ]; then
+    echo "there is no /etc/os-release on this host (nor /usr/lib/os-release) to say which distribution it is: the installer knows Debian's family (Ubuntu, Debian and what is built on them)" >&2
+    exit 1
+fi
 os_id=$( [ -r "$osrelease" ] && . "$osrelease" && echo "${ID:-}" || true)
 os_like=$( [ -r "$osrelease" ] && . "$osrelease" && echo "${ID_LIKE:-}" || true)
 debian_family=0

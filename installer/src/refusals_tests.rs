@@ -292,6 +292,12 @@ fn a_host_of_debian_s_family_is_known_by_what_it_says_of_itself_and_another_is_n
     let (passed, said) = distribution("", true);
     assert!(!passed);
     assert!(
+        said.starts_with("there is no /etc/os-release on this host (nor /usr/lib/os-release)"),
+        "{said}"
+    );
+    let (passed, said) = distribution("NAME=\"Something\"\n", true);
+    assert!(!passed);
+    assert!(
         said.starts_with("this host does not say which distribution it is ("),
         "{said}"
     );

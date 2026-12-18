@@ -63,6 +63,8 @@ enum Archive {
     NothingToFetch,
     /// apt has no lists of packages: apt-get update has never run on the host.
     NoLists,
+    /// apt has no lists, and the kernel's headers are here (its build directory), as on a worker that worked before.
+    NoListsHeadersHere,
 }
 
 /// As [`preflight_package_with`], with the distribution's archive as
@@ -107,7 +109,9 @@ fn preflight_package_reaching(
     let uris = "'http://archive.ubuntu.example/ubuntu/pool/main/g/gcc-15/gcc-15.deb' gcc-15.deb 20000000 SHA256:00\n'http://archive.ubuntu.example/ubuntu/pool/main/l/linux/linux-headers.deb' linux-headers.deb 3000000 SHA256:00\n'http://security.ubuntu.example/ubuntu/pool/main/d/dkms/dkms.deb' dkms.deb 90000 SHA256:00";
     let apt_get = match archive {
         Archive::AptCannotSay => "#!/bin/sh\necho 'E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 4242 (apt-get)'\nexit 100\n".to_owned(),
-        Archive::NothingToFetch | Archive::NoLists => "#!/bin/sh\nexit 0\n".to_owned(),
+        Archive::NothingToFetch | Archive::NoLists | Archive::NoListsHeadersHere => {
+            "#!/bin/sh\nexit 0\n".to_owned()
+        }
         _ => {
             std::fs::write(dir.path().join("uris"), format!("{uris}\n")).expect("apt's lines");
             format!("#!/bin/sh\ncat {}\n", dir.path().join("uris").display())
@@ -128,7 +132,11 @@ fn preflight_package_reaching(
     );
     let lists = dir.path().join("lists");
     std::fs::create_dir_all(&lists).expect("lists");
-    if !matches!(archive, Archive::NoLists) {
+    if matches!(archive, Archive::NoListsHeadersHere) {
+        std::fs::write(dir.path().join("no-headers"), config)
+            .expect("the kernel's build directory");
+    }
+    if !matches!(archive, Archive::NoLists | Archive::NoListsHeadersHere) {
         std::fs::write(
             lists.join("deb.debian.org_debian_dists_trixie_main_binary-amd64_Packages"),
             "",
@@ -233,7 +241,7 @@ fn a_kernel_below_6_17_is_refused_though_the_release_carries_the_package() {
     assert!(!ok);
     assert_eq!(
         said,
-        "this host runs kernel 6.8.0-147-generic, and the host module needs 6.17 or later: start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (apt install -t trixie-backports linux-image-amd64)"
+        "this host runs kernel 6.8.0-147-generic, and the host module needs 6.17 or later: start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (with trixie-backports in apt's sources: apt install -t trixie-backports linux-image-amd64)"
     );
 }
 
@@ -338,6 +346,36 @@ fn a_host_whose_archive_does_not_answer_apt_is_refused_before_anything_is_change
         said.ends_with("apt has no lists of packages (apt-get update has not run on this host); run apt-get update, and up again"),
         "{said}"
     );
+    let (ok, said, asked) = preflight_package_reaching(
+        "7.0.0-44-generic-other",
+        gcc15,
+        &[],
+        &[("gcc-15", 15)],
+        Some("3.2.2-1ubuntu1"),
+        "3.2.2-1ubuntu1",
+        Archive::NoListsHeadersHere,
+    );
+    assert!(
+        ok,
+        "a worker with its headers, its kernel's gcc and dkms here asks apt nothing, lists or none: {said}"
+    );
+    assert!(asked.is_empty());
+    for (here, dkms) in [
+        (&[][..], Some("3.2.2-1ubuntu1")),
+        (&[("gcc-15", 15)][..], None),
+    ] {
+        let (ok, said, _) = preflight_package_reaching(
+            "7.0.0-44-generic-other",
+            gcc15,
+            &[],
+            here,
+            dkms,
+            "3.2.2-1ubuntu1",
+            Archive::NoListsHeadersHere,
+        );
+        assert!(!ok, "the compiler or dkms is to be looked up");
+        assert!(said.ends_with("run apt-get update, and up again"), "{said}");
+    }
     let (ok, said, asked) = run(Archive::NothingToFetch);
     assert!(ok, "apt has it all already: {said}");
     assert!(asked.is_empty());
