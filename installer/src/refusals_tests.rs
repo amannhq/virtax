@@ -6,7 +6,7 @@ use tempfile::TempDir;
 use crate::one_host::{ingress_own_ports, listening, taken_own_ports};
 use crate::spec::{ClusterSpec, kept_for_examples};
 use crate::stubs::executable;
-use crate::up::outside_check;
+use crate::up::{outside_check, put_away_check};
 
 const SINGLE_NODE: &str = include_str!("../single-node.example.toml");
 
@@ -544,4 +544,63 @@ fn the_family_the_check_finds_decides_how_packages_are_installed() {
         "the first id it knows, as the check reads it"
     );
     assert_eq!(kind("ID=mixed\nID_LIKE=\"fedora debian\"\n"), "rpm");
+}
+
+/// Runs the worker's check of its file to put memory away in, `file` under a directory of a test's own, on a host
+/// whose `stat -f` says `kind`: whether it passed, what it said on stderr, and the directory `stat` was asked of.
+fn put_away(file: &str, kind: &str) -> (bool, String, String) {
+    let dir = TempDir::new().expect("a directory");
+    let there = dir.path().join("var/lib");
+    std::fs::create_dir_all(&there).expect("var/lib");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let asked = dir.path().join("asked");
+    executable(
+        &bin.join("stat"),
+        &format!("#!/bin/sh\necho \"$4\" >{}\necho {kind}\n", asked.display()),
+    );
+    let file = format!("{}/{file}", dir.path().display());
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "set -eu\nexport PATH={}:$PATH\n{}",
+            bin.display(),
+            put_away_check("worker-0", &file)
+        ))
+        .output()
+        .expect("sh runs");
+    let asked = std::fs::read_to_string(&asked)
+        .unwrap_or_default()
+        .trim()
+        .replace(&dir.path().display().to_string(), "");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .replace(&dir.path().display().to_string(), ""),
+        asked,
+    )
+}
+
+#[test]
+fn a_file_to_put_memory_away_in_on_a_file_system_in_memory_is_refused_before_anything_is_made() {
+    for kind in ["tmpfs", "ramfs"] {
+        assert_eq!(
+            put_away("var/lib/virtax/away/memory", kind),
+            (
+                false,
+                format!(
+                    "worker 'worker-0' puts memory away in /var/lib/virtax/away/memory, which is on {kind} (/var/lib), a file system that keeps its files in memory: nothing put away into it would ever leave memory, so a machine would stand still for room; it must be on the worker's disk"
+                ),
+                "/var/lib".to_owned()
+            ),
+        );
+    }
+    for kind in ["ext2/ext3", "xfs", "btrfs"] {
+        assert_eq!(
+            put_away("var/lib/away", kind),
+            (true, String::new(), "/var/lib".to_owned()),
+            "{kind}"
+        );
+    }
 }

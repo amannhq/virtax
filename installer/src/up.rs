@@ -176,6 +176,29 @@ fi
     )
 }
 
+/// The worker's refusal of a file to put memory away in that is on a file system that keeps its files in memory
+/// (tmpfs, ramfs), as the worker refuses it at its start: that of the nearest directory of the file's path that is
+/// there, before anything of the host is changed. Its pages would never leave memory, and the module would wait for
+/// room that never comes.
+pub(crate) fn put_away_check(name: &str, file: &str) -> String {
+    format!(
+        r#"file={file}
+worker={name}
+dir=$(dirname "$file")
+while [ ! -d "$dir" ]; do dir=$(dirname "$dir"); done
+kind=$(stat -f -c %T "$dir" 2>/dev/null || true)
+case "$kind" in
+tmpfs | ramfs)
+    echo "worker '$worker' puts memory away in $file, which is on $kind ($dir), a file system that keeps its files in memory: nothing put away into it would ever leave memory, so a machine would stand still for room; it must be on the worker's disk" >&2
+    exit 1
+    ;;
+esac
+"#,
+        file = shell_quote(file),
+        name = shell_quote(name),
+    )
+}
+
 /// The worker's check that the host module can be built on it from the
 /// release's package, the one way a worker gets its module (install-node.sh's
 /// own `module_buildable`), or, for a release that carries no package, its
@@ -583,6 +606,13 @@ async fn preflight(
         }
         if let Some(outside) = &node.outside {
             check.push_str(&outside_check(&name, outside));
+        }
+        if let Some(put_away) = &node.put_away {
+            let file = put_away
+                .file
+                .to_str()
+                .with_context(|| format!("worker '{name}' put_away.file must be valid UTF-8"))?;
+            check.push_str(&put_away_check(&name, file));
         }
         let strict = strict_checks("worker")
             + &glibc_check(manifest.glibc.as_deref())
