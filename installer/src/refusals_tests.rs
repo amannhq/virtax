@@ -266,37 +266,20 @@ fn a_host_of_debian_s_family_or_fedora_is_known_by_what_it_says_of_itself_and_an
         distribution("NAME=\"Fedora Linux\"\nID=fedora\n", APT_TOOLS),
         (
             false,
-            "this host is fedora, of Fedora's family, and has no dnf: the installer installs packages with dnf and rpm".to_owned()
+            "this host is fedora, of Fedora's and RHEL's family, and has no dnf: the installer installs packages with dnf and rpm".to_owned()
         )
     );
-    let knows = "it knows Debian's family (Ubuntu, Debian and what is built on them) and Fedora";
-    for (said, id) in [
-        (
-            "NAME=\"Rocky Linux\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n",
-            "rocky",
-        ),
-        (
-            "NAME=\"Red Hat Enterprise Linux\"\nID=\"rhel\"\nID_LIKE=\"fedora\"\n",
-            "rhel",
-        ),
-        (
-            "NAME=\"CentOS Stream\"\nID=\"centos\"\nID_LIKE=\"rhel fedora\"\n",
-            "centos",
-        ),
-        (
-            "NAME=\"AlmaLinux\"\nID=\"almalinux\"\nID_LIKE=\"rhel centos fedora\"\n",
-            "almalinux",
-        ),
+    let knows = "it knows Debian's family (Ubuntu, Debian and what is built on them) and Fedora's and RHEL's (Fedora, RHEL and what is built on them)";
+    for said in [
+        "NAME=\"Rocky Linux\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n",
+        "NAME=\"Red Hat Enterprise Linux\"\nID=\"rhel\"\nID_LIKE=\"fedora\"\n",
+        "NAME=\"CentOS Stream\"\nID=\"centos\"\nID_LIKE=\"rhel fedora\"\n",
+        "NAME=\"AlmaLinux\"\nID=\"almalinux\"\nID_LIKE=\"rhel centos fedora\"\n",
     ] {
         assert_eq!(
             distribution(said, DNF),
-            (
-                false,
-                format!(
-                    "this host is {id}, of RHEL's family, whose kernel is 6.12, and the host module needs 6.17 or later: {knows}"
-                )
-            ),
-            "{said}"
+            (true, String::new()),
+            "RHEL's family is known; its kernel decides: {said}"
         );
     }
     assert_eq!(
@@ -389,4 +372,100 @@ fn a_host_whose_c_library_is_older_than_the_programs_need_is_refused_in_words() 
         (true, String::new()),
         "a release that does not say asks nothing"
     );
+}
+
+/// What side_upgrades says of installing `packages` where the package manager `kind` (deb or rpm) answers its dry
+/// run with `plan`.
+fn side(kind: &str, plan: &str, packages: &str) -> String {
+    let dir = TempDir::new().expect("a directory");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let tool = match kind {
+        "deb" => "apt-get",
+        _ => "dnf",
+    };
+    std::fs::write(dir.path().join("plan"), plan).expect("the plan");
+    executable(
+        &bin.join(tool),
+        &format!("#!/bin/sh\ncat {}\n", dir.path().join("plan").display()),
+    );
+    let functions = ["side_upgrades"]
+        .iter()
+        .map(|name| crate::up::install_node_function(name).unwrap_or_default())
+        .collect::<String>();
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "PATH={}:$PATH\npackaging() {{ echo {kind}; }}\n{functions}side_upgrades {packages}",
+            bin.display()
+        ))
+        .output()
+        .expect("sh runs");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[test]
+fn what_a_run_would_install_is_refused_when_it_brings_a_kernel_or_a_newer_c_library() {
+    let dnf_kernel = "Updating and loading repositories:\nRepositories loaded.\nPackage Arch Version Repository Size\nInstalling:\n dkms noarch 0:3.5.1-1.fc44 updates 1 MiB\nInstalling dependencies:\n kernel-core x86_64 0:7.3.9-200.fc44 updates 70 MiB\n kernel-devel-matched x86_64 0:7.3.9-200.fc44 updates 0 B\n kernel-modules x86_64 0:7.3.9-200.fc44 updates 60 MiB\nUpgrading:\n glibc x86_64 0:2.43-3.fc44 updates 6 MiB\n   replacing glibc x86_64 0:2.43-2.fc44 fedora 6 MiB\n\nTransaction Summary:\n Installing: 4 packages\nOperation aborted by the user.\n";
+    assert_eq!(
+        side("rpm", dnf_kernel, "dkms"),
+        "glibc kernel-core kernel-modules",
+        "Fedora's dkms on a host that does not run its newest kernel"
+    );
+    let dnf_clean = "Package Arch Version Repository Size\nInstalling:\n kernel-devel x86_64 0:7.3.9-200.fc44 updates 70 MiB\n gcc x86_64 0:16.0.1-0.10.fc44 updates 40 MiB\nInstalling dependencies:\n cpp x86_64 0:16.0.1-0.10.fc44 updates 10 MiB\nOperation aborted by the user.\n";
+    assert_eq!(
+        side("rpm", dnf_clean, "kernel-devel gcc"),
+        "",
+        "the headers alone are no kernel"
+    );
+    let apt_kernel = "Inst linux-image-7.3.4+deb13-amd64 (7.3.4-1~bpo13+1 Debian Backports:13/trixie-backports [amd64])\nInst libc6 [2.41-12] (2.41-12+deb13u7 Debian:13.8/stable [amd64])\nInst libc-dev-bin (2.41-12+deb13u7 Debian:13.8/stable [amd64])\nInst gcc-14 (14.2.0-19 Debian:13.8/stable [amd64])\n";
+    assert_eq!(
+        side("deb", apt_kernel, "dkms"),
+        "libc6 linux-image-7.3.4+deb13-amd64"
+    );
+    let apt_clean = "Inst linux-headers-7.3.4+deb13-amd64 (7.3.4-1~bpo13+1 Debian Backports:13/trixie-backports [amd64])\nInst libc6-dev (2.41-12 Debian:13.8/stable [amd64])\nInst dkms (3.2.2-1~deb13u1 Debian:13.8/stable [amd64])\n";
+    assert_eq!(
+        side("deb", apt_clean, "linux-headers-7.3.4+deb13-amd64 dkms"),
+        "",
+        "the C library's headers, installed new, are no newer C library"
+    );
+}
+
+#[test]
+fn a_kernel_too_old_is_told_where_its_own_distribution_has_a_newer_one() {
+    let told = |said: &str| {
+        let dir = TempDir::new().expect("a directory");
+        let release = dir.path().join("os-release");
+        std::fs::write(&release, said).expect("os-release");
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "osrelease={}\n{}kernel_new_enough 6.12.0-55.el10.x86_64",
+                release.display(),
+                crate::up::install_node_function("kernel_new_enough").unwrap_or_default()
+            ))
+            .output()
+            .expect("sh runs");
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).trim().to_owned()
+    };
+    let lead =
+        "this host runs kernel 6.12.0-55.el10.x86_64, and the host module needs 6.17 or later: ";
+    assert_eq!(
+        told("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n"),
+        format!(
+            "{lead}RHEL 10 and the distributions built on it ship 6.12, so a newer one comes only from outside them, such as ELRepo's kernel-ml"
+        )
+    );
+    assert_eq!(
+        told("ID=fedora\n"),
+        format!(
+            "{lead}Fedora 43 and later ship one: bring the host up to date (sudo dnf upgrade --refresh) and restart it"
+        )
+    );
+    assert_eq!(
+        told("ID=\"amzn\"\nID_LIKE=\"fedora\"\n"),
+        format!("{lead}Amazon Linux 2023 ships 6.18 as its kernel6.18 package")
+    );
+    assert!(told("ID=debian\n").contains("Debian 13's from its backports"));
 }

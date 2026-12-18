@@ -574,7 +574,7 @@ fn packages_for(role: &str, single_node: bool) -> String {
     }
     sh(&format!(
         "role={role}\nsingle_node_root={root}\nsay() {{ :; }}\npackaging() {{ echo deb; }}\ndpkg() {{ return 1; }}\napt_get() {{ [ \"$1\" != install ] || echo \"${{*:5}}\" >> {root}/asked; }}\n{}ensure_packages\ncat {root}/asked",
-        function("ensure_packages"),
+        [function("base_packages"), function("ensure_packages")].concat(),
         root = root.path().display(),
     ))
 }
@@ -602,7 +602,7 @@ fn a_host_that_takes_the_rpm_has_its_missing_packages_installed_by_dnf() {
     let root = TempDir::new().expect("a directory");
     let said = sh(&format!(
         "role=worker\nsingle_node_root={root}\nsay() {{ :; }}\npackaging() {{ echo rpm; }}\nrpm() {{ [ \"$2\" = curl ]; }}\ndnf_do() {{ echo \"$*\" >> {root}/asked; }}\n{}ensure_packages\ncat {root}/asked",
-        function("ensure_packages"),
+        [function("base_packages"), function("ensure_packages")].concat(),
         root = root.path().display(),
     ));
     assert_eq!(

@@ -197,7 +197,9 @@ exit 1
         "kernel_new_enough",
         "module_buildable",
         "module_buildable_rpm",
+        "no_side_upgrade",
         "packaging",
+        "side_upgrades",
         "version_at_least",
     ]
     .iter()
@@ -556,7 +558,9 @@ async fn preflight(
     for node in &spec.control {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = strict_checks("control") + &glibc_check(manifest.glibc.as_deref());
+        let check = strict_checks("control")
+            + &glibc_check(manifest.glibc.as_deref())
+            + &packages_check("control");
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
@@ -577,7 +581,9 @@ async fn preflight(
         if let Some(outside) = &node.outside {
             check.push_str(&outside_check(&name, outside));
         }
-        let strict = strict_checks("worker") + &glibc_check(manifest.glibc.as_deref());
+        let strict = strict_checks("worker")
+            + &glibc_check(manifest.glibc.as_deref())
+            + &packages_check("worker");
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, Some(&check), &strict).await?;
@@ -589,7 +595,9 @@ async fn preflight(
     for node in &spec.ingress {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = strict_checks("ingress") + &glibc_check(manifest.glibc.as_deref());
+        let check = strict_checks("ingress")
+            + &glibc_check(manifest.glibc.as_deref())
+            + &packages_check("ingress");
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
@@ -1113,6 +1121,24 @@ pub(crate) fn endpoints_by_host(
     refusals
 }
 
+/// A host's check, before it is changed, that installing the packages a node of `role` needs from its distribution
+/// would bring it no kernel and no newer C library (a run never upgrades a host by the way).
+pub(crate) fn packages_check(role: &str) -> String {
+    let functions = [
+        "packaging",
+        "base_packages",
+        "not_installed",
+        "side_upgrades",
+        "no_side_upgrade",
+    ]
+    .iter()
+    .map(|name| install_node_function(name).unwrap_or_default())
+    .collect::<String>();
+    format!(
+        "{functions}# shellcheck disable=SC2046\nno_side_upgrade $(not_installed $(base_packages {role})) || exit 1\n"
+    )
+}
+
 /// A host's check that its GNU C library is as new as the release's programs need (`needed`, from the release's
 /// manifest), refused in words before any host is changed; nothing for a release that does not say.
 pub(crate) fn glibc_check(needed: Option<&str>) -> String {
@@ -1137,15 +1163,16 @@ fi
 }
 
 /// A host's check that it is of a kind the installer knows, as it says of itself (its id, or an id it says it is
-/// like): a distribution of Debian's family (debian or ubuntu) that installs packages with apt and dpkg, or Fedora
-/// (fedora) with dnf and rpm. RHEL's family (rhel or centos) is refused for its kernel, any other as not known. Read from `$osrelease` (the host's /etc/os-release, else /usr/lib/os-release,
+/// like): a distribution of Debian's family (debian or ubuntu) that installs packages with apt and dpkg, or of
+/// Fedora's and RHEL's (fedora or rhel) with dnf and rpm. Any other is refused as not known; the kernel decides the
+/// rest. Read from `$osrelease` (the host's /etc/os-release, else /usr/lib/os-release,
 /// unless a test gives another).
 pub(crate) const DISTRIBUTION_CHECK: &str = r#"if [ -z "${osrelease:-}" ]; then
     osrelease=/etc/os-release
     [ -r "$osrelease" ] || [ ! -r /usr/lib/os-release ] || osrelease=/usr/lib/os-release
 fi
 if [ ! -r "$osrelease" ]; then
-    echo "there is no /etc/os-release on this host (nor /usr/lib/os-release) to say which distribution it is: the installer knows Debian's family (Ubuntu, Debian and what is built on them) and Fedora" >&2
+    echo "there is no /etc/os-release on this host (nor /usr/lib/os-release) to say which distribution it is: the installer knows Debian's family (Ubuntu, Debian and what is built on them) and Fedora's and RHEL's (Fedora, RHEL and what is built on them)" >&2
     exit 1
 fi
 os_id=$( [ -r "$osrelease" ] && . "$osrelease" && echo "${ID:-}" || true)
@@ -1154,18 +1181,13 @@ family=""
 for word in $os_id $os_like; do
     case $word in
     debian | ubuntu) [ -n "$family" ] || family=debian ;;
-    rhel | centos) family=rhel ;;
-    fedora) [ "$family" = rhel ] || [ -n "$family" ] || family=fedora ;;
+    fedora | rhel) [ -n "$family" ] || family=fedora ;;
     esac
 done
-known="it knows Debian's family (Ubuntu, Debian and what is built on them) and Fedora"
+known="it knows Debian's family (Ubuntu, Debian and what is built on them) and Fedora's and RHEL's (Fedora, RHEL and what is built on them)"
 case $family in
 debian) tools="apt-get dpkg" ;;
 fedora) tools="dnf rpm" ;;
-rhel)
-    echo "this host is $os_id, of RHEL's family, whose kernel is 6.12, and the host module needs 6.17 or later: $known" >&2
-    exit 1
-    ;;
 *)
     if [ -z "$os_id" ]; then
         echo "this host does not say which distribution it is ($osrelease names none), which the installer needs: $known" >&2
@@ -1182,7 +1204,7 @@ for tool in $tools; do
     command -v "$tool" >/dev/null 2>&1 || {
         case $family in
         debian) echo "this host is $os_id, of Debian's family, and has no $tool: the installer installs packages with apt and dpkg" >&2 ;;
-        fedora) echo "this host is $os_id, of Fedora's family, and has no $tool: the installer installs packages with dnf and rpm" >&2 ;;
+        fedora) echo "this host is $os_id, of Fedora's and RHEL's family, and has no $tool: the installer installs packages with dnf and rpm" >&2 ;;
         esac
         exit 1
     }

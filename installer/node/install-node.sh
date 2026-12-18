@@ -383,16 +383,65 @@ on_exit() {
 }
 trap on_exit EXIT
 
-ensure_packages() {
-    local packages=(ca-certificates curl)
-    case "$role" in
-    worker) packages+=(kmod nftables e2fsprogs) ;;
-    ingress) packages+=(nftables) ;;
-    esac
+# The packages a node of ROLE $1 needs from the host's distribution, beside the module's. POSIX sh, as the
+# preflight runs it.
+base_packages() {
+    case "$1" in
+    worker) echo ca-certificates curl kmod nftables e2fsprogs ;;
+    ingress) echo ca-certificates curl nftables ;;
     # A single node's network is made by whichever node's run comes first, with nft: not every distribution has it.
-    if [ -s "${single_node_root:-}/etc/virtax/single-node.env" ] && [ "$role" = control ]; then
-        packages+=(nftables)
-    fi
+    *) if [ -s "${single_node_root:-}/etc/virtax/single-node.env" ]; then
+        echo ca-certificates curl nftables
+    else
+        echo ca-certificates curl
+    fi ;;
+    esac
+}
+
+# Of packages $@, those this host does not have installed. POSIX sh, as the preflight runs it.
+not_installed() {
+    for package in "$@"; do
+        if [ "$(packaging)" = deb ]; then
+            [ "$(dpkg-query -W -f '${db:Status-Abbrev}' "$package" 2>/dev/null)" = "ii " ] || echo "$package"
+        else
+            rpm -q "$package" >/dev/null 2>&1 || echo "$package"
+        fi
+    done
+}
+
+# What installing packages $@ would also bring the host that is no part of what the run needs: a kernel, or a newer C
+# library, as the package manager says it would do it (apt-get -s, dnf --assumeno), one name each; nothing when none.
+# POSIX sh, as the preflight runs it.
+side_upgrades() {
+    [ "$#" -gt 0 ] || return 0
+    if [ "$(packaging)" = deb ]; then
+        LC_ALL=C apt-get -s install --no-install-recommends "$@" 2>/dev/null | awk '
+            $1 == "Inst" && $2 ~ /^linux-image-/ { print $2 }
+            $1 == "Inst" && $2 ~ /^libc6(:|$)/ && $3 ~ /^\[/ { print $2 }'
+    else
+        LC_ALL=C dnf install --assumeno --setopt=install_weak_deps=False "$@" 2>/dev/null | awk '
+            /^[A-Z][a-z ]*:$/ { section = $0; next }
+            /^ / && section ~ /^(Installing|Upgrading)/ && $1 ~ /^kernel(-core|-modules|-modules-core|-ml|-ml-core)?$/ { print $1 }
+            /^ / && section ~ /^Upgrading/ && $1 == "glibc" { print $1 }'
+    fi | sort -u | paste -sd ' ' -
+}
+
+# Refuses, before the host is changed, a run whose packages $@ would bring the host a kernel or a newer C library
+# with them. POSIX sh, as the preflight runs it.
+no_side_upgrade() {
+    also=$(side_upgrades "$@")
+    [ -n "$also" ] || return 0
+    case $(packaging) in
+    deb) update="sudo apt-get update && sudo apt-get upgrade" ;;
+    *) update="sudo dnf upgrade --refresh" ;;
+    esac
+    echo "installing what the run needs ($*) would also bring this host $also, and a run never upgrades a host by the way: bring the host up to date ($update), restart it, and run up again" >&2
+    return 1
+}
+
+ensure_packages() {
+    local packages
+    read -r -a packages <<<"$(base_packages "$role")"
 
     local missing=()
     local pkg kind
@@ -828,7 +877,14 @@ take_back_single_node() {
 # as module_buildable, which calls it.
 kernel_new_enough() {
     if [ "$(printf '%s\n' 6.17 "${1%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
-        echo "this host runs kernel $1, and the host module needs 6.17 or later: start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (with trixie-backports in apt's sources: apt install -t trixie-backports linux-image-amd64)" >&2
+        ids=" $(. "${osrelease:-/etc/os-release}" 2>/dev/null && echo "${ID:-} ${ID_LIKE:-}") "
+        case $ids in
+        *" amzn "*) hint="Amazon Linux 2023 ships 6.18 as its kernel6.18 package" ;;
+        *" rhel "*) hint="RHEL 10 and the distributions built on it ship 6.12, so a newer one comes only from outside them, such as ELRepo's kernel-ml" ;;
+        *" fedora "*) hint="Fedora 43 and later ship one: bring the host up to date (sudo dnf upgrade --refresh) and restart it" ;;
+        *) hint="start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (with trixie-backports in apt's sources: apt install -t trixie-backports linux-image-amd64)" ;;
+        esac
+        echo "this host runs kernel $1, and the host module needs 6.17 or later: $hint" >&2
         return 1
     fi
 }
@@ -936,6 +992,8 @@ module_buildable() {
         [ -z "${major:-}" ] || command -v "gcc-$major" >/dev/null 2>&1 ||
             [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ] || fetched="$fetched gcc-$major"
         [ -n "$installed" ] || fetched="$fetched dkms"
+        # shellcheck disable=SC2086
+        [ -z "$fetched" ] || no_side_upgrade $fetched || return 1
         if [ -n "$fetched" ]; then
             # shellcheck disable=SC2086
             if ! uris=$(apt-get -qq --print-uris install $fetched 2>&1); then
@@ -959,13 +1017,6 @@ module_buildable_rpm() {
     running=$1 config=$2 headers=$3
     if ! dnf -q repoquery --available --latest-limit=1 dkms >/dev/null 2>&1; then
         echo "this host runs kernel $running, and what the host module's build needs cannot be looked up here: dnf cannot read its repositories (dnf repoquery fails); run dnf makecache to see why, and up again" >&2
-        return 1
-    fi
-    # dkms asks for the newest kernel's headers, and they for that kernel (kernel-devel-matched): on a host that does
-    # not run it, installing dkms would bring a kernel, and with it what a half-upgraded host lacks.
-    newest=$(dnf -q repoquery --available --installonly --latest-limit=1 --qf '%{version}-%{release}.%{arch}\n' kernel-core 2>/dev/null | tail -n 1)
-    if [ -n "$newest" ] && [ "$newest" != "$running" ] && ! rpm -q dkms >/dev/null 2>&1; then
-        echo "this host runs kernel $running, and installing dkms would bring kernel $newest with it (dkms asks for the newest kernel's headers): start the host on its newest kernel first: sudo dnf upgrade --refresh, then a restart" >&2
         return 1
     fi
     missing=""
@@ -995,6 +1046,14 @@ module_buildable_rpm() {
         echo "this host runs kernel $running, and the host module cannot be built for it here: it lacks ${missing#; }" >&2
         return 1
     fi
+    # dkms asks for the newest kernel's headers, and they for that kernel (kernel-devel-matched), so on a host that does
+    # not run its newest kernel dkms would bring one: what the build needs is asked of dnf as a whole.
+    needed=""
+    [ -f "$headers" ] || needed="$needed kernel-devel-$running"
+    [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" = "${major:-}" ] || needed="$needed gcc"
+    rpm -q dkms >/dev/null 2>&1 || needed="$needed dkms"
+    # shellcheck disable=SC2086
+    no_side_upgrade $needed
 }
 
 # Of the files apt says it would fetch ($1, apt-get --print-uris' lines: 'URI' name size hash), the places that do not

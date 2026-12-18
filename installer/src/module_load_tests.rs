@@ -34,6 +34,9 @@ fn sha256(text: &str) -> String {
 /// A host, as the run finds it. A module file is its bytes, short text here.
 #[derive(Clone, Copy)]
 struct Host {
+    /// Something the package's install restarts loads the module it just built, as systemd-modules-load does when a
+    /// package of Fedora's transaction restarts it.
+    loads_on_install: bool,
     /// extra/virtax_host.ko, a module a release before 0.1.11 built ahead of
     /// time and installed.
     extra: Option<&'static str>,
@@ -79,6 +82,7 @@ const BARE: Host = Host {
     holds_after_stop: false,
     rmmod_fails: false,
     plan: None,
+    loads_on_install: false,
 };
 
 /// What a run came to.
@@ -240,7 +244,7 @@ fn package_then(host: Host, then: &str) -> Ran {
                  case \"$*\" in\n\
                  *\" -s \"*) cat {d}/plan 2>/dev/null || true ;;\n\
                  *purge*) {removal} {} ;;\n\
-                 *install*.deb*) {} printf 'rebuilt' > {dkms}; printf '{SOURCE}' > {dkms}.source; echo 0.2.0 > {d}/dpkg-version; echo 'install ok installed' > {d}/dpkg-status; : > {d}/package ;;\n\
+                 *install*.deb*) {} printf 'rebuilt' > {dkms}; printf '{SOURCE}' > {dkms}.source; echo 0.2.0 > {d}/dpkg-version; echo 'install ok installed' > {d}/dpkg-status; : > {d}/package; {} ;;\n\
                  esac\n",
                 if host.purge_fails { "exit 100;" } else { "" },
                 if host.build_fails {
@@ -249,6 +253,13 @@ fn package_then(host: Host, then: &str) -> Ran {
                     )
                 } else {
                     String::new()
+                },
+                if host.loads_on_install {
+                    format!(
+                        "printf 'virtax_host 1 0 - Live 0x0\\n' > {d}/modules; printf 'SV-rebuilt\\n' > {d}/srcversion"
+                    )
+                } else {
+                    String::from(":")
                 }
             ),
         ),
@@ -739,4 +750,26 @@ fn a_package_install_that_would_downgrade_or_remove_another_package_changes_noth
         );
         assert_eq!(ran.loaded.as_deref(), Some("dated"));
     }
+}
+
+#[test]
+fn a_module_loaded_while_its_package_installs_is_the_new_one_and_nothing_is_swapped() {
+    let ran = package(Host {
+        loads_on_install: true,
+        ..BARE
+    });
+    assert!(ran.ok, "{}", ran.said);
+    assert_eq!(ran.loaded.as_deref(), Some("rebuilt"));
+    assert!(
+        !ran.said.contains("stopping worker services"),
+        "no swap of a module that was not loaded before: {}",
+        ran.said
+    );
+    assert!(
+        !ran.changed()
+            .iter()
+            .any(|call| call.starts_with("rmmod") || call.starts_with("systemctl stop")),
+        "{:?}",
+        ran.changed()
+    );
 }
