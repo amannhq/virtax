@@ -15,7 +15,7 @@ use vhost::vhost_user::{
 use vhost::{VhostBackend, VringConfigData};
 use virtax_machine::VolumeName;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use super::{
     Activation, Backend, Changes, Position, Positions, RING_EVENT_IDX, RING_INDIRECT_DESC,
@@ -409,9 +409,20 @@ impl Join {
 /// waiting for the block to start on it.
 type Ready = Arc<Mutex<Option<(Link, Lease)>>>;
 
+/// How long a stopped ring's requests still in flight are waited for.
+const IN_FLIGHT: Duration = Duration::from_secs(30);
+
+/// A ring started on the block's link: where its used ring is, so that the
+/// index the storage server answers a stop with can be held to it.
+struct Started {
+    index: usize,
+    used: GuestAddress,
+    memory: GuestMemoryMmap,
+}
+
 pub struct VhostUserBlock {
     link: Option<Link>,
-    started: Vec<usize>,
+    started: Vec<Started>,
     lease: Option<Lease>,
     join: Join,
     volume: VolumeName,
@@ -523,22 +534,66 @@ impl VhostUserBlock {
             }
             link.frontend.set_vring_kick(index, &active.kick)?;
             link.frontend.set_vring_enable(index, true)?;
-            self.started.push(index);
+            self.started.push(Started {
+                index,
+                used: GuestAddress(queue.used_ring()),
+                memory: memory.clone(),
+            });
             active.kick.write(1)?;
         }
         Ok(())
     }
 
+    /// Stops every started ring and says where each stands. A storage
+    /// server must answer every request it took before it answers the stop
+    /// (vhost-user's GET_VRING_BASE). One that answers first and finishes
+    /// after is waited for, its session still open, until the used index in
+    /// the machine's memory reaches what it answered: a state saved before
+    /// would claim answered a request whose answer then goes nowhere. If it
+    /// does not finish in time the stop fails and says how many are still in
+    /// flight.
     fn stop(&mut self) -> anyhow::Result<Positions> {
         let Some(link) = self.link.as_mut() else {
             return Ok(Vec::new());
         };
         let mut positions = vec![None; usize::from(link.queues)];
-        for index in std::mem::take(&mut self.started) {
-            let next = link.frontend.get_vring_base(index)?;
-            if let Some(position) = positions.get_mut(index) {
-                *position = Some(Position::settled(u16::try_from(next)?));
+        let mut stopped = Vec::new();
+        for started in std::mem::take(&mut self.started) {
+            let next = u16::try_from(link.frontend.get_vring_base(started.index)?)?;
+            stopped.push((started, next));
+        }
+        let asked = Instant::now();
+        let mut behind = 0_u16;
+        for (started, next) in stopped {
+            let mut first = true;
+            let used = loop {
+                let used: u16 = started
+                    .memory
+                    .read_obj(GuestAddress(started.used.0 + 2))
+                    .context("cannot read a ring's used index")?;
+                if first && used != next {
+                    behind = behind.saturating_add(next.wrapping_sub(used));
+                }
+                first = false;
+                if used == next || asked.elapsed() >= IN_FLIGHT {
+                    break used;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            anyhow::ensure!(
+                used == next,
+                "the storage server answered the stop of ring {} of {} with {} requests still in flight, and did not answer them in {:?}",
+                started.index,
+                self.volume,
+                next.wrapping_sub(used),
+                IN_FLIGHT
+            );
+            if let Some(position) = positions.get_mut(started.index) {
+                *position = Some(Position::settled(next));
             }
+        }
+        if behind > 0 {
+            tracing::warn!(volume = %self.volume, behind, waited_us = asked.elapsed().as_micros(), "the storage server answered a stop before the requests it took: they were waited for");
         }
         Ok(positions)
     }
