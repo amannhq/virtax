@@ -1123,6 +1123,108 @@ fn reopening_keeps_what_the_maps_hold_and_the_links_in_place() {
     });
 }
 
+/// The size of the header a tap's queue opened with a virtio header puts
+/// before each frame.
+const VIRTIO_HEADER: usize = 10;
+
+/// A machine's question for the gateway's hardware address, as its tap
+/// carries it.
+fn asks_for_the_gateway(machine: Ipv4Addr, sequence: u16) -> Vec<u8> {
+    let own = maps::hardware(machine.octets());
+    let mut frame = vec![0_u8; VIRTIO_HEADER];
+    frame.extend([0xff; 6]);
+    frame.extend(own);
+    frame.extend([0x08, 0x06, 0, 1, 0x08, 0x00, 6, 4, 0, 1]);
+    frame.extend(own);
+    frame.extend(machine.octets());
+    frame.extend(sequence.to_be_bytes());
+    frame.extend([0; 4]);
+    frame.extend(GATEWAY.octets());
+    frame
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_reopened_network_puts_its_own_program_on_a_running_machines_tap_dropping_none_of_its_packets()
+{
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    isolated("retake", |settings| {
+        let mut network = Network::open(settings.clone()).expect("the network opens");
+        let machine = Ipv4Addr::new(10, 1, 2, 3);
+        let name = tap("vx-retake");
+        let index = network
+            .tap(&name, crate::Scope::Cluster, machine)
+            .expect("the tap");
+        network.apply(&routes(&name)).expect("apply");
+        let before = programs(&[(index, TcAttachType::Ingress)]);
+
+        let queue = crate::system::queue(&name).expect("the tap's queue");
+        let mut reading = queue.try_clone().expect("the queue again");
+        let (sending, answered, sent) = (
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU32::new(0)),
+        );
+        let reader = {
+            let answered = Arc::clone(&answered);
+            std::thread::spawn(move || {
+                let mut frame = [0_u8; 2048];
+                while let Ok(got) = reading.read(&mut frame) {
+                    let arp = &frame[VIRTIO_HEADER..got];
+                    if arp.len() >= 22 && arp[12..14] == [0x08, 0x06] && arp[20..22] == [0, 2] {
+                        answered.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            })
+        };
+        let sender = {
+            let (sending, sent) = (Arc::clone(&sending), Arc::clone(&sent));
+            let mut queue = queue;
+            std::thread::spawn(move || {
+                let mut sequence: u16 = 0;
+                while sending.load(Ordering::SeqCst) {
+                    queue
+                        .write_all(&asks_for_the_gateway(machine, sequence))
+                        .expect("the machine sends");
+                    sent.fetch_add(1, Ordering::SeqCst);
+                    sequence = sequence.wrapping_add(1);
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+
+        drop(network);
+        let network = Network::open(settings).expect("the network opens again");
+        std::thread::sleep(Duration::from_millis(300));
+        sending.store(false, Ordering::SeqCst);
+        sender.join().expect("the sender");
+        std::thread::sleep(Duration::from_millis(300));
+
+        let after = programs(&[(index, TcAttachType::Ingress)]);
+        assert_eq!(
+            attached(index, TcAttachType::Ingress),
+            [kernel_name("at_the_machine")],
+            "one program on the tap, the machine's"
+        );
+        assert_ne!(
+            after, before,
+            "the tap runs the program the network loaded again"
+        );
+        let (sent, answered) = (sent.load(Ordering::SeqCst), answered.load(Ordering::SeqCst));
+        assert!(sent > 500, "the machine sent {sent}");
+        assert_eq!(
+            answered, sent,
+            "every question across the change is answered"
+        );
+        drop(network);
+        drop(reader);
+    });
+}
+
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn seen_says_how_long_ago_each_net_here_had_a_packet() {

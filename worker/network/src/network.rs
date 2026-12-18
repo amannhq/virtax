@@ -414,6 +414,7 @@ impl Network {
             Hook::new(device, TcAttachType::Egress, Order::Last),
             &network.settings.pins.join(Program::FromThisHost.name()),
         )?;
+        network.take_the_taps()?;
         network.fabric = network.open_fabric()?;
         if let Some(outside) = &network.settings.outside {
             outside::keep(outside)?;
@@ -427,6 +428,52 @@ impl Network {
         };
         info!(pins = %network.settings.pins.display(), tunnel, device, "the network is open");
         Ok(network)
+    }
+
+    /// Puts this build's program at the machine on every tap a worker before
+    /// it set up and that is there still, in the tap's pinned link: the
+    /// link takes the new program at once, so the machine's packets go on
+    /// with none dropped and none of its connections end. A machine that ran
+    /// on through the worker's restart is then under the same program as one
+    /// started after it, and no program of another build reads the maps.
+    /// A tap whose device is gone is left to be forgotten as before.
+    fn take_the_taps(&mut self) -> Result<(), Error> {
+        for pin in pinned_in(&self.settings.pins.join(TAPS))? {
+            let Some(name) = pin.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(index) = system::index(name) else {
+                continue;
+            };
+            let connected = table::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS)?
+                .get(&index, 0)
+                .is_ok();
+            let program = match connected {
+                true => Program::AtTheConnectedMachine,
+                false => Program::AtTheMachine,
+            };
+            if connected && !self.connected {
+                error!(
+                    tap = name,
+                    index,
+                    "the tap carries a net of a connected network, whose program the kernel refused: it keeps the program it had"
+                );
+                continue;
+            }
+            attach(
+                &mut self.ebpf,
+                program,
+                Hook::new(index, TcAttachType::Ingress, Order::Last),
+                &pin,
+            )?;
+            info!(
+                tap = name,
+                index,
+                program = program.name(),
+                "the tap runs this worker's program"
+            );
+        }
+        Ok(())
     }
 
     /// The tunnel device to the fabric, made and given its program when this
