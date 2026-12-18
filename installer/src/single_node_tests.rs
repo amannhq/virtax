@@ -651,20 +651,36 @@ fn the_packages_are_asked_again_after_apt_s_update_and_nothing_is_installed_when
     );
 }
 
-/// What programs_read_their_configurations does with a worker's program that has check-config --as when `has_as`,
-/// and that reads storage.toml unless `storage_unread`: whether the run goes on, and its words.
-fn configurations_read(has_as: bool, storage_unread: bool) -> (bool, String) {
+/// How a worker's program answers check-config --help.
+#[derive(Clone, Copy)]
+enum Help {
+    /// It has check-config --as.
+    WithAs,
+    /// It has check-config, without --as.
+    WithoutAs,
+    /// It has no check-config: a release before it.
+    None,
+    /// It does not run at all.
+    Broken,
+}
+
+/// What programs_read_their_configurations does with a worker's program that answers its help as `help`, and that
+/// reads storage.toml unless `storage_unread`: whether the run goes on, and its words.
+fn configurations_read(help: Help, storage_unread: bool) -> (bool, String) {
     let dir = TempDir::new().expect("a directory");
     let program = dir.path().join("virtax-worker");
+    let answer = match help {
+        Help::WithAs => "echo '      --as <READ_AS>'",
+        Help::WithoutAs => "echo '      --config <CONFIG>'",
+        Help::None => "echo \"error: unrecognized subcommand 'check-config'\" >&2; exit 2",
+        Help::Broken => {
+            "echo 'virtax-worker: error while loading shared libraries: libgcc_s.so.1' >&2; exit 127"
+        }
+    };
     executable(
         &program,
         &format!(
-            "#!/bin/sh\ncase \"$*\" in\n*--help*) {} ;;\n*'--as storage'*) {} ;;\n*) exit 0 ;;\nesac\n",
-            if has_as {
-                "echo '      --as <READ_AS>'"
-            } else {
-                "echo '      --config <CONFIG>'"
-            },
+            "#!/bin/sh\ncase \"$*\" in\n*--help*) {answer} ;;\n*'--as storage'*) {} ;;\n*) exit 0 ;;\nesac\n",
             if storage_unread {
                 "echo 'error: the pool local names no file' >&2; exit 1"
             } else {
@@ -675,10 +691,10 @@ fn configurations_read(has_as: bool, storage_unread: bool) -> (bool, String) {
     let output = Command::new("bash")
         .arg("-c")
         .arg(format!(
-            "set -euo pipefail\nworker_program={}\nvirtax_etc={}\n{}(programs_read_their_configurations); echo \"went on $?\"",
-            program.display(),
+            "set -euo pipefail\nvirtax_etc={}\n{}(programs_read_their_configurations {}); echo \"went on $?\"",
             dir.path().display(),
-            function("programs_read_their_configurations")
+            function("programs_read_their_configurations"),
+            program.display()
         ))
         .output()
         .expect("bash runs");
@@ -689,19 +705,64 @@ fn configurations_read(has_as: bool, storage_unread: bool) -> (bool, String) {
 }
 
 #[test]
-fn the_program_in_place_reads_storage_s_and_the_worker_s_configurations_before_they_are_started_again()
+fn the_release_s_program_reads_storage_s_and_the_worker_s_configurations_before_anything_is_stopped()
  {
-    assert_eq!(configurations_read(true, false), (true, String::new()));
-    let (went_on, said) = configurations_read(true, true);
+    assert_eq!(
+        configurations_read(Help::WithAs, false),
+        (true, String::new())
+    );
+    let (went_on, said) = configurations_read(Help::WithAs, true);
     assert!(!went_on);
     assert!(
-        said.starts_with("the storage server's program in place cannot read ")
+        said.starts_with("the storage server's program cannot read ")
             && said.ends_with("storage.toml (error: the pool local names no file): the storage server and the worker are not started again, and run as they were"),
         "{said}"
     );
     assert_eq!(
-        configurations_read(false, true),
+        configurations_read(Help::WithoutAs, true),
         (true, String::new()),
         "a program of a release before check-config --as is not asked"
     );
+    assert_eq!(
+        configurations_read(Help::None, true),
+        (true, String::new()),
+        "nor one before check-config"
+    );
+    let (went_on, said) = configurations_read(Help::Broken, false);
+    assert!(
+        !went_on,
+        "a program that does not run is refused, not taken for an old one"
+    );
+    assert!(
+        said.contains("does not run (virtax-worker: error while loading shared libraries"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_configurations_are_read_before_the_module_s_swap_kvm_s_reload_and_the_units_enabled() {
+    let at = |text: &str| {
+        INSTALL_NODE
+            .find(text)
+            .unwrap_or_else(|| panic!("install-node.sh has {text}"))
+    };
+    let read = at("        programs_read_their_configurations \"$unpack/bin/virtax-worker\"\n");
+    let in_place =
+        at("                programs_read_their_configurations /usr/local/bin/virtax-worker\n");
+    for later in [
+        "        install_package_module \"$package\" \"$source\"\n",
+        "        install_binary \"$unpack/bin/virtax-worker\" virtax-worker\n",
+        "    ensure_amd_avic\n",
+        "    ensure_intel_apicv\n",
+        "    systemctl enable virtax-storage.service virtax-worker.service >/dev/null\n",
+    ] {
+        assert!(
+            read < at(later),
+            "the release's program reads first: {later}"
+        );
+        assert!(
+            in_place < at(later),
+            "and the program in place too: {later}"
+        );
+    }
 }

@@ -698,6 +698,30 @@ install_unit() {
     mark_restart "$name"
 }
 
+# The worker's program $1 (the release's, unpacked, or the one in place) reads the storage server's and the worker's
+# configurations as a start does, before anything of the worker is stopped, its module swapped, kvm loaded again or a
+# unit enabled: one it cannot read stops the run in its words, the programs running as they were. A program of a
+# release before check-config is not asked; one that cannot even say how it is asked is refused.
+programs_read_their_configurations() {
+    local program=$1 help said etc=${virtax_etc:-/etc/virtax}
+    if ! help=$("$program" check-config --help 2>&1); then
+        if grep -qiE "unrecognized subcommand|unexpected argument 'check-config'" <<<"$help"; then
+            return 0
+        fi
+        echo "the worker's program $program does not run ($(printf '%s\n' "$help" | head -n 1)): the storage server and the worker are not started again, and run as they were" >&2
+        exit 1
+    fi
+    grep -q -- '--as' <<<"$help" || return 0
+    if ! said=$("$program" check-config --as storage --config "$etc/storage.toml" 2>&1); then
+        echo "the storage server's program cannot read $etc/storage.toml ($said): the storage server and the worker are not started again, and run as they were" >&2
+        exit 1
+    fi
+    if ! said=$("$program" check-config --as worker --config "$etc/worker.toml" 2>&1); then
+        echo "the worker's program cannot read $etc/worker.toml ($said): the storage server and the worker are not started again, and run as they were" >&2
+        exit 1
+    fi
+}
+
 install_server_bundle() {
     local stamp="/var/lib/virtax/installed-server-version-$role"
     if record_holds "$stamp" "$version"; then
@@ -711,6 +735,7 @@ install_server_bundle() {
         worker)
             if [ -x /usr/local/bin/virtax-worker ] && [ -x /usr/local/bin/virtax-vmm ] &&
                 /sbin/modinfo -n virtax_host >/dev/null 2>&1 && single_node_has_its_program; then
+                programs_read_their_configurations /usr/local/bin/virtax-worker
                 say "worker binaries $version are already installed"
                 return 0
             fi
@@ -761,6 +786,7 @@ install_server_bundle() {
             echo "release $version's manifest names no package of the host module's source, or not its source" >&2
             exit 1
         fi
+        programs_read_their_configurations "$unpack/bin/virtax-worker"
         if ! module_swap_waited "$holds_wait" "$source"; then
             exit 1
         fi
@@ -2170,21 +2196,6 @@ restarts_for_its_program() {
     return 1
 }
 
-# Before the storage server and the worker are started again on the program in place, that program reads their
-# configurations as a start does: one it cannot read stops the run with its words, the programs running as they were.
-# A program of a release before it could say (no check-config --as) is not asked.
-programs_read_their_configurations() {
-    local program=${worker_program:-/usr/local/bin/virtax-worker} said
-    "$program" check-config --help 2>/dev/null | grep -q -- '--as' || return 0
-    if ! said=$("$program" check-config --as storage --config "${virtax_etc:-/etc/virtax}/storage.toml" 2>&1); then
-        echo "the storage server's program in place cannot read ${virtax_etc:-/etc/virtax}/storage.toml ($said): the storage server and the worker are not started again, and run as they were" >&2
-        exit 1
-    fi
-    if ! said=$("$program" check-config --as worker --config "${virtax_etc:-/etc/virtax}/worker.toml" 2>&1); then
-        echo "the worker's program in place cannot read ${virtax_etc:-/etc/virtax}/worker.toml ($said): the storage server and the worker are not started again, and run as they were" >&2
-        exit 1
-    fi
-}
 
 ensure_service() {
     local unit=$1 should_restart=$2
@@ -2237,9 +2248,6 @@ control)
     ;;
 worker)
     systemctl enable virtax-storage.service virtax-worker.service >/dev/null
-    if [ "$restart_storage" -eq 1 ] || [ "$restart_worker" -eq 1 ]; then
-        programs_read_their_configurations
-    fi
     if [ "$restart_storage" -eq 1 ]; then
         if systemctl is-active --quiet virtax-worker.service; then
             systemctl stop virtax-worker.service
