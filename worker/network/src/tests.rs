@@ -102,6 +102,7 @@ fn checked_for_all<T: Send>(all: &str, name: &str, test: impl FnOnce(Settings) -
         answered_from: Vec::new(),
         largest_segments: Vec::new(),
         endpoint: None,
+        single_node: None,
     };
     std::thread::scope(|scope| {
         scope
@@ -291,6 +292,7 @@ fn the_network_opens_only_with_a_gateway_among_the_hosts_of_the_range() {
             answered_from: Vec::new(),
             largest_segments: Vec::new(),
             endpoint: None,
+            single_node: None,
         });
         assert!(
             matches!(opened, Err(Error::Gateway { .. })),
@@ -1210,7 +1212,10 @@ fn the_outside_card_translates_every_net_and_no_other_table_is_touched() {
             .expect("a card");
         nft(&["add", "table", "ip", "other"]).expect("another table");
         let card: CardName = "vx-card".parse().expect("a device name");
-        settings.outside = Some(Outside { card });
+        settings.outside = Some(Outside {
+            card,
+            source_ports: None,
+        });
         let mut network = Network::open(settings.clone()).expect("the network opens");
         let first = tap("vx-outside");
         network
@@ -1222,6 +1227,10 @@ fn the_outside_card_translates_every_net_and_no_other_table_is_touched() {
         assert!(
             table.contains("oifname \"vx-card\" ip saddr @nets masquerade"),
             "{table}"
+        );
+        assert!(
+            !table.contains("masquerade to"),
+            "a worker given no public ports masquerades as before, with no span: {table}"
         );
         assert!(
             table.contains("10.1.2.3") && table.contains("10.1.2.4"),
@@ -3342,6 +3351,7 @@ fn the_outside_cards_translation_is_written_only_when_the_nets_it_names_change_a
     isolated("outside-once", |mut settings| {
         settings.outside = Some(Outside {
             card: "vx-out".parse::<CardName>().expect("a card's name"),
+            source_ports: None,
         });
         let mut network = Network::open(settings).expect("the network opens");
         let first = tap("vx-out-1");
@@ -3383,12 +3393,62 @@ fn the_outside_cards_translation_is_written_only_when_the_nets_it_names_change_a
     });
 }
 
+/// On a single node the outside card's address is the range: what machines
+/// open leaves with its TCP and UDP source ports in the span outside the
+/// range's ports, so that no answer to a machine arrives on a port the range
+/// gives out; anything else is still translated.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_single_nodes_masquerade_keeps_its_source_ports_off_the_range() {
+    isolated("outside-span", |mut settings| {
+        let card = "vx-span".parse::<CardName>().expect("a card's name");
+        settings.outside = Some(Outside {
+            card: card.clone(),
+            source_ports: crate::widest_outside(&[30_000..=32_767, 80..=80]),
+        });
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-span-1");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("a tap");
+        network.apply(&routes(&first)).expect("apply");
+        let listed = std::process::Command::new("nft")
+            .args(["list", "table", "ip", "virtax-net"])
+            .output()
+            .expect("nft runs");
+        let text = String::from_utf8_lossy(&listed.stdout);
+        assert!(
+            text.contains("masquerade to :32768-65535"),
+            "TCP and UDP take their source ports above the range: {text}"
+        );
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let within = lines
+            .iter()
+            .position(|line| line.ends_with("masquerade to :32768-65535"));
+        let plain = lines
+            .iter()
+            .position(|line| line.ends_with("@nets masquerade"));
+        assert!(
+            matches!((within, plain), (Some(within), Some(plain)) if within < plain),
+            "the rest is translated plainly, after TCP and UDP took the span: {text}"
+        );
+        let (_, nets) = network.outside_written().expect("written");
+        assert!(
+            crate::outside_holds(&card, &nets).expect("nft runs"),
+            "the look over the table still finds it whole"
+        );
+    });
+}
+
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_its_nets() {
     isolated("outside-wiped", |mut settings| {
         let card = "vx-wiped".parse::<CardName>().expect("a card's name");
-        settings.outside = Some(Outside { card: card.clone() });
+        settings.outside = Some(Outside {
+            card: card.clone(),
+            source_ports: None,
+        });
         let mut network = Network::open(settings).expect("the network opens");
         let first = tap("vx-wiped-1");
         network
@@ -3429,7 +3489,10 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
 fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_again() {
     isolated("outside-element", |mut settings| {
         let card = "vx-element".parse::<CardName>().expect("a card's name");
-        settings.outside = Some(Outside { card: card.clone() });
+        settings.outside = Some(Outside {
+            card: card.clone(),
+            source_ports: None,
+        });
         let mut network = Network::open(settings).expect("the network opens");
         let first = tap("vx-element-1");
         network

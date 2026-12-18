@@ -10,6 +10,7 @@ mod network;
 mod outside;
 mod programs;
 mod shut;
+mod single_node;
 mod system;
 #[cfg(test)]
 mod tests;
@@ -30,7 +31,11 @@ pub use network::{
     Carried, Counted, DEVICE, FABRIC_TUNNEL, Marks, Network, TUNNEL, connections_of,
 };
 pub use programs::programs;
-pub use virtax_network_maps::{MOST_RULES, MTU, PIN_DIRECTORY};
+pub use single_node::{
+    SERVED_HERE, SingleNodePorts, SingleNodeSide, hand_across, masquerade_span, port_span,
+    reserved_by_up, single_node_programs, take_back, widest_outside,
+};
+pub use virtax_network_maps::{MOST_RULES, MTU, PIN_DIRECTORY, SINGLE_NODE_PIN_DIRECTORY};
 
 /// Whether the host has the worker's outside table as it was last written
 /// (the rule for `card`, and the set of exactly `nets`): read from nft, by a

@@ -317,6 +317,7 @@ fn package_then(host: Host, then: &str) -> Ran {
         "keep_loaded_module",
         "drop_prebuilt_module",
         "package_plan_others",
+        "apt_get",
         "install_package_module",
     ]
     .map(|name| here(install_node_function(name)))
@@ -327,7 +328,7 @@ fn package_then(host: Host, then: &str) -> Ran {
         "0 0 0"
     };
     let script = format!(
-        "set -euo pipefail\nversion=r2\nscratch='{d}'\nmodule_sources='{d}/sources'\nrestart_storage=0\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_old_file=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ echo \"$*\" >&2; }}\nfetch_verified() {{ : > \"$2\"; }}\nmodule_compiler_package() {{ :; }}\nworker_holds() {{ printf '{NOTHING_HELD}'; }}\nmodule_holds() {{ echo '{holds}'; }}\nvmms_left() {{ return 1; }}\nworker_program_files() {{ printf '%s\\n' \"$scratch/programs/virtax-worker\" \"$scratch/programs/virtax-worker.service\"; }}\n{functions}\ntrap swap_put_back EXIT\ninstall_package_module virtax-host-dkms_0.2.0_all.deb {SOURCE}\n{then}\nswap_armed=0\nprograms_down=0\n"
+        "set -euo pipefail\nversion=r2\nscratch='{d}'\nmodule_sources='{d}/sources'\nrestart_storage=0\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_old_file=''\nswap_new_loaded=0\nprograms_down=0\napt_lock_wait=300\napt_lock_again=0\nexec 4>&1\nsay() {{ echo \"$*\" >&2; }}\nfetch_verified() {{ : > \"$2\"; }}\nmodule_compiler_package() {{ :; }}\nworker_holds() {{ printf '{NOTHING_HELD}'; }}\nmodule_holds() {{ echo '{holds}'; }}\nvmms_left() {{ return 1; }}\nworker_program_files() {{ printf '%s\\n' \"$scratch/programs/virtax-worker\" \"$scratch/programs/virtax-worker.service\"; }}\n{functions}\ntrap swap_put_back EXIT\ninstall_package_module virtax-host-dkms_0.2.0_all.deb {SOURCE}\n{then}\nswap_armed=0\nprograms_down=0\n"
     );
     let output = Command::new("bash")
         .arg("-c")

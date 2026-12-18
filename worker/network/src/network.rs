@@ -67,6 +67,9 @@ const MAPS: [&str; 34] = [
     names::FROM_WORKER,
     names::SEGMENTS,
 ];
+/// A single node's maps, which the worker's programs read: pinned where
+/// `single-node up` pinned them, or the worker's own elsewhere.
+const SINGLE_NODE_MAPS: [&str; 2] = [names::SINGLE_NODE_CONFIG, names::SINGLE_NODE_PORTS];
 const GONE: [&str; 2] = ["VIRTAX_REPLIES", "VIRTAX_BACK"];
 pub(crate) const TAPS: &str = "taps";
 /// Where the links of the devices for names are pinned, each by its device's
@@ -75,7 +78,7 @@ pub(crate) const NAMES: &str = "names";
 pub(crate) const EDGES: &str = "edges";
 
 #[derive(Clone, Copy, Debug)]
-enum Program {
+pub(crate) enum Program {
     AtTheMachine,
     AtTheConnectedMachine,
     FromTheFabric,
@@ -84,6 +87,8 @@ enum Program {
     FromThisHost,
     AtTheEdge,
     BackOut,
+    ToTheIngress,
+    FromTheIngress,
 }
 
 impl Program {
@@ -110,7 +115,7 @@ impl Program {
         }
     }
 
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::AtTheMachine => "at_the_machine",
             Self::AtTheConnectedMachine => "at_the_connected_machine",
@@ -120,6 +125,8 @@ impl Program {
             Self::FromThisHost => "from_this_host",
             Self::AtTheEdge => "at_the_edge",
             Self::BackOut => "back_out",
+            Self::ToTheIngress => "to_the_ingress",
+            Self::FromTheIngress => "from_the_ingress",
         }
     }
 }
@@ -153,6 +160,9 @@ const SLOW_APPLY: std::time::Duration = std::time::Duration::from_millis(5);
 
 pub struct Network {
     settings: Settings,
+    /// The lock on the pin directory, held for the network's life: a second
+    /// network over the same directory would take this one's programs away.
+    _held: std::fs::File,
     pub(crate) ebpf: Ebpf,
     pub(crate) edge: Option<Ebpf>,
     pub(crate) netlink: Netlink,
@@ -308,6 +318,7 @@ impl Network {
                 addresses: settings.addresses,
             });
         }
+        let held = hold_the_pins(&settings.pins)?;
         let mut netlink = Netlink::open()?;
         system::look_at_the_host();
         let tunnel = device(&mut netlink, TUNNEL, Kind::Tunnel { port: GENEVE_PORT })?;
@@ -330,7 +341,12 @@ impl Network {
         if !system::is_bpf(&settings.pins)? {
             return Err(Error::NotBpf(settings.pins));
         }
-        let mut ebpf = load(&settings.pins, object, &Program::WORKER)?;
+        let mut ebpf = load(
+            &settings.pins,
+            object,
+            &Program::WORKER,
+            settings.single_node.as_deref(),
+        )?;
         let connected = match Program::CONNECTED.iter().try_for_each(|program| {
             classifier(&mut ebpf, *program)?
                 .load()
@@ -355,6 +371,7 @@ impl Network {
         );
         let watch = Watch::start(Arc::clone(&nodes), changes);
         let mut network = Self {
+            _held: held,
             ebpf,
             edge: None,
             netlink,
@@ -399,7 +416,7 @@ impl Network {
         )?;
         network.fabric = network.open_fabric()?;
         if let Some(outside) = &network.settings.outside {
-            outside::keep(&outside.card)?;
+            outside::keep(outside)?;
         }
         network.edge = match network.settings.edges.as_slice() {
             [] => {
@@ -1119,7 +1136,7 @@ impl Network {
         let (Some(outside), Some(nets)) = (&self.settings.outside, &self.translated) else {
             return Ok(());
         };
-        outside::keep(&outside.card)?;
+        outside::keep(outside)?;
         self.translations += 1;
         outside::translate(nets.iter().copied())
     }
@@ -1907,6 +1924,13 @@ impl Network {
         for name in MAPS.iter().chain(&GONE) {
             unpin(&self.settings.pins.join(name))?;
         }
+        // A single node's maps are the worker's own only when it has no
+        // single node: otherwise they are `single-node down`'s to take.
+        if self.settings.single_node.is_none() {
+            for name in SINGLE_NODE_MAPS {
+                unpin(&self.settings.pins.join(name))?;
+            }
+        }
         for directory in [&taps, &names_pins, &self.settings.pins] {
             std::fs::remove_dir(directory).map_err(|source| Error::File {
                 action: "removing",
@@ -1939,11 +1963,76 @@ fn pinned_meanwhile(error: &MapError) -> bool {
     )
 }
 
-fn load(pins: &Path, object: &[u8], programs: &[Program]) -> Result<Ebpf, Error> {
+/// How long a network waits for another to let go of its pin directory, as
+/// the program it replaces ends: an upgrade or a restart of the same node.
+#[cfg(not(test))]
+const PINS_WAIT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const PINS_WAIT: Duration = Duration::from_millis(500);
+
+/// Takes the pin directory, made when it is not there, for this network
+/// alone: two networks over one directory take each other's programs away
+/// with no error (one with no edge detaches the other's). The lock goes with
+/// the process, a crash too. One held by another is waited for a moment, as
+/// the program it replaces ends, and is then refused, naming the directory.
+fn hold_the_pins(pins: &Path) -> Result<std::fs::File, Error> {
+    std::fs::create_dir_all(pins).map_err(|source| Error::File {
+        action: "making",
+        path: pins.to_owned(),
+        source,
+    })?;
+    let directory = std::fs::File::open(pins).map_err(|source| Error::File {
+        action: "opening",
+        path: pins.to_owned(),
+        source,
+    })?;
+    let started = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        // SAFETY: flock takes a descriptor that stays open across the call and touches no memory.
+        let locked = unsafe {
+            libc::flock(
+                std::os::fd::AsRawFd::as_raw_fd(&directory),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+        };
+        if locked == 0 {
+            return Ok(directory);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(Error::File {
+                action: "locking",
+                path: pins.to_owned(),
+                source: error,
+            });
+        }
+        if started.elapsed() >= PINS_WAIT {
+            return Err(Error::PinsHeld {
+                path: pins.to_owned(),
+            });
+        }
+        if !std::mem::replace(&mut said, true) {
+            info!(pins = %pins.display(), "another network holds the pin directory: waited for, as a program it replaces ends");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn load(
+    pins: &Path,
+    object: &[u8],
+    programs: &[Program],
+    single_node: Option<&Path>,
+) -> Result<Ebpf, Error> {
     for name in GONE {
         unpin(&pins.join(name))?;
     }
-    let paths: Vec<(&str, PathBuf)> = MAPS.iter().map(|name| (*name, pins.join(name))).collect();
+    let mut paths: Vec<(&str, PathBuf)> =
+        MAPS.iter().map(|name| (*name, pins.join(name))).collect();
+    for name in SINGLE_NODE_MAPS {
+        paths.push((name, single_node.unwrap_or(pins).join(name)));
+    }
     let mut replaced = Vec::new();
     let mut raced = 0;
     let mut ebpf = loop {
@@ -1960,6 +2049,19 @@ fn load(pins: &Path, object: &[u8], programs: &[Program]) -> Result<Ebpf, Error>
                 actual,
             })) if SPEAKERS.contains(&name.as_str()) => {
                 return Err(Error::SpeakersMap {
+                    map: name,
+                    property,
+                    expected,
+                    actual,
+                });
+            }
+            Err(EbpfError::MapError(MapError::IncompatiblePinnedMap {
+                name,
+                property,
+                expected,
+                actual,
+            })) if single_node.is_some() && SINGLE_NODE_MAPS.contains(&name.as_str()) => {
+                return Err(Error::SingleNodeMap {
                     map: name,
                     property,
                     expected,
@@ -2007,7 +2109,7 @@ fn open_edge(pins: &Path, edges: &[Edge], tunnel: u32) -> Result<Ebpf, Error> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     system::look_at_the_tunnel(TUNNEL);
-    let mut edge = load(pins, crate::edge_programs(), &Program::EDGE)?;
+    let mut edge = load(pins, crate::edge_programs(), &Program::EDGE, None)?;
     attach(
         &mut edge,
         Program::BackOut,
@@ -2104,7 +2206,7 @@ fn take_the_edge_away(pins: &Path) -> Result<(), Error> {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Order {
+pub(crate) enum Order {
     First,
     Last,
 }
@@ -2119,14 +2221,14 @@ impl Order {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Hook {
+pub(crate) struct Hook {
     index: u32,
     kind: TcAttachType,
     order: Order,
 }
 
 impl Hook {
-    const fn new(index: u32, kind: TcAttachType, order: Order) -> Self {
+    pub(crate) const fn new(index: u32, kind: TcAttachType, order: Order) -> Self {
         Self { index, kind, order }
     }
 
@@ -2173,7 +2275,12 @@ fn pinned(program: Program, hook: Hook, pin: &Path) -> Result<Option<FdLink>, Er
     Ok(None)
 }
 
-fn attach(ebpf: &mut Ebpf, program: Program, hook: Hook, pin: &Path) -> Result<(), Error> {
+pub(crate) fn attach(
+    ebpf: &mut Ebpf,
+    program: Program,
+    hook: Hook,
+    pin: &Path,
+) -> Result<(), Error> {
     let link = pinned(program, hook, pin)?;
     let classifier = classifier(ebpf, program)?;
     let failed = |source| Error::Program {
@@ -2245,7 +2352,7 @@ fn device(netlink: &mut Netlink, name: &str, kind: Kind) -> Result<u32, Error> {
     Ok(index)
 }
 
-fn classifier(ebpf: &mut Ebpf, program: Program) -> Result<&mut SchedClassifier, Error> {
+pub(crate) fn classifier(ebpf: &mut Ebpf, program: Program) -> Result<&mut SchedClassifier, Error> {
     ebpf.program_mut(program.name())
         .ok_or(Error::NoProgram(program.name()))?
         .try_into()

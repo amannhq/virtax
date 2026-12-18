@@ -9,9 +9,31 @@ use crate::{Block, TapName, Transport};
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(
+        "the pin directory {} is held by another network on this host: two networks over one directory take each other's programs away, so this one does not open; give each node a directory of its own (the ingress node's --pins)",
+        path.display()
+    )]
+    PinsHeld { path: std::path::PathBuf },
+    #[error(
+        "{what} are {spans}, more than the {most} a single node keeps: give the range fewer spans"
+    )]
+    TooManySpans {
+        what: &'static str,
+        spans: usize,
+        most: usize,
+    },
+    #[error(
         "the pinned map {map} is of another shape than this build's (its {property} is {actual}, not {expected}): the host's speaker made it or keeps it, so the worker does not make it anew; a speaker and a worker of one build agree on it"
     )]
     SpeakersMap {
+        map: String,
+        property: &'static str,
+        expected: u64,
+        actual: u64,
+    },
+    #[error(
+        "the single node's pinned map {map} is of another shape than this build's (its {property} is {actual}, not {expected}): `single-node up` made it and the host's programs share it, so the worker does not make it anew; run `single-node up` of this build"
+    )]
+    SingleNodeMap {
         map: String,
         property: &'static str,
         expected: u64,

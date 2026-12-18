@@ -103,6 +103,10 @@ say() {
     printf 'virtax-node[%s]: %s\n' "$role" "$*"
 }
 
+# The script's own output, kept apart, for what is said from inside a command whose output its caller sends elsewhere
+# (apt_get's lines, under an apt whose output goes to /dev/null or a log).
+exec 4>&1
+
 # What this worker itself still holds of any machine, from the host alone, one
 # line each: the machines its held.json names, the regions in the host module,
 # and the taps of machines (named with the worker's --taps; the worker's own
@@ -396,9 +400,47 @@ ensure_packages() {
     if [ "${#missing[@]}" -gt 0 ]; then
         say "installing packages: ${missing[*]}"
         export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq
-        apt-get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
+        apt_get update -qq
+        apt_get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
     fi
+}
+
+# How long apt waits for another apt or dpkg on the host to let go of its locks, in seconds: a host just made runs
+# unattended-upgrades in its first minutes.
+apt_lock_wait=300
+
+# How often update is tried again while the lock of apt's lists is held, in seconds.
+apt_lock_again=5
+
+# apt-get with ARGS, waiting up to apt_lock_wait seconds for the host's package locks at each step; it says once that it
+# waits, and for which program, when another apt, dpkg or unattended-upgrades runs, and says when it gave up. apt runs
+# under LC_ALL=C, since its words are read here. Nothing of the other program is changed.
+apt_get() {
+    local others said status started=$SECONDS
+    if [ -z "${apt_wait_said:-}" ]; then
+        others=$(pgrep -a -x 'apt|apt-get|dpkg|unattended-upgr' 2>/dev/null | awk '{print $2 " (" $1 ")"}' | paste -sd, - || true)
+        if [ -n "$others" ]; then
+            say "another package manager runs on the host ($others): apt waits up to $((apt_lock_wait / 60)) minutes for it at each step" >&4
+            apt_wait_said=1
+        fi
+    fi
+    # apt waits for the dpkg lock as it is told, but not for the lock of its lists, which update takes: that one is
+    # waited for here, update tried again while apt names it, and any other failure ends it at once.
+    while :; do
+        status=0
+        said=$(LC_ALL=C apt-get -o DPkg::Lock::Timeout="$apt_lock_wait" "$@" 2>&1 >&3) || status=$?
+        if [ "$status" -ne 0 ] && [ "${1:-}" = "update" ] &&
+            grep -q 'Could not get lock /var/lib/apt/lists/lock' <<<"$said" &&
+            [ $((SECONDS - started)) -lt "$apt_lock_wait" ]; then
+            sleep "$apt_lock_again"
+            continue
+        fi
+        [ -z "$said" ] || printf '%s\n' "$said" >&2
+        if [ "$status" -ne 0 ] && grep -qE 'Could not get lock|Unable to acquire the dpkg frontend lock' <<<"$said"; then
+            say "gave up after $((apt_lock_wait / 60)) minutes: another package manager still holds the host's package locks; run up again once it has finished" >&4
+        fi
+        return "$status"
+    done 3>&1
 }
 
 fetch_sums() {
@@ -524,14 +566,14 @@ install_server_bundle() {
     if record_holds "$stamp" "$version"; then
         case "$role" in
         control)
-            if [ -x /usr/local/bin/virtax-control ] && [ -x /usr/local/bin/virtax-console ]; then
+            if [ -x /usr/local/bin/virtax-control ] && [ -x /usr/local/bin/virtax-console ] && single_node_has_its_program; then
                 say "control binaries $version are already installed"
                 return 0
             fi
             ;;
         worker)
             if [ -x /usr/local/bin/virtax-worker ] && [ -x /usr/local/bin/virtax-vmm ] &&
-                /sbin/modinfo -n virtax_host >/dev/null 2>&1; then
+                /sbin/modinfo -n virtax_host >/dev/null 2>&1 && single_node_has_its_program; then
                 say "worker binaries $version are already installed"
                 return 0
             fi
@@ -604,7 +646,125 @@ install_server_bundle() {
         ;;
     esac
 
+    # A single node's network is made by the ingress program before control, the storage server and the worker
+    # start, and up installs control and the worker before the ingress node: each role of a single node installs it.
+    if [ "$role" != "ingress" ] && [ -s /etc/virtax/single-node.env ]; then
+        install_binary "$unpack/bin/virtax-ingress" virtax-ingress
+        note_installed "$lines" "$unpack/bin/virtax-ingress" /usr/local/bin/virtax-ingress
+    fi
+
     write_record "$stamp" "$version" "$lines"
+}
+
+# Whether a single node's host has the program that makes its network, where it is one.
+single_node_has_its_program() {
+    ! [ -s /etc/virtax/single-node.env ] || [ -x /usr/local/bin/virtax-ingress ]
+}
+
+# The units a single node's network goes before: each waits for it (Wants= and After=, never Requires=, so that a
+# stop or a restart of the network is not carried to them).
+single_node_units="virtax-control.service virtax-console.service virtax-storage.service virtax-worker.service virtax-ingress.service"
+
+# The unit that makes a single node's network, as /etc/virtax/single-node.env says, after the host's network and
+# before the nodes start, at every start of the host; stopped, it takes all of it off the host, given the same
+# arguments (down gives the spans' reserved ports back).
+single_node_unit() {
+    cat <<'UNIT'
+[Unit]
+Description=Virtax: a single node's network, the ingress node set apart from the worker on this host
+Wants=network-online.target
+After=network-online.target
+Before=virtax-control.service virtax-console.service virtax-storage.service virtax-worker.service virtax-ingress.service
+# Docker turns the host's forwarding policy to DROP when it is the one that turns forwarding on: this goes first.
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/virtax/single-node.env
+ExecStart=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS
+ExecStop=/usr/local/bin/virtax-ingress single-node down $VIRTAX_SINGLE_NODE_ARGS
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+# What each unit of a single node's nodes is given beside its own: it waits for the network, and the ingress node
+# runs in the namespace it is set apart in.
+single_node_dropin() {
+    printf '[Unit]\nWants=virtax-single-node.service\nAfter=virtax-single-node.service\n'
+    if [ "$1" = "virtax-storage.service" ]; then
+        return 0
+    fi
+    # A node that listens at an address the network gives would fail to bind it, again and again, without naming why.
+    # shellcheck disable=SC2016 # the line is the unit's
+    printf '\n[Service]\nExecStartPre=/bin/sh -c %s\n' \
+        "'systemctl is-active --quiet virtax-single-node.service || { echo \"the network of this single node is not made, so this node has no address of its own to listen at: systemctl status virtax-single-node.service says why\" >&2; exit 1; }'"
+    if [ "$1" = "virtax-ingress.service" ]; then
+        printf 'NetworkNamespacePath=/run/netns/vx-ingress\n'
+    fi
+}
+
+# Where a single node's files are written: the host's own root, or a directory a test gives.
+single_node_root=${VIRTAX_SINGLE_NODE_ROOT:-}
+
+# Puts TEXT in place as DEST, saying in single_node_changed that something changed.
+single_node_put() {
+    local dest=$1 text=$2
+    if [ -f "$dest" ] && printf '%s' "$text" | cmp -s - "$dest"; then
+        return 0
+    fi
+    put_text "$dest" 0644 "$text"
+    single_node_changed=1
+}
+
+# Brings the host to the single node's network /etc/virtax/single-node.env says: the unit that makes it, each node
+# unit's drop-in, and the network itself, made again when what it is given changed.
+ensure_single_node() {
+    local unit applied
+    single_node_changed=0
+    single_node_put "$single_node_root/etc/systemd/system/virtax-single-node.service" "$(single_node_unit)"$'\n'
+    for unit in $single_node_units; do
+        single_node_put "$single_node_root/etc/systemd/system/$unit.d/50-virtax-single-node.conf" \
+            "$(single_node_dropin "$unit")"$'\n'
+    done
+    if [ "$single_node_changed" -eq 1 ]; then
+        systemctl daemon-reload
+    fi
+    systemctl enable virtax-single-node.service >/dev/null
+    applied=$(sha256sum <"$single_node_root/etc/virtax/single-node.env" | awk '{print $1}')
+    if systemctl is-active --quiet virtax-single-node.service &&
+        [ "$(cat "$single_node_root/var/lib/virtax/single-node.applied" 2>/dev/null || true)" = "$applied" ]; then
+        say "the single node's network is already up to date"
+        return 0
+    fi
+    systemctl restart virtax-single-node.service
+    put_text "$single_node_root/var/lib/virtax/single-node.applied" 0644 "$applied"$'\n'
+    say "the single node's network is made"
+}
+
+# Takes a single node's network off a host that is no longer one: the unit stopped, which takes the network off,
+# and every file of it removed.
+take_back_single_node() {
+    local unit had=0
+    if [ -e "$single_node_root/etc/systemd/system/virtax-single-node.service" ]; then
+        systemctl disable --now virtax-single-node.service >/dev/null 2>&1 || true
+        rm -f "$single_node_root/etc/systemd/system/virtax-single-node.service"
+        had=1
+    fi
+    for unit in $single_node_units; do
+        if [ -e "$single_node_root/etc/systemd/system/$unit.d/50-virtax-single-node.conf" ]; then
+            rm -f "$single_node_root/etc/systemd/system/$unit.d/50-virtax-single-node.conf"
+            rmdir "$single_node_root/etc/systemd/system/$unit.d" 2>/dev/null || true
+            had=1
+        fi
+    done
+    rm -f "$single_node_root/var/lib/virtax/single-node.applied"
+    if [ "$had" -eq 1 ]; then
+        systemctl daemon-reload
+        say "the single node's network is taken off the host"
+    fi
 }
 
 kernel_new_enough() {
@@ -868,8 +1028,8 @@ install_package_module() {
     [ -z "$compiler" ] || needed+=("$compiler")
     if [ "${#needed[@]}" -gt 0 ]; then
         say "installing ${needed[*]} to build the host module for kernel $running"
-        apt-get update -qq
-        apt-get install -y -qq --no-install-recommends "${needed[@]}" >/dev/null
+        apt_get update -qq
+        apt_get install -y -qq --no-install-recommends "${needed[@]}" >/dev/null
     fi
     put_text /etc/modules-load.d/virtax.conf 0644 $'virtax_host\n'
     # The package is installed when it is not this version, or when this version's install did not finish (a build
@@ -883,7 +1043,7 @@ install_package_module() {
         package_plan_others "$deb"
         # Only what the package depends on: dkms, and through it gcc and make; not the compilers of other languages
         # and the build tools dkms and dpkg-dev only recommend.
-        if ! apt-get install -y -qq --no-install-recommends --allow-downgrades "$deb" >"$scratch/package.log" 2>&1; then
+        if ! apt_get install -y -qq --no-install-recommends --allow-downgrades "$deb" >"$scratch/package.log" 2>&1; then
             cat "$scratch/package.log" >&2
             echo "the host module could not be built for kernel $running from $package; the package is left as apt left it, and the module loaded is not changed" >&2
             exit 1
@@ -1680,6 +1840,13 @@ fi
 
 if [ "$role" = "ingress" ]; then
     ensure_bpffs
+fi
+
+if [ -s /etc/virtax/single-node.env ]; then
+    ensure_bpffs
+    ensure_single_node
+else
+    take_back_single_node
 fi
 
 if [ "$daemon_reload" -eq 1 ]; then

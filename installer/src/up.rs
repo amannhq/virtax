@@ -62,6 +62,9 @@ pub(crate) const OWN_EVPN: &str = "own.evpn";
 /// The key of a control node's configuration that names what of a fabric no network may name.
 pub(crate) const RESERVED: &str = "common.reserved";
 
+/// The key a release's control node must know before a control node's own part is given `api_listen`.
+pub(crate) const OWN_API_LISTEN: &str = "own.api_listen";
+
 /// A key of the cluster file that a node of an older release refuses: how the
 /// manifest's `knows` names it, what the cluster file sets, and the key as a
 /// person leaves it out.
@@ -125,6 +128,13 @@ pub(crate) fn strict_keys(spec: &ClusterSpec) -> Vec<Strict> {
             knows: RESERVED,
             sets: "cluster.evpn sets reserved",
             key: "reserved",
+        });
+    }
+    if spec.control.iter().any(|node| node.api_listen.is_some()) {
+        keys.push(Strict {
+            knows: OWN_API_LISTEN,
+            sets: "a control node sets api_listen",
+            key: "api_listen",
         });
     }
     keys
@@ -263,7 +273,7 @@ pub async fn run(
     drain_timeout: Duration,
     license: Option<&str>,
 ) -> Result<()> {
-    let spec = ClusterSpec::load(cluster_path)?;
+    let mut spec = ClusterSpec::load(cluster_path)?;
     let state_path = match state_dir {
         Some(path) => path.to_path_buf(),
         None => default_state_dir(cluster_path),
@@ -271,7 +281,7 @@ pub async fn run(
 
     let need_default_ca = spec.cluster.issuers.is_empty();
     let mut state = ClusterState::load_or_init(&state_path, need_default_ca)?;
-    let rendered = render_all(&spec, &state)?;
+    let mut rendered = render_all(&spec, &state)?;
     if let Some(text) = license {
         virtax_license::read_for_any_cluster(text)
             .map_err(|why| crate::failure::Failure::NotTaken { why })?;
@@ -285,7 +295,8 @@ pub async fn run(
         return Ok(());
     }
 
-    let base_url = spec.release.url.trim_end_matches('/');
+    let base_url = spec.release.url.trim_end_matches('/').to_owned();
+    let base_url = base_url.as_str();
     let manifest = fetch_manifest(base_url, &spec.release.version).await?;
     println!(
         "virtax-install: target release {} (the host module built on each worker from {})",
@@ -296,10 +307,28 @@ pub async fn run(
             .unwrap_or("no package: this installer refuses its workers")
     );
 
-    let changes_a_running_cluster = preflight(&spec, &manifest, &state).await?;
+    let (changes_a_running_cluster, hosts) = preflight(&spec, &manifest, &state).await?;
+    if let Some(one) = crate::one_host::look(&spec, &hosts).await? {
+        crate::one_host::place(&mut spec, one)?;
+        spec.validate()?;
+        rendered = render_all(&spec, &state)?;
+        println!(
+            "virtax-install: every node is on one host, a single node: each takes an address of its own from {} (worker {}, ingress {}, control {}); the API is reached at {}",
+            one.range,
+            one.worker(),
+            one.ingress(),
+            one.control(),
+            spec.control
+                .first()
+                .and_then(|node| node.api_listen)
+                .map(|at| at.to_string())
+                .unwrap_or_default()
+        );
+    }
     rules_followed(&spec, &manifest, &state, changes_a_running_cluster).await?;
     somewhere_to_move(&spec, &rendered, &manifest.version, &state).await?;
 
+    single_node_files(&spec).await?;
     install_controls(&spec, &rendered, base_url, &manifest.version).await?;
     ensure_operator_key(&spec, &mut state).await?;
 
@@ -459,7 +488,7 @@ async fn preflight(
     spec: &ClusterSpec,
     manifest: &ReleaseManifest,
     state: &ClusterState,
-) -> Result<bool> {
+) -> Result<(bool, BTreeMap<String, String>)> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
     let mut asked = asking(spec)?;
@@ -542,9 +571,10 @@ async fn preflight(
         }
     }
     failed.extend(endpoints_by_host(&hosts, &endpoints));
+    failed.extend(addresses_by_host(&hosts, &addresses(spec)));
     preflight_refusal(failed)?;
     not_this_cluster(others)?;
-    Ok(changes_release(&running, &manifest.version))
+    Ok((changes_release(&running, &manifest.version), hosts))
 }
 
 /// Whether a run that installs `version` changes the release of a host
@@ -627,6 +657,10 @@ async fn rules_followed(
 /// machines: they would have nowhere to move, and today's drain would fail only after control was changed. Asked
 /// only of a cluster that runs (the state holds its API key) with one worker in the file, which is a member of it;
 /// a control plane that cannot be reached leaves the question to the drain, as before.
+/// How long the check before any change waits for the control plane to name its leader: a control plane that does
+/// not answer in that time leaves the question to the drain, as it did before, without holding the run up.
+pub(crate) const LEADER_FOR_THE_CHECK: Duration = Duration::from_secs(5);
+
 async fn somewhere_to_move(
     spec: &ClusterSpec,
     rendered: &RenderedCluster,
@@ -640,7 +674,12 @@ async fn somewhere_to_move(
     ) else {
         return Ok(());
     };
-    let Ok(session) = ControlSession::connect_leader(&spec.control, key).await else {
+    let Ok(Ok(session)) = tokio::time::timeout(
+        LEADER_FOR_THE_CHECK,
+        ControlSession::connect_leader(&spec.control, key),
+    )
+    .await
+    else {
         return Ok(());
     };
     let refused = async {
@@ -668,6 +707,34 @@ async fn somewhere_to_move(
         Some(failure) => Err(failure.into()),
         None => Ok(()),
     }
+}
+
+/// The first change of a run, after its last refusal: on a single node, what makes its network is written to its
+/// host before control is installed there; on any other cluster it is removed from every node's host, so that a host
+/// that was a single node is taken back from it as its nodes are installed again (install-node.sh takes the network
+/// off a host without the file).
+async fn single_node_files(spec: &ClusterSpec) -> Result<()> {
+    for (target, env) in crate::one_host::single_node_files(spec) {
+        match env {
+            Some(env) => {
+                ssh::write_root_file(&target, crate::one_host::SINGLE_NODE_ENV, &env, "0644")
+                    .await?;
+            }
+            None => {
+                let removed = ssh::run(
+                    &target,
+                    &format!("sudo rm -fv -- {}", crate::one_host::SINGLE_NODE_ENV),
+                )
+                .await?;
+                if !removed.stdout.trim().is_empty() {
+                    println!(
+                        "virtax-install: {target} is no single node any more: its single node's network is taken off as its nodes are installed"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The higher of the rules answered so far and `rules`: every control node
@@ -929,6 +996,46 @@ pub(crate) fn a_card_s_name(name: &str) -> bool {
         && !name
             .chars()
             .any(|ch| ch == '/' || ch == ':' || ch.is_whitespace())
+}
+
+/// Every node of the file and the address it is at, as the file says it.
+pub(crate) fn addresses(spec: &ClusterSpec) -> Vec<(String, String)> {
+    spec.control
+        .iter()
+        .map(|node| (node.name.clone(), node.at.clone()))
+        .chain(
+            spec.worker
+                .iter()
+                .map(|node| (node.name.clone(), node.at.to_string())),
+        )
+        .chain(
+            spec.ingress
+                .iter()
+                .map(|node| (node.name.clone(), node.at.clone())),
+        )
+        .collect()
+}
+
+/// Two nodes at one address that are not on one host, as the hosts themselves tell it, both named: nodes on one
+/// host may share its address.
+pub(crate) fn addresses_by_host(
+    hosts: &BTreeMap<String, String>,
+    addresses: &[(String, String)],
+) -> Vec<String> {
+    let mut refusals = Vec::new();
+    for (index, (name, at)) in addresses.iter().enumerate() {
+        for (other, other_at) in &addresses[index + 1..] {
+            if at == other_at
+                && let (Some(host), Some(other_host)) = (hosts.get(name), hosts.get(other))
+                && host != other_host
+            {
+                refusals.push(format!(
+                    "nodes '{name}' and '{other}' are both at {at} but are not on one host: two hosts cannot be at one address"
+                ));
+            }
+        }
+    }
+    refusals
 }
 
 /// What the hosts the preflight found say against the workers' endpoints, given each node's host
@@ -1875,7 +1982,10 @@ fn print_summary(
     println!("  state directory: {}", state.dir().display());
     println!("  operator API key: {}", state.api_key_path().display());
     if let Some(first) = spec.control.first() {
-        println!("  control API: {}:{}", first.at, virtax_control_api::PORT);
+        match first.api_listen_addr() {
+            Ok(api) => println!("  control API for callers: {api}"),
+            Err(_) => println!("  control API: {}:{}", first.at, virtax_control_api::PORT),
+        }
         if let Ok(console_addr) = first.console_listen_addr() {
             println!("  web console: http://{console_addr}");
         }
