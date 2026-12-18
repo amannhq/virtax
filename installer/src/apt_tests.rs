@@ -75,6 +75,16 @@ fn apt_waits_for_the_dpkg_lock_and_says_once_for_which_program() {
             "LC_ALL=C -o DPkg::Lock::Timeout=300 install -y jq"
         ]
     );
+    let (said, _, _) = run(
+        "exit 0",
+        "601 /usr/bin/python3 /usr/bin/unattended-upgrade --wait-for-signal\n",
+        "apt_get install -y tree",
+    );
+    assert_eq!(
+        said,
+        "virtax-node: another package manager runs on the host (/usr/bin/unattended-upgrade (601)): apt waits up to 5 minutes for it at each step\n",
+        "a program run by python is named by its script, as pgrep -a shows it on Debian and Ubuntu"
+    );
     let (said, _, _) = run("exit 0", "", "apt_get install -y tree");
     assert_eq!(said, "", "nothing is said when nothing else runs");
 }

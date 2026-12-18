@@ -186,10 +186,15 @@ exit 1
 "#
         );
     }
-    let functions = ["apt_has", "archive_unanswered", "module_buildable"]
-        .iter()
-        .map(|name| install_node_function(name).unwrap_or_default())
-        .collect::<String>();
+    let functions = [
+        "apt_has",
+        "archive_unanswered",
+        "kernel_new_enough",
+        "module_buildable",
+    ]
+    .iter()
+    .map(|name| install_node_function(name).unwrap_or_default())
+    .collect::<String>();
     format!(
         r#"running=$(uname -r)
 version={version}
@@ -1100,6 +1105,34 @@ pub(crate) fn endpoints_by_host(
     refusals
 }
 
+/// A host's check that it is of a kind the installer knows: a distribution of Debian's family, as it says of itself
+/// (its id, or an id it says it is like, is debian or ubuntu), that installs packages with apt and dpkg. Another is
+/// refused with what it says it is. Read from `$osrelease` (the host's /etc/os-release unless a test gives another).
+pub(crate) const DISTRIBUTION_CHECK: &str = r#"osrelease=${osrelease:-/etc/os-release}
+os_id=$( [ -r "$osrelease" ] && . "$osrelease" && echo "${ID:-}" || true)
+os_like=$( [ -r "$osrelease" ] && . "$osrelease" && echo "${ID_LIKE:-}" || true)
+debian_family=0
+for word in $os_id $os_like; do
+    case $word in debian | ubuntu) debian_family=1 ;; esac
+done
+if [ "$debian_family" -eq 0 ]; then
+    known="it knows Debian's family (Ubuntu, Debian and what is built on them)"
+    if [ -z "$os_id" ]; then
+        echo "this host does not say which distribution it is ($osrelease names none), which the installer needs: $known" >&2
+    elif [ -z "$os_like" ]; then
+        echo "this host is $os_id, which the installer does not know yet: $known" >&2
+    else
+        family=$(echo $os_like | awk '{ for (i = 1; i <= NF; i++) printf "%s%s", (i == 1 ? "" : (i == NF ? " and " : ", ")), $i }')
+        echo "this host is $os_id, of the family of $family, which the installer does not know yet: $known" >&2
+    fi
+    exit 1
+fi
+for tool in apt-get dpkg; do
+    command -v "$tool" >/dev/null 2>&1 ||
+        { echo "this host is $os_id, of Debian's family, and has no $tool: the installer installs packages with apt and dpkg" >&2; exit 1; }
+done
+"#;
+
 /// Looks at one host before any is changed; what the host says it is, its machine id and the id
 /// of the boot it runs, so that two nodes on one host are told from the host itself: hosts cloned
 /// with one machine id still run boots of their own. A host that says neither is taken as a host
@@ -1115,9 +1148,11 @@ async fn preflight_host(
 sudo -n true >/dev/null 2>&1 || { echo "passwordless sudo is required" >&2; exit 1; }
 arch=$(uname -m)
 [ "$arch" = "x86_64" ] || { echo "unsupported architecture: $arch (need x86_64)" >&2; exit 1; }
-os_id=$(. /etc/os-release && echo "${ID:-}")
-case "$os_id" in ubuntu|debian) ;; *) echo "unsupported OS: $os_id (need ubuntu or debian)" >&2; exit 1 ;; esac
-command -v systemctl >/dev/null 2>&1 || { echo "systemd (systemctl) is required" >&2; exit 1; }
+"#,
+    );
+    script.push_str(DISTRIBUTION_CHECK);
+    script.push_str(
+        r#"command -v systemctl >/dev/null 2>&1 || { echo "systemd (systemctl) is required" >&2; exit 1; }
 "#,
     );
 

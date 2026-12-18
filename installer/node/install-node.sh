@@ -389,6 +389,10 @@ ensure_packages() {
     worker) packages+=(kmod nftables e2fsprogs) ;;
     ingress) packages+=(nftables) ;;
     esac
+    # A single node's network is made by whichever node's run comes first, with nft: not every distribution has it.
+    if [ -s "${single_node_root:-}/etc/virtax/single-node.env" ] && [ "$role" = control ]; then
+        packages+=(nftables)
+    fi
 
     local missing=()
     local pkg
@@ -418,7 +422,8 @@ apt_lock_again=5
 apt_get() {
     local others said status started=$SECONDS
     if [ -z "${apt_wait_said:-}" ]; then
-        others=$(pgrep -a -x 'apt|apt-get|dpkg|unattended-upgr' 2>/dev/null | awk '{print $2 " (" $1 ")"}' | paste -sd, - || true)
+        others=$(pgrep -a -x 'apt|apt-get|dpkg|unattended-upgr' 2>/dev/null |
+            awk '{ program = ($2 ~ /python/ && $3 != "") ? $3 : $2; print program " (" $1 ")" }' | paste -sd, - || true)
         if [ -n "$others" ]; then
             say "another package manager runs on the host ($others): apt waits up to $((apt_lock_wait / 60)) minutes for it at each step" >&4
             apt_wait_said=1
@@ -778,10 +783,11 @@ take_back_single_node() {
     fi
 }
 
+# Whether kernel $1 is new enough for the host module, saying where a newer one comes from when it is not. POSIX sh,
+# as module_buildable, which calls it.
 kernel_new_enough() {
-    local running=$1
-    if [ "$(printf '%s\n' 6.17 "${running%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
-        echo "this host runs kernel $running, and the host module needs 6.17 or later" >&2
+    if [ "$(printf '%s\n' 6.17 "${1%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
+        echo "this host runs kernel $1, and the host module needs 6.17 or later: start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (apt install -t trixie-backports linux-image-amd64)" >&2
         return 1
     fi
 }
@@ -815,10 +821,7 @@ apt_has() {
 # missing when it cannot. POSIX sh, so that the installer's preflight runs it as it stands.
 module_buildable() {
     running=$1
-    if [ "$(printf '%s\n' 6.17 "${running%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
-        echo "this host runs kernel $running, and the host module needs 6.17 or later" >&2
-        return 1
-    fi
+    kernel_new_enough "$running" || return 1
     headers=/lib/modules/$running/build/include/config/auto.conf
     if [ -f "$headers" ]; then
         config=$headers
@@ -828,9 +831,24 @@ module_buildable() {
         echo "this host runs kernel $running, and the host module cannot be built for it: its configuration is in neither /lib/modules/$running/build nor /boot/config-$running" >&2
         return 1
     fi
+    # With no lists apt knows of no package at all, and would be said to lack each one.
+    listed=0
+    for list in "${aptlists:-/var/lib/apt/lists}"/*_Packages*; do
+        [ ! -e "$list" ] || listed=1
+    done
+    if [ "$listed" -eq 0 ]; then
+        echo "this host runs kernel $running, and what the host module's build needs cannot be looked up here: apt has no lists of packages (apt-get update has not run on this host); run apt-get update, and up again" >&2
+        return 1
+    fi
     missing=""
+    # The module write-protects a mapping and records its dirty pages with the kernel's helpers for dirty shared
+    # mappings, which a kernel has only when something it carries selects them (vmwgfx does): a distribution's generic
+    # kernel has them, a cloud or minimal flavour may not.
+    if [ "$(sed -n 's/^CONFIG_MAPPING_DIRTY_HELPERS=//p' "$config")" != y ]; then
+        missing="$missing; a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as a cloud or minimal flavour may be, such as Debian's linux-image-cloud-amd64: the distribution's generic kernel has it)"
+    fi
     if [ ! -f "$headers" ] && ! apt_has "linux-headers-$running"; then
-        missing="$missing; the kernel's headers (linux-headers-$running, which apt does not have: the build needs the kernel's build directory at /lib/modules/$running/build, as the kernel's own build made it, with the compiler that built the kernel)"
+        missing="$missing; the kernel's headers (linux-headers-$running, which apt does not have: the build needs the kernel's build directory at /lib/modules/$running/build, as the kernel's own build made it, with the compiler that built the kernel; a distribution whose archive keeps only its newest kernel's headers, as a rolling one does, wants the host started on that kernel first)"
     fi
     if [ "$(sed -n 's/^CONFIG_CC_IS_CLANG=//p' "$config")" = y ]; then
         # A clang kernel's build needs lld and llvm's tools of the same version too, and the package has not been

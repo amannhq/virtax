@@ -152,7 +152,7 @@ fn a_worker_below_6_17_is_refused_before_anything_is_fetched_or_changed() {
     assert_eq!(code, 1);
     assert_eq!(
         said,
-        "this host runs kernel 6.8.0-149-generic, and the host module needs 6.17 or later"
+        "this host runs kernel 6.8.0-149-generic, and the host module needs 6.17 or later: start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (apt install -t trixie-backports linux-image-amd64)"
     );
     assert!(calls.is_empty(), "{calls:?}");
 }
@@ -193,8 +193,8 @@ fn a_worker_the_module_cannot_be_built_on_is_refused_before_anything_is_changed(
 #[test]
 fn every_worker_the_preflight_finds_wrong_is_named_in_one_refusal() {
     let refused = crate::up::preflight_refusal(vec![
-        "preflight failed on node 'w2' (w2): this host runs kernel 6.8.0-149-generic, and the host module needs 6.17 or later".to_owned(),
-        "preflight failed on node 'w1' (w1): this host runs kernel 6.8.0-149-generic, and the host module needs 6.17 or later".to_owned(),
+        "preflight failed on node 'w2' (w2): this host runs kernel 6.8.0-149-generic, and the host module needs 6.17 or later: start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (apt install -t trixie-backports linux-image-amd64)".to_owned(),
+        "preflight failed on node 'w1' (w1): this host runs kernel 6.8.0-149-generic, and the host module needs 6.17 or later: start the host on a newer kernel of its distribution, such as Ubuntu 24.04's HWE kernel (apt install linux-generic-hwe-24.04) or Debian 13's from its backports (apt install -t trixie-backports linux-image-amd64)".to_owned(),
     ])
     .expect_err("a refusal");
     let said = format!("{refused:#}");
