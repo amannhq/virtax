@@ -295,6 +295,13 @@ impl Hosts {
     /// Ends every copy of a service the configuration no longer lists, and
     /// removes its directory and what was kept of it.
     fn end_unlisted(&self, listed: &BTreeSet<String>) {
+        for directory in [self.pids.clone(), self.pids.join(STARTED)] {
+            if directory.is_dir()
+                && let Err(error) = private_directory(&directory)
+            {
+                tracing::warn!("{error:#}");
+            }
+        }
         let unlisted = |directory: &Path| -> Vec<(String, PathBuf)> {
             fs::read_dir(directory)
                 .into_iter()
@@ -460,22 +467,14 @@ impl Hosts {
                 let mut compared_at = Instant::now();
                 let ended = loop {
                     if let Some(ended) = process.ended() {
-                        break ended;
+                        break Some(ended);
                     }
                     if unchecked.is_some() && compared_at.elapsed() >= RECHECK {
                         compared_at = Instant::now();
                         let (hosts, service) = (Arc::clone(&self), service.clone());
                         let pid = process.pid();
-                        let compared = tokio::task::spawn_blocking(move || {
-                            let compared = hosts.compare(&service);
-                            if let (Compared::Differs(_), Some(started)) =
-                                (&compared, started_at(pid))
-                            {
-                                end(service.name.as_str(), pid, started);
-                            }
-                            compared
-                        })
-                        .await;
+                        let compared =
+                            tokio::task::spawn_blocking(move || hosts.compare(&service)).await;
                         match compared {
                             Ok(Compared::Same) => {
                                 tracing::info!(
@@ -486,8 +485,14 @@ impl Hosts {
                                 unchecked = None;
                             }
                             Ok(Compared::Differs(what)) => {
+                                tracing::info!(
+                                    service = name,
+                                    pid,
+                                    what,
+                                    "the host service found running differs from the configuration; it is replaced"
+                                );
                                 pause = FIRST_PAUSE;
-                                break format!("{what}: it was ended to start again");
+                                break None;
                             }
                             Ok(Compared::Unknown(why)) => unchecked = Some(why),
                             Err(error) => tracing::error!(service = name, "{error}"),
@@ -497,6 +502,11 @@ impl Hosts {
                         () = stop.cancelled() => return,
                         () = tokio::time::sleep(WATCH) => {}
                     }
+                };
+                let Some(ended) = ended else {
+                    // Replaced by `prepare`, which ends the copy by the start
+                    // its pid file holds once the new one is ready to start.
+                    continue;
                 };
                 let _ = fs::remove_file(&place.pid);
                 tracing::warn!(
@@ -525,8 +535,9 @@ impl Hosts {
         let place = self.place(service);
         fs::create_dir_all(&place.directory)?;
         fs::set_permissions(&place.directory, fs::Permissions::from_mode(0o700))?;
-        fs::create_dir_all(&self.pids)?;
-        fs::create_dir_all(self.pids.join(STARTED))?;
+        private_directory(&self.pids)?;
+        private_directory(&self.pids.join(STARTED))?;
+        let mut replacing = None;
         if let Some((pid, started)) = found(&place.pid) {
             let process = Process::Found { pid, started };
             match self.compare(service) {
@@ -558,10 +569,9 @@ impl Hosts {
                         service = name,
                         pid,
                         what,
-                        "found the host service running other than the configuration says; it is ended and started again"
+                        "found the host service running other than the configuration says; it is ended once the new one is ready"
                     );
-                    end(name, pid, started);
-                    let _ = fs::remove_file(&place.pid);
+                    replacing = Some((pid, started));
                 }
             }
         }
@@ -610,13 +620,17 @@ impl Hosts {
         if let Some((uid, gid)) = user {
             command.uid(uid).gid(gid);
         }
+        if let Some((pid, started)) = replacing {
+            end(name, pid, started);
+            let _ = fs::remove_file(&place.pid);
+        }
         let child = command
             .spawn()
             .with_context(|| format!("{program} could not be started"))?;
         let pid = child.id();
         let started = started_at(pid).context("the host service ended at once")?;
-        fs::write(&place.record, serde_json::to_vec(&started_with)?)?;
-        fs::write(&place.pid, format!("{pid} {started}"))?;
+        write_private(&place.record, &serde_json::to_vec(&started_with)?)?;
+        write_private(&place.pid, format!("{pid} {started}").as_bytes())?;
         tracing::info!(service = name, pid, at = %service.at, "a host service runs");
         Ok(Running {
             process: Process::Child(child),
@@ -699,6 +713,30 @@ fn found(pidfile: &Path) -> Option<(u32, u64)> {
     let (pid, started) = text.trim().split_once(' ')?;
     let (pid, started): (u32, u64) = (pid.parse().ok()?, started.parse().ok()?);
     alive(pid, started).then_some((pid, started))
+}
+
+/// `directory`, made when it is not there, open to the worker's user alone
+/// however it was made before.
+fn private_directory(directory: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(directory)?;
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("{} cannot be kept private", directory.display()))
+}
+
+/// Writes `bytes` to `path` readable by the worker's user alone, replacing
+/// what was there whatever its mode.
+fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let name = path.file_name().context("a file has a name")?;
+    let making = path.with_file_name(format!(".{}.making", name.to_string_lossy()));
+    let _ = fs::remove_file(&making);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&making)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))?;
+    fs::rename(&making, path)?;
+    Ok(())
 }
 
 const DIGEST: &str = "digest";
