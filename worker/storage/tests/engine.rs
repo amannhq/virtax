@@ -6058,3 +6058,49 @@ fn a_stop_with_a_push_held_by_a_silent_pool_returns_within_its_bound() {
     // The push left behind ends here, as the program's end would end it.
     gated.fail();
 }
+
+/// A stop told while a machine writes on, on a pool slower than the
+/// machine: what was written when it was told is pushed and the push ends,
+/// though the machine's later writes keep the log from ever being all in
+/// the pool. Waiting for that, as a stop did before, would wait for good.
+#[test]
+fn a_push_settles_at_what_was_written_when_it_was_told_whatever_comes_after() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    disk.write(0, &pattern(1, (2 * MIB) as usize))
+        .expect("a write");
+    disk.flush().expect("a flush");
+    place.pool.set_delay(Duration::from_millis(50));
+    let marks = engine.mark();
+    let writing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let writer = std::thread::spawn({
+        let (disk, writing) = (disk.clone(), Arc::clone(&writing));
+        move || {
+            let mut at = 0u64;
+            while writing.load(std::sync::atomic::Ordering::SeqCst) {
+                disk.write(at % (32 * MIB), &pattern(at / MIB, (256 << 10) as usize))
+                    .expect("a write");
+                at += 256 << 10;
+            }
+        }
+    });
+    let started = Instant::now();
+    assert!(
+        engine.settle_to(&marks, Duration::from_secs(30)),
+        "what was written when the stop was told reaches the pool"
+    );
+    let took = started.elapsed();
+    assert!(
+        !engine.settle(Duration::from_secs(2)),
+        "the machine's later writes keep the log from being all in the pool"
+    );
+    writing.store(false, std::sync::atomic::Ordering::SeqCst);
+    writer.join().expect("the writer ran");
+    eprintln!("settled at the mark in {took:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    place.pool.set_delay(Duration::ZERO);
+}
