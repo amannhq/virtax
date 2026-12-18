@@ -1,0 +1,165 @@
+use std::net::Ipv4Addr;
+use std::process::Command;
+
+use tempfile::TempDir;
+
+use crate::one_host::{ingress_own_ports, listening, taken_own_ports};
+use crate::spec::{ClusterSpec, kept_for_examples};
+use crate::stubs::executable;
+use crate::up::outside_check;
+
+const SINGLE_NODE: &str = include_str!("../single-node.example.toml");
+
+/// Runs the worker's check of its card to the outside on a host whose cards are `cards`, its default route by
+/// `leaves` (none when empty): what it said on stderr, and whether it passed.
+fn outside(card: &str, cards: &[&str], leaves: &str) -> (bool, String) {
+    let dir = TempDir::new().expect("a directory");
+    let net = dir.path().join("net");
+    std::fs::create_dir_all(&net).expect("net");
+    for card in cards {
+        std::fs::create_dir_all(net.join(card)).expect("a card");
+    }
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let route = match leaves.is_empty() {
+        true => String::new(),
+        false => format!("default via 192.0.2.1 dev {leaves} proto dhcp src 192.0.2.10 metric 100"),
+    };
+    executable(&bin.join("ip"), &format!("#!/bin/sh\necho '{route}'\n"));
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "set -eu\nexport PATH={}:$PATH sysnet={}\n{}",
+            bin.display(),
+            net.display(),
+            outside_check("worker-0", card)
+        ))
+        .output()
+        .expect("sh runs");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    )
+}
+
+#[test]
+fn a_worker_s_card_to_the_outside_that_the_host_does_not_have_is_refused_with_the_ones_it_has() {
+    let cards = [
+        "lo",
+        "enp3s0",
+        "wlp2s0",
+        "virtax-net0",
+        "virtax-net-tun",
+        "vx-ing",
+    ];
+    assert_eq!(outside("enp3s0", &cards, "enp3s0"), (true, String::new()));
+    assert_eq!(
+        outside("eth0", &cards, "enp3s0"),
+        (
+            false,
+            "worker 'worker-0' says outside = \"eth0\", and the host has no such card: it has enp3s0, wlp2s0; its own traffic leaves by enp3s0".to_owned()
+        )
+    );
+    assert_eq!(
+        outside("eth0", &["lo", "enp3s0"], ""),
+        (
+            false,
+            "worker 'worker-0' says outside = \"eth0\", and the host has no such card: it has enp3s0; its own traffic leaves by no card (it has no default route)".to_owned()
+        )
+    );
+}
+
+#[test]
+fn names_kept_for_examples_are_told_from_names_of_one_s_own() {
+    for (name, kept) in [
+        ("api.example.com", Some("example.com")),
+        ("EXAMPLE.ORG.", Some("example.org")),
+        ("console.example.net", Some("example.net")),
+        ("ns1.lab.example", Some(".example")),
+        ("api.cluster.test", Some(".test")),
+        ("x.invalid", Some(".invalid")),
+        ("api.virtax-example.com", None),
+        ("example.com.au", None),
+        ("api.cluster.internal", None),
+    ] {
+        assert_eq!(kept_for_examples(name), kept, "{name}");
+    }
+}
+
+#[test]
+fn a_file_that_gives_the_cluster_a_name_kept_for_examples_is_refused_where_it_stands() {
+    let refused = |text: &str| format!("{:#}", ClusterSpec::parse(text).expect_err("refused"));
+    let with =
+        |line: &str| SINGLE_NODE.replacen("[[control]]", &format!("{line}\n\n[[control]]"), 1);
+    assert!(
+        refused(&with("[cluster.api]\nhostname = \"api.example.com\"")).contains(
+            "[cluster.api] hostname is \"api.example.com\", a name kept for examples (example.com) that no cluster is reached at"
+        )
+    );
+    assert!(
+        refused(&with(
+            "[cluster.console]\nhostname = \"console.example.com\""
+        ))
+        .contains("[cluster.console] hostname is \"console.example.com\"")
+    );
+    assert!(
+        refused(&with(
+            "[cluster.sign_in]\nissuer = \"https://accounts.google.com\"\nclient = \"c\"\nsecret = \"s\"\nconsole = \"https://console.lab.test/\""
+        ))
+        .contains("[cluster.sign_in] console is \"console.lab.test\", a name kept for examples (.test)")
+    );
+    let dns = SINGLE_NODE.replace(
+        "# dns = { address = \"192.0.2.10\", name = \"ns1.example.com\" }",
+        "dns = { address = \"192.0.2.10\", name = \"ns1.example.com\" }",
+    );
+    assert_ne!(dns, SINGLE_NODE);
+    assert!(refused(&dns).contains("ingress 'ingress-0' dns name is \"ns1.example.com\""));
+    ClusterSpec::parse(SINGLE_NODE)
+        .expect("the starter's commented lines keep their example names");
+    ClusterSpec::parse(&with("[cluster.api]\nhostname = \"api.cluster.internal\""))
+        .expect("a name of one's own");
+}
+
+/// What `ss -Htlnp`, `---`, `ss -Hulnp` said on a host with a web server and a resolver of its own.
+const SOCKETS: &str = r#"LISTEN 0      511          0.0.0.0:80        0.0.0.0:* users:(("nginx",pid=812,fd=6))
+LISTEN 0      4096   127.0.0.53%lo:53        0.0.0.0:* users:(("systemd-resolve",pid=520,fd=15))
+LISTEN 0      32     192.168.100.10:53       0.0.0.0:* users:(("dnsmasq",pid=901,fd=5))
+LISTEN 0      4096         0.0.0.0:22        0.0.0.0:* users:(("sshd",pid=1464,fd=3))
+---
+UNCONN 0      0      192.168.100.10:53       0.0.0.0:* users:(("dnsmasq",pid=901,fd=4))
+UNCONN 0      0      127.0.0.53%lo:53        0.0.0.0:* users:(("systemd-resolve",pid=520,fd=14))
+"#;
+
+#[test]
+fn a_port_the_ingress_node_takes_for_itself_where_the_host_listens_already_is_named_with_its_program()
+ {
+    let host = Ipv4Addr::new(192, 168, 100, 10);
+    let starter = SINGLE_NODE.replace("192.0.2.10", "192.168.100.10");
+    let spec = ClusterSpec::parse(&starter).expect("the starter");
+    let own = ingress_own_ports(&spec, host);
+    assert_eq!(
+        own,
+        [(80, "tcp", "hosts"), (443, "tcp", "hosts")],
+        "no DNS asked"
+    );
+    assert_eq!(
+        taken_own_ports(&listening(SOCKETS), &own, host),
+        ["nginx on 0.0.0.0:80/tcp"]
+    );
+    let with_dns = starter.replace(
+        "# dns = { address = \"192.168.100.10\", name = \"ns1.example.com\" }",
+        "dns = { address = \"192.168.100.10\", name = \"ns1.cluster.internal\" }",
+    );
+    let spec = ClusterSpec::parse(&with_dns).expect("with DNS");
+    let own = ingress_own_ports(&spec, host);
+    assert_eq!(own.len(), 4);
+    assert_eq!(
+        taken_own_ports(&listening(SOCKETS), &own, host),
+        [
+            "nginx on 0.0.0.0:80/tcp",
+            "dnsmasq on 192.168.100.10:53/tcp",
+            "dnsmasq on 192.168.100.10:53/udp"
+        ],
+        "the host's resolver on its loopback is not the host address's"
+    );
+}

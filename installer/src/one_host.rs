@@ -204,6 +204,67 @@ pub(crate) fn taken_ports(
         .collect()
 }
 
+/// The ports of the host's address the ingress node of a single node takes for itself, beside the spans: 80 and 443
+/// when a range for hosts holds the address, and 53 (TCP and UDP) when the file gives the ingress node the address to
+/// answer DNS on. Each with its protocol and what it is for.
+pub(crate) fn ingress_own_ports(
+    spec: &ClusterSpec,
+    host: Ipv4Addr,
+) -> Vec<(u16, &'static str, &'static str)> {
+    let mut own = Vec::new();
+    let hosts = spec.cluster.ranges.iter().any(|range| {
+        range.get("use").and_then(toml::Value::as_str) == Some("hosts")
+            && range
+                .get("blocks")
+                .and_then(toml::Value::as_array)
+                .is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .filter_map(toml::Value::as_str)
+                        .filter_map(Prefix::parse)
+                        .any(|block| block.contains(host))
+                })
+    });
+    if hosts {
+        own.extend([(80, "tcp", "hosts"), (443, "tcp", "hosts")]);
+    }
+    let dns = spec
+        .ingress
+        .iter()
+        .filter_map(|node| node.dns.as_ref())
+        .any(|dns| {
+            dns.address
+                .parse::<Ipv4Addr>()
+                .is_ok_and(|address| address == host)
+        });
+    if dns {
+        own.extend([(53, "tcp", "DNS"), (53, "udp", "DNS")]);
+    }
+    own
+}
+
+/// The host's own sockets on the host's address, or on every address, at a port and protocol the ingress node is to
+/// take for itself.
+pub(crate) fn taken_own_ports(
+    sockets: &[(String, u16, &'static str, String)],
+    own: &[(u16, &'static str, &'static str)],
+    host: Ipv4Addr,
+) -> Vec<String> {
+    let host = host.to_string();
+    sockets
+        .iter()
+        .filter(|(address, port, protocol, _)| {
+            [host.as_str(), "0.0.0.0", "*", "::"].contains(&address.as_str())
+                && own.iter().any(|(wanted, wanted_protocol, _)| {
+                    wanted == port && wanted_protocol == protocol
+                })
+        })
+        .map(|(address, port, protocol, program)| {
+            format!("{program} on {address}:{port}/{protocol}")
+        })
+        .collect()
+}
+
 /// Whether the host keeps a port of its local port range `local` for its own connections out once `spans` are
 /// kept from it.
 pub(crate) fn leaves_local_ports(local: (u16, u16), spans: &[(u16, u16)]) -> bool {
@@ -655,7 +716,20 @@ pub(crate) async fn look(
     let said_sockets = crate::ssh::run(ssh, "sudo -n ss -Htlnp && echo --- && sudo -n ss -Hulnp")
         .await
         .with_context(|| format!("failed to read what the host at {ssh} listens on"))?;
-    let taken = taken_ports(&listening(&said_sockets.stdout), &spans, host);
+    let sockets = listening(&said_sockets.stdout);
+    let own = ingress_own_ports(spec, host);
+    let taken = taken_own_ports(&sockets, &own, host);
+    if !taken.is_empty() {
+        bail!(
+            "the ingress node is to take {} of the host's address, where the host itself listens: {}; stop that program listening there, or leave out what gives the ingress node the port",
+            own.iter()
+                .map(|(port, protocol, what)| format!("{port}/{protocol} ({what})"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            taken.join(", ")
+        );
+    }
+    let taken = taken_ports(&sockets, &spans, host);
     if !taken.is_empty() {
         bail!(
             "the range for ports gives out {} of the host's address, where the host itself listens: {}; give out ports apart from them, or the ingress node would be handed what is the host's",

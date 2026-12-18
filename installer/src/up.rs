@@ -150,6 +150,26 @@ impl ReleaseManifest {
 /// release's package, the one way a worker gets its module (install-node.sh's
 /// own `module_buildable`), or, for a release that carries no package, its
 /// refusal: this installer installs no module built ahead of time.
+/// The worker host's check that it has the card the file names as its way to the outside: refused, before anything on
+/// any host is changed, with the cards the host has (its own and virtax's left out) and the one its own traffic leaves
+/// by. The cards are read under `$sysnet` (the host's /sys/class/net unless a test gives another).
+pub(crate) fn outside_check(name: &str, outside: &str) -> String {
+    format!(
+        r#"outside={outside}
+worker={name}
+net=${{sysnet:-/sys/class/net}}
+if [ ! -e "$net/$outside" ]; then
+    cards=$(ls "$net" | grep -vxE 'lo|virtax-.*|vx-.*' | paste -sd, - | sed 's/,/, /g')
+    leaves=$(ip -4 route show default 2>/dev/null | awk '{{for (i = 1; i < NF; i++) if ($i == "dev") {{ print $(i + 1); exit }}}}')
+    echo "worker '$worker' says outside = \"$outside\", and the host has no such card: it has ${{cards:-none}}; its own traffic leaves by ${{leaves:-no card (it has no default route)}}" >&2
+    exit 1
+fi
+"#,
+        outside = shell_quote(outside),
+        name = shell_quote(name),
+    )
+}
+
 pub(crate) fn kernel_check(version: &str, package: bool) -> String {
     let version = shell_quote(version);
     if !package {
@@ -531,6 +551,9 @@ async fn preflight(
         if let Some(endpoint) = node.endpoint(&spec.cluster)? {
             check.push_str(&links_check(node.at, &endpoint));
             endpoints.insert(name.clone(), endpoint);
+        }
+        if let Some(outside) = &node.outside {
+            check.push_str(&outside_check(&name, outside));
         }
         let strict = strict_checks("worker");
         let asked = ask(&name)?;

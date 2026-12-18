@@ -720,8 +720,71 @@ impl ClusterSpec {
             }
         }
 
+        self.check_example_names()
+    }
+
+    /// Refuses a name the file gives for the API, the console, the sign-in's console or the cluster's DNS server that
+    /// is one kept for examples: such a name is the starter's, left as it was, and never reaches the cluster.
+    fn check_example_names(&self) -> Result<()> {
+        let hostname = |table: &Option<toml::Value>| {
+            table
+                .as_ref()
+                .and_then(|table| table.get("hostname"))
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+        };
+        let sign_in = self
+            .cluster
+            .sign_in
+            .as_ref()
+            .and_then(|table| table.get("console"))
+            .and_then(toml::Value::as_str)
+            .and_then(|console| reqwest::Url::parse(console).ok())
+            .and_then(|url| url.host_str().map(str::to_owned));
+        let mut named = vec![
+            (
+                "[cluster.api] hostname".to_owned(),
+                hostname(&self.cluster.api),
+            ),
+            (
+                "[cluster.console] hostname".to_owned(),
+                hostname(&self.cluster.console),
+            ),
+            ("[cluster.sign_in] console".to_owned(), sign_in),
+        ];
+        for node in &self.ingress {
+            named.push((
+                format!("ingress '{}' dns name", node.name),
+                node.dns.as_ref().map(|dns| dns.name.clone()),
+            ));
+        }
+        for (place, name) in named {
+            let Some(name) = name else {
+                continue;
+            };
+            if let Some(kept) = kept_for_examples(&name) {
+                bail!(
+                    "{place} is {name:?}, a name kept for examples ({kept}) that no cluster is reached at: give the cluster's own name in DNS, or leave the line out"
+                );
+            }
+        }
         Ok(())
     }
+}
+
+/// The names kept for examples that `name` is or lies under: example.com, example.org, example.net, and every name
+/// under .example, .test or .invalid.
+pub(crate) fn kept_for_examples(name: &str) -> Option<&'static str> {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    for kept in ["example.com", "example.org", "example.net"] {
+        if name == kept || name.ends_with(&format!(".{kept}")) {
+            return Some(kept);
+        }
+    }
+    let last = name.rsplit('.').next().unwrap_or("");
+    [".example", ".test", ".invalid"]
+        .into_iter()
+        .find(|kept| kept[1..] == *last)
 }
 
 /// Every worker's endpoint in a fabric, its own table with the cluster part, judged as its own

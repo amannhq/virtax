@@ -34,6 +34,8 @@ mod one_host;
 mod one_host_tests;
 #[cfg(test)]
 mod reconcile_tests;
+#[cfg(test)]
+mod refusals_tests;
 mod render;
 #[cfg(test)]
 mod single_node_tests;
