@@ -154,6 +154,11 @@ struct NodeFlags {
     vmm_assets: Option<PathBuf>,
     #[arg(long)]
     outside: Option<String>,
+    /// A span of ports the outside card's address gives out as a single
+    /// node's range, as 30000-32767 or one port; once for each. What leaves
+    /// by the card takes its source ports outside them.
+    #[arg(long = "public-ports", requires = "outside")]
+    public_ports: Vec<String>,
     #[arg(long, requires = "assets")]
     library: Option<String>,
     #[arg(long)]
@@ -668,9 +673,25 @@ fn network(
             own.at.as_str()
         )
     })?;
+    let public_ports = flags
+        .public_ports
+        .iter()
+        .map(|span| {
+            virtax_network::port_span(span)
+                .with_context(|| format!("--public-ports {span} is no span of ports"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let source_ports = match public_ports.is_empty() {
+        true => None,
+        false => Some(
+            virtax_network::widest_outside(&public_ports)
+                .context("--public-ports leave the outside card no port to send from")?,
+        ),
+    };
     let outside = match &flags.outside {
         Some(card) => Some(virtax_network::Outside {
             card: card.parse()?,
+            source_ports,
         }),
         None => None,
     };

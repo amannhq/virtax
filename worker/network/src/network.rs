@@ -408,7 +408,7 @@ impl Network {
         )?;
         network.fabric = network.open_fabric()?;
         if let Some(outside) = &network.settings.outside {
-            outside::keep(&outside.card)?;
+            outside::keep(outside)?;
         }
         network.edge = match network.settings.edges.as_slice() {
             [] => {
@@ -1128,7 +1128,7 @@ impl Network {
         let (Some(outside), Some(nets)) = (&self.settings.outside, &self.translated) else {
             return Ok(());
         };
-        outside::keep(&outside.card)?;
+        outside::keep(outside)?;
         self.translations += 1;
         outside::translate(nets.iter().copied())
     }

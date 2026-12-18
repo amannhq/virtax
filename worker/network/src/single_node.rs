@@ -340,6 +340,14 @@ impl SingleNodePorts {
     }
 }
 
+/// A span of ports as a flag gives it: `30000-32767`, or one port.
+pub fn port_span(text: &str) -> Option<std::ops::RangeInclusive<u16>> {
+    let (low, high) = text.split_once('-').unwrap_or((text, text));
+    let low: u16 = low.trim().parse().ok()?;
+    let high: u16 = high.trim().parse().ok()?;
+    (low != 0 && low <= high).then_some(low..=high)
+}
+
 /// The widest span of ports from 1024 up that meets none of `given`: where a
 /// masquerade on the public address takes its source ports, so that what it
 /// opens is never answered on a port the range gives out. None when the
