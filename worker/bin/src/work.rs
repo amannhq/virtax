@@ -601,11 +601,102 @@ struct Running {
 }
 
 type Given = Arc<Mutex<BTreeSet<String>>>;
-type After = Arc<Mutex<Option<virtax_init_proto::init::Hook>>>;
+type After = Arc<tokio::sync::watch::Sender<Moment>>;
+
+/// Where the moment a machine's guest services are to hear after it started
+/// is: none to tell, waiting to be told, or being told. It holds the machine
+/// back from showing running only when the machine has guest services.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Moment {
+    #[default]
+    None,
+    Waiting {
+        moment: virtax_init_proto::init::Hook,
+        since: Instant,
+        holds: bool,
+    },
+    Telling {
+        moment: virtax_init_proto::init::Hook,
+        holds: bool,
+    },
+}
+
+impl Moment {
+    /// Whether the machine may show running as far as its moment goes: it
+    /// has been told, or has waited as long as a capture waits without
+    /// beginning to be told, or it has no guest service to hear it.
+    fn heard(self) -> bool {
+        match self {
+            Self::None => true,
+            Self::Waiting { since, holds, .. } => {
+                !holds || since.elapsed() >= crate::services::hooks::WAIT
+            }
+            Self::Telling { holds, .. } => !holds,
+        }
+    }
+}
+
+/// Tells the moment waiting in `after`, once: the telling is a task of its
+/// own, which a begin task replaced while it waits does not cut short, and
+/// a begin task that finds it under way waits for it as the one that began it.
+async fn moment_told(machine: &MachineId, after: &After, orders: &Orders) {
+    let mut begins = None;
+    after.send_if_modified(|now| match *now {
+        Moment::Waiting { moment, holds, .. } => {
+            *now = Moment::Telling { moment, holds };
+            begins = Some(moment);
+            true
+        }
+        Moment::None | Moment::Telling { .. } => false,
+    });
+    let mut seen = after.subscribe();
+    if let Some(moment) = begins {
+        use tracing::Instrument;
+        let (machine, after, mut orders) = (machine.clone(), Arc::clone(after), orders.clone());
+        tokio::spawn(
+            async move {
+                crate::services::hooks::tell(&machine, &mut orders, moment).await;
+                after.send_replace(Moment::None);
+            }
+            .in_current_span(),
+        );
+    }
+    let _ = seen
+        .wait_for(|now| !matches!(now, Moment::Telling { .. }))
+        .await;
+}
+
+/// Before a capture is told: the moment of the start before it, told first.
+/// It waits as long as a capture waits for its answers; a moment that has not
+/// begun to be told by then is not told at all, so that no service hears of
+/// a wake after the capture that came after it.
+async fn moment_before_capture(machine: &MachineId, after: &After) {
+    let mut seen = after.subscribe();
+    let waited = tokio::time::timeout(
+        crate::services::hooks::WAIT,
+        seen.wait_for(|now| *now == Moment::None),
+    )
+    .await;
+    if waited.is_err() {
+        after.send_if_modified(|now| match *now {
+            Moment::Waiting { moment, .. } => {
+                tracing::warn!(
+                    %machine,
+                    moment = moment.as_str_name(),
+                    "the moment of the machine's start was not told before the capture; it is not told after it"
+                );
+                *now = Moment::None;
+                true
+            }
+            Moment::None | Moment::Telling { .. } => false,
+        });
+    }
+}
 
 impl Running {
     fn reached(&self, wanted: &Machine) -> bool {
-        wanted.begin.is_none() || self.begun.load(Ordering::Acquire)
+        wanted.begin.is_none()
+            || (self.begun.load(Ordering::Acquire) && self.after.borrow().heard())
     }
 }
 
@@ -7358,6 +7449,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             telling.await;
             beginning.answered();
             answering.store(true, Ordering::Release);
+            moment_told(&machine, &after, &told_orders).await;
             if let Some(library) = library {
                 match crate::services::library::ensure(&machine, &mut told_orders, &library).await {
                     Ok(_) => library_checked.store(true, Ordering::Release),
@@ -7365,10 +7457,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         tracing::warn!(%machine, "the machine's init library could not be checked: {error:#}");
                     }
                 }
-            }
-            let moment = after.lock().ok().and_then(|mut after| after.take());
-            if let Some(moment) = moment {
-                crate::services::hooks::tell(&machine, &mut told_orders, moment).await;
             }
             begun.store(true, Ordering::Release);
             if let Some((cluster, running)) = report {
@@ -7849,9 +7937,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     true => None,
                     false => crate::services::hooks::after_start(state, id, wanted.from.as_ref()),
                 };
-                if let Ok(mut after) = running.after.lock() {
-                    *after = moment;
-                }
+                let holds =
+                    !crate::services::guest::services_of(wanted.begin.as_deref()).is_empty();
+                let since = Instant::now();
+                running
+                    .after
+                    .send_replace(moment.map_or(Moment::None, |moment| Moment::Waiting {
+                        moment,
+                        since,
+                        holds,
+                    }));
                 self.sockets_insert(id, &running.socket);
                 self.running = Some(running);
                 if straight {
@@ -8399,6 +8494,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
         let was = running.phase;
         if was == Phase::Running && found.begin.is_some() && held_for == HeldFor::Point {
+            moment_before_capture(id, &running.after).await;
             crate::services::hooks::tell(
                 id,
                 &mut running.orders,
