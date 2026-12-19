@@ -2312,7 +2312,8 @@ PYTHON
 # with the stop timeout given: a unit still loaded (a host service it started
 # outlived it, KillMode=process) is started again as it is when its argv and
 # stop timeout are those wanted, and otherwise its leftover processes are
-# ended and it is made anew.
+# ended, killed when they have not ended ten seconds after they were asked to,
+# and it is made anew.
 unit_started() {
     local unit=$1 log=$2 within=$3 argv=$4
     local shown
@@ -2324,9 +2325,21 @@ unit_started() {
             systemctl start "$unit"
             return
         fi
+        local group procs=/dev/null pid left=""
+        group=$(systemctl show -p ControlGroup --value "$unit")
+        [ -z "$group" ] || procs=/sys/fs/cgroup$group/cgroup.procs
         systemctl kill --signal=TERM "$unit" 2>/dev/null || :
-        for _ in $(seq 100); do [ "$(systemctl show -p LoadState --value "$unit")" = loaded ] || break; sleep 0.2; done
-        [ "$(systemctl show -p LoadState --value "$unit")" != loaded ] || { echo "$unit stays loaded: it is not made anew" >&2; return 1; }
+        for _ in $(seq 50); do [ "$(systemctl show -p LoadState --value "$unit")" = loaded ] || break; sleep 0.2; done
+        if [ "$(systemctl show -p LoadState --value "$unit")" = loaded ]; then
+            for pid in $(cat "$procs" 2>/dev/null); do
+                left="$left $pid ($(cat "/proc/$pid/comm" 2>/dev/null), state $(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f1))"
+            done
+            echo "$unit is still loaded 10 s after its leftover processes were asked to end; left in it:${left:- nothing}; they are killed"
+            systemctl kill --signal=KILL "$unit" 2>/dev/null || :
+            for _ in $(seq 50); do [ "$(systemctl show -p LoadState --value "$unit")" = loaded ] || break; sleep 0.2; done
+        fi
+        [ "$(systemctl show -p LoadState --value "$unit")" != loaded ] ||
+            { echo "$unit stays loaded: it is not made anew (left in it: $(tr '\n' ' ' <"$procs" 2>/dev/null))" >&2; return 1; }
     fi
     # shellcheck disable=SC2086 # the argv is the unit's own, words without spaces
     systemd-run --quiet --unit="$unit" --collect -p Restart=always -p RestartSec=2 -p KillMode=process \
