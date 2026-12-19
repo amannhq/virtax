@@ -947,3 +947,60 @@ fn a_write_taken_as_the_base_is_asked_is_answered_though_the_disk_is_short() {
         "some rounds took the write before the queue stopped"
     );
 }
+
+/// A request at the gate that says what became of it.
+struct Told {
+    name: &'static str,
+    told: Arc<Mutex<Vec<String>>>,
+}
+
+impl super::room::Waiting for Told {
+    fn flush(&self) -> bool {
+        false
+    }
+
+    fn go(self: Box<Self>, done: Box<dyn FnOnce() + Send>) {
+        self.told
+            .lock()
+            .unwrap()
+            .push(format!("{} carried out", self.name));
+        done();
+    }
+
+    fn drop_unanswered(self: Box<Self>) {
+        self.told
+            .lock()
+            .unwrap()
+            .push(format!("{} dropped", self.name));
+    }
+}
+
+/// A session's end abandons its gate while the disk is short of room: what
+/// is held then, and what comes to the gate after, is dropped unanswered,
+/// and a force after it carries out nothing, as the machine's memory is no
+/// longer mapped. A gate not abandoned carries out what it holds when forced.
+#[test]
+fn an_abandoned_gate_carries_out_nothing_held_even_when_forced() {
+    let short =
+        super::Watcher::start(Arc::new(Space(AtomicU64::new(1 << 30))), super::BUDGET).unwrap();
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let request = |name| {
+        Box::new(Told {
+            name,
+            told: told.clone(),
+        }) as Box<dyn super::room::Waiting>
+    };
+    let saved = short.gate("saved".into(), || 0);
+    let ended = short.gate("ended".into(), || 0);
+    std::thread::sleep(ROOM);
+    assert!(saved.admit(request("saved")).is_none(), "held while short");
+    assert!(ended.admit(request("held")).is_none(), "held while short");
+    ended.abandon();
+    assert!(ended.admit(request("late")).is_none());
+    ended.force();
+    saved.force();
+    assert_eq!(
+        *told.lock().unwrap(),
+        ["held dropped", "late dropped", "saved carried out"]
+    );
+}
