@@ -416,6 +416,44 @@ const IN_FLIGHT: Duration = if cfg!(test) {
     Duration::from_secs(30)
 };
 
+/// A storage server that answered a ring's stop and did not answer, in
+/// [`IN_FLIGHT`], the requests it had taken: the link to it is dropped, and
+/// no state of the machine is taken until the block is joined again on a
+/// new session (a state taken so would lose those writes, or have the old
+/// session answer them late after the disk passed on).
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "the storage server answered the stop of ring {ring} of {volume} with {count} requests still in flight, and did not answer them in {IN_FLIGHT:?}: the block is joined again before the machine's state can be taken"
+)]
+pub struct InFlight {
+    ring: usize,
+    volume: VolumeName,
+    count: u16,
+}
+
+#[cfg(test)]
+impl InFlight {
+    pub fn for_tests() -> Self {
+        Self {
+            ring: 0,
+            volume: VolumeName::from("root"),
+            count: 1,
+        }
+    }
+}
+
+/// Whether the far end of `stream` has hung up.
+fn gone(stream: &UnixStream) -> bool {
+    let mut polled = [libc::pollfd {
+        fd: std::os::fd::AsRawFd::as_raw_fd(stream),
+        events: libc::POLLRDHUP,
+        revents: 0,
+    }];
+    // SAFETY: one pollfd of a socket this block owns, polled without waiting.
+    let ready = unsafe { libc::poll(polled.as_mut_ptr(), 1, 0) };
+    ready > 0 && polled[0].revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0
+}
+
 /// A ring started on the block's link: where its used ring is, so that the
 /// index the storage server answers a stop with can be held to it.
 struct Started {
@@ -426,6 +464,8 @@ struct Started {
 
 pub struct VhostUserBlock {
     link: Option<Link>,
+    /// Set when a stop was given up on: refused again until a new session.
+    in_flight: Option<InFlight>,
     started: Vec<Started>,
     lease: Option<Lease>,
     join: Join,
@@ -447,6 +487,7 @@ impl VhostUserBlock {
                 queues: link.queues,
             },
             link: Some(link),
+            in_flight: None,
             started: Vec::new(),
             volume: lease.volume().clone(),
             lease: Some(lease),
@@ -466,6 +507,7 @@ impl VhostUserBlock {
     ) -> Self {
         Self {
             link: None,
+            in_flight: None,
             started: Vec::new(),
             lease: None,
             volume: volume.clone(),
@@ -510,6 +552,7 @@ impl VhostUserBlock {
         tracing::info!(volume = %self.join.volume, took_us = started.elapsed().as_micros(), "a block is joined to the storage server");
         self.link = Some(link);
         self.lease = Some(lease);
+        self.in_flight = None;
         Ok(())
     }
 
@@ -552,10 +595,12 @@ impl VhostUserBlock {
     /// server must answer every request it took before it answers the stop
     /// (vhost-user's GET_VRING_BASE). One that answers first and finishes
     /// after is waited for, its session still open, until the used index in
-    /// the machine's memory reaches what it answered: a state saved before
-    /// would claim answered a request whose answer then goes nowhere. If it
-    /// does not finish in time the stop fails and says how many are still in
-    /// flight.
+    /// the machine's memory reaches what it answered. A session that breaks
+    /// meanwhile ends the wait at once: nothing is left to answer late, and
+    /// the block goes on from the used index as after any broken link. One
+    /// that does not finish in [`IN_FLIGHT`] has its link dropped, so that
+    /// nothing it took can be answered into the machine, and the stop fails
+    /// with [`InFlight`].
     fn stop(&mut self) -> anyhow::Result<Positions> {
         let Some(link) = self.link.as_mut() else {
             return Ok(Vec::new());
@@ -570,28 +615,39 @@ impl VhostUserBlock {
         let mut behind = 0_u16;
         for (started, next) in stopped {
             let mut first = true;
-            let used = loop {
+            loop {
                 let used: u16 = started
                     .memory
                     .read_obj(GuestAddress(started.used.0 + 2))
                     .context("cannot read a ring's used index")?;
-                if first && used != next {
-                    behind = behind.saturating_add(next.wrapping_sub(used));
+                if used == next {
+                    break;
                 }
-                first = false;
-                if used == next || asked.elapsed() >= IN_FLIGHT {
-                    break used;
+                if first {
+                    behind = behind.saturating_add(next.wrapping_sub(used));
+                    first = false;
+                }
+                anyhow::ensure!(
+                    !gone(&link.watched),
+                    "the storage server of {} hung up with {} requests of ring {} still in flight",
+                    self.volume,
+                    next.wrapping_sub(used),
+                    started.index
+                );
+                if asked.elapsed() >= IN_FLIGHT {
+                    let in_flight = InFlight {
+                        ring: started.index,
+                        volume: self.volume.clone(),
+                        count: next.wrapping_sub(used),
+                    };
+                    tracing::error!(volume = %self.volume, error = %in_flight, "the block's link is dropped");
+                    self.link = None;
+                    drop(self.lease.take());
+                    self.in_flight = Some(in_flight.clone());
+                    return Err(in_flight.into());
                 }
                 std::thread::sleep(Duration::from_millis(1));
-            };
-            anyhow::ensure!(
-                used == next,
-                "the storage server answered the stop of ring {} of {} with {} requests still in flight, and did not answer them in {:?}",
-                started.index,
-                self.volume,
-                next.wrapping_sub(used),
-                IN_FLIGHT
-            );
+            }
             if let Some(position) = positions.get_mut(started.index) {
                 *position = Some(Position::settled(next));
             }
@@ -661,6 +717,9 @@ impl Backend for VhostUserBlock {
     }
 
     fn quiesce(&mut self) -> anyhow::Result<Positions> {
+        if let Some(in_flight) = &self.in_flight {
+            return Err(in_flight.clone().into());
+        }
         self.stop()
     }
 
@@ -752,16 +811,16 @@ mod tests {
     }
 
     fn serve(stream: UnixStream, sectors: Arc<AtomicU64>, channel: mpsc::Sender<UnixStream>) {
-        serve_stopping(stream, sectors, channel, |_| 0);
+        serve_stopping(stream, sectors, channel, |_| (0, false));
     }
 
     /// A storage server's backend that answers each stop of a ring with what
-    /// `stop` gives for it.
+    /// `stop` gives for it, hanging up right after when it also says so.
     fn serve_stopping(
         mut stream: UnixStream,
         sectors: Arc<AtomicU64>,
         channel: mpsc::Sender<UnixStream>,
-        stop: impl Fn(u32) -> u32,
+        stop: impl Fn(u32) -> (u32, bool),
     ) {
         let offered = PROTOCOL_FEATURES | VERSION_1;
         let protocol = (VhostUserProtocolFeatures::CONFIG
@@ -788,9 +847,13 @@ mod tests {
                 }
                 GET_VRING_BASE => {
                     let index = word(&body, 0);
+                    let (base, hang_up) = stop(index);
                     let mut state = index.to_le_bytes().to_vec();
-                    state.extend_from_slice(&stop(index).to_le_bytes());
+                    state.extend_from_slice(&base.to_le_bytes());
                     reply(&mut stream, request, &state);
+                    if hang_up {
+                        return;
+                    }
                 }
                 SET_BACKEND_REQ_FD => {
                     let file = file.expect("the frontend gives its end of the channel");
@@ -869,12 +932,21 @@ mod tests {
         base: u16,
         answered: impl Fn() + Send + 'static,
     ) -> (VhostUserBlock, std::thread::JoinHandle<()>) {
+        stopping_then(memory, base, false, answered)
+    }
+
+    fn stopping_then(
+        memory: &GuestMemoryMmap,
+        base: u16,
+        hang_up: bool,
+        answered: impl Fn() + Send + 'static,
+    ) -> (VhostUserBlock, std::thread::JoinHandle<()>) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let (giving, _given) = mpsc::channel();
         let serving = std::thread::spawn(move || {
             serve_stopping(theirs, Arc::new(AtomicU64::new(2048)), giving, |_| {
                 answered();
-                u32::from(base)
+                (u32::from(base), hang_up)
             });
         });
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -947,18 +1019,56 @@ mod tests {
         serving.join().unwrap();
     }
 
+    /// One that never answers what it took has its link dropped, so that it
+    /// cannot answer into the machine late, and every save is refused until
+    /// the block is joined again on a new session.
     #[test]
-    fn a_storage_server_that_never_answers_a_request_it_took_has_the_stop_fail_naming_how_many() {
+    fn a_storage_server_that_never_answers_a_request_it_took_has_its_link_dropped_and_the_save_refused()
+     {
         let memory = memory_answered(3);
         let (mut block, serving) = stopping(&memory, 5, || {});
-        let refused = block.stop().expect_err("no state that loses a write");
+        let refused = block.quiesce().expect_err("no state that loses a write");
+        let in_flight = refused
+            .downcast_ref::<InFlight>()
+            .expect("a refusal of its own kind");
+        assert_eq!(in_flight.count, 2);
         assert_eq!(
             refused.to_string(),
             format!(
-                "the storage server answered the stop of ring 0 of stopped with 2 requests still in flight, and did not answer them in {IN_FLIGHT:?}"
+                "the storage server answered the stop of ring 0 of stopped with 2 requests still in flight, and did not answer them in {IN_FLIGHT:?}: the block is joined again before the machine's state can be taken"
             )
         );
-        drop(block);
+        assert!(block.link.is_none(), "the link is dropped");
+        serving
+            .join()
+            .expect("the storage server's session ends: it holds nothing it can answer");
+        assert!(
+            block
+                .quiesce()
+                .expect_err("refused again")
+                .downcast_ref::<InFlight>()
+                .is_some(),
+            "and again, until a new session"
+        );
+    }
+
+    /// One that hangs up while its requests are waited for ends the wait at
+    /// once: the block is a broken link's, going on from the used index.
+    #[test]
+    fn a_storage_server_that_hangs_up_while_its_requests_are_waited_for_ends_the_wait_at_once() {
+        let memory = memory_answered(3);
+        let (mut block, serving) = stopping_then(&memory, 5, true, || {});
+        let asked = Instant::now();
+        let broken = block.stop().expect_err("its session broke");
+        assert!(
+            asked.elapsed() < Duration::from_millis(500),
+            "not waited out"
+        );
+        assert!(
+            broken.downcast_ref::<InFlight>().is_none(),
+            "a broken link's, not a refusal"
+        );
+        assert!(block.in_flight.is_none());
         serving.join().unwrap();
     }
 }
