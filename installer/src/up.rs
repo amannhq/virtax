@@ -179,15 +179,21 @@ fi
 /// The worker's refusal of a file to put memory away in that is on a file system that keeps its files in memory
 /// (tmpfs, ramfs), as the worker refuses it at its start: that of the nearest directory of the file's path that is
 /// there, before anything of the host is changed. Its pages would never leave memory, and the module would wait for
-/// room that never comes.
+/// room that never comes. The walk and the look are root's (sudo -n), as the worker's are, so that a directory only
+/// root may enter hides nothing; a file system that cannot be told is refused too. `file` is absolute (the spec's
+/// check).
 pub(crate) fn put_away_check(name: &str, file: &str) -> String {
     format!(
         r#"file={file}
 worker={name}
-dir=$(dirname "$file")
-while [ ! -d "$dir" ]; do dir=$(dirname "$dir"); done
-kind=$(stat -f -c %T "$dir" 2>/dev/null || true)
+dir=$(sudo -n sh -c 'dir=$(dirname "$1"); while [ ! -d "$dir" ]; do dir=$(dirname "$dir"); done; printf "%s\n" "$dir"' sh "$file") || dir=
+kind=
+[ -z "$dir" ] || kind=$(sudo -n stat -f -c %T "$dir" 2>/dev/null) || kind=
 case "$kind" in
+"")
+    echo "worker '$worker' puts memory away in $file, and the file system it would be on cannot be told (stat -f of ${{dir:-the nearest directory of its path}}, as root, said nothing): it must be on the worker's disk, which this check could not see" >&2
+    exit 1
+    ;;
 tmpfs | ramfs)
     echo "worker '$worker' puts memory away in $file, which is on $kind ($dir), a file system that keeps its files in memory: nothing put away into it would ever leave memory, so a machine would stand still for room; it must be on the worker's disk" >&2
     exit 1

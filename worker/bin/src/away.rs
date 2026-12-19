@@ -100,6 +100,12 @@ fn in_memory(file: &Path) -> anyhow::Result<Option<&'static str>> {
 /// it, a journal transaction at each write's end, which slows putting memory
 /// away a lot.
 pub fn prepared(file: &Path, size: u64) -> anyhow::Result<Prepared> {
+    if !file.is_absolute() {
+        bail!(
+            "the file to put memory away in, {}, is not an absolute path: it is named from /, never from the worker's working directory",
+            file.display()
+        );
+    }
     if let Some(memory) = in_memory(file)? {
         bail!(
             "the file to put memory away in, {}, is on {memory}, a file system that keeps its files in memory: nothing put away into it would ever leave memory (its pages never leave the page cache), so a machine would stand still for room; it must be on the worker's disk",
@@ -522,6 +528,12 @@ mod in_memory_tests {
                 "nothing was made before the refusal"
             );
         }
+        let relative =
+            prepared(Path::new("away/memory"), 1 << 20).expect_err("a relative path is refused");
+        assert_eq!(
+            relative.to_string(),
+            "the file to put memory away in, away/memory, is not an absolute path: it is named from /, never from the worker's working directory"
+        );
         let disk = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))
             .expect("a directory on the build's disk");
         assert_eq!(in_memory(&disk.path().join("memory")).unwrap(), None);
