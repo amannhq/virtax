@@ -593,14 +593,24 @@ impl VhostUserBlock {
                     .map(|active| active.queue.size())
                     .max()
                     .unwrap_or(0);
-                let (description, file) = link
-                    .frontend
-                    .get_inflight_fd(&VhostUserInflight::new(0, 0, link.queues, size))?;
-                self.region = Some(Region { description, file });
+                match link.frontend.get_inflight_fd(&VhostUserInflight::new(
+                    0,
+                    0,
+                    link.queues,
+                    size,
+                )) {
+                    Ok((description, file)) => self.region = Some(Region { description, file }),
+                    Err(error) => {
+                        tracing::error!(%volume, %error, "the storage server gives no region for the block's requests in flight; the block goes on without one, and a session that ends without a save takes up its rings from the used index alone");
+                    }
+                }
             }
-            if let Some(region) = &self.region {
-                link.frontend
-                    .set_inflight_fd(&region.description, region.file.as_raw_fd())?;
+            if let Some(region) = &self.region
+                && let Err(error) = link
+                    .frontend
+                    .set_inflight_fd(&region.description, region.file.as_raw_fd())
+            {
+                tracing::error!(%volume, %error, "the storage server refuses the block's region of requests in flight; this session goes on without it, and a session that ends without a save takes up its rings from the used index alone");
             }
         }
         link.frontend
@@ -1128,8 +1138,9 @@ mod tests {
     type Asked = Arc<Mutex<Vec<(u32, Option<u64>)>>>;
 
     /// A storage server's backend that keeps its requests in flight in a
-    /// region it gives (a new memfd for each GET_INFLIGHT_FD).
-    fn serve_inflight(mut stream: UnixStream, asked: Asked) {
+    /// region it gives (a new memfd for each GET_INFLIGHT_FD), and refuses
+    /// every SET_INFLIGHT_FD when `refusing`.
+    fn serve_inflight_refusing(mut stream: UnixStream, asked: Asked, refusing: bool) {
         let offered = PROTOCOL_FEATURES | VERSION_1;
         let protocol = (VhostUserProtocolFeatures::CONFIG
             | VhostUserProtocolFeatures::REPLY_ACK
@@ -1178,7 +1189,8 @@ mod tests {
             if flags & NEED_REPLY != 0
                 && ![GET_CONFIG, GET_VRING_BASE, GET_INFLIGHT_FD].contains(&request)
             {
-                reply(&mut stream, request, &0u64.to_le_bytes());
+                let refused = u64::from(refusing && request == SET_INFLIGHT_FD);
+                reply(&mut stream, request, &refused.to_le_bytes());
             }
         }
     }
@@ -1186,11 +1198,18 @@ mod tests {
     /// The block joined to a new stub session, as after its storage server
     /// was started again: what that session is asked is in the answer.
     fn joined(block: &mut VhostUserBlock) -> (Asked, std::thread::JoinHandle<()>) {
+        joined_refusing(block, false)
+    }
+
+    fn joined_refusing(
+        block: &mut VhostUserBlock,
+        refusing: bool,
+    ) -> (Asked, std::thread::JoinHandle<()>) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let asked = Asked::default();
         let serving = std::thread::spawn({
             let asked = asked.clone();
-            move || serve_inflight(theirs, asked)
+            move || serve_inflight_refusing(theirs, asked, refusing)
         });
         block.started.clear();
         block.link = Some(Link::open(ours, VolumeName::from("kept"), 1).unwrap());
@@ -1322,5 +1341,15 @@ mod tests {
             "a new region: {reset:?}"
         );
         assert_ne!(set_region(&reset), region, "not the one before the reset");
+
+        let (refusing, serving) = joined_refusing(&mut block, true);
+        block
+            .start(&activation())
+            .expect("a server that refuses the region still has the block's rings");
+        let refusing = closed(&mut block, &refusing, serving);
+        assert!(
+            at(&refusing, SET_INFLIGHT_FD) < at(&refusing, SET_VRING_NUM),
+            "the rings are set after the refused region: {refusing:?}"
+        );
     }
 }
