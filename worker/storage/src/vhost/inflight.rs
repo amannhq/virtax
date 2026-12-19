@@ -40,6 +40,10 @@ pub enum Refused {
     Version { queue: u16, version: u16 },
     #[error("queue {queue}'s region tracks {given} descriptors, not {wanted}")]
     Descriptors { queue: u16, given: u16, wanted: u16 },
+    #[error(
+        "the region's file can still be shrunk (it has no shrink seal): a vmm could take it from under the storage server"
+    )]
+    Unsealed,
     #[error("the region cannot be made or mapped: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -52,13 +56,31 @@ pub fn make(queues: u16, size: u16, most: u16) -> Result<(VhostUserInflight, Fil
     }
     let bytes = usize::from(queues) * queue_bytes(size);
     // SAFETY: memfd_create takes a nul-terminated name and flags and returns a new descriptor.
-    let fd = unsafe { libc::memfd_create(c"virtax-inflight".as_ptr(), libc::MFD_CLOEXEC) };
+    let fd = unsafe {
+        libc::memfd_create(
+            c"virtax-inflight".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     // SAFETY: the descriptor was just created and nothing else owns it.
     let file = unsafe { File::from_raw_fd(fd) };
     file.set_len(bytes as u64)?;
+    // Sealed as it is: no one can grow it, shrink it from under a mapping
+    // of it, or take the seals off.
+    // SAFETY: fcntl on a descriptor this function owns, with an integer argument.
+    let sealed = unsafe {
+        libc::fcntl(
+            file.as_raw_fd(),
+            libc::F_ADD_SEALS,
+            libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
+        )
+    };
+    if sealed < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
     Ok((
         VhostUserInflight {
             mmap_size: bytes as u64,
@@ -119,6 +141,11 @@ impl Region {
                 given: given.mmap_size,
                 wanted: bytes as u64,
             });
+        }
+        // SAFETY: fcntl on a descriptor the caller gave, asking its seals.
+        let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+        if seals < 0 || seals & libc::F_SEAL_SHRINK == 0 {
+            return Err(Refused::Unsealed);
         }
         let identity = identity(&file)?;
         // SAFETY: a shared mapping of `bytes` of a file at least that long, kept until drop.
@@ -402,5 +429,22 @@ mod tests {
                 version: 7
             })
         ));
+    }
+
+    #[test]
+    fn a_region_whose_file_could_be_shrunk_is_refused() {
+        let (given, made) = make(1, 16, 4).unwrap();
+        // SAFETY: memfd_create takes a nul-terminated name and flags and returns a new descriptor.
+        let fd = unsafe { libc::memfd_create(c"virtax-unsealed".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        // SAFETY: the descriptor was just created and nothing else owns it.
+        let unsealed = unsafe { File::from_raw_fd(fd) };
+        unsealed.set_len(given.mmap_size).unwrap();
+        assert!(matches!(
+            Region::take(&given, unsealed, 4),
+            Err(Refused::Unsealed)
+        ));
+        assert!(made.set_len(0).is_err(), "the region made cannot be shrunk");
+        assert!(Region::take(&given, made, 4).is_ok());
     }
 }

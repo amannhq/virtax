@@ -270,6 +270,13 @@ impl<B: Block> Device<B> {
             .inflight
             .as_ref()
             .and_then(|region| region.queue(index, slot.size));
+        if self.inflight.is_some() && tracked.is_none() {
+            tracing::error!(
+                queue = index,
+                size = slot.size,
+                "the vmm's region of what is in flight does not track this ring (another number of queues or ring size): what this ring has in flight is not kept across a reconnect"
+            );
+        }
         let mut queue = Queue::new(QUEUE_SIZE).map_err(queue_error)?;
         queue.set_size(slot.size);
         queue
