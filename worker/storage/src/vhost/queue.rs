@@ -284,6 +284,11 @@ fn run<B: Block>(shared: &Arc<Shared<B>>, kick: &EventFd, stop: &EventFd) -> u16
             ready = true;
         }
     }
+    // What was taken after the vmm's stop forced the gate, and held there
+    // because the disk is short of room, is sent now that nothing more is
+    // taken: settle waits for every request taken, and the stop is answered
+    // only once each is, so none may wait for room.
+    shared.serving.gate.force();
     shared.settle();
     locked(&shared.queue).next_avail()
 }

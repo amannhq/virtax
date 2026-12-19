@@ -892,3 +892,58 @@ fn a_vmm_seen_gone_before_its_connection_ends_has_its_machine_s_memory_let_go_at
 
 #[path = "broken.rs"]
 mod broken;
+
+/// A write kicked as the vmm takes the ring's base for a save, while the
+/// worker's disk is short of room: taken after the gate was forced, it is
+/// sent all the same once the queue stops taking, so the base is answered,
+/// the write in it, rather than the save waiting for room.
+#[test]
+fn a_write_taken_as_the_base_is_asked_is_answered_though_the_disk_is_short() {
+    let mut taken = 0;
+    for round in 0..60u32 {
+        let space = Arc::new(Space(AtomicU64::new(1 << 30)));
+        let block = Arc::new(Recorded::default());
+        let mut ring = ring(
+            block.clone(),
+            super::Watcher::start(space, super::BUDGET).unwrap(),
+        );
+        std::thread::sleep(ROOM);
+        ring.change(0, OUT, 8);
+        let (based, base) = channel();
+        let frontend = ring.frontend;
+        let stopping = std::thread::spawn(move || {
+            let _ = based.send(frontend.get_vring_base(0));
+            frontend
+        });
+        // Kicked while the base is being asked: some rounds it is taken
+        // before the gate is forced, some after.
+        std::thread::sleep(Duration::from_micros(u64::from(round % 10) * 20));
+        ring.memory
+            .write_obj(1u16, GuestAddress(AVAILABLE + 2))
+            .unwrap();
+        ring.kick.write(1).unwrap();
+        let answered = base.recv_timeout(Duration::from_secs(5));
+        assert!(
+            answered.is_ok(),
+            "round {round}: the base is answered, the write in it or not, not held for room"
+        );
+        ring.frontend = stopping.join().unwrap();
+        match answered {
+            Ok(Ok(1)) => {
+                assert_eq!(ring.status(0), 0, "round {round}");
+                assert_eq!(block.done(), ["write 4096"], "round {round}");
+                taken += 1;
+            }
+            Ok(Ok(0)) => assert!(block.done().is_empty(), "round {round}"),
+            other => {
+                panic!("round {round}: the base is answered, the write in it or not: {other:?}")
+            }
+        }
+        drop(ring.frontend);
+        ring.serving.join().unwrap().unwrap();
+    }
+    assert!(
+        taken > 0,
+        "some rounds took the write before the queue stopped"
+    );
+}
