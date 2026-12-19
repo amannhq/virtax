@@ -21,6 +21,55 @@ pub struct Mapped {
     /// request reads it as it is replaced, nor after.
     reading: RwLock<()>,
     rings: std::sync::atomic::AtomicUsize,
+    /// The volume's writes copied and not yet given back by its disk, by
+    /// this session and the ones before it.
+    landing: Arc<Landing>,
+}
+
+/// A volume's writes copied from a machine's memory and not yet given back
+/// by its disk, whichever session copied them: a new session of the volume
+/// starts only once there are none, so that a write of a session that has
+/// ended never lands after the new session's writes to the same sectors.
+#[derive(Default)]
+pub struct Landing {
+    count: Mutex<usize>,
+    landed: std::sync::Condvar,
+}
+
+impl Landing {
+    fn begin(&self) {
+        *locked(&self.count) += 1;
+    }
+
+    fn end(&self) {
+        let mut count = locked(&self.count);
+        *count -= 1;
+        if *count == 0 {
+            self.landed.notify_all();
+        }
+    }
+
+    /// Waits until every write copied before is given back by the disk.
+    pub(super) fn wait(&self, volume: &str) {
+        let started = std::time::Instant::now();
+        let mut count = locked(&self.count);
+        let mut said = false;
+        while *count > 0 {
+            if !said && started.elapsed() > std::time::Duration::from_secs(1) {
+                tracing::warn!(
+                    volume,
+                    writes = *count,
+                    "a new session of the volume waits for the writes of the one before to reach its disk"
+                );
+                said = true;
+            }
+            count = self
+                .landed
+                .wait_timeout(count, std::time::Duration::from_millis(100))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -58,6 +107,28 @@ impl Mapped {
     /// to the disk, while the memory is still mapped: none once it is let go,
     /// so that nothing read from memory of the storage server's own reaches
     /// the disk.
+    /// A session's memory, its volume's writes counted in `landing`.
+    pub fn of_volume(landing: Arc<Landing>) -> Self {
+        Self {
+            landing,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn landing(&self) -> &Landing {
+        &self.landing
+    }
+
+    /// Copies a write's bytes with `copy` while the memory is mapped, and
+    /// counts the write as on its way to the disk until `landed` is called:
+    /// none, and not counted, once the memory is let go.
+    pub(super) fn copy_for_disk<T>(&self, copy: impl FnOnce() -> T) -> Option<(T, Landed<'_>)> {
+        self.while_mapped(|| {
+            self.landing.begin();
+            (copy(), Landed(&self.landing))
+        })
+    }
+
     pub(super) fn while_mapped<T>(&self, read: impl FnOnce() -> T) -> Option<T> {
         let _reading = self.reading.read().unwrap_or_else(PoisonError::into_inner);
         if locked(&self.held).gone {
@@ -119,4 +190,13 @@ fn replace(memory: &GuestMemoryMmap) {
         regions += 1;
     }
     tracing::info!(regions, "the machine's memory is let go");
+}
+
+/// A write counted on its way to the disk, until it is dropped.
+pub(super) struct Landed<'a>(&'a Landing);
+
+impl Drop for Landed<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
 }
