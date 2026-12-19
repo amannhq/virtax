@@ -831,10 +831,21 @@ fn until_seen(name: &str, wanted: (usize, usize), within: Duration) {
 }
 
 fn stuck(name: &std::ffi::CStr) -> (Ring, Arc<Gated>, Arc<super::Mapped>, (usize, usize)) {
+    stuck_as(name, false)
+}
+
+/// As [`stuck`], the request stuck in the disk a write when `write`.
+fn stuck_as(
+    name: &std::ffi::CStr,
+    write: bool,
+) -> (Ring, Arc<Gated>, Arc<super::Mapped>, (usize, usize)) {
     let block = Arc::new(Gated::default());
     let mapped = Arc::new(super::Mapped::default());
     let ring = ring_with(block.clone(), watcher(), name, mapped.clone());
-    read_request(&ring.memory, 0, 8);
+    match write {
+        true => ring.change(0, OUT, 8),
+        false => read_request(&ring.memory, 0, 8),
+    }
     ring.submit(1);
     while block.started.load(Ordering::SeqCst) < 1 {
         std::thread::sleep(Duration::from_millis(5));
@@ -874,6 +885,26 @@ fn a_vmm_gone_with_a_request_stuck_in_flight_has_its_machine_s_memory_let_go_at_
         0,
         "what the stuck request read went to memory of the server's own"
     );
+}
+
+/// As a stuck read, a write stuck in the disk (waiting for room, or behind
+/// the log's bound) holds nothing of the machine's memory: it is let go at
+/// once when the vmm goes.
+#[test]
+fn a_vmm_gone_with_a_write_stuck_in_flight_has_its_machine_s_memory_let_go_at_once() {
+    let (ring, block, _, (mapped, open)) = stuck_as(c"virtax-write-stuck", true);
+    let Ring {
+        frontend, serving, ..
+    } = ring;
+    drop(frontend);
+    until_seen(
+        "memfd:virtax-write-stuck",
+        (mapped - 1, open - 1),
+        Duration::from_secs(2),
+    );
+    assert!(!serving.is_finished(), "the write is still in flight");
+    block.open();
+    serving.join().unwrap().unwrap();
 }
 
 #[test]

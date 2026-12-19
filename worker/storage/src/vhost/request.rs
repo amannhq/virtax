@@ -310,8 +310,11 @@ fn read<B: Block>(
     data.scatter(memory, &buffer)
 }
 
-/// Writes what the machine's memory holds at `data`, read only while that
-/// memory is mapped: a write whose session has ended writes nothing.
+/// Writes what the machine's memory holds at `data`, copied only while that
+/// memory is mapped: a write whose session has ended writes nothing. The
+/// disk is given the copy, outside the mapping's lock, so a write that waits
+/// in the disk (for room, or behind the log's bound) never keeps the
+/// machine's memory from being let go.
 fn write<B: Block>(
     memory: &GuestMemoryMmap,
     mapped: &super::Mapped,
@@ -324,19 +327,11 @@ fn write<B: Block>(
         return Err(Status::Failed);
     }
     let at = place(disk, sector, len)?;
-    let written = mapped.while_mapped(|| {
-        if let Some(done) = data.direct(memory, |direct| disk.write(at, direct)) {
-            return Ok(done);
-        }
-        let mut buffer = vec![0u8; usize::try_from(len).map_err(|_| Status::Failed)?];
-        data.gather(memory, &mut buffer)?;
-        Ok(disk.write(at, &buffer))
-    });
-    match written {
-        Some(Ok(done)) => done.map_err(|error| failed(&error)),
-        Some(Err(status)) => Err(status),
-        None => Err(Status::Failed),
-    }
+    let mut buffer = vec![0u8; usize::try_from(len).map_err(|_| Status::Failed)?];
+    mapped
+        .while_mapped(|| data.gather(memory, &mut buffer))
+        .unwrap_or(Err(Status::Failed))?;
+    disk.write(at, &buffer).map_err(|error| failed(&error))
 }
 
 fn ranges<B: Block>(
