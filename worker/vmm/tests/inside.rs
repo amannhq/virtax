@@ -948,6 +948,41 @@ async fn disks_by_their_marks(
     );
     println!("virtax-try: a disk the machine unmounted itself is mounted again by the next begin");
 
+    // The machine unmounts the disk and mounts a tmpfs at the same path, which
+    // may take the very id mountinfo gave the disk's mount: init knows its
+    // mount by an id never given again, so a begin that keeps the disk mounts
+    // it again (over the tmpfs) and one that lets it go takes only its own.
+    said(
+        vmm,
+        "nsenter -t 1 -m -- umount /late && nsenter -t 1 -m -- mount -t tmpfs again /late",
+    )
+    .await;
+    begin(vmm, begun(late.clone()))
+        .await
+        .expect("a begin keeping the disk the machine replaced with a tmpfs");
+    assert_eq!(
+        said(
+            vmm,
+            "stat -f -c %T /late; cat /late/note; grep -c ' /late ' /proc/mounts"
+        )
+        .await,
+        "ext2/ext3\nbefore it left\n2",
+        "the disk is mounted again over the machine's tmpfs"
+    );
+    begin(vmm, begun(Vec::new()))
+        .await
+        .expect("a begin letting go of the disk over the machine's tmpfs");
+    assert_eq!(
+        said(vmm, "stat -f -c %T /late; grep -c ' /late ' /proc/mounts").await,
+        "tmpfs\n1",
+        "only the disk is let go: the machine's tmpfs stays"
+    );
+    said(vmm, "nsenter -t 1 -m -- umount /late").await;
+    begin(vmm, begun(late.clone()))
+        .await
+        .expect("the disk is mounted again");
+    println!("virtax-try: a tmpfs the machine put in the disk's place is never taken for the disk");
+
     // A disk under one that leaves goes with it, and comes back after it.
     plugged(vmm, "deep", &deep_file).await;
     let both = vec![mount("late", "/late"), mount("deep", "/late/sub")];

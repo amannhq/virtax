@@ -112,7 +112,7 @@ enum Now {
 }
 
 fn now(devices: &Devices, mount: &Mount, mark: &disks::Mark) -> io::Result<Now> {
-    if !disks::mounts()?.contains(&mark.id) {
+    if !disks::there(mark.id)? {
         return Ok(Now::Gone);
     }
     let reached = disks::top(Path::new(&mount.at)) == Some(mark.id);
@@ -223,11 +223,11 @@ impl Changed {
         }
         // A disk kept under one that was detached went with it: mounted
         // again, after the one it was under.
-        let there = disks::mounts()?;
         for mount in staying {
-            let gone_with = marks
-                .get(&mount.at)
-                .is_some_and(|mark| !there.contains(&mark.id));
+            let gone_with = match marks.get(&mount.at) {
+                Some(mark) => !disks::there(mark.id)?,
+                None => false,
+            };
             if gone_with && !self.unmounted.contains(&mount) {
                 tracing::info!(block = %mount.block, at = %mount.at, "a disk went with the one it was under: it is mounted again");
                 self.unmounted.push(mount.clone());
