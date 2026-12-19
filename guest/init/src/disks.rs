@@ -429,6 +429,9 @@ pub fn mount_at(devices: &Devices, block: &str, at: &Path) -> io::Result<()> {
 pub enum Unmounted {
     Gone,
     ReadOnly,
+    /// Its disk had left the machine: detached, with nothing synced, as
+    /// nothing could be written to it.
+    Left,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -464,6 +467,65 @@ pub fn unmount(at: &Path) -> Result<Unmounted, Unmounting> {
     }
 }
 
+/// Takes the mount at `at` out of the tree at once, with nothing synced: for
+/// a disk that has left the machine, whose file system can write nothing.
+pub fn detach(at: &Path) -> io::Result<()> {
+    nix::mount::umount2(at, nix::mount::MntFlags::MNT_DETACH).map_err(io::Error::from)
+}
+
+/// A mount point or source as /proc/self/mountinfo writes it, its space, tab,
+/// newline and backslash as octal escapes, read back.
+fn unescaped(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let octal = bytes.get(at + 1..at + 4).and_then(|digits| {
+            std::str::from_utf8(digits)
+                .ok()
+                .and_then(|digits| u8::from_str_radix(digits, 8).ok())
+        });
+        match (bytes[at], octal) {
+            (b'\\', Some(byte)) => {
+                out.push(byte);
+                at += 4;
+            }
+            (byte, _) => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// What the mount a lookup of `at` reaches (the last one there in
+/// `mountinfo`, so read from the end) is mounted from, or None when nothing is mounted at `at`.
+fn mounted_from(mountinfo: &str, at: &Path) -> Option<String> {
+    mountinfo.lines().rev().find_map(|line| {
+        let (mine, theirs) = line.split_once(" - ")?;
+        let point = unescaped(mine.split(' ').nth(4)?);
+        let source = unescaped(theirs.split(' ').nth(1)?);
+        (Path::new(&point) == at).then_some(source)
+    })
+}
+
+/// Whether the mount at `at` is still the disk named `block`: false when
+/// the machine has no such disk any more, or the one it has now is another
+/// device than the one mounted there (a disk that left and came back), or
+/// nothing is mounted there. A disk whose mounts cannot be read is taken as
+/// still there.
+pub fn holds(devices: &Devices, block: &str, at: &Path) -> bool {
+    let Ok(device) = devices.device(block) else {
+        return false;
+    };
+    let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return true;
+    };
+    mounted_from(&mountinfo, at)
+        .is_some_and(|source| source == format!("/dev/{device}") || source == device)
+}
+
 pub fn let_go(at: &Path) -> io::Result<()> {
     let at = CString::new(at.as_os_str().as_bytes())
         .map_err(|_| other(format!("{} is not a path", at.display())))?;
@@ -493,6 +555,23 @@ pub fn turn(off: Off) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_mount_at_a_path_is_the_one_read() {
+        let mountinfo = "22 1 0:21 / / rw - erofs /dev/pmem0 ro\n\
+                         40 22 254:16 / /data rw,relatime shared:9 - ext4 /dev/vdb rw\n\
+                         41 22 254:32 / /a\\040b rw - ext4 /dev/vdc rw\n\
+                         42 40 254:48 / /data rw - ext4 /dev/vdd rw\n";
+        assert_eq!(
+            mounted_from(mountinfo, Path::new("/data")).as_deref(),
+            Some("/dev/vdd")
+        );
+        assert_eq!(
+            mounted_from(mountinfo, Path::new("/a b")).as_deref(),
+            Some("/dev/vdc")
+        );
+        assert_eq!(mounted_from(mountinfo, Path::new("/elsewhere")), None);
+    }
 
     fn superblock(blocks: u64, log: u32, wide: bool) -> Vec<u8> {
         let mut superblock = vec![0u8; SUPERBLOCK];

@@ -76,11 +76,17 @@ enum Unmade {
     Io(#[from] io::Error),
 }
 
+/// The disks a begin keeps mounted, mounts and lets go.
+struct Mounts {
+    kept: Vec<Mount>,
+    wanted: Vec<Mount>,
+    gone: Vec<Mount>,
+}
+
 impl Changed {
     fn make(
         &mut self,
-        wanted: Vec<Mount>,
-        gone: Vec<Mount>,
+        mounts: Mounts,
         files: &[virtax_init_proto::init::File],
         nets: &[virtax_init_proto::init::NetSettings],
         host: &str,
@@ -94,7 +100,34 @@ impl Changed {
             self.dropped = true;
         }
         crate::hostname::write(Path::new("/"), host, before)?;
+        let Mounts {
+            kept,
+            mut wanted,
+            gone,
+        } = mounts;
+        // A disk that left the machine while mounted (taken away before or
+        // as init mounted it) leaves its file system shut down at its path:
+        // it is detached, and mounted again when the disk is back, so that
+        // a disk plugged again at the same path is never left under it.
+        for mount in kept {
+            if disks::holds(&devices, &mount.block, Path::new(&mount.at)) {
+                continue;
+            }
+            disks::detach(Path::new(&mount.at))?;
+            let back = devices.device(&mount.block).is_ok();
+            tracing::warn!(block = %mount.block, at = %mount.at, back, "a disk left the machine while mounted: it is let go");
+            self.unmounted.push(mount.clone());
+            if back {
+                wanted.push(mount);
+            }
+        }
         for mount in gone {
+            if !disks::holds(&devices, &mount.block, Path::new(&mount.at)) {
+                disks::detach(Path::new(&mount.at))?;
+                tracing::info!(block = %mount.block, at = %mount.at, how = ?disks::Unmounted::Left, "a disk is let go");
+                self.unmounted.push(mount);
+                continue;
+            }
             match disks::unmount(Path::new(&mount.at)) {
                 Ok(how) => {
                     tracing::info!(block = %mount.block, at = %mount.at, ?how, "a disk is let go");
@@ -679,6 +712,11 @@ impl Machine {
             .filter(|mount| !request.mounts.contains(mount))
             .cloned()
             .collect();
+        let kept: Vec<Mount> = mounted
+            .iter()
+            .filter(|mount| request.mounts.contains(mount))
+            .cloned()
+            .collect();
         let files = request.files.clone();
         let nets = request.nets.clone();
         let host = crate::hostname::chosen(request.name.as_deref(), &request.machine).to_owned();
@@ -689,7 +727,8 @@ impl Machine {
                 mounted: Vec::new(),
                 unmounted: Vec::new(),
             };
-            let done = changed.make(wanted, gone, &files, &nets, &host, before.as_deref());
+            let mounts = Mounts { kept, wanted, gone };
+            let done = changed.make(mounts, &files, &nets, &host, before.as_deref());
             (changed, done)
         })
         .await
