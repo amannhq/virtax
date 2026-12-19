@@ -21,6 +21,7 @@ pub struct Serving<B> {
     pub memory: Arc<GuestMemoryMmap>,
     pub workers: Arc<Workers>,
     pub gate: Arc<Gate>,
+    pub mapped: Arc<super::Mapped>,
 }
 
 struct Shared<B> {
@@ -112,6 +113,7 @@ impl<B: Block> Shared<B> {
             let serving = &shared.serving;
             let answer = request::handle(
                 serving.memory.as_ref(),
+                serving.mapped.as_ref(),
                 serving.disk.as_ref(),
                 &serving.id,
                 &descriptors,
