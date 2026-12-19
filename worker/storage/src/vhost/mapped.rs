@@ -49,19 +49,26 @@ impl Landing {
         }
     }
 
-    /// Waits until every write copied before is given back by the disk.
-    pub(super) fn wait(&self, volume: &str) {
+    /// Waits until every write copied before is given back by the disk, or
+    /// until `ended` says the waiting session has ended: whether they were.
+    /// It never goes on early: a write of the session before that landed
+    /// after this one's would put older bytes over newer.
+    fn wait(&self, volume: &str, ended: impl Fn() -> bool) -> bool {
         let started = std::time::Instant::now();
+        let mut said = started;
         let mut count = locked(&self.count);
-        let mut said = false;
         while *count > 0 {
-            if !said && started.elapsed() > std::time::Duration::from_secs(1) {
+            if ended() {
+                return false;
+            }
+            if said.elapsed() >= SAY_EVERY {
                 tracing::warn!(
                     volume,
                     writes = *count,
+                    waited_s = started.elapsed().as_secs(),
                     "a new session of the volume waits for the writes of the one before to reach its disk"
                 );
-                said = true;
+                said = std::time::Instant::now();
             }
             count = self
                 .landed
@@ -69,8 +76,17 @@ impl Landing {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+        true
+    }
+
+    #[cfg(test)]
+    fn count(&self) -> usize {
+        *locked(&self.count)
     }
 }
+
+/// How often a session that waits for the writes before it says so.
+const SAY_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -115,8 +131,11 @@ impl Mapped {
         }
     }
 
-    pub(super) fn landing(&self) -> &Landing {
-        &self.landing
+    /// Waits, for a new session of `volume`, until the writes of the
+    /// sessions before it have reached the disk, or until this session's
+    /// memory is let go (its end): whether they have.
+    pub(super) fn wait_landed(&self, volume: &str) -> bool {
+        self.landing.wait(volume, || locked(&self.held).gone)
     }
 
     /// Copies a write's bytes with `copy` while the memory is mapped, and
@@ -124,8 +143,8 @@ impl Mapped {
     /// none, and not counted, once the memory is let go.
     pub(super) fn copy_for_disk<T>(&self, copy: impl FnOnce() -> T) -> Option<(T, Landed<'_>)> {
         self.while_mapped(|| {
-            self.landing.begin();
-            (copy(), Landed(&self.landing))
+            let landed = Landed::begin(&self.landing);
+            (copy(), landed)
         })
     }
 
@@ -192,11 +211,57 @@ fn replace(memory: &GuestMemoryMmap) {
     tracing::info!(regions, "the machine's memory is let go");
 }
 
-/// A write counted on its way to the disk, until it is dropped.
+/// A write counted on its way to the disk, until it is dropped: counted as
+/// it is made, so nothing between (a copy that panics) can leave it counted.
 pub(super) struct Landed<'a>(&'a Landing);
+
+impl<'a> Landed<'a> {
+    fn begin(landing: &'a Landing) -> Self {
+        landing.begin();
+        Self(landing)
+    }
+}
 
 impl Drop for Landed<'_> {
     fn drop(&mut self) {
         self.0.end();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_that_panics_leaves_nothing_counted() {
+        let mapped = Mapped::default();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mapped.copy_for_disk(|| panic!("the copy breaks"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(mapped.landing.count(), 0);
+    }
+
+    #[test]
+    fn a_wait_for_the_writes_before_ends_with_its_own_session() {
+        let mapped = Mapped::default();
+        let held = mapped.copy_for_disk(|| ()).expect("mapped");
+        let waiting = Arc::new(Mapped::of_volume(Arc::clone(&mapped.landing)));
+        let thread = std::thread::spawn({
+            let waiting = Arc::clone(&waiting);
+            move || waiting.wait_landed("v")
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !thread.is_finished(),
+            "it waits while a write is on its way"
+        );
+        waiting.let_go();
+        assert!(
+            !thread.join().unwrap(),
+            "its session's end ends it, unlanded"
+        );
+        drop(held);
+        assert!(Mapped::of_volume(Arc::clone(&mapped.landing)).wait_landed("v"));
     }
 }

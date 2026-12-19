@@ -345,7 +345,12 @@ impl<B: Block> Device<B> {
         };
         let kick = kick.try_clone().map_err(Error::ReqHandlerError)?;
         if !self.landed {
-            self.mapped.landing().wait(&self.volume);
+            if !self.mapped.wait_landed(&self.volume) {
+                tracing::warn!(volume = %self.volume, "the session ended while it waited for the writes of the one before to reach the disk: its rings are not started");
+                return Err(Error::InvalidOperation(
+                    "the session ended before the volume's earlier writes reached its disk",
+                ));
+            }
             self.landed = true;
         }
         slot.running = Some(
